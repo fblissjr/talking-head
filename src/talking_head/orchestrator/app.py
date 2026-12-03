@@ -1,0 +1,259 @@
+"""FastAPI + WebSocket orchestrator server (`talking-head`).
+
+Run locally in zero-GPU demo mode (orchestrator + in-process mock renderer + X-Ray UI):
+    uv run talking-head --mock
+
+Run connected to your Mac heylookitsanllm + RTX 4090 renderer:
+    uv run talking-head --config talking-head.toml
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from talking_head.clients.heylook import create_llm_client
+from talking_head.clients.renderer_client import (
+    InProcessRendererClient,
+    RendererClient,
+    WebSocketRendererClient,
+)
+from talking_head.clients.stt import create_stt_client
+from talking_head.clients.tts import create_tts_client
+from talking_head.config import AppConfig, load_config
+from talking_head.orchestrator.turn_manager import TurnManager
+from talking_head.orchestrator.vad import TurnEndpointDetector
+from talking_head.protocol import DEFAULT_PERSONAS, Persona
+from talking_head.renderer.base import create_renderer_backend
+
+
+def _find_web_dir() -> Path:
+    here = Path(__file__).resolve()
+    for candidate in (
+        here.parents[3] / "web",  # editable checkout: repo/web
+        Path.cwd() / "web",
+    ):
+        if candidate.is_dir():
+            return candidate
+    raise FileNotFoundError("Could not locate web/ directory")
+
+
+def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = False) -> FastAPI:
+    web_dir = _find_web_dir()
+    llm = create_llm_client(config.heylook)
+    stt = create_stt_client(config.stt)
+    tts = create_tts_client(config.tts)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        await llm.aclose()
+        await stt.aclose()
+        await tts.aclose()
+
+    app = FastAPI(title="talking-head", lifespan=lifespan)
+
+    @app.get("/api/status")
+    async def status() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "backends": {
+                "llm": {"backend": config.heylook.backend, "base_url": config.heylook.base_url, "model": config.heylook.model or "(auto)"},
+                "stt": {"backend": config.stt.backend, "base_url": config.stt.base_url, "model": config.stt.model},
+                "tts": {"backend": config.tts.backend, "base_url": config.tts.base_url, "model": config.tts.model},
+                "vad": {"backend": config.vad.backend, "silence_ms": config.vad.silence_ms},
+                "renderer": {
+                    "mode": "in_process" if in_process_renderer else "remote_ws",
+                    "backend": config.renderer.backend,
+                    "ws_url": config.renderer.ws_url,
+                },
+            },
+            "thinking_enabled": config.heylook.thinking_enabled,
+        }
+
+    @app.get("/api/personas")
+    async def personas() -> list[dict[str, Any]]:
+        return [p.model_dump() for p in DEFAULT_PERSONAS.values()]
+
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(web_dir / "index.html")
+
+    app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
+
+    @app.websocket("/ws/session")
+    async def ws_session(ws: WebSocket) -> None:
+        await ws.accept()
+        send_lock = asyncio.Lock()
+
+        async def emit(event: dict[str, Any]) -> None:
+            async with send_lock:
+                await ws.send_text(json.dumps(event))
+
+        renderer: RendererClient
+        if in_process_renderer:
+            renderer = InProcessRendererClient(create_renderer_backend(config.renderer))
+        else:
+            renderer = WebSocketRendererClient(config.renderer.ws_url)
+
+        default_persona = DEFAULT_PERSONAS.get(
+            config.orchestrator.default_persona, DEFAULT_PERSONAS["babushka"]
+        )
+        manager = TurnManager(
+            llm=llm,
+            stt=stt,
+            tts=tts,
+            renderer=renderer,
+            emit=emit,
+            persona=default_persona,
+            thinking_enabled=config.heylook.thinking_enabled,
+            thinking_budget_tokens=config.heylook.thinking_budget_tokens,
+            vision_enabled=False,
+            model=config.heylook.model or None,
+        )
+        vad = TurnEndpointDetector(config.vad)
+
+        try:
+            await renderer.connect(manager.on_renderer_frame)
+        except Exception as exc:
+            await emit({"type": "error", "message": f"Renderer connection failed: {exc}"})
+            await ws.close()
+            return
+
+        await emit(
+            {
+                "type": "session_ready",
+                "persona": manager.persona.model_dump(),
+                "thinking_enabled": manager.thinking_enabled,
+                "vision_enabled": manager.vision_enabled,
+                "backends": {
+                    "llm": config.heylook.backend,
+                    "stt": config.stt.backend,
+                    "tts": config.tts.backend,
+                    "vad": config.vad.backend,
+                    "renderer": config.renderer.backend,
+                },
+            }
+        )
+        await renderer.configure(persona_id=manager.persona.id)
+
+        try:
+            while True:
+                raw = await ws.receive_text()
+                msg = json.loads(raw)
+                mtype = msg.get("type")
+
+                if mtype == "text_turn":
+                    text = (msg.get("text") or "").strip()
+                    if text:
+                        await manager.start_text_turn(text)
+
+                elif mtype == "audio_pcm":
+                    pcm = base64.b64decode(msg.get("pcm16_b64") or "")
+                    for vad_ev in vad.push_pcm16(pcm):
+                        if vad_ev.kind == "rms":
+                            await emit({"type": "vad_rms", "rms": vad_ev.rms, "speaking": vad.is_speaking})
+                        elif vad_ev.kind == "speech_start":
+                            await emit({"type": "vad_speech_start", "rms": vad_ev.rms})
+                            if manager.is_busy:
+                                await manager.abort_active_turn(reason="vad_barge_in")
+                        elif vad_ev.kind == "utterance_ready":
+                            await emit(
+                                {
+                                    "type": "vad_utterance_ready",
+                                    "duration_ms": vad_ev.duration_ms,
+                                }
+                            )
+                            await manager.start_audio_turn(vad_ev.pcm16, sample_rate=16000)
+
+                elif mtype == "ptt_audio":
+                    pcm = base64.b64decode(msg.get("pcm16_b64") or "")
+                    sr = int(msg.get("sample_rate") or 16000)
+                    if pcm:
+                        await manager.start_audio_turn(pcm, sample_rate=sr)
+
+                elif mtype == "webcam_frame":
+                    manager.update_webcam_frame(msg.get("jpeg_b64") or "")
+
+                elif mtype == "abort":
+                    await manager.abort_active_turn(reason="manual_interrupt")
+
+                elif mtype == "reset_history":
+                    await manager.abort_active_turn(reason="reset")
+                    manager.clear_history()
+                    await emit({"type": "history_cleared"})
+
+                elif mtype == "set_config":
+                    if "thinking_enabled" in msg:
+                        manager.thinking_enabled = bool(msg["thinking_enabled"])
+                    if "vision_enabled" in msg:
+                        manager.vision_enabled = bool(msg["vision_enabled"])
+                    if "persona_id" in msg and msg["persona_id"] in DEFAULT_PERSONAS:
+                        manager.set_persona(DEFAULT_PERSONAS[msg["persona_id"]])
+                        await renderer.configure(persona_id=manager.persona.id)
+                    if "system_prompt" in msg and isinstance(msg["system_prompt"], str):
+                        updated = manager.persona.model_copy(
+                            update={"system_prompt": msg["system_prompt"]}
+                        )
+                        manager.set_persona(updated)
+                    if "portrait_b64" in msg:
+                        await renderer.configure(portrait_b64=msg["portrait_b64"])
+                    await emit(
+                        {
+                            "type": "config_updated",
+                            "persona": manager.persona.model_dump(),
+                            "thinking_enabled": manager.thinking_enabled,
+                            "vision_enabled": manager.vision_enabled,
+                        }
+                    )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await manager.abort_active_turn(reason="disconnect")
+            await renderer.aclose()
+
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="talking-head Mac orchestrator + X-Ray UI")
+    parser.add_argument("--config", type=str, default=None, help="Path to talking-head.toml")
+    parser.add_argument(
+        "--mock",
+        action="store_true",
+        help="Run fully offline with zero-GPU mock LLM, STT, TTS, and in-process mock renderer",
+    )
+    parser.add_argument(
+        "--in-process-renderer",
+        action="store_true",
+        help="Host the configured renderer backend in-process instead of connecting over WS",
+    )
+    parser.add_argument("--host", type=str, default=None)
+    parser.add_argument("--port", type=int, default=None)
+    args = parser.parse_args()
+
+    cfg = load_config(args.config, mock=args.mock)
+    if args.host:
+        cfg.orchestrator.host = args.host
+    if args.port:
+        cfg.orchestrator.port = args.port
+
+    app = create_orchestrator_app(
+        cfg,
+        in_process_renderer=(args.mock or args.in_process_renderer),
+    )
+    uvicorn.run(app, host=cfg.orchestrator.host, port=cfg.orchestrator.port)
+
+
+if __name__ == "__main__":
+    main()

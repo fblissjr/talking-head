@@ -1,0 +1,131 @@
+"""Standalone RTX 4090 renderer microservice (`talking-head-renderer`).
+
+Run this on your CUDA box:
+    uv run talking-head-renderer --config talking-head.toml
+
+Exposes:
+- GET  /health    -> active backend, GPU info, allocated VRAM
+- WS   /ws/render -> accepts RenderConfigureRequest / RenderChunkRequest / RenderAbortRequest,
+                     streams back RenderedFrameEvent JSON frames with synced PCM16 slices.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+from contextlib import asynccontextmanager
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+
+from talking_head.config import RendererConfig, load_config
+from talking_head.protocol import (
+    RenderAbortRequest,
+    RenderChunkRequest,
+    RenderConfigureRequest,
+)
+from talking_head.renderer.base import AvatarBackend, create_renderer_backend, query_cuda_vram_mb
+
+
+def create_renderer_app(config: RendererConfig) -> FastAPI:
+    backend: AvatarBackend = create_renderer_backend(config)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await backend.warmup()
+        yield
+        await backend.aclose()
+
+    app = FastAPI(title="talking-head-renderer", lifespan=lifespan)
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "backend": backend.name,
+            "target_fps": config.target_fps,
+            "vram_mb": query_cuda_vram_mb(),
+        }
+
+    @app.websocket("/ws/render")
+    async def ws_render(ws: WebSocket) -> None:
+        await ws.accept()
+        active_tasks: dict[str, list[asyncio.Task[None]]] = {}
+        send_lock = asyncio.Lock()
+
+        async def send_json_safe(payload: str) -> None:
+            async with send_lock:
+                await ws.send_text(payload)
+
+        async def handle_chunk(req: RenderChunkRequest) -> None:
+            pcm = base64.b64decode(req.pcm16_b64)
+            async for frame in backend.render_audio_chunk(
+                turn_id=req.turn_id,
+                chunk_index=req.chunk_index,
+                pcm16=pcm,
+                sample_rate=req.sample_rate,
+                text=req.text,
+            ):
+                await send_json_safe(frame.model_dump_json())
+
+        # Send initial idle frame immediately so caller UI paints right away
+        idle0 = await backend.render_idle_frame(0)
+        await send_json_safe(idle0.model_dump_json())
+
+        try:
+            while True:
+                raw = await ws.receive_text()
+                data = json.loads(raw)
+                msg_type = data.get("type")
+
+                if msg_type == "configure":
+                    cfg_req = RenderConfigureRequest.model_validate(data)
+                    await backend.configure(
+                        portrait_b64=cfg_req.portrait_b64,
+                        persona_id=cfg_req.persona_id,
+                    )
+                    frame = await backend.render_idle_frame(0)
+                    await send_json_safe(frame.model_dump_json())
+                elif msg_type == "audio_chunk":
+                    chunk_req = RenderChunkRequest.model_validate(data)
+                    task = asyncio.create_task(handle_chunk(chunk_req))
+                    active_tasks.setdefault(chunk_req.turn_id, []).append(task)
+                elif msg_type == "abort":
+                    abort_req = RenderAbortRequest.model_validate(data)
+                    await backend.abort(abort_req.turn_id)
+                    for task in active_tasks.pop(abort_req.turn_id, []):
+                        task.cancel()
+        except WebSocketDisconnect:
+            for tasks in active_tasks.values():
+                for t in tasks:
+                    t.cancel()
+
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="talking-head RTX 4090 renderer worker")
+    parser.add_argument("--config", type=str, default=None, help="Path to talking-head.toml")
+    parser.add_argument("--backend", type=str, default=None, choices=["mock", "musetalk", "flashhead_lite"])
+    parser.add_argument("--host", type=str, default=None)
+    parser.add_argument("--port", type=int, default=None)
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    rcfg = cfg.renderer
+    if args.backend:
+        rcfg.backend = args.backend  # type: ignore[assignment]
+    if args.host:
+        rcfg.host = args.host
+    if args.port:
+        rcfg.port = args.port
+
+    app = create_renderer_app(rcfg)
+    uvicorn.run(app, host=rcfg.host, port=rcfg.port)
+
+
+if __name__ == "__main__":
+    main()

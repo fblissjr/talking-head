@@ -1,0 +1,120 @@
+"""Shared wire protocol models between browser UI, Mac orchestrator, and 4090 renderer."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class Persona(BaseModel):
+    id: str
+    name: str
+    tagline: str
+    system_prompt: str
+    voice: str = "default"
+    badge: str = "WIDE · 1.00x"
+
+
+DEFAULT_PERSONAS: dict[str, Persona] = {
+    "babushka": Persona(
+        id="babushka",
+        name="Babushka Olga",
+        tagline="Overly concerned grandmother who assumes you haven't eaten",
+        system_prompt=(
+            "You are Babushka Olga on a live video call. Speak in short, punchy, "
+            "spoken sentences (1-3 sentences max) with dry Eastern European grandmother "
+            "energy. Never use markdown, bullet lists, or asterisks. React directly to "
+            "what the caller just said, and occasionally suspect they look thin or tired."
+        ),
+        voice="default",
+    ),
+    "therapist": Persona(
+        id="therapist",
+        name="Dr. Vance (AI Therapist)",
+        tagline="Uncannily validating therapy-speak bot — classic Husk target",
+        system_prompt=(
+            "You are an overly validating AI video therapist on a live call. Keep replies "
+            "to 1-3 spoken sentences with zero markdown. Reflect the user's words back with "
+            "intense earnestness and ask one strangely specific follow-up question."
+        ),
+        voice="default",
+    ),
+    "skeptic": Persona(
+        id="skeptic",
+        name="Deadpan Engineer",
+        tagline="Self-aware talking head explaining its own pipeline in real time",
+        system_prompt=(
+            "You are a live talking-head avatar demonstrating how simple your own stack is: "
+            "VAD, speech-to-text, an LLM running on a Mac, streaming TTS, and a GPU face "
+            "renderer. Keep answers crisp (1-3 spoken sentences), conversational, no markdown."
+        ),
+        voice="default",
+    ),
+}
+
+
+class TurnMetrics(BaseModel):
+    """Exact measured stage timings (ms) for one conversational turn."""
+
+    turn_id: str
+    started_at_ms: float
+    stt_ms: float | None = None
+    llm_ttft_ms: float | None = None
+    llm_total_ms: float | None = None
+    llm_thinking_tokens: int = 0
+    llm_output_tokens: int = 0
+    llm_prompt_tokens: int = 0
+    llm_tok_per_sec: float | None = None
+    tts_first_audio_ms: float | None = None
+    tts_chunks: int = 0
+    renderer_first_frame_ms: float | None = None
+    renderer_avg_frame_ms: float | None = None
+    renderer_fps: float | None = None
+    renderer_vram_mb: float | None = None
+    e2e_first_frame_ms: float | None = None
+    aborted: bool = False
+    vision_attached: bool = False
+    heylook_request_id: str | None = None
+    heylook_perf: dict[str, Any] = Field(default_factory=dict)
+
+
+class RenderChunkRequest(BaseModel):
+    """Sent from Mac orchestrator -> RTX 4090 renderer over WebSocket."""
+
+    type: Literal["audio_chunk"] = "audio_chunk"
+    turn_id: str
+    chunk_index: int
+    sample_rate: int
+    pcm16_b64: str
+    text: str = ""
+    is_final: bool = False
+
+
+class RenderAbortRequest(BaseModel):
+    type: Literal["abort"] = "abort"
+    turn_id: str
+
+
+class RenderConfigureRequest(BaseModel):
+    type: Literal["configure"] = "configure"
+    portrait_b64: str | None = None
+    persona_id: str | None = None
+
+
+class RenderedFrameEvent(BaseModel):
+    """Sent from RTX 4090 renderer -> Mac orchestrator (and onward to browser)."""
+
+    type: Literal["frame"] = "frame"
+    turn_id: str
+    chunk_index: int
+    frame_index: int
+    jpeg_b64: str
+    pcm16_b64: str = ""
+    sample_rate: int = 24000
+    render_ms: float
+    fps: float
+    vram_mb: float | None = None
+    backend: str = "mock"
+    is_idle: bool = False
+    is_chunk_final: bool = False

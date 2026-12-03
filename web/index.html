@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>talking-head · Behind the Curtain</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="conn-dot"></span>
+        <span class="brand-title">talking-head</span>
+        <span class="brand-sub">VAD → STT → heylook MLX → TTS → 4090 Renderer</span>
+      </div>
+      <div class="topbar-actions">
+        <div class="backend-pills" id="backend-pills"></div>
+        <button class="btn btn-ghost" id="toggle-xray-btn" type="button">
+          X-Ray HUD: ON
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace" id="workspace">
+      <!-- Left: Husk-style 9:16 video call frame -->
+      <section class="call-pane">
+        <div class="video-shell">
+          <div class="video-badge">
+            <span class="badge-dot"></span>
+            <span id="frame-badge">WIDE · 1.00x</span>
+          </div>
+          <div class="video-stats" id="video-stats">idle · -- fps</div>
+
+          <img id="avatar-img" alt="Talking head avatar stream" />
+
+          <div class="caption-overlay" id="caption-overlay"></div>
+
+          <!-- Optional PiP webcam preview when vision is enabled -->
+          <video id="webcam-video" autoplay playsinline muted class="webcam-pip hidden"></video>
+        </div>
+
+        <div class="call-controls">
+          <button class="btn btn-primary" id="mic-btn" type="button">
+            Start Mic (VAD)
+          </button>
+          <button class="btn btn-danger" id="interrupt-btn" type="button" title="Simulate barge-in abort">
+            Interrupt
+          </button>
+          <label class="btn btn-ghost file-btn">
+            Upload Portrait
+            <input type="file" id="portrait-input" accept="image/*" hidden />
+          </label>
+          <button class="btn btn-ghost" id="mute-btn" type="button">
+            Audio: ON
+          </button>
+          <button class="btn btn-ghost" id="clear-btn" type="button">
+            Clear Memory
+          </button>
+        </div>
+
+        <form class="text-bar" id="text-form">
+          <input
+            id="text-input"
+            type="text"
+            placeholder="Or type a message to test LLM → TTS → Renderer without a mic..."
+            autocomplete="off"
+          />
+          <button class="btn btn-primary" type="submit">Send</button>
+        </form>
+      </section>
+
+      <!-- Right: Toggleable "Behind the Curtain" X-Ray HUD -->
+      <aside class="xray-pane" id="xray-pane">
+        <section class="card">
+          <div class="card-head">
+            <h2>Latency Waterfall (Last Turn)</h2>
+            <span class="mono muted" id="turn-id-label">turn: --</span>
+          </div>
+          <div class="waterfall" id="waterfall">
+            <div class="wf-row">
+              <span class="wf-label">STT</span>
+              <div class="wf-track"><div class="wf-bar wf-stt" id="bar-stt"></div></div>
+              <span class="wf-val mono" id="val-stt">--</span>
+            </div>
+            <div class="wf-row">
+              <span class="wf-label">LLM TTFT</span>
+              <div class="wf-track"><div class="wf-bar wf-llm" id="bar-ttft"></div></div>
+              <span class="wf-val mono" id="val-ttft">--</span>
+            </div>
+            <div class="wf-row">
+              <span class="wf-label">TTS 1st Audio</span>
+              <div class="wf-track"><div class="wf-bar wf-tts" id="bar-tts"></div></div>
+              <span class="wf-val mono" id="val-tts">--</span>
+            </div>
+            <div class="wf-row">
+              <span class="wf-label">4090 1st Frame</span>
+              <div class="wf-track"><div class="wf-bar wf-ren" id="bar-e2e"></div></div>
+              <span class="wf-val mono" id="val-e2e">--</span>
+            </div>
+          </div>
+          <div class="metric-chips" id="metric-chips">
+            <span class="chip">tok/s: <strong id="chip-tps">--</strong></span>
+            <span class="chip">render: <strong id="chip-render-ms">--</strong></span>
+            <span class="chip">VRAM: <strong id="chip-vram">--</strong></span>
+            <span class="chip">clauses: <strong id="chip-clauses">0</strong></span>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Live Illusion Controls</h2>
+            <span class="mono muted">changes apply next turn</span>
+          </div>
+          <div class="control-grid">
+            <label class="field">
+              <span>Persona Preset</span>
+              <select id="persona-select"></select>
+            </label>
+            <div class="toggles">
+              <label class="toggle">
+                <input type="checkbox" id="thinking-toggle" />
+                <span>Expose &lt;think&gt; (adds stall)</span>
+              </label>
+              <label class="toggle">
+                <input type="checkbox" id="vision-toggle" />
+                <span>Attach Webcam Frame (VLM)</span>
+              </label>
+            </div>
+          </div>
+          <label class="field">
+            <span>System Prompt (edit live to break character)</span>
+            <textarea id="system-prompt" rows="3"></textarea>
+          </label>
+        </section>
+
+        <section class="card wire-card">
+          <div class="card-head">
+            <h2>Live Pipeline Wire</h2>
+            <div class="rms-wrap">
+              <span class="mono muted">mic RMS</span>
+              <div class="rms-track"><div class="rms-fill" id="rms-fill"></div></div>
+            </div>
+          </div>
+
+          <div class="wire-block">
+            <div class="wire-title">1. Raw STT Transcript</div>
+            <div class="wire-body mono" id="wire-stt">Waiting for speech or text...</div>
+          </div>
+
+          <div class="wire-block">
+            <div class="wire-title">2. Hidden &lt;think&gt; Trace (heylook thinking_delta)</div>
+            <div class="wire-body mono wire-thinking" id="wire-thinking">(disabled)</div>
+          </div>
+
+          <div class="wire-block">
+            <div class="wire-title">3. Streaming LLM → Eager TTS Clauses</div>
+            <div class="wire-body mono wire-spoken" id="wire-spoken">--</div>
+            <div class="clause-list" id="clause-list"></div>
+          </div>
+
+          <div class="wire-block">
+            <div class="wire-title">4. Protocol Event Stream</div>
+            <div class="event-log mono" id="event-log"></div>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>

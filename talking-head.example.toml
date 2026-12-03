@@ -1,0 +1,74 @@
+# talking-head configuration
+# Copy to talking-head.toml and adjust URLs/models for your Mac + RTX 4090 LAN setup.
+# Principle: no silent fallbacks. Every backend named here is either used as configured
+# or fails loudly with an actionable error.
+
+[orchestrator]
+host = "127.0.0.1"
+port = 8765
+# Default avatar portrait shown in the UI and sent to the renderer on session start.
+# Can be overridden at runtime via the UI upload button.
+default_persona = "babushka"
+
+[heylook]
+# Your ~/workspace/heylookitsanllm server on the Mac.
+base_url = "http://127.0.0.1:8080"
+# Model ID configured in heylookitsanllm (leave empty to auto-pick first loaded model from /v1/models).
+model = ""
+# API dialect: "heylook_messages" (native /v1/messages + DELETE /v1/requests/{id}) or "mock"
+backend = "heylook_messages"
+# For low-latency voice, disable thinking by default; flip on in X-Ray HUD to expose <think> stalls.
+thinking_enabled = false
+thinking_budget_tokens = 128
+max_tokens = 180
+temperature = 0.7
+timeout_seconds = 30.0
+
+[stt]
+# "heylook_audio" -> POST {base_url}/v1/audio/transcriptions (see docs/HEYLOOK_AUDIO_SPEC.md)
+# "openai_compat" -> any OpenAI-compatible /v1/audio/transcriptions server (e.g. mlx-audio, whisper.cpp)
+# "mock"          -> instant deterministic echo/transcript for zero-dep pipeline testing
+backend = "heylook_audio"
+base_url = "http://127.0.0.1:8080"
+model = "mlx-community/parakeet-tdt-0.6b-v3"
+language = "en"
+timeout_seconds = 15.0
+
+[tts]
+# "heylook_audio" -> POST {base_url}/v1/audio/speech (streaming PCM16; see docs/HEYLOOK_AUDIO_SPEC.md)
+# "openai_compat" -> any OpenAI-compatible /v1/audio/speech server (e.g. mlx-audio server)
+# "mock"          -> synthesizes local speech-cadence PCM16 so avatar lip-sync & timing can be tested offline
+backend = "heylook_audio"
+base_url = "http://127.0.0.1:8080"
+model = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
+voice = "default"
+# Optional path to 3-10s reference wav for zero-shot voice cloning (Qwen3-TTS / Fish S2 Pro)
+ref_audio_path = ""
+ref_text = ""
+sample_rate = 24000
+timeout_seconds = 30.0
+
+[vad]
+# "energy" (always available, zero deps) or "silero_smart_turn" (requires onnxruntime + model paths)
+backend = "energy"
+silence_ms = 650
+min_speech_ms = 220
+rms_threshold = 0.015
+smart_turn_onnx_path = ""
+
+[renderer]
+# WebSocket URL of talking-head-renderer (run on your RTX 4090 box over LAN, or locally in mock mode)
+ws_url = "ws://127.0.0.1:8766/ws/render"
+# Renderer-side config (used when running `talking-head-renderer`)
+host = "0.0.0.0"
+port = 8766
+# Backend on the renderer host: "mock", "musetalk", "flashhead_lite"
+backend = "mock"
+target_fps = 25
+jpeg_quality = 82
+# Paths used by CUDA backends on the 4090 box:
+musetalk_repo_dir = ""
+musetalk_idle_video = ""
+flashhead_repo_dir = ""
+flashhead_ckpt_dir = ""
+flashhead_portrait = ""

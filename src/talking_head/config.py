@@ -1,0 +1,118 @@
+"""Explicit configuration for talking-head orchestrator and renderer.
+
+Follows heylookitsanllm's no-silent-fallback discipline: every active backend
+and endpoint is explicitly reported to the UI so the user always knows what is
+actually executing.
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class OrchestratorConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8765
+    default_persona: str = "babushka"
+
+
+class HeylookConfig(BaseModel):
+    backend: Literal["heylook_messages", "mock"] = "heylook_messages"
+    base_url: str = "http://127.0.0.1:8080"
+    model: str = ""
+    thinking_enabled: bool = False
+    thinking_budget_tokens: int = 128
+    max_tokens: int = 180
+    temperature: float = 0.7
+    timeout_seconds: float = 30.0
+
+
+class STTConfig(BaseModel):
+    backend: Literal["heylook_audio", "openai_compat", "mock"] = "heylook_audio"
+    base_url: str = "http://127.0.0.1:8080"
+    model: str = "mlx-community/parakeet-tdt-0.6b-v3"
+    language: str = "en"
+    timeout_seconds: float = 15.0
+
+
+class TTSConfig(BaseModel):
+    backend: Literal["heylook_audio", "openai_compat", "mock"] = "heylook_audio"
+    base_url: str = "http://127.0.0.1:8080"
+    model: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
+    voice: str = "default"
+    ref_audio_path: str = ""
+    ref_text: str = ""
+    sample_rate: int = 24000
+    timeout_seconds: float = 30.0
+
+
+class VADConfig(BaseModel):
+    backend: Literal["energy", "silero_smart_turn"] = "energy"
+    silence_ms: int = 650
+    min_speech_ms: int = 220
+    rms_threshold: float = 0.015
+    smart_turn_onnx_path: str = ""
+
+
+class RendererConfig(BaseModel):
+    ws_url: str = "ws://127.0.0.1:8766/ws/render"
+    host: str = "0.0.0.0"
+    port: int = 8766
+    backend: Literal["mock", "musetalk", "flashhead_lite"] = "mock"
+    target_fps: int = 25
+    jpeg_quality: int = 82
+    musetalk_repo_dir: str = ""
+    musetalk_idle_video: str = ""
+    flashhead_repo_dir: str = ""
+    flashhead_ckpt_dir: str = ""
+    flashhead_portrait: str = ""
+
+
+class AppConfig(BaseModel):
+    orchestrator: OrchestratorConfig = Field(default_factory=OrchestratorConfig)
+    heylook: HeylookConfig = Field(default_factory=HeylookConfig)
+    stt: STTConfig = Field(default_factory=STTConfig)
+    tts: TTSConfig = Field(default_factory=TTSConfig)
+    vad: VADConfig = Field(default_factory=VADConfig)
+    renderer: RendererConfig = Field(default_factory=RendererConfig)
+
+    def with_mock_mode(self) -> AppConfig:
+        """Return a copy wired end-to-end with zero-GPU mock backends."""
+        copy = self.model_copy(deep=True)
+        copy.heylook.backend = "mock"
+        copy.stt.backend = "mock"
+        copy.tts.backend = "mock"
+        copy.renderer.backend = "mock"
+        return copy
+
+
+def load_config(path: str | Path | None = None, *, mock: bool = False) -> AppConfig:
+    """Load TOML config if provided or present at ./talking-head.toml."""
+    chosen: Path | None = None
+    if path is not None:
+        chosen = Path(path)
+        if not chosen.exists():
+            raise FileNotFoundError(f"Config file not found: {chosen}")
+    else:
+        env_path = os.environ.get("TALKING_HEAD_CONFIG")
+        if env_path:
+            chosen = Path(env_path)
+            if not chosen.exists():
+                raise FileNotFoundError(f"TALKING_HEAD_CONFIG not found: {chosen}")
+        elif Path("talking-head.toml").exists():
+            chosen = Path("talking-head.toml")
+
+    raw: dict = {}
+    if chosen is not None:
+        with chosen.open("rb") as f:
+            raw = tomllib.load(f)
+
+    cfg = AppConfig.model_validate(raw)
+    if mock:
+        cfg = cfg.with_mock_mode()
+    return cfg

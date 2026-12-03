@@ -1,0 +1,361 @@
+"""Core pipelined turn orchestrator: STT -> streaming LLM -> chunked TTS -> 4090 renderer.
+
+Key properties:
+- Overlapped streaming: TTS + 4090 rendering fire on the first speakable clause while
+  the LLM is still generating, minimizing dead air.
+- Instant barge-in abort: cancels in-flight LLM generation (including server-side
+  DELETE /v1/requests/{id} to heylookitsanllm), flushes TTS queue, and aborts the
+  4090 renderer for that turn_id.
+- Full X-Ray observability: emits structured events + exact TurnMetrics timestamps
+  at every boundary so the UI can show the entire pipeline live.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from typing import Any, Awaitable, Callable
+
+from talking_head.chunking import SpeechChunker
+from talking_head.clients.heylook import LLMClient
+from talking_head.clients.renderer_client import RendererClient
+from talking_head.clients.stt import STTClient
+from talking_head.clients.tts import TTSClient
+from talking_head.protocol import DEFAULT_PERSONAS, Persona, RenderedFrameEvent, TurnMetrics
+
+EventSink = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+class TurnManager:
+    def __init__(
+        self,
+        *,
+        llm: LLMClient,
+        stt: STTClient,
+        tts: TTSClient,
+        renderer: RendererClient,
+        emit: EventSink,
+        persona: Persona | None = None,
+        thinking_enabled: bool = False,
+        thinking_budget_tokens: int = 128,
+        vision_enabled: bool = False,
+        model: str | None = None,
+    ) -> None:
+        self._llm = llm
+        self._stt = stt
+        self._tts = tts
+        self._renderer = renderer
+        self._emit = emit
+
+        self.persona: Persona = persona or DEFAULT_PERSONAS["babushka"].model_copy(deep=True)
+        self.thinking_enabled = thinking_enabled
+        self.thinking_budget_tokens = thinking_budget_tokens
+        self.vision_enabled = vision_enabled
+        self.model = model
+
+        self.history: list[dict[str, str]] = []
+        self._active_task: asyncio.Task[None] | None = None
+        self._active_turn_id: str | None = None
+        self._active_heylook_req_id: str | None = None
+        self._active_metrics: TurnMetrics | None = None
+        self._turn_t0: float = 0.0
+        self._frame_times_ms: list[float] = []
+        self._last_webcam_b64: str | None = None
+
+    @property
+    def is_busy(self) -> bool:
+        return self._active_task is not None and not self._active_task.done()
+
+    def update_webcam_frame(self, jpeg_b64: str) -> None:
+        self._last_webcam_b64 = jpeg_b64.split(",", 1)[-1] if jpeg_b64 else None
+
+    def set_persona(self, persona: Persona) -> None:
+        self.persona = persona.model_copy(deep=True)
+
+    def clear_history(self) -> None:
+        self.history.clear()
+
+    async def on_renderer_frame(self, frame: RenderedFrameEvent) -> None:
+        """Forward rendered avatar frames to browser and record first-frame/FPS telemetry."""
+        if (
+            not frame.is_idle
+            and self._active_metrics is not None
+            and frame.turn_id == self._active_metrics.turn_id
+        ):
+            now_ms = (time.perf_counter() - self._turn_t0) * 1000.0
+            if self._active_metrics.renderer_first_frame_ms is None:
+                self._active_metrics.renderer_first_frame_ms = round(now_ms, 1)
+                self._active_metrics.e2e_first_frame_ms = round(now_ms, 1)
+            self._frame_times_ms.append(frame.render_ms)
+            self._active_metrics.renderer_avg_frame_ms = round(
+                sum(self._frame_times_ms) / len(self._frame_times_ms), 2
+            )
+            self._active_metrics.renderer_fps = frame.fps
+            self._active_metrics.renderer_vram_mb = frame.vram_mb
+
+        await self._emit(frame.model_dump())
+
+    async def abort_active_turn(self, reason: str = "barge_in") -> None:
+        """Immediately cancel any in-flight turn across heylook, TTS, and the 4090 renderer."""
+        turn_id = self._active_turn_id
+        req_id = self._active_heylook_req_id
+        task = self._active_task
+
+        if self._active_metrics is not None:
+            self._active_metrics.aborted = True
+
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        if req_id:
+            await self._llm.abort_request(req_id)
+        if turn_id:
+            await self._renderer.abort(turn_id)
+            await self._emit(
+                {
+                    "type": "turn_aborted",
+                    "turn_id": turn_id,
+                    "reason": reason,
+                    "heylook_request_id": req_id,
+                }
+            )
+
+        self._active_task = None
+        self._active_turn_id = None
+        self._active_heylook_req_id = None
+
+    async def start_audio_turn(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+        """Kick off a full STT -> LLM -> TTS -> Renderer turn from captured speech."""
+        if self.is_busy:
+            await self.abort_active_turn(reason="new_utterance")
+
+        turn_id = uuid.uuid4().hex[:10]
+        self._active_turn_id = turn_id
+        self._active_task = asyncio.create_task(
+            self._run_turn(turn_id=turn_id, pcm16=pcm16, sample_rate=sample_rate, user_text=None)
+        )
+        return turn_id
+
+    async def start_text_turn(self, text: str) -> str:
+        """Kick off a turn directly from typed text (skips STT; ideal for testing/demos)."""
+        if self.is_busy:
+            await self.abort_active_turn(reason="new_text_turn")
+
+        turn_id = uuid.uuid4().hex[:10]
+        self._active_turn_id = turn_id
+        self._active_task = asyncio.create_task(
+            self._run_turn(turn_id=turn_id, pcm16=None, sample_rate=16000, user_text=text.strip())
+        )
+        return turn_id
+
+    async def wait_active_turn(self) -> TurnMetrics | None:
+        if self._active_task is not None:
+            try:
+                await self._active_task
+            except asyncio.CancelledError:
+                pass
+        return self._active_metrics
+
+    async def _run_turn(
+        self,
+        *,
+        turn_id: str,
+        pcm16: bytes | None,
+        sample_rate: int,
+        user_text: str | None,
+    ) -> None:
+        self._turn_t0 = time.perf_counter()
+        self._frame_times_ms = []
+        self._active_heylook_req_id = None
+
+        image_b64 = self._last_webcam_b64 if self.vision_enabled else None
+        metrics = TurnMetrics(
+            turn_id=turn_id,
+            started_at_ms=round(time.time() * 1000.0, 1),
+            vision_attached=image_b64 is not None,
+        )
+        self._active_metrics = metrics
+
+        await self._emit(
+            {
+                "type": "turn_start",
+                "turn_id": turn_id,
+                "persona": self.persona.model_dump(),
+                "thinking_enabled": self.thinking_enabled,
+                "vision_attached": metrics.vision_attached,
+                "vision_preview_b64": image_b64 or "",
+            }
+        )
+
+        tts_queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue()
+        tts_worker_task: asyncio.Task[None] | None = None
+
+        try:
+            # ── Stage 1: STT ────────────────────────────────────────────────
+            if user_text is None:
+                assert pcm16 is not None
+                await self._emit({"type": "stage", "turn_id": turn_id, "stage": "stt"})
+                stt_res = await self._stt.transcribe(pcm16, sample_rate=sample_rate)
+                metrics.stt_ms = round(stt_res.latency_ms, 1)
+                user_text = stt_res.text
+                await self._emit(
+                    {
+                        "type": "stt_result",
+                        "turn_id": turn_id,
+                        "text": user_text,
+                        "latency_ms": metrics.stt_ms,
+                        "backend": stt_res.backend,
+                        "model": stt_res.model,
+                    }
+                )
+            else:
+                metrics.stt_ms = 0.0
+                await self._emit(
+                    {
+                        "type": "stt_result",
+                        "turn_id": turn_id,
+                        "text": user_text,
+                        "latency_ms": 0.0,
+                        "backend": "text_input",
+                        "model": "direct",
+                    }
+                )
+
+            if not user_text:
+                await self._emit(
+                    {
+                        "type": "turn_complete",
+                        "turn_id": turn_id,
+                        "metrics": metrics.model_dump(),
+                    }
+                )
+                return
+
+            self.history.append({"role": "user", "content": user_text})
+            # Keep conversation window bounded for predictable KV/RAM cost
+            if len(self.history) > 16:
+                self.history = self.history[-16:]
+
+            # ── Stage 2+3+4 overlapped: LLM -> SpeechChunker -> TTS -> 4090 ──
+            async def tts_and_render_worker() -> None:
+                audio_chunk_seq = 0
+                while True:
+                    item = await tts_queue.get()
+                    if item is None:
+                        break
+                    clause_idx, clause_text = item
+                    await self._emit(
+                        {
+                            "type": "tts_clause",
+                            "turn_id": turn_id,
+                            "clause_index": clause_idx,
+                            "text": clause_text,
+                        }
+                    )
+                    async for audio in self._tts.synthesize_stream(
+                        clause_text, voice=self.persona.voice
+                    ):
+                        if metrics.tts_first_audio_ms is None:
+                            metrics.tts_first_audio_ms = round(
+                                (time.perf_counter() - self._turn_t0) * 1000.0, 1
+                            )
+                        metrics.tts_chunks += 1
+                        await self._renderer.send_audio_chunk(
+                            turn_id=turn_id,
+                            chunk_index=audio_chunk_seq,
+                            pcm16=audio.pcm16,
+                            sample_rate=audio.sample_rate,
+                            text=clause_text,
+                            is_final=False,
+                        )
+                        audio_chunk_seq += 1
+
+            tts_worker_task = asyncio.create_task(tts_and_render_worker())
+
+            await self._emit({"type": "stage", "turn_id": turn_id, "stage": "llm"})
+            llm_t0 = time.perf_counter()
+            chunker = SpeechChunker()
+            clause_idx = 0
+            assistant_chunks: list[str] = []
+
+            async for ev in self._llm.stream_turn(
+                system_prompt=self.persona.system_prompt,
+                messages=list(self.history),
+                model=self.model,
+                thinking_enabled=self.thinking_enabled,
+                thinking_budget_tokens=self.thinking_budget_tokens,
+                image_b64=image_b64,
+            ):
+                if ev.kind == "request_id" and ev.request_id:
+                    self._active_heylook_req_id = ev.request_id
+                    metrics.heylook_request_id = ev.request_id
+                elif ev.kind == "thinking":
+                    if metrics.llm_ttft_ms is None:
+                        metrics.llm_ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
+                    metrics.llm_thinking_tokens += max(1, len(ev.text.split()))
+                    await self._emit(
+                        {"type": "llm_thinking", "turn_id": turn_id, "delta": ev.text}
+                    )
+                elif ev.kind == "text":
+                    if metrics.llm_ttft_ms is None:
+                        metrics.llm_ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
+                    assistant_chunks.append(ev.text)
+                    await self._emit(
+                        {"type": "llm_text", "turn_id": turn_id, "delta": ev.text}
+                    )
+                    for ready in chunker.push(ev.text):
+                        await tts_queue.put((clause_idx, ready))
+                        clause_idx += 1
+                elif ev.kind == "usage":
+                    metrics.llm_prompt_tokens = int(ev.usage.get("input_tokens") or 0)
+                    metrics.llm_output_tokens = int(ev.usage.get("output_tokens") or 0)
+                elif ev.kind == "performance":
+                    metrics.heylook_perf = ev.performance
+                    if "tokens_per_second" in ev.performance:
+                        metrics.llm_tok_per_sec = float(ev.performance["tokens_per_second"])
+
+            trailing = chunker.flush()
+            if trailing:
+                await tts_queue.put((clause_idx, trailing))
+
+            metrics.llm_total_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
+            full_reply = "".join(assistant_chunks).strip()
+            if full_reply:
+                self.history.append({"role": "assistant", "content": full_reply})
+
+            # Wait for all queued TTS clauses to finish pushing to the renderer
+            await tts_queue.put(None)
+            await tts_worker_task
+
+            await self._emit(
+                {
+                    "type": "turn_complete",
+                    "turn_id": turn_id,
+                    "reply": full_reply,
+                    "metrics": metrics.model_dump(),
+                }
+            )
+        except asyncio.CancelledError:
+            if tts_worker_task is not None and not tts_worker_task.done():
+                tts_worker_task.cancel()
+                try:
+                    await tts_worker_task
+                except asyncio.CancelledError:
+                    pass
+            raise
+        except Exception as exc:
+            if tts_worker_task is not None and not tts_worker_task.done():
+                tts_worker_task.cancel()
+            await self._emit(
+                {
+                    "type": "error",
+                    "turn_id": turn_id,
+                    "message": str(exc),
+                    "metrics": metrics.model_dump(),
+                }
+            )

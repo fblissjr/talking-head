@@ -1,0 +1,104 @@
+import asyncio
+
+import numpy as np
+import pytest
+
+from talking_head.clients.heylook import MockHeylookClient
+from talking_head.clients.renderer_client import InProcessRendererClient
+from talking_head.clients.stt import MockSTTClient
+from talking_head.clients.tts import MockTTSClient
+from talking_head.orchestrator.turn_manager import TurnManager
+from talking_head.renderer.mock_backend import MockAvatarBackend
+
+
+@pytest.mark.asyncio
+async def test_full_audio_turn_produces_metrics_and_synced_frames() -> None:
+    events: list[dict] = []
+
+    async def emit(ev: dict) -> None:
+        events.append(ev)
+
+    llm = MockHeylookClient(token_delay_s=0.002)
+    stt = MockSTTClient(canned_text="Did you make borscht?")
+    tts = MockTTSClient(sample_rate=24000, chunk_ms=160)
+    renderer = InProcessRendererClient(MockAvatarBackend(target_fps=15))
+
+    manager = TurnManager(
+        llm=llm,
+        stt=stt,
+        tts=tts,
+        renderer=renderer,
+        emit=emit,
+        thinking_enabled=True,
+        vision_enabled=True,
+    )
+    manager.update_webcam_frame("ZmFrZWpwZWc=")
+    await renderer.connect(manager.on_renderer_frame)
+
+    try:
+        # 0.5s of fake 16 kHz PCM16 audio
+        fake_pcm = (np.zeros(8000, dtype="<i2")).tobytes()
+        turn_id = await manager.start_audio_turn(fake_pcm, sample_rate=16000)
+        metrics = await manager.wait_active_turn()
+
+        assert metrics is not None
+        assert metrics.turn_id == turn_id
+        assert metrics.aborted is False
+        assert metrics.vision_attached is True
+        assert metrics.stt_ms is not None and metrics.stt_ms > 0
+        assert metrics.llm_ttft_ms is not None
+        assert metrics.llm_thinking_tokens > 0
+        assert metrics.tts_first_audio_ms is not None
+        assert metrics.tts_chunks > 0
+        assert metrics.renderer_first_frame_ms is not None
+        assert metrics.e2e_first_frame_ms is not None
+
+        types = [e["type"] for e in events]
+        assert "turn_start" in types
+        assert "stt_result" in types
+        assert "llm_thinking" in types
+        assert "llm_text" in types
+        assert "tts_clause" in types
+        assert "turn_complete" in types
+
+        spoken_frames = [e for e in events if e["type"] == "frame" and not e["is_idle"]]
+        assert len(spoken_frames) > 0
+        assert spoken_frames[0]["jpeg_b64"]
+        assert spoken_frames[0]["pcm16_b64"]
+    finally:
+        await renderer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_barge_in_abort_cancels_heylook_and_renderer() -> None:
+    events: list[dict] = []
+
+    async def emit(ev: dict) -> None:
+        events.append(ev)
+
+    llm = MockHeylookClient(token_delay_s=0.04)
+    stt = MockSTTClient()
+    tts = MockTTSClient()
+    renderer = InProcessRendererClient(MockAvatarBackend(target_fps=15))
+
+    manager = TurnManager(
+        llm=llm,
+        stt=stt,
+        tts=tts,
+        renderer=renderer,
+        emit=emit,
+    )
+    await renderer.connect(manager.on_renderer_frame)
+
+    try:
+        turn_id = await manager.start_text_turn("Tell me a long story about soup")
+        await asyncio.sleep(0.08)
+        await manager.abort_active_turn(reason="vad_barge_in")
+
+        assert len(llm.aborted_ids) == 1
+        aborts = [e for e in events if e["type"] == "turn_aborted"]
+        assert len(aborts) == 1
+        assert aborts[0]["turn_id"] == turn_id
+        assert aborts[0]["reason"] == "vad_barge_in"
+    finally:
+        await renderer.aclose()

@@ -1,0 +1,148 @@
+"""Pluggable streaming Text-to-Speech (TTS) clients.
+
+Supports:
+- `heylook_audio` / `openai_compat`: POST /v1/audio/speech with streaming raw
+  PCM16 output (works with `mlx-audio`, `vLLM-Omni`, `Qwen3-TTS`, or the
+  proposed heylookitsanllm endpoint in docs/HEYLOOK_AUDIO_SPEC.md).
+- `mock`: generates clean, speech-cadence modulated PCM16 audio locally so
+  the full pipeline (chunking -> audio playback -> avatar lip-sync) can be
+  verified with zero external models.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from dataclasses import dataclass
+from typing import AsyncIterator, Protocol
+
+import httpx
+import numpy as np
+
+from talking_head.config import TTSConfig
+
+
+@dataclass
+class TTSAudioChunk:
+    pcm16: bytes
+    sample_rate: int
+    text: str
+
+
+class TTSClient(Protocol):
+    def synthesize_stream(
+        self, text: str, *, voice: str | None = None
+    ) -> AsyncIterator[TTSAudioChunk]: ...
+
+    async def aclose(self) -> None: ...
+
+
+class HTTPTTSClient:
+    """Streams PCM16 chunks from POST {base_url}/v1/audio/speech."""
+
+    def __init__(self, config: TTSConfig) -> None:
+        self._cfg = config
+        self._client = httpx.AsyncClient(
+            base_url=config.base_url.rstrip("/"),
+            timeout=httpx.Timeout(connect=5.0, read=config.timeout_seconds, write=10.0, pool=5.0),
+        )
+
+    async def synthesize_stream(
+        self, text: str, *, voice: str | None = None
+    ) -> AsyncIterator[TTSAudioChunk]:
+        payload: dict = {
+            "model": self._cfg.model,
+            "input": text,
+            "voice": voice or self._cfg.voice,
+            "response_format": "pcm",
+            "stream": True,
+        }
+        if self._cfg.ref_audio_path:
+            payload["ref_audio"] = self._cfg.ref_audio_path
+        if self._cfg.ref_text:
+            payload["ref_text"] = self._cfg.ref_text
+
+        # Emit ~160ms PCM16 slices (24kHz * 2 bytes * 0.16s = 7680 bytes) so the
+        # 4090 renderer can start animating immediately instead of waiting on a full clause.
+        target_bytes = int(self._cfg.sample_rate * 2 * 0.16)
+        buf = bytearray()
+        checked_wav_header = False
+
+        async with self._client.stream("POST", "/v1/audio/speech", json=payload) as resp:
+            if resp.status_code >= 400:
+                body = await resp.aread()
+                raise RuntimeError(
+                    f"TTS {self._cfg.base_url}/v1/audio/speech failed "
+                    f"({resp.status_code}): {body.decode('utf-8', errors='replace')[:400]}"
+                )
+            sr = int(resp.headers.get("x-audio-sample-rate", self._cfg.sample_rate))
+
+            async for raw in resp.aiter_bytes():
+                if not raw:
+                    continue
+                buf.extend(raw)
+                # Strip RIFF/WAV header if an OpenAI-compat backend ignored `pcm`
+                if not checked_wav_header and len(buf) >= 44:
+                    checked_wav_header = True
+                    if buf[:4] == b"RIFF" and buf[8:12] == b"WAVE":
+                        del buf[:44]
+
+                while len(buf) >= target_bytes:
+                    # Keep 2-byte sample alignment
+                    take = target_bytes - (target_bytes % 2)
+                    chunk = bytes(buf[:take])
+                    del buf[:take]
+                    yield TTSAudioChunk(pcm16=chunk, sample_rate=sr, text=text)
+
+        if len(buf) >= 2:
+            if len(buf) % 2 == 1:
+                buf.pop()
+            yield TTSAudioChunk(pcm16=bytes(buf), sample_rate=sr, text=text)
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+
+class MockTTSClient:
+    """Synthesizes gentle, syllable-modulated PCM16 so lip-sync reacts realistically offline."""
+
+    def __init__(self, sample_rate: int = 24000, chunk_ms: int = 160) -> None:
+        self._sr = sample_rate
+        self._chunk_ms = chunk_ms
+
+    async def synthesize_stream(
+        self, text: str, *, voice: str | None = None
+    ) -> AsyncIterator[TTSAudioChunk]:
+        words = max(1, len(text.split()))
+        # Rough natural speech pace (~3.3 words/sec), bounded so tests stay snappy
+        total_s = min(max(0.32, words * 0.24), 4.0)
+        total_samples = int(total_s * self._sr)
+        t = np.arange(total_samples, dtype=np.float32) / self._sr
+
+        # Syllable envelope: open/close cadence at ~4.2 Hz so avatar mouth visibly articulates
+        syllable_rate = 4.2
+        env = np.maximum(0.0, np.sin(2.0 * math.pi * syllable_rate * t)) ** 1.4
+        # Soft warm dual-harmonic tone (low volume, pleasant rather than harsh beep)
+        f0 = 185.0 + 22.0 * np.sin(2.0 * math.pi * 1.1 * t)
+        phase = np.cumsum(2.0 * math.pi * f0 / self._sr)
+        wave_f = (0.14 * np.sin(phase) + 0.06 * np.sin(2.0 * phase) + 0.03 * np.sin(3.0 * phase)) * env
+        pcm = np.clip(wave_f * 32767.0, -32768, 32767).astype("<i2").tobytes()
+
+        chunk_bytes = int(self._sr * 2 * (self._chunk_ms / 1000.0))
+        chunk_bytes -= chunk_bytes % 2
+        for offset in range(0, len(pcm), chunk_bytes):
+            await asyncio.sleep(0.015)
+            yield TTSAudioChunk(
+                pcm16=pcm[offset : offset + chunk_bytes],
+                sample_rate=self._sr,
+                text=text,
+            )
+
+    async def aclose(self) -> None:
+        return None
+
+
+def create_tts_client(config: TTSConfig) -> TTSClient:
+    if config.backend == "mock":
+        return MockTTSClient(sample_rate=config.sample_rate)
+    return HTTPTTSClient(config)

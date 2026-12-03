@@ -96,13 +96,13 @@ class TurnManager:
 
         await self._emit(frame.model_dump())
 
-    async def abort_active_turn(self, reason: str = "barge_in") -> None:
+    async def abort_active_turn(self, reason: str = "barge_in", *, notify: bool = True) -> None:
         """Immediately cancel any in-flight turn across heylook, TTS, and the 4090 renderer."""
         turn_id = self._active_turn_id
         req_id = self._active_heylook_req_id
         task = self._active_task
 
-        if self._active_metrics is not None:
+        if self._active_metrics is not None and task is not None and not task.done():
             self._active_metrics.aborted = True
 
         if task is not None and not task.done():
@@ -116,14 +116,15 @@ class TurnManager:
             await self._llm.abort_request(req_id)
         if turn_id:
             await self._renderer.abort(turn_id)
-            await self._emit(
-                {
-                    "type": "turn_aborted",
-                    "turn_id": turn_id,
-                    "reason": reason,
-                    "heylook_request_id": req_id,
-                }
-            )
+            if notify:
+                await self._emit(
+                    {
+                        "type": "turn_aborted",
+                        "turn_id": turn_id,
+                        "reason": reason,
+                        "heylook_request_id": req_id,
+                    }
+                )
 
         self._active_task = None
         self._active_turn_id = None
@@ -359,3 +360,7 @@ class TurnManager:
                     "metrics": metrics.model_dump(),
                 }
             )
+        finally:
+            if self._active_turn_id == turn_id:
+                self._active_turn_id = None
+                self._active_heylook_req_id = None

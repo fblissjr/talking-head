@@ -56,9 +56,19 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
         active_tasks: dict[str, list[asyncio.Task[None]]] = {}
         send_lock = asyncio.Lock()
 
+        disconnected = False
+
         async def send_json_safe(payload: str) -> None:
+            nonlocal disconnected
+            if disconnected:
+                return
             async with send_lock:
-                await ws.send_text(payload)
+                if disconnected:
+                    return
+                try:
+                    await ws.send_text(payload)
+                except (WebSocketDisconnect, RuntimeError):
+                    disconnected = True
 
         async def handle_chunk(req: RenderChunkRequest) -> None:
             pcm = base64.b64decode(req.pcm16_b64)

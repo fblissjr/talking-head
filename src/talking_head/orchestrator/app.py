@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -89,16 +89,29 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
     async def index() -> FileResponse:
         return FileResponse(web_dir / "index.html")
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(status_code=204)
+
     app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
 
     @app.websocket("/ws/session")
     async def ws_session(ws: WebSocket) -> None:
         await ws.accept()
         send_lock = asyncio.Lock()
+        disconnected = False
 
         async def emit(event: dict[str, Any]) -> None:
+            nonlocal disconnected
+            if disconnected:
+                return
             async with send_lock:
-                await ws.send_text(json.dumps(event))
+                if disconnected:
+                    return
+                try:
+                    await ws.send_text(json.dumps(event))
+                except (WebSocketDisconnect, RuntimeError):
+                    disconnected = True
 
         renderer: RendererClient
         if in_process_renderer:
@@ -219,7 +232,8 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
         except WebSocketDisconnect:
             pass
         finally:
-            await manager.abort_active_turn(reason="disconnect")
+            disconnected = True
+            await manager.abort_active_turn(reason="disconnect", notify=False)
             await renderer.aclose()
 
     return app

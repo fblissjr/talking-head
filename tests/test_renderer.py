@@ -76,3 +76,18 @@ def test_orchestrator_status_and_ws_text_turn() -> None:
             assert "llm_text" in seen_types
             assert "tts_clause" in seen_types
             assert "turn_complete" in seen_types
+
+
+def test_orchestrator_clean_disconnect_mid_turn() -> None:
+    cfg = AppConfig().with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True)
+    with TestClient(app) as client:
+        assert client.get("/favicon.ico").status_code == 204
+        with client.websocket_connect("/ws/session") as ws:
+            ready = json.loads(ws.receive_text())
+            assert ready["type"] == "session_ready"
+            ws.send_text(json.dumps({"type": "text_turn", "text": "Interrupt by closing tab"}))
+            # Receive just the start of the turn and immediately close the socket
+            ev = json.loads(ws.receive_text())
+            assert ev["type"] in {"frame", "turn_start", "stt_result"}
+

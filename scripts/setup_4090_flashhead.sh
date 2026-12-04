@@ -30,13 +30,21 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
 fi
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 
-echo "==> Creating Python ${PYTHON_VERSION} venv at ${VENV_DIR}"
+echo "==> Preparing Python ${PYTHON_VERSION} venv at ${VENV_DIR}"
 if command -v uv >/dev/null 2>&1; then
-  uv venv --python "${PYTHON_VERSION}" "${VENV_DIR}"
+  if [ ! -x "${VENV_DIR}/bin/python" ]; then
+    uv venv --python "${PYTHON_VERSION}" "${VENV_DIR}"
+  else
+    echo "    (reusing existing venv at ${VENV_DIR})"
+  fi
   PIP_INSTALL="uv pip install --python ${VENV_DIR}/bin/python"
 else
-  "python${PYTHON_VERSION}" -m venv "${VENV_DIR}"
-  "${VENV_DIR}/bin/pip" install --upgrade pip wheel setuptools
+  if [ ! -x "${VENV_DIR}/bin/python" ]; then
+    "python${PYTHON_VERSION}" -m venv "${VENV_DIR}"
+    "${VENV_DIR}/bin/pip" install --upgrade pip wheel setuptools
+  else
+    echo "    (reusing existing venv at ${VENV_DIR})"
+  fi
   PIP_INSTALL="${VENV_DIR}/bin/pip install"
 fi
 
@@ -55,7 +63,32 @@ fi
 "${VENV_DIR}/bin/python" -c "import torch; print('torch:', torch.__version__, 'cuda:', torch.version.cuda); assert torch.cuda.is_available(), 'CUDA not available'"
 
 ${PIP_INSTALL} ninja packaging wheel "huggingface_hub>=0.26.0"
-${PIP_INSTALL} -r "${FLASHHEAD_DIR}/requirements.txt"
+
+FILTERED_REQ="${STACK_DIR}/requirements.filtered.txt"
+"${VENV_DIR}/bin/python" - "${FLASHHEAD_DIR}/requirements.txt" "${FILTERED_REQ}" <<'PY'
+import re, sys
+src, dst = sys.argv[1], sys.argv[2]
+skip = {"torch", "torchvision", "torchaudio", "mediapipe", "flash-attn", "flash_attn"}
+kept, skipped = [], []
+with open(src, encoding="utf-8") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        pkg = re.split(r"[=<>!~;\[@\s]", line, maxsplit=1)[0].lower()
+        if pkg in skip:
+            skipped.append(line)
+            continue
+        kept.append(raw)
+with open(dst, "w", encoding="utf-8") as f:
+    f.writelines(kept)
+if skipped:
+    print("    Filtered upstream pins (handled separately for Python 3.14/CUDA):", ", ".join(skipped))
+PY
+
+${PIP_INSTALL} -r "${FILTERED_REQ}"
+${PIP_INSTALL} mediapipe || \
+  echo "    NOTE: mediapipe has no wheel for Python ${PYTHON_VERSION}; talking-head will use aspect-preserving portrait crop (use_face_crop=False)."
 ${PIP_INSTALL} flash-attn --no-build-isolation || \
   echo "    NOTE: flash-attn build/wheel skipped for Python ${PYTHON_VERSION}; re-run with PYTHON_VERSION=3.12 or install a matching cp${PYTHON_VERSION//./} wheel."
 

@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import io
 import math
+import os
 import sys
 import tempfile
 import time
@@ -176,30 +178,41 @@ class FlashHeadLiteBackend(AvatarBackend):
                 return candidate.resolve()
         return (ckpt_dir.parent / "wav2vec2-base-960h").resolve()
 
+    @staticmethod
+    def _square_portrait_crop(img: Image.Image, size: int = 512) -> Image.Image:
+        """Aspect-preserving upper-center square crop for portraits (avoids squashing)."""
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        if w != h:
+            side = min(w, h)
+            left = (w - side) // 2
+            top = int((h - side) * 0.2) if h > w else 0
+            rgb = rgb.crop((left, top, left + side, top + side))
+        return rgb.resize((size, size), Image.Resampling.LANCZOS)
+
     def _prepare_portrait_sync(self, img: Image.Image) -> None:
         """Persist 512x512 portrait to a temp PNG and prime FlashHead's base condition data."""
         assert self._pipeline is not None and self._fn_get_base_data is not None
         assert self._repo_dir is not None
 
-        resized = img.convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+        resized = self._square_portrait_crop(img, size=512)
         self._portrait = resized
         self._last_live_frame = resized
 
         if self._tmp_portrait_path is None:
             fd, name = tempfile.mkstemp(prefix="flashhead_portrait_", suffix=".png")
             Path(name).write_bytes(b"")
-            import os
-
             os.close(fd)
             self._tmp_portrait_path = Path(name)
         resized.save(self._tmp_portrait_path, format="PNG")
 
+        use_face_crop = importlib.util.find_spec("mediapipe") is not None
         with _pushd(self._repo_dir):
             self._fn_get_base_data(
                 self._pipeline,
                 cond_image_path_or_dir=str(self._tmp_portrait_path),
                 base_seed=42,
-                use_face_crop=True,
+                use_face_crop=use_face_crop,
             )
 
     async def warmup(self) -> None:
@@ -233,6 +246,7 @@ class FlashHeadLiteBackend(AvatarBackend):
                 "Set [renderer].flashhead_wav2vec_dir or run `scripts/setup_4090_flashhead.sh`."
             )
 
+        os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
         self._repo_dir = repo_dir
         if str(repo_dir) not in sys.path:
             sys.path.insert(0, str(repo_dir))
@@ -301,7 +315,7 @@ class FlashHeadLiteBackend(AvatarBackend):
             if self._pipeline is not None:
                 await asyncio.to_thread(self._prepare_portrait_sync, img)
             else:
-                self._portrait = img.resize((512, 512), Image.Resampling.LANCZOS)
+                self._portrait = self._square_portrait_crop(img, size=512)
                 self._last_live_frame = self._portrait
 
     async def abort(self, turn_id: str) -> None:

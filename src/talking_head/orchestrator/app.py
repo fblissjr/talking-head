@@ -187,11 +187,20 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                             await emit({"type": "vad_speech_start", "rms": vad_ev.rms})
                             if manager.is_busy:
                                 await manager.abort_active_turn(reason="vad_barge_in")
+                        elif vad_ev.kind == "turn_incomplete":
+                            await emit(
+                                {
+                                    "type": "vad_turn_incomplete",
+                                    "duration_ms": vad_ev.duration_ms,
+                                    "smart_turn_prob": vad_ev.smart_turn_prob,
+                                }
+                            )
                         elif vad_ev.kind == "utterance_ready":
                             await emit(
                                 {
                                     "type": "vad_utterance_ready",
                                     "duration_ms": vad_ev.duration_ms,
+                                    "smart_turn_prob": vad_ev.smart_turn_prob,
                                 }
                             )
                             await manager.start_audio_turn(vad_ev.pcm16, sample_rate=16000)

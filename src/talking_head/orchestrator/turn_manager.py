@@ -58,7 +58,7 @@ class TurnManager:
         self.show_inpaint_box = show_inpaint_box
         self.model = model
 
-        self.history: list[dict[str, str]] = []
+        self.history: list[dict[str, Any]] = []
         self._active_task: asyncio.Task[None] | None = None
         self._active_turn_id: str | None = None
         self._active_heylook_req_id: str | None = None
@@ -303,6 +303,7 @@ class TurnManager:
             llm_t0 = time.perf_counter()
             chunker = SpeechChunker()
             clause_idx = 0
+            assistant_thinking_chunks: list[str] = []
             assistant_chunks: list[str] = []
 
             async for ev in self._llm.stream_turn(
@@ -328,6 +329,7 @@ class TurnManager:
                     if metrics.llm_ttft_ms is None:
                         metrics.llm_ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
                     metrics.llm_thinking_tokens += max(1, len(ev.text.split()))
+                    assistant_thinking_chunks.append(ev.text)
                     await self._emit(
                         {"type": "llm_thinking", "turn_id": turn_id, "delta": ev.text}
                     )
@@ -380,9 +382,22 @@ class TurnManager:
                     await tts_queue.put((clause_idx, whole))
 
             metrics.llm_total_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
+            full_thinking = "".join(assistant_thinking_chunks).strip()
             full_reply = "".join(assistant_chunks).strip()
             if full_reply:
-                self.history.append({"role": "assistant", "content": full_reply})
+                if full_thinking:
+                    # Replay thinking blocks in multi-turn history so heylook preserves KV prefixes
+                    self.history.append(
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "thinking", "thinking": full_thinking},
+                                {"type": "text", "text": full_reply},
+                            ],
+                        }
+                    )
+                else:
+                    self.history.append({"role": "assistant", "content": full_reply})
 
             # Wait for all queued TTS clauses to finish pushing to the renderer
             await tts_queue.put(None)

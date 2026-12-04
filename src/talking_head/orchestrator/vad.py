@@ -1,62 +1,274 @@
-"""Voice Activity Detection (VAD) and end-of-turn endpointing.
+"""Voice Activity Detection (VAD) and prosodic end-of-turn endpointing.
 
-Provides a zero-dep RMS energy gate out of the box and a clean hook for
-Pipecat Smart Turn v3.2 (8 MB INT8 ONNX audio-native prosody classifier)
-when `onnxruntime` and `smart_turn_onnx_path` are configured.
+Supports two modes:
+1. `energy` (zero extra deps): RMS gate with circular pre-roll buffer + silence timeout.
+2. `silero_smart_turn` (`uv sync --extra vad`):
+   - Optional **Silero VAD v5** ONNX (`silero_vad.onnx`, 512-sample / 32 ms frames @ 16 kHz)
+     for robust speech framing (falls back to RMS framing if `silero_onnx_path` is omitted).
+   - **Pipecat Smart Turn v3.2** ONNX (`smart-turn-v3.2-cpu.onnx`, BSD-2-Clause, ~8 MB INT8,
+     ~10-12 ms on CPU) taking an 80x800 Whisper log-mel spectrogram over the last 8 seconds
+     of 16 kHz audio to distinguish finished turns from mid-thought pauses ("umm...").
 """
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
 from talking_head.config import VADConfig
 
+_SR = 16000
+_SMART_TURN_SECONDS = 8
+_SMART_TURN_SAMPLES = _SR * _SMART_TURN_SECONDS  # 128,000 samples -> 800 frames @ hop=160
+_N_FFT = 400
+_HOP_LENGTH = 160
+_N_MELS = 80
+
+
+def _hz_to_mel_slaney(freq: np.ndarray | float) -> np.ndarray:
+    """Slaney mel scale matching OpenAI Whisper / librosa default."""
+    f = np.asarray(freq, dtype=np.float64)
+    f_min = 0.0
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = (min_log_hz - f_min) / f_sp
+    logstep = math.log(6.4) / 27.0
+    mels = (f - f_min) / f_sp
+    if np.ndim(f) == 0:
+        if float(f) >= min_log_hz:
+            return np.asarray(min_log_mel + math.log(float(f) / min_log_hz) / logstep)
+        return mels
+    mask = f >= min_log_hz
+    mels = np.where(mask, min_log_mel + np.log(np.maximum(f, min_log_hz) / min_log_hz) / logstep, mels)
+    return mels
+
+
+def _mel_to_hz_slaney(mels: np.ndarray) -> np.ndarray:
+    f_min = 0.0
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = (min_log_hz - f_min) / f_sp
+    logstep = math.log(6.4) / 27.0
+    freqs = f_min + f_sp * mels
+    mask = mels >= min_log_mel
+    freqs = np.where(mask, min_log_hz * np.exp(logstep * (mels - min_log_mel)), freqs)
+    return freqs
+
+
+def _whisper_mel_filterbank(
+    sr: int = _SR, n_fft: int = _N_FFT, n_mels: int = _N_MELS
+) -> np.ndarray:
+    """Build Whisper-compatible (80, 201) Slaney-normalized mel filterbank in pure NumPy."""
+    n_freqs = n_fft // 2 + 1
+    fft_freqs = np.linspace(0.0, sr / 2.0, n_freqs, dtype=np.float64)
+    mel_min = float(_hz_to_mel_slaney(0.0))
+    mel_max = float(_hz_to_mel_slaney(sr / 2.0))
+    mel_pts = np.linspace(mel_min, mel_max, n_mels + 2, dtype=np.float64)
+    hz_pts = _mel_to_hz_slaney(mel_pts)
+    fdiff = np.diff(hz_pts)
+
+    weights = np.zeros((n_mels, n_freqs), dtype=np.float64)
+    for i in range(n_mels):
+        lower = (fft_freqs - hz_pts[i]) / max(fdiff[i], 1e-12)
+        upper = (hz_pts[i + 2] - fft_freqs) / max(fdiff[i + 1], 1e-12)
+        weights[i] = np.maximum(0.0, np.minimum(lower, upper))
+
+    enorm = 2.0 / np.maximum(hz_pts[2 : n_mels + 2] - hz_pts[:n_mels], 1e-12)
+    weights *= enorm[:, np.newaxis]
+    return weights.astype(np.float32)
+
+
+_MEL_FILTERS = _whisper_mel_filterbank()
+_HANN_WINDOW = np.hanning(_N_FFT + 1)[:-1].astype(np.float32)
+
+
+def extract_whisper_mel_8s(audio_16k: np.ndarray) -> np.ndarray:
+    """Compute Smart Turn v3 Whisper-tiny log-mel features of shape `(1, 80, 800)` float32.
+
+    Matches Pipecat Smart Turn v3 preprocessing:
+    - Keeps the trailing 8 seconds (128,000 samples @ 16 kHz); left-pads with zeros if shorter.
+    - Applies 400-sample Hann STFT (hop=160, reflect center pad) + 80 Slaney mel bins.
+    - Applies Whisper log10 compression, 8 dB floor clamp, and `(x + 4.0) / 4.0` scaling.
+    """
+    wav = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    if len(wav) > _SMART_TURN_SAMPLES:
+        wav = wav[-_SMART_TURN_SAMPLES:]
+    elif len(wav) < _SMART_TURN_SAMPLES:
+        wav = np.pad(wav, (_SMART_TURN_SAMPLES - len(wav), 0), mode="constant")
+
+    # Center-reflect pad matching PyTorch/Whisper STFT
+    pad = _N_FFT // 2
+    padded = np.pad(wav, (pad, pad), mode="reflect")
+    num_frames = 1 + (len(padded) - _N_FFT) // _HOP_LENGTH
+    # Drop final frame to yield exact 800 frames for 128,000 samples
+    target_frames = _SMART_TURN_SAMPLES // _HOP_LENGTH
+    stride = padded.strides[0]
+    frames = np.lib.stride_tricks.as_strided(
+        padded,
+        shape=(min(num_frames, target_frames), _N_FFT),
+        strides=(_HOP_LENGTH * stride, stride),
+    )
+    windowed = frames * _HANN_WINDOW[np.newaxis, :]
+    spec = np.fft.rfft(windowed, n=_N_FFT, axis=1)
+    magnitudes = (spec.real * spec.real + spec.imag * spec.imag).T  # (201, T)
+
+    mel_spec = _MEL_FILTERS @ magnitudes  # (80, T)
+    log_spec = np.log10(np.maximum(mel_spec, 1e-10))
+    log_spec = np.maximum(log_spec, float(log_spec.max()) - 8.0)
+    log_spec = (log_spec + 4.0) / 4.0
+
+    if log_spec.shape[1] < target_frames:
+        log_spec = np.pad(log_spec, ((0, 0), (0, target_frames - log_spec.shape[1])), mode="constant")
+    else:
+        log_spec = log_spec[:, :target_frames]
+    return log_spec[np.newaxis, :, :].astype(np.float32)
+
+
+class SileroVADOnnx:
+    """Streaming Silero VAD v5 ONNX runner (512-sample / 32 ms frames @ 16 kHz)."""
+
+    WINDOW_SAMPLES = 512
+
+    def __init__(self, session: Any, *, sample_rate: int = _SR) -> None:
+        self._session = session
+        self._sr = sample_rate
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._pending = np.zeros(0, dtype=np.float32)
+        self._last_prob: float = 0.0
+
+    @classmethod
+    def from_path(cls, onnx_path: str, *, sample_rate: int = _SR) -> "SileroVADOnnx":
+        import onnxruntime as ort  # type: ignore[import-not-found]
+
+        opts = ort.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        sess = ort.InferenceSession(onnx_path, opts, providers=["CPUExecutionProvider"])
+        return cls(sess, sample_rate=sample_rate)
+
+    def reset(self) -> None:
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._pending = np.zeros(0, dtype=np.float32)
+        self._last_prob = 0.0
+
+    def score_chunk(self, samples_f32: np.ndarray) -> float:
+        """Process arbitrary-length 16 kHz float32 samples; return max speech prob in chunk."""
+        if len(samples_f32) == 0:
+            return self._last_prob
+        buf = np.concatenate([self._pending, samples_f32.astype(np.float32)])
+        sr_in = np.array(self._sr, dtype=np.int64)
+        max_prob = 0.0
+        ran = False
+
+        offset = 0
+        while offset + self.WINDOW_SAMPLES <= len(buf):
+            win = buf[offset : offset + self.WINDOW_SAMPLES].reshape(1, self.WINDOW_SAMPLES)
+            out_prob, new_state = self._session.run(
+                None,
+                {"input": win, "state": self._state, "sr": sr_in},
+            )
+            self._state = new_state
+            prob = float(np.asarray(out_prob).reshape(-1)[0])
+            max_prob = max(max_prob, prob)
+            self._last_prob = prob
+            ran = True
+            offset += self.WINDOW_SAMPLES
+
+        self._pending = buf[offset:]
+        return max_prob if ran else self._last_prob
+
+
+class SmartTurnV3Onnx:
+    """Pipecat Smart Turn v3 / v3.2 ONNX end-of-turn prosody classifier."""
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        inputs = session.get_inputs() if hasattr(session, "get_inputs") else []
+        self._input_name = inputs[0].name if inputs else "input_features"
+
+    @classmethod
+    def from_path(cls, onnx_path: str) -> "SmartTurnV3Onnx":
+        import onnxruntime as ort  # type: ignore[import-not-found]
+
+        opts = ort.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        sess = ort.InferenceSession(onnx_path, opts, providers=["CPUExecutionProvider"])
+        return cls(sess)
+
+    def predict_complete_prob(self, audio_16k: np.ndarray) -> float:
+        """Return probability [0, 1] that the speaker finished their conversational turn."""
+        features = extract_whisper_mel_8s(audio_16k)
+        outputs = self._session.run(None, {self._input_name: features})
+        raw = float(np.asarray(outputs[0]).reshape(-1)[0])
+        # Smart Turn v3.2 outputs a probability in [0, 1]; guard raw logits cleanly just in case
+        if raw < 0.0 or raw > 1.0:
+            return 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, raw))))
+        return raw
+
 
 @dataclass
 class VADEvent:
-    kind: str  # "speech_start" | "utterance_ready" | "rms"
+    kind: str  # "speech_start" | "turn_incomplete" | "utterance_ready" | "rms"
     rms: float = 0.0
     pcm16: bytes = b""
     duration_ms: float = 0.0
     smart_turn_prob: float | None = None
+    vad_prob: float | None = None
 
 
 class TurnEndpointDetector:
-    """Streaming 16 kHz PCM16 voice activity + end-of-turn detector with circular pre-roll."""
+    """Streaming 16 kHz PCM16 voice activity + Smart Turn v3.2 end-of-turn detector."""
 
-    def __init__(self, config: VADConfig, *, sample_rate: int = 16000) -> None:
+    def __init__(
+        self,
+        config: VADConfig,
+        *,
+        sample_rate: int = _SR,
+        silero_runner: SileroVADOnnx | None = None,
+        smart_turn_runner: SmartTurnV3Onnx | None = None,
+    ) -> None:
         self._cfg = config
         self._sr = sample_rate
         self._speaking = False
         self._speech_ms = 0.0
         self._silence_ms = 0.0
+        self._last_smart_turn_eval_ms = 0.0
         self._buffer = bytearray()
         self._pre_roll: deque[bytes] = deque()
         self._pre_roll_bytes = 0
         self._max_pre_roll_bytes = max(0, int(sample_rate * 2 * (config.pre_roll_ms / 1000.0)))
+
+        self._silero: SileroVADOnnx | None = silero_runner
+        self._smart_turn: SmartTurnV3Onnx | None = smart_turn_runner
         self._smart_turn_session = None
 
         if config.backend == "silero_smart_turn":
-            self._init_smart_turn(config.smart_turn_onnx_path)
+            if self._smart_turn is None:
+                self._init_smart_turn(config.smart_turn_onnx_path)
+            if self._silero is None and config.silero_onnx_path:
+                self._silero = SileroVADOnnx.from_path(
+                    config.silero_onnx_path, sample_rate=sample_rate
+                )
 
     def _init_smart_turn(self, onnx_path: str) -> None:
         if not onnx_path:
             raise RuntimeError(
                 "vad.backend='silero_smart_turn' requires [vad].smart_turn_onnx_path "
-                "(e.g. smart-turn-v3.0.onnx from huggingface.co/pipecat-ai/smart-turn-v3)."
+                "(e.g. smart-turn-v3.2-cpu.onnx from huggingface.co/pipecat-ai/smart-turn-v3)."
             )
         try:
-            import onnxruntime as ort  # type: ignore[import-not-found]
+            import onnxruntime as _ort  # noqa: F401
         except ImportError as exc:
             raise RuntimeError(
                 "vad.backend='silero_smart_turn' requires onnxruntime (`uv sync --extra vad`)."
             ) from exc
-        self._smart_turn_session = ort.InferenceSession(
-            onnx_path, providers=["CPUExecutionProvider"]
-        )
+        self._smart_turn = SmartTurnV3Onnx.from_path(onnx_path)
+        self._smart_turn_session = self._smart_turn._session
 
     @property
     def is_speaking(self) -> bool:
@@ -66,9 +278,12 @@ class TurnEndpointDetector:
         self._speaking = False
         self._speech_ms = 0.0
         self._silence_ms = 0.0
+        self._last_smart_turn_eval_ms = 0.0
         self._buffer.clear()
         self._pre_roll.clear()
         self._pre_roll_bytes = 0
+        if self._silero is not None:
+            self._silero.reset()
 
     def _append_pre_roll(self, pcm16: bytes) -> None:
         if self._max_pre_roll_bytes <= 0:
@@ -80,7 +295,7 @@ class TurnEndpointDetector:
             self._pre_roll_bytes -= len(dropped)
 
     def push_pcm16(self, pcm16: bytes) -> list[VADEvent]:
-        """Ingest one 16 kHz PCM16 audio chunk; emit speech_start / utterance_ready events."""
+        """Ingest one 16 kHz PCM16 chunk; emit speech_start / turn_incomplete / utterance_ready."""
         if not pcm16:
             return []
         samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
@@ -89,39 +304,98 @@ class TurnEndpointDetector:
 
         rms = float(np.sqrt(np.mean(samples * samples)))
         chunk_ms = (len(samples) / self._sr) * 1000.0
-        events: list[VADEvent] = [VADEvent(kind="rms", rms=round(rms, 5))]
+        vad_prob: float | None = None
+        if self._silero is not None:
+            vad_prob = self._silero.score_chunk(samples)
+            is_speech_frame = vad_prob >= self._cfg.silero_threshold
+        else:
+            is_speech_frame = rms >= self._cfg.rms_threshold
 
-        if rms >= self._cfg.rms_threshold:
+        events: list[VADEvent] = [
+            VADEvent(
+                kind="rms",
+                rms=round(rms, 5),
+                vad_prob=round(vad_prob, 3) if vad_prob is not None else None,
+            )
+        ]
+
+        if is_speech_frame:
             if not self._speaking:
                 self._speaking = True
                 self._speech_ms = 0.0
                 self._silence_ms = 0.0
+                self._last_smart_turn_eval_ms = 0.0
                 self._buffer.clear()
                 # Prepend circular pre-roll so initial consonants/plosives aren't clipped
                 for pre in self._pre_roll:
                     self._buffer.extend(pre)
                 self._pre_roll.clear()
                 self._pre_roll_bytes = 0
-                events.append(VADEvent(kind="speech_start", rms=round(rms, 5)))
+                events.append(
+                    VADEvent(
+                        kind="speech_start",
+                        rms=round(rms, 5),
+                        vad_prob=round(vad_prob, 3) if vad_prob is not None else None,
+                    )
+                )
             self._buffer.extend(pcm16)
             self._speech_ms += chunk_ms
             self._silence_ms = 0.0
+            self._last_smart_turn_eval_ms = 0.0
         elif self._speaking:
             self._buffer.extend(pcm16)
             self._silence_ms += chunk_ms
             if self._silence_ms >= self._cfg.silence_ms:
-                utterance = bytes(self._buffer)
-                duration_ms = self._speech_ms
-                self.reset()
-                if duration_ms >= self._cfg.min_speech_ms:
-                    events.append(
-                        VADEvent(
-                            kind="utterance_ready",
-                            rms=round(rms, 5),
-                            pcm16=utterance,
-                            duration_ms=round(duration_ms, 1),
+                turn_prob: float | None = None
+                should_finalize = True
+
+                if self._smart_turn is not None and self._speech_ms >= self._cfg.min_speech_ms:
+                    # Re-evaluate at silence boundary and every ~300ms while waiting on incomplete pause
+                    if (
+                        self._last_smart_turn_eval_ms == 0.0
+                        or (self._silence_ms - self._last_smart_turn_eval_ms) >= 300.0
+                        or self._silence_ms >= self._cfg.max_incomplete_silence_ms
+                    ):
+                        utt_f32 = (
+                            np.frombuffer(bytes(self._buffer), dtype="<i2").astype(np.float32)
+                            / 32768.0
                         )
-                    )
+                        turn_prob = self._smart_turn.predict_complete_prob(utt_f32)
+                        self._last_smart_turn_eval_ms = self._silence_ms
+                        if (
+                            turn_prob < self._cfg.smart_turn_threshold
+                            and self._silence_ms < self._cfg.max_incomplete_silence_ms
+                        ):
+                            should_finalize = False
+                            events.append(
+                                VADEvent(
+                                    kind="turn_incomplete",
+                                    rms=round(rms, 5),
+                                    duration_ms=round(self._speech_ms, 1),
+                                    smart_turn_prob=round(turn_prob, 3),
+                                    vad_prob=round(vad_prob, 3) if vad_prob is not None else None,
+                                )
+                            )
+                    else:
+                        should_finalize = False
+
+                if should_finalize:
+                    utterance = bytes(self._buffer)
+                    duration_ms = self._speech_ms
+                    self.reset()
+                    if duration_ms >= self._cfg.min_speech_ms:
+                        events.append(
+                            VADEvent(
+                                kind="utterance_ready",
+                                rms=round(rms, 5),
+                                pcm16=utterance,
+                                duration_ms=round(duration_ms, 1),
+                                smart_turn_prob=(
+                                    round(turn_prob, 3) if turn_prob is not None else None
+                                ),
+                                vad_prob=round(vad_prob, 3) if vad_prob is not None else None,
+                            )
+                        )
         else:
             self._append_pre_roll(pcm16)
         return events

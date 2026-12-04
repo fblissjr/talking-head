@@ -68,7 +68,11 @@ class VADConfig(BaseModel):
     min_speech_ms: int = 220
     pre_roll_ms: int = 250
     rms_threshold: float = 0.015
+    silero_onnx_path: str = ""
+    silero_threshold: float = 0.5
     smart_turn_onnx_path: str = ""
+    smart_turn_threshold: float = 0.5
+    max_incomplete_silence_ms: int = 2200
 
 
 class RendererConfig(BaseModel):
@@ -91,7 +95,10 @@ class RendererConfig(BaseModel):
     musetalk_unet_config: str = ""
     flashhead_repo_dir: str = ""
     flashhead_ckpt_dir: str = ""
+    flashhead_wav2vec_dir: str = ""
     flashhead_portrait: str = ""
+    # False avoids GPU lock contention on speech onset; True runs continuous silent diffusion.
+    flashhead_use_idle_diffusion: bool = False
 
 
 class AppConfig(BaseModel):

@@ -53,14 +53,20 @@ sample_rate = 24000
 timeout_seconds = 30.0
 
 [vad]
-# "energy" (always available, zero deps) or "silero_smart_turn" (requires onnxruntime + model paths)
+# "energy" (always available, zero deps) or "silero_smart_turn" (requires `uv sync --extra vad`)
 backend = "energy"
 silence_ms = 650
 min_speech_ms = 220
 # Circular pre-roll buffer kept before speech_start so initial consonants are not clipped.
 pre_roll_ms = 250
 rms_threshold = 0.015
+# Optional Silero VAD v5 ONNX path (falls back to RMS speech framing if left empty)
+silero_onnx_path = ""
+silero_threshold = 0.5
+# Pipecat Smart Turn v3.2 ONNX path (e.g. smart-turn-v3.2-cpu.onnx from pipecat-ai/smart-turn-v3)
 smart_turn_onnx_path = ""
+smart_turn_threshold = 0.5
+max_incomplete_silence_ms = 2200
 
 [renderer]
 # WebSocket URL of talking-head-renderer (run on your RTX 4090 box over LAN, or locally in mock mode)
@@ -83,4 +89,6 @@ musetalk_batch_size = 8
 musetalk_idle_video = ""
 flashhead_repo_dir = ""
 flashhead_ckpt_dir = ""
+flashhead_wav2vec_dir = ""
 flashhead_portrait = ""
+flashhead_use_idle_diffusion = false

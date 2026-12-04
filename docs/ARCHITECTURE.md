@@ -50,7 +50,7 @@ Browser plays synchronized audio + JPEG frame stream and updates the X-Ray laten
 
 ## Wiring Your RTX 4090 Backends
 
-> **Implementation status:** The WebSocket renderer server (`talking-head-renderer`, with strict per-session FIFO queueing), **MuseTalk 1.5** streaming inference (`musetalk_backend.py`) + offline loop preprocessor (`talking-head-prep-avatar`), and `mock` backend are implemented. `FlashHeadLiteBackend.render_audio_chunk()` remains an explicit Phase 3B stub — see [`docs/NEXT_STEPS.md`](NEXT_STEPS.md) for the exact bring-up checklist.
+> **Implementation status:** The WebSocket renderer server (`talking-head-renderer`, with strict per-session FIFO queueing), **MuseTalk 1.5** (`musetalk_backend.py` + `talking-head-prep-avatar`), **SoulX-FlashHead-1.3B Lite** (`flashhead_backend.py`), and `mock` backends are all implemented; see [`docs/WEBRTC_DESIGN.md`](WEBRTC_DESIGN.md) for the optional Phase 4B WebRTC media-plane upgrade.
 
 ### MuseTalk 1.5 Setup (Recommended First — Lowest Latency, 1080p)
 1. On your Ubuntu RTX 4090 box, run the isolated Python 3.10 setup script (isolates upstream `mmcv`/`mmpose` from Python 3.12+):

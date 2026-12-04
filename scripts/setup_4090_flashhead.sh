@@ -54,7 +54,7 @@ if ! ${PIP_INSTALL} torch torchvision --index-url "https://download.pytorch.org/
 fi
 "${VENV_DIR}/bin/python" -c "import torch; print('torch:', torch.__version__, 'cuda:', torch.version.cuda); assert torch.cuda.is_available(), 'CUDA not available'"
 
-${PIP_INSTALL} ninja packaging wheel "huggingface_hub[cli]>=0.26.0"
+${PIP_INSTALL} ninja packaging wheel "huggingface_hub>=0.26.0"
 ${PIP_INSTALL} -r "${FLASHHEAD_DIR}/requirements.txt"
 ${PIP_INSTALL} flash-attn --no-build-isolation || \
   echo "    NOTE: flash-attn build/wheel skipped for Python ${PYTHON_VERSION}; re-run with PYTHON_VERSION=3.12 or install a matching cp${PYTHON_VERSION//./} wheel."

@@ -33,13 +33,21 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   echo "WARNING: ffmpeg not found. Install with: sudo apt-get update && sudo apt-get install -y ffmpeg" >&2
 fi
 
-echo "==> Creating Python ${PYTHON_VERSION} venv at ${VENV_DIR}"
+echo "==> Preparing Python ${PYTHON_VERSION} venv at ${VENV_DIR}"
 if command -v uv >/dev/null 2>&1; then
-  uv venv --python "${PYTHON_VERSION}" "${VENV_DIR}"
+  if [ ! -x "${VENV_DIR}/bin/python" ]; then
+    uv venv --python "${PYTHON_VERSION}" "${VENV_DIR}"
+  else
+    echo "    (reusing existing venv at ${VENV_DIR})"
+  fi
   PIP_INSTALL="uv pip install --python ${VENV_DIR}/bin/python"
 else
-  "python${PYTHON_VERSION}" -m venv "${VENV_DIR}"
-  "${VENV_DIR}/bin/pip" install --upgrade pip wheel setuptools
+  if [ ! -x "${VENV_DIR}/bin/python" ]; then
+    "python${PYTHON_VERSION}" -m venv "${VENV_DIR}"
+    "${VENV_DIR}/bin/pip" install --upgrade pip wheel setuptools
+  else
+    echo "    (reusing existing venv at ${VENV_DIR})"
+  fi
   PIP_INSTALL="${VENV_DIR}/bin/pip install"
 fi
 

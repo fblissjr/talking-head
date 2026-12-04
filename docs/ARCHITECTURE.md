@@ -50,16 +50,19 @@ Browser plays synchronized audio + JPEG frame stream and updates the X-Ray laten
 
 ## Wiring Your RTX 4090 Backends
 
+> **Implementation status:** The WebSocket renderer server (`talking-head-renderer`), CUDA/checkpoint validation in `warmup()`, idle frame streaming, and `mock` backend are working today. The per-chunk inference loops inside `MuseTalkBackend.render_audio_chunk()` and `FlashHeadLiteBackend.render_audio_chunk()` are currently explicit `NotImplementedError` stubs — see [`docs/NEXT_STEPS.md`](NEXT_STEPS.md#phase-3--wire-the-rtx-4090-neural-avatar-backend) for the exact Phase 3 hookup steps.
+
 ### MuseTalk 1.5 Setup
 1. Clone `https://github.com/TMElyralab/MuseTalk` on your 4090 box and download v1.5 weights.
 2. Prepare a 5–15 second idle/gesturing 9:16 portrait loop MP4 (recorded or generated offline with Wan 2.2 / LTX-Video).
-3. Set `[renderer]` in `talking-head.toml`:
+3. Implement `MuseTalkBackend.render_audio_chunk()` in `src/talking_head/renderer/musetalk_backend.py`.
+4. Set `[renderer]` in `talking-head.toml`:
    ```toml
    backend = "musetalk"
    musetalk_repo_dir = "/path/to/MuseTalk"
    musetalk_idle_video = "/path/to/babushka_idle.mp4"
    ```
-4. Launch on the 4090 box:
+5. Launch on the 4090 box:
    ```bash
    uv run talking-head-renderer --config talking-head.toml
    ```
@@ -67,11 +70,12 @@ Browser plays synchronized audio + JPEG frame stream and updates the X-Ray laten
 ### SoulX-FlashHead-1.3B Lite Setup
 1. Clone `https://github.com/Soul-AILab/SoulX-FlashHead` and download `Soul-AILab/SoulX-FlashHead-1_3B` (`Model_Lite` + `wav2vec2-base-960h` + LTX VAE).
 2. Install CUDA 12.8 PyTorch + `flash_attn` (and optionally `sageattention`).
-3. Set `[renderer]` in `talking-head.toml`:
+3. Implement `FlashHeadLiteBackend.render_audio_chunk()` in `src/talking_head/renderer/flashhead_backend.py`.
+4. Set `[renderer]` in `talking-head.toml`:
    ```toml
    backend = "flashhead_lite"
    flashhead_repo_dir = "/path/to/SoulX-FlashHead"
    flashhead_ckpt_dir = "/path/to/SoulX-FlashHead-1_3B"
    flashhead_portrait = "/path/to/babushka.png"
    ```
-4. Launch `uv run talking-head-renderer --config talking-head.toml` on the 4090 box and point `[renderer].ws_url` on the Mac at `ws://<4090-lan-ip>:8766/ws/render`.
+5. Launch `uv run talking-head-renderer --config talking-head.toml` on the 4090 box and point `[renderer].ws_url` on the Mac at `ws://<4090-lan-ip>:8766/ws/render`.

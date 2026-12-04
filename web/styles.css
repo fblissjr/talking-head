@@ -42,9 +42,10 @@ body {
 
 .topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 10px 16px;
   padding: 10px 18px;
   border-bottom: 1px solid var(--border);
   background: rgba(17, 21, 32, 0.9);
@@ -83,8 +84,10 @@ body {
 
 .topbar-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .backend-pills {
@@ -101,6 +104,7 @@ body {
   background: var(--panel-2);
   border: 1px solid var(--border);
   color: var(--muted);
+  white-space: nowrap;
 }
 
 .pill strong {

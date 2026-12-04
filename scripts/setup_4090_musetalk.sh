@@ -70,7 +70,7 @@ ${PIP_INSTALL} \
   "soundfile>=0.13.0" \
   "librosa>=0.11.0" \
   "scipy>=1.14.0" \
-  "huggingface_hub[cli]>=0.26.0"
+  "huggingface_hub>=0.26.0"
 
 ${PIP_INSTALL} -e "${REPO_ROOT}"
 
@@ -88,10 +88,10 @@ fi
   --include "musetalkV15/*" \
   --local-dir "${MODELS_DIR}"
 "${HF_CLI}" download stabilityai/sd-vae-ft-mse \
-  --include "config.json" "diffusion_pytorch_model.bin" \
+  config.json diffusion_pytorch_model.bin \
   --local-dir "${MODELS_DIR}/sd-vae"
 "${HF_CLI}" download openai/whisper-tiny \
-  --include "config.json" "pytorch_model.bin" "preprocessor_config.json" \
+  config.json pytorch_model.bin preprocessor_config.json \
   --local-dir "${MODELS_DIR}/whisper"
 
 if [ ! -f "${MODELS_DIR}/yunet/face_detection_yunet_2023mar.onnx" ]; then
@@ -104,7 +104,7 @@ fi
 if [ ! -f "${MODELS_DIR}/face-parse-bisent/79999_iter.pth" ]; then
   echo "    Downloading optional face-parse-bisent weights..."
   "${HF_CLI}" download ManyOtherFunctions/face-parse-bisent \
-    --include "79999_iter.pth" "resnet18-5c106cde.pth" \
+    79999_iter.pth resnet18-5c106cde.pth \
     --local-dir "${MODELS_DIR}/face-parse-bisent" || \
     echo "    NOTE: face-parse-bisent skipped; talking-head-prep-avatar falls back to feathered elliptical masks automatically."
 fi

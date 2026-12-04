@@ -53,13 +53,13 @@ Browser plays synchronized audio + JPEG frame stream and updates the X-Ray laten
 > **Implementation status:** The WebSocket renderer server (`talking-head-renderer`, with strict per-session FIFO queueing), **MuseTalk 1.5** (`musetalk_backend.py` + `talking-head-prep-avatar`), **SoulX-FlashHead-1.3B Lite** (`flashhead_backend.py`), and `mock` backends are all implemented; see [`docs/WEBRTC_DESIGN.md`](WEBRTC_DESIGN.md) for the optional Phase 4B WebRTC media-plane upgrade.
 
 ### MuseTalk 1.5 Setup (Recommended First — Lowest Latency, 1080p)
-1. On your Ubuntu RTX 4090 box, run the isolated Python 3.10 setup script (isolates upstream `mmcv`/`mmpose` from Python 3.12+):
+1. On your Ubuntu RTX 4090 box, run the Python 3.14 + latest CUDA PyTorch setup script (uses OpenCV's built-in YuNet face detector—zero OpenMMLab `mmcv`/`mmpose` dependencies):
    ```bash
    bash scripts/setup_4090_musetalk.sh
    ```
 2. Generate a 5–12 s idle/listening 9:16 portrait loop MP4 (e.g., via MiniMax H3 6-step or Google Gemini Omni 1.2 Flash) and preprocess it into a ready-to-stream avatar kit:
    ```bash
-   ./vendor/musetalk-stack/.venv-py310/bin/talking-head-prep-avatar \
+   ./vendor/musetalk-stack/.venv/bin/talking-head-prep-avatar \
      --video /path/to/ms_sterling_idle.mp4 \
      --out-dir ./vendor/musetalk-stack/avatars/teacher \
      --musetalk-repo ./vendor/musetalk-stack/MuseTalk
@@ -74,7 +74,7 @@ Browser plays synchronized audio + JPEG frame stream and updates the X-Ray laten
    ```
 4. Launch on the 4090 box:
    ```bash
-   ./vendor/musetalk-stack/.venv-py310/bin/talking-head-renderer --config talking-head.toml
+   ./vendor/musetalk-stack/.venv/bin/talking-head-renderer --config talking-head.toml
    ```
 5. Verify Mac + 4090 connectivity from the Mac before opening the browser:
    ```bash

@@ -1,6 +1,8 @@
-# Phase 4B Design: WebRTC Media Plane (`aiortc` / LiveKit)
+# Phase 4B: WebRTC Media Plane (`aiortc`) — Implemented
 
-This document specifies the optional transport upgrade from PTS-locked JPEG+PCM WebSockets to **WebRTC (H.264 + Opus)** for open-speaker demos (no headphones) and minimal LAN bandwidth.
+> **Status:** Implemented in `src/talking_head/transport/webrtc.py`, `src/talking_head/orchestrator/app.py` (`POST /api/webrtc/offer`, `DELETE /api/webrtc/{session_id}`), and `web/app.js`. Enable on your Mac orchestrator with `uv sync --extra webrtc` (falls back seamlessly to PTS-locked WebSockets if not installed).
+
+This document explains the WebRTC (H.264 + Opus) media plane for open-speaker demos (no headphones) and minimal LAN bandwidth.
 
 ---
 

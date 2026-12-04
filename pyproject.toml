@@ -24,6 +24,10 @@ dependencies = [
 vad = [
     "onnxruntime>=1.20.0",
 ]
+webrtc = [
+    "aiortc>=1.11.0",
+    "av>=13.0.0",
+]
 renderer-cuda = [
     # Install PyTorch CUDA wheel separately for your CUDA toolkit version, e.g.:
     # uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128

@@ -8,16 +8,20 @@
 #
 # Usage (from the talking-head repo root on your Ubuntu RTX 4090 box):
 #   bash scripts/setup_4090_flashhead.sh [target_dir]
+#   # Note: if flash_attn lacks a prebuilt wheel for Python 3.14, run with PYTHON_VERSION=3.12:
+#   PYTHON_VERSION=3.12 bash scripts/setup_4090_flashhead.sh
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STACK_DIR="${1:-${REPO_ROOT}/vendor/flashhead-stack}"
-VENV_DIR="${STACK_DIR}/.venv-flashhead"
+PYTHON_VERSION="${PYTHON_VERSION:-3.14}"
+CUDA_TAG="${CUDA_TAG:-cu128}"
+VENV_DIR="${STACK_DIR}/.venv"
 FLASHHEAD_DIR="${STACK_DIR}/SoulX-FlashHead"
 CKPT_ROOT="${STACK_DIR}/checkpoints"
 
-echo "==> Setting up SoulX-FlashHead-1.3B Lite RTX 4090 renderer in: ${STACK_DIR}"
+echo "==> Setting up SoulX-FlashHead-1.3B Lite RTX 4090 renderer (Python ${PYTHON_VERSION}, ${CUDA_TAG}) in: ${STACK_DIR}"
 mkdir -p "${STACK_DIR}" "${CKPT_ROOT}"
 
 if ! command -v nvidia-smi >/dev/null 2>&1; then
@@ -26,12 +30,12 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
 fi
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 
-echo "==> Creating isolated Python 3.10 venv at ${VENV_DIR}"
+echo "==> Creating Python ${PYTHON_VERSION} venv at ${VENV_DIR}"
 if command -v uv >/dev/null 2>&1; then
-  uv venv --python 3.10 "${VENV_DIR}"
+  uv venv --python "${PYTHON_VERSION}" "${VENV_DIR}"
   PIP_INSTALL="uv pip install --python ${VENV_DIR}/bin/python"
 else
-  python3.10 -m venv "${VENV_DIR}"
+  "python${PYTHON_VERSION}" -m venv "${VENV_DIR}"
   "${VENV_DIR}/bin/pip" install --upgrade pip wheel setuptools
   PIP_INSTALL="${VENV_DIR}/bin/pip install"
 fi
@@ -43,21 +47,25 @@ else
   echo "    (already cloned; skipping)"
 fi
 
-echo "==> Installing CUDA 12.8 PyTorch + FlashAttention + FlashHead deps"
-${PIP_INSTALL} "torch==2.7.1" "torchvision==0.22.1" --index-url https://download.pytorch.org/whl/cu128
-${PIP_INSTALL} ninja packaging wheel
-${PIP_INSTALL} -r "${FLASHHEAD_DIR}/requirements.txt"
-${PIP_INSTALL} "flash_attn==2.8.0.post2" --no-build-isolation || \
-  echo "    NOTE: flash_attn wheel build failed; install a prebuilt flash_attn wheel matching PyTorch 2.7.1 + cu128."
+echo "==> Installing latest CUDA PyTorch (${CUDA_TAG}) + FlashHead dependencies"
+if ! ${PIP_INSTALL} torch torchvision --index-url "https://download.pytorch.org/whl/${CUDA_TAG}"; then
+  echo "    Stable ${CUDA_TAG} wheel unavailable for Python ${PYTHON_VERSION}; trying nightly/${CUDA_TAG}..."
+  ${PIP_INSTALL} --pre torch torchvision --index-url "https://download.pytorch.org/whl/nightly/${CUDA_TAG}"
+fi
+"${VENV_DIR}/bin/python" -c "import torch; print('torch:', torch.__version__, 'cuda:', torch.version.cuda); assert torch.cuda.is_available(), 'CUDA not available'"
 
-echo "==> Installing talking-head renderer dependencies"
-${PIP_INSTALL} "fastapi>=0.115.0" "uvicorn[standard]>=0.32.0" "httpx>=0.28.0" \
-  "websockets>=14.0" "pydantic>=2.10.0" "Pillow>=11.0.0" "tomli>=2.0.1" \
-  "huggingface_hub[cli]>=0.25.0"
-${PIP_INSTALL} --no-deps -e "${REPO_ROOT}"
+${PIP_INSTALL} ninja packaging wheel "huggingface_hub[cli]>=0.26.0"
+${PIP_INSTALL} -r "${FLASHHEAD_DIR}/requirements.txt"
+${PIP_INSTALL} flash-attn --no-build-isolation || \
+  echo "    NOTE: flash-attn build/wheel skipped for Python ${PYTHON_VERSION}; re-run with PYTHON_VERSION=3.12 or install a matching cp${PYTHON_VERSION//./} wheel."
+
+${PIP_INSTALL} -e "${REPO_ROOT}"
 
 echo "==> Downloading SoulX-FlashHead-1_3B Lite + wav2vec2-base-960h checkpoints"
-HF_CLI="${VENV_DIR}/bin/huggingface-cli"
+HF_CLI="${VENV_DIR}/bin/hf"
+if [ ! -x "${HF_CLI}" ]; then
+  HF_CLI="${VENV_DIR}/bin/huggingface-cli"
+fi
 "${HF_CLI}" download Soul-AILab/SoulX-FlashHead-1_3B \
   --local-dir "${CKPT_ROOT}/SoulX-FlashHead-1_3B"
 "${HF_CLI}" download facebook/wav2vec2-base-960h \
@@ -66,7 +74,7 @@ HF_CLI="${VENV_DIR}/bin/huggingface-cli"
 cat <<EOF
 
 ===========================================================================
-SoulX-FlashHead-1.3B Lite RTX 4090 environment is ready!
+SoulX-FlashHead-1.3B Lite RTX 4090 environment (Python ${PYTHON_VERSION}) is ready!
 
 1. Add these keys to talking-head.toml on this 4090 box:
    [renderer]

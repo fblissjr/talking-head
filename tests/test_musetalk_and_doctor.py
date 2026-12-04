@@ -12,7 +12,12 @@ from talking_head.renderer.musetalk_backend import (
     draw_inpaint_box_bgr,
     resample_pcm16_to_16k_float32,
 )
-from talking_head.renderer.prep_avatar import build_cycle_frames, sample_video_indices
+from talking_head.renderer.prep_avatar import (
+    build_cycle_frames,
+    sample_video_indices,
+    smooth_bboxes,
+    yunet_face_to_musetalk_bbox,
+)
 
 
 def test_resample_pcm16_24k_to_16k() -> None:
@@ -86,6 +91,22 @@ def test_prep_avatar_resampling_and_ping_pong_cycle() -> None:
     # Ping-pong of [0, 1, 2, 3] -> [0, 1, 2, 3, 2, 1] (no duplicated turnaround frames)
     assert build_cycle_frames([0, 1, 2, 3], ping_pong=True) == [0, 1, 2, 3, 2, 1]
     assert build_cycle_frames([0, 1, 2, 3], ping_pong=False) == [0, 1, 2, 3]
+
+
+def test_yunet_bbox_expansion_and_temporal_smoothing() -> None:
+    # Tight YuNet face box [x=200, y=150, w=200, h=250] in a 1080x1920 frame
+    row = [200.0, 150.0, 200.0, 250.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.99]
+    x1, y1, x2, y2 = yunet_face_to_musetalk_bbox(row, img_w=1080, img_h=1920, bbox_shift=10)
+    assert x1 < 200 and x2 > 400
+    assert y1 < 150 and y2 > 400 + 40  # extra chin/jaw margin + bbox_shift
+    assert 0 <= x1 < x2 <= 1080
+    assert 0 <= y1 < y2 <= 1920
+
+    # Temporal smoothing damps sudden 1-frame detector spike
+    noisy = [(100, 100, 300, 350), (140, 100, 340, 350), (100, 100, 300, 350)]
+    sm = smooth_bboxes(noisy, alpha=0.35)
+    assert sm[0] == (100, 100, 300, 350)
+    assert 105 < sm[1][0] < 125  # damped significantly vs raw 140
 
 
 def test_ws_url_to_http_health() -> None:

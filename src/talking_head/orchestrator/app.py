@@ -13,14 +13,16 @@ import argparse
 import asyncio
 import base64
 import json
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from talking_head.clients.heylook import create_llm_client
 from talking_head.clients.renderer_client import (
@@ -35,6 +37,13 @@ from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.orchestrator.vad import TurnEndpointDetector
 from talking_head.protocol import DEFAULT_PERSONAS, Persona
 from talking_head.renderer.base import create_renderer_backend
+from talking_head.transport.webrtc import MediaSyncBridge, WebRTCManager
+
+
+class WebRTCOfferRequest(BaseModel):
+    session_id: str
+    sdp: str
+    type: str = "offer"
 
 
 def _find_web_dir() -> Path:
@@ -53,10 +62,13 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
     llm = create_llm_client(config.heylook)
     stt = create_stt_client(config.stt)
     tts = create_tts_client(config.tts)
+    webrtc = WebRTCManager()
+    active_sessions: dict[str, dict[str, Any]] = {}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
+        await webrtc.aclose()
         await llm.aclose()
         await stt.aclose()
         await tts.aclose()
@@ -67,6 +79,7 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
     async def status() -> dict[str, Any]:
         return {
             "status": "ok",
+            "webrtc_available": bool(config.orchestrator.prefer_webrtc and webrtc.available),
             "backends": {
                 "llm": {"backend": config.heylook.backend, "base_url": config.heylook.base_url, "model": config.heylook.model or "(auto)"},
                 "stt": {"backend": config.stt.backend, "base_url": config.stt.base_url, "model": config.stt.model},
@@ -80,6 +93,38 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
             },
             "thinking_enabled": config.heylook.thinking_enabled,
         }
+
+    @app.post("/api/webrtc/offer")
+    async def webrtc_offer(req: WebRTCOfferRequest) -> dict[str, str]:
+        if not (config.orchestrator.prefer_webrtc and webrtc.available):
+            raise HTTPException(
+                status_code=503,
+                detail="WebRTC unavailable on server (install with `uv sync --extra webrtc`)",
+            )
+        sess = active_sessions.get(req.session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail=f"Unknown session_id: {req.session_id}")
+
+        bridge: MediaSyncBridge = sess["bridge"]
+        manager: TurnManager = sess["manager"]
+        on_mic_pcm16 = sess["on_mic_pcm16"]
+        answer = await webrtc.handle_offer(
+            session_id=req.session_id,
+            sdp=req.sdp,
+            offer_type=req.type,
+            bridge=bridge,
+            on_mic_pcm16=on_mic_pcm16,
+        )
+        manager.set_media_bridge(bridge)
+        return answer
+
+    @app.delete("/api/webrtc/{session_id}")
+    async def webrtc_close(session_id: str) -> dict[str, str]:
+        sess = active_sessions.get(session_id)
+        if sess is not None:
+            sess["manager"].set_media_bridge(None)
+        await webrtc.close_session(session_id)
+        return {"status": "closed", "session_id": session_id}
 
     @app.get("/api/personas")
     async def personas() -> list[dict[str, Any]]:
@@ -98,6 +143,7 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
     @app.websocket("/ws/session")
     async def ws_session(ws: WebSocket) -> None:
         await ws.accept()
+        session_id = uuid.uuid4().hex[:12]
         send_lock = asyncio.Lock()
         disconnected = False
 
@@ -137,10 +183,45 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
             model=config.heylook.model or None,
         )
         vad = TurnEndpointDetector(config.vad)
+        bridge = MediaSyncBridge(target_fps=config.renderer.target_fps)
+
+        async def process_mic_pcm16(pcm: bytes) -> None:
+            playing = manager.is_speaking_playback(grace_ms=config.vad.barge_in_grace_ms)
+            for vad_ev in vad.push_pcm16(pcm, speaking_playback=playing):
+                if vad_ev.kind == "rms":
+                    await emit({"type": "vad_rms", "rms": vad_ev.rms, "speaking": vad.is_speaking})
+                elif vad_ev.kind == "speech_start":
+                    await emit({"type": "vad_speech_start", "rms": vad_ev.rms})
+                    if manager.is_busy:
+                        await manager.abort_active_turn(reason="vad_barge_in")
+                elif vad_ev.kind == "turn_incomplete":
+                    await emit(
+                        {
+                            "type": "vad_turn_incomplete",
+                            "duration_ms": vad_ev.duration_ms,
+                            "smart_turn_prob": vad_ev.smart_turn_prob,
+                        }
+                    )
+                elif vad_ev.kind == "utterance_ready":
+                    await emit(
+                        {
+                            "type": "vad_utterance_ready",
+                            "duration_ms": vad_ev.duration_ms,
+                            "smart_turn_prob": vad_ev.smart_turn_prob,
+                        }
+                    )
+                    await manager.start_audio_turn(vad_ev.pcm16, sample_rate=16000)
+
+        active_sessions[session_id] = {
+            "manager": manager,
+            "bridge": bridge,
+            "on_mic_pcm16": process_mic_pcm16,
+        }
 
         try:
             await renderer.connect(manager.on_renderer_frame)
         except Exception as exc:
+            active_sessions.pop(session_id, None)
             await emit({"type": "error", "message": f"Renderer connection failed: {exc}"})
             await ws.close()
             return
@@ -148,6 +229,8 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
         await emit(
             {
                 "type": "session_ready",
+                "session_id": session_id,
+                "webrtc_available": bool(config.orchestrator.prefer_webrtc and webrtc.available),
                 "persona": manager.persona.model_dump(),
                 "thinking_enabled": manager.thinking_enabled,
                 "vision_enabled": manager.vision_enabled,
@@ -180,30 +263,7 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
 
                 elif mtype == "audio_pcm":
                     pcm = base64.b64decode(msg.get("pcm16_b64") or "")
-                    for vad_ev in vad.push_pcm16(pcm):
-                        if vad_ev.kind == "rms":
-                            await emit({"type": "vad_rms", "rms": vad_ev.rms, "speaking": vad.is_speaking})
-                        elif vad_ev.kind == "speech_start":
-                            await emit({"type": "vad_speech_start", "rms": vad_ev.rms})
-                            if manager.is_busy:
-                                await manager.abort_active_turn(reason="vad_barge_in")
-                        elif vad_ev.kind == "turn_incomplete":
-                            await emit(
-                                {
-                                    "type": "vad_turn_incomplete",
-                                    "duration_ms": vad_ev.duration_ms,
-                                    "smart_turn_prob": vad_ev.smart_turn_prob,
-                                }
-                            )
-                        elif vad_ev.kind == "utterance_ready":
-                            await emit(
-                                {
-                                    "type": "vad_utterance_ready",
-                                    "duration_ms": vad_ev.duration_ms,
-                                    "smart_turn_prob": vad_ev.smart_turn_prob,
-                                }
-                            )
-                            await manager.start_audio_turn(vad_ev.pcm16, sample_rate=16000)
+                    await process_mic_pcm16(pcm)
 
                 elif mtype == "ptt_audio":
                     pcm = base64.b64decode(msg.get("pcm16_b64") or "")
@@ -256,6 +316,9 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
             pass
         finally:
             disconnected = True
+            active_sessions.pop(session_id, None)
+            manager.set_media_bridge(None)
+            await webrtc.close_session(session_id)
             await manager.abort_active_turn(reason="disconnect", notify=False)
             await renderer.aclose()
 

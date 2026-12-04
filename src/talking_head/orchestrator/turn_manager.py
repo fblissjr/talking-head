@@ -66,6 +66,23 @@ class TurnManager:
         self._turn_t0: float = 0.0
         self._frame_times_ms: list[float] = []
         self._last_webcam_b64: str | None = None
+        self._media_bridge: Any = None
+        self._last_idle_frame: RenderedFrameEvent | None = None
+        self._last_spoken_frame_s: float = 0.0
+
+    def set_media_bridge(self, bridge: Any | None) -> None:
+        """Attach or detach a WebRTC MediaSyncBridge (suppresses redundant WS frame payloads)."""
+        self._media_bridge = bridge
+        if bridge is not None and self._last_idle_frame is not None:
+            bridge.push_frame(self._last_idle_frame)
+
+    def is_speaking_playback(self, *, grace_ms: int = 350) -> bool:
+        """True while avatar speech audio is actively playing or within `grace_ms` echo tail."""
+        if self._media_bridge is not None:
+            return bool(self._media_bridge.is_playing(grace_ms=grace_ms))
+        if self._last_spoken_frame_s <= 0.0:
+            return self.is_busy
+        return self.is_busy or ((time.monotonic() - self._last_spoken_frame_s) * 1000.0 < grace_ms)
 
     @property
     def is_busy(self) -> bool:
@@ -81,7 +98,11 @@ class TurnManager:
         self.history.clear()
 
     async def on_renderer_frame(self, frame: RenderedFrameEvent) -> None:
-        """Forward rendered avatar frames to browser and record first-frame/FPS telemetry."""
+        """Forward rendered avatar frames (to WebRTC bridge or WS) and record telemetry."""
+        if frame.is_idle:
+            self._last_idle_frame = frame
+        else:
+            self._last_spoken_frame_s = time.monotonic()
         if (
             not frame.is_idle
             and self._active_metrics is not None
@@ -98,13 +119,31 @@ class TurnManager:
             self._active_metrics.renderer_fps = frame.fps
             self._active_metrics.renderer_vram_mb = frame.vram_mb
 
+        if self._media_bridge is not None:
+            self._media_bridge.push_frame(frame)
+            await self._emit(
+                {
+                    "type": "frame_stats",
+                    "turn_id": frame.turn_id,
+                    "backend": frame.backend,
+                    "render_ms": frame.render_ms,
+                    "fps": frame.fps,
+                    "vram_mb": frame.vram_mb,
+                    "is_idle": frame.is_idle,
+                }
+            )
+            return
+
         await self._emit(frame.model_dump())
 
     async def abort_active_turn(self, reason: str = "barge_in", *, notify: bool = True) -> None:
-        """Immediately cancel any in-flight turn across heylook, TTS, and the 4090 renderer."""
+        """Immediately cancel any in-flight turn across heylook, TTS, WebRTC, and the 4090 renderer."""
         turn_id = self._active_turn_id
         req_id = self._active_heylook_req_id
         task = self._active_task
+
+        if self._media_bridge is not None:
+            self._media_bridge.abort(turn_id)
 
         if self._active_metrics is not None and task is not None and not task.done():
             self._active_metrics.aborted = True

@@ -53,4 +53,5 @@ uv run pytest
 - [`docs/HEYLOOK_SESSION_HANDOFF.md`](docs/HEYLOOK_SESSION_HANDOFF.md) — Ready-to-share handoff brief & copy-paste prompt for your `heylookitsanllm` session (standalone `mlx-audio` Path A vs. isolated `heylook` audio routes Path B).
 - [`docs/NEXT_STEPS.md`](docs/NEXT_STEPS.md) — Honest status matrix and phased bring-up checklist.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Two-machine design, wire protocol, latency budget, and 4090 backend setup (`MuseTalk 1.5`, `SoulX-FlashHead-1.3B Lite`).
+- [`docs/WEBRTC_DESIGN.md`](docs/WEBRTC_DESIGN.md) — Phase 4B WebRTC (`aiortc` + NVENC H.264/Opus) design for open-speaker browser Echo Cancellation.
 - [`docs/HEYLOOK_AUDIO_SPEC.md`](docs/HEYLOOK_AUDIO_SPEC.md) — Wire contract & isolation guardrails for `mlx-audio` STT/TTS inside `heylookitsanllm`.

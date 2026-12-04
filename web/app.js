@@ -331,9 +331,17 @@
           logEvent(`VAD speech_start (rms=${msg.rms})`);
           break;
 
-        case "vad_utterance_ready":
-          logEvent(`VAD utterance_ready (${msg.duration_ms} ms)`);
+        case "vad_turn_incomplete":
+          logEvent(
+            `Smart Turn held mid-thought pause (p=${msg.smart_turn_prob ?? "--"}, speech=${msg.duration_ms} ms)`
+          );
           break;
+
+        case "vad_utterance_ready": {
+          const st = msg.smart_turn_prob != null ? `, smart_turn=${msg.smart_turn_prob}` : "";
+          logEvent(`VAD utterance_ready (${msg.duration_ms} ms${st})`);
+          break;
+        }
 
         case "turn_start":
           resetAudioQueue();

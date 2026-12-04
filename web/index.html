@@ -100,6 +100,7 @@
           </div>
           <div class="metric-chips" id="metric-chips">
             <span class="chip">tok/s: <strong id="chip-tps">--</strong></span>
+            <span class="chip">KV cache: <strong id="chip-cache">--</strong></span>
             <span class="chip">render: <strong id="chip-render-ms">--</strong></span>
             <span class="chip">VRAM: <strong id="chip-vram">--</strong></span>
             <span class="chip">clauses: <strong id="chip-clauses">0</strong></span>
@@ -118,12 +119,20 @@
             </label>
             <div class="toggles">
               <label class="toggle">
+                <input type="checkbox" id="chunking-toggle" checked />
+                <span>Eager Clause Chunking (off = SaaS stall)</span>
+              </label>
+              <label class="toggle">
                 <input type="checkbox" id="thinking-toggle" />
                 <span>Expose &lt;think&gt; (adds stall)</span>
               </label>
               <label class="toggle">
                 <input type="checkbox" id="vision-toggle" />
                 <span>Attach Webcam Frame (VLM)</span>
+              </label>
+              <label class="toggle">
+                <input type="checkbox" id="inpaint-box-toggle" />
+                <span>Show Inpaint Box (mouth mask)</span>
               </label>
             </div>
           </div>

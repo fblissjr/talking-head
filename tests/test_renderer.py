@@ -48,6 +48,51 @@ def test_renderer_ws_streams_frames_and_health() -> None:
             assert len(frames) >= 2
             assert frames[0]["turn_id"] == "t1"
             assert frames[0]["pcm16_b64"]
+            assert frames[0]["pts_ms"] == 0.0
+            assert frames[-1]["pts_ms"] > frames[0]["pts_ms"]
+            assert frames[-1]["is_turn_final"] is True
+
+
+def test_renderer_ws_preserves_fifo_order_and_inpaint_box_overlay() -> None:
+    app = create_renderer_app(RendererConfig(backend="mock", target_fps=25))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/render") as ws:
+            _idle = json.loads(ws.receive_text())
+            ws.send_text(json.dumps({"type": "configure", "show_inpaint_box": True}))
+            cfg_idle = json.loads(ws.receive_text())
+            assert cfg_idle["inpaint_bbox"] is not None
+            assert len(cfg_idle["inpaint_bbox"]) == 4
+
+            pcm = (np.ones(2400, dtype="<i2") * 5000).tobytes()  # 0.1s at 24 kHz
+            b64 = base64.b64encode(pcm).decode("ascii")
+            for idx in range(3):
+                ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "audio_chunk",
+                            "turn_id": "fifo1",
+                            "chunk_index": idx,
+                            "sample_rate": 24000,
+                            "pcm16_b64": b64,
+                            "is_final": (idx == 2),
+                        }
+                    )
+                )
+
+            frames = []
+            while True:
+                msg = json.loads(ws.receive_text())
+                if msg["type"] == "frame" and not msg["is_idle"]:
+                    frames.append(msg)
+                    if msg["is_turn_final"]:
+                        break
+
+            chunk_indices = [f["chunk_index"] for f in frames]
+            pts_values = [f["pts_ms"] for f in frames]
+            assert chunk_indices == sorted(chunk_indices)
+            assert pts_values == sorted(pts_values)
+            assert pts_values[-1] > pts_values[0]
+            assert all(f["inpaint_bbox"] is not None for f in frames)
 
 
 def test_orchestrator_status_and_ws_text_turn() -> None:

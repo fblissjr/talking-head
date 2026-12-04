@@ -99,6 +99,55 @@ def test_parse_sse_data_handles_heylook_events() -> None:
     assert evs_stop[0].performance["tokens_per_second"] == 92.4
 
 
+def test_build_messages_payload_omits_unset_cascade_and_thinking_caps() -> None:
+    payload = build_messages_payload(
+        model="qwen3-30b-a3b",
+        system_prompt="Be brief.",
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking_enabled=True,
+        thinking_budget_tokens=128,
+        max_tokens=None,
+        temperature=None,
+        include_thinking=True,
+        include_thinking_budget=False,
+    )
+    assert "temperature" not in payload
+    assert "max_tokens" not in payload
+    assert payload["thinking"] == {"type": "enabled"}
+
+    no_think = build_messages_payload(
+        model="plain-chat",
+        system_prompt="Be brief.",
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking_enabled=False,
+        thinking_budget_tokens=0,
+        include_thinking=False,
+    )
+    assert "thinking" not in no_think
+
+
+def test_parse_sse_data_handles_ping_prefill_and_cache_telemetry() -> None:
+    assert parse_sse_data(json.dumps({"type": "ping"})) == []
+
+    prog = parse_sse_data(
+        json.dumps({"type": "heylook_progress", "prefill": {"processed": 512, "total": 2048}})
+    )
+    assert len(prog) == 1
+    assert prog[0].kind == "prefill_progress"
+    assert prog[0].prefill == {"processed": 512, "total": 2048}
+
+    delta = parse_sse_data(
+        json.dumps(
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"input_tokens": 30, "cache_read_input_tokens": 180, "output_tokens": 22},
+            }
+        )
+    )
+    assert delta[0].usage["cache_read_input_tokens"] == 180
+
+
 def test_parse_sse_data_raises_on_error_event() -> None:
     with pytest.raises(RuntimeError, match="heylook stream error"):
         parse_sse_data(json.dumps({"type": "error", "error": {"message": "model busy"}}))

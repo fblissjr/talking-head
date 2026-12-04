@@ -1,6 +1,13 @@
 # Adding First-Class Audio (STT + Streaming TTS) to `heylookitsanllm`
 
-This spec defines the minimal, `VISION.md`-aligned addition to `~/workspace/heylookitsanllm` so your Mac acts as the unified **STT + LLM/VLM + Streaming TTS** hub while your RTX 4090 stays 100% dedicated to video synthesis.
+> **See also [`docs/HEYLOOK_SESSION_HANDOFF.md`](HEYLOOK_SESSION_HANDOFF.md)** for the complete `heylookitsanllm 2.0.272+` handoff brief, copy-paste prompt, and why standalone `Neywa-Labs/mlx-audio` (`v0.6.9+`) is the fastest zero-change Path A before integrating audio directly into `heylookitsanllm`.
+
+This spec defines the minimal, `VISION.md`-aligned addition to `heylookitsanllm` so your Mac acts as the unified **STT + LLM/VLM + Streaming TTS** hub while your RTX 4090 stays 100% dedicated to video synthesis.
+
+> **Critical Concurrency & LRU Rules (v2.0.272+):**
+> 1. Audio models **must not** share `heylook`'s single-resident-model LLM LRU cache (otherwise STT/TTS evicts the active LLM on every turn).
+> 2. `/v1/audio/speech` **must not** block behind the LLM generation FIFO gate (otherwise TTS cannot overlap with streaming LLM clauses).
+> 3. Streaming `/v1/audio/speech` with `response_format="pcm"` **must** yield raw containerless PCM16 chunks without per-chunk RIFF/WAV headers (`mlx-audio` Issue `#898`).
 
 ## Guiding Principles (from `heylookitsanllm/VISION.md`)
 

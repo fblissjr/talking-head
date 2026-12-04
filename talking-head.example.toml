@@ -6,40 +6,44 @@
 [orchestrator]
 host = "127.0.0.1"
 port = 8765
-# Default avatar portrait shown in the UI and sent to the renderer on session start.
-# Can be overridden at runtime via the UI upload button.
-default_persona = "babushka"
+# Default avatar persona ("teacher", "babushka", "therapist", "skeptic").
+# Can be overridden at runtime via the UI or custom portrait upload.
+default_persona = "teacher"
+# Eagerly split LLM tokens into speakable clauses (toggle OFF in X-Ray HUD to demonstrate SaaS stalls).
+chunking_enabled = true
 
 [heylook]
-# Your ~/workspace/heylookitsanllm server on the Mac.
-base_url = "http://127.0.0.1:8080"
-# Model ID configured in heylookitsanllm (leave empty to auto-pick first loaded model from /v1/models).
+# Your local heylookitsanllm server on the Mac (default port 8000).
+base_url = "http://127.0.0.1:8000"
+# Optional access key; leave empty to auto-read HEYLOOK_API_KEY or ~/.heylook/api_key if enabled.
+api_key = ""
+# Model ID configured in heylookitsanllm (leave empty to auto-pick first chat-capable model from /v1/models).
 model = ""
 # API dialect: "heylook_messages" (native /v1/messages + DELETE /v1/requests/{id}) or "mock"
 backend = "heylook_messages"
 # For low-latency voice, disable thinking by default; flip on in X-Ray HUD to expose <think> stalls.
 thinking_enabled = false
 thinking_budget_tokens = 128
+# Omit temperature to defer to heylook's 4-layer sampler cascade (vendor -> model config).
 max_tokens = 180
-temperature = 0.7
 timeout_seconds = 30.0
 
 [stt]
-# "heylook_audio" -> POST {base_url}/v1/audio/transcriptions (see docs/HEYLOOK_AUDIO_SPEC.md)
-# "openai_compat" -> any OpenAI-compatible /v1/audio/transcriptions server (e.g. mlx-audio, whisper.cpp)
+# "heylook_audio" -> POST {base_url}/v1/audio/transcriptions
+# "openai_compat" -> any OpenAI-compatible /v1/audio/transcriptions server (e.g. mlx_audio.server, sglang-omni)
 # "mock"          -> instant deterministic echo/transcript for zero-dep pipeline testing
-backend = "heylook_audio"
-base_url = "http://127.0.0.1:8080"
+backend = "openai_compat"
+base_url = "http://127.0.0.1:8081"
 model = "mlx-community/parakeet-tdt-0.6b-v3"
 language = "en"
 timeout_seconds = 15.0
 
 [tts]
-# "heylook_audio" -> POST {base_url}/v1/audio/speech (streaming PCM16; see docs/HEYLOOK_AUDIO_SPEC.md)
-# "openai_compat" -> any OpenAI-compatible /v1/audio/speech server (e.g. mlx-audio server)
+# "heylook_audio" -> POST {base_url}/v1/audio/speech (streaming PCM16)
+# "openai_compat" -> any OpenAI-compatible /v1/audio/speech server (e.g. mlx_audio.server, sglang-omni)
 # "mock"          -> synthesizes local speech-cadence PCM16 so avatar lip-sync & timing can be tested offline
-backend = "heylook_audio"
-base_url = "http://127.0.0.1:8080"
+backend = "openai_compat"
+base_url = "http://127.0.0.1:8081"
 model = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
 voice = "default"
 # Optional path to 3-10s reference wav for zero-shot voice cloning (Qwen3-TTS / Fish S2 Pro)
@@ -53,6 +57,8 @@ timeout_seconds = 30.0
 backend = "energy"
 silence_ms = 650
 min_speech_ms = 220
+# Circular pre-roll buffer kept before speech_start so initial consonants are not clipped.
+pre_roll_ms = 250
 rms_threshold = 0.015
 smart_turn_onnx_path = ""
 
@@ -66,8 +72,14 @@ port = 8766
 backend = "mock"
 target_fps = 25
 jpeg_quality = 82
+# Draw the lower-face inpainting bounding box (educational X-Ray toggle for MuseTalk/mock)
+show_inpaint_box = false
 # Paths used by CUDA backends on the 4090 box:
 musetalk_repo_dir = ""
+# Prepared avatar kit dir from `talking-head-prep-avatar` (or parent folder of `<persona_id>/` kits)
+musetalk_avatar_dir = ""
+musetalk_version = "v15"
+musetalk_batch_size = 8
 musetalk_idle_video = ""
 flashhead_repo_dir = ""
 flashhead_ckpt_dir = ""

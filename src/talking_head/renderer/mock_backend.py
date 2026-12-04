@@ -46,21 +46,35 @@ def _fit_cover(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
 class MockAvatarBackend(AvatarBackend):
     name = "mock"
 
-    def __init__(self, *, target_fps: int = 25, jpeg_quality: int = 80) -> None:
+    def __init__(
+        self,
+        *,
+        target_fps: int = 25,
+        jpeg_quality: int = 80,
+        show_inpaint_box: bool = False,
+    ) -> None:
         self._fps = max(5, target_fps)
         self._jpeg_quality = jpeg_quality
         self._portrait: Image.Image | None = None
-        self._persona_id: str = "babushka"
+        self._persona_id: str = "teacher"
+        self._show_inpaint_box: bool = show_inpaint_box
         self._aborted: set[str] = set()
+        self._turn_pts_ms: dict[str, float] = {}
 
     async def warmup(self) -> None:
         return None
 
     async def configure(
-        self, *, portrait_b64: str | None = None, persona_id: str | None = None
+        self,
+        *,
+        portrait_b64: str | None = None,
+        persona_id: str | None = None,
+        show_inpaint_box: bool | None = None,
     ) -> None:
         if persona_id:
             self._persona_id = persona_id
+        if show_inpaint_box is not None:
+            self._show_inpaint_box = bool(show_inpaint_box)
         if portrait_b64 is not None:
             if not portrait_b64:
                 self._portrait = None
@@ -73,18 +87,23 @@ class MockAvatarBackend(AvatarBackend):
 
     async def abort(self, turn_id: str) -> None:
         self._aborted.add(turn_id)
+        self._turn_pts_ms.pop(turn_id, None)
 
     async def render_idle_frame(self, frame_index: int) -> RenderedFrameEvent:
         t0 = time.perf_counter()
         phase = frame_index * 0.25
         blink = (frame_index % 17) == 0
-        img = self._draw_frame(mouth_open=0.0, breath_phase=phase, blink=blink, speaking=False)
+        img, bbox = self._draw_frame(
+            mouth_open=0.0, breath_phase=phase, blink=blink, speaking=False
+        )
         jpeg_b64 = _encode_jpeg_b64(img, self._jpeg_quality)
         render_ms = (time.perf_counter() - t0) * 1000.0
         return RenderedFrameEvent(
             turn_id="idle",
             chunk_index=0,
             frame_index=frame_index,
+            pts_ms=0.0,
+            duration_ms=round(1000.0 / self._fps, 2),
             jpeg_b64=jpeg_b64,
             pcm16_b64="",
             sample_rate=24000,
@@ -94,6 +113,7 @@ class MockAvatarBackend(AvatarBackend):
             backend=self.name,
             is_idle=True,
             is_chunk_final=True,
+            inpaint_bbox=bbox if self._show_inpaint_box else None,
         )
 
     async def render_audio_chunk(
@@ -104,14 +124,18 @@ class MockAvatarBackend(AvatarBackend):
         pcm16: bytes,
         sample_rate: int,
         text: str = "",
+        is_final: bool = False,
     ) -> AsyncIterator[RenderedFrameEvent]:
         samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
         if len(samples) == 0:
+            if is_final:
+                self._turn_pts_ms.pop(turn_id, None)
             return
 
         samples_per_frame = max(1, int(round(sample_rate / self._fps)))
         num_frames = max(1, int(math.ceil(len(samples) / samples_per_frame)))
         frame_budget_s = 1.0 / self._fps
+        pts_ms = self._turn_pts_ms.get(turn_id, 0.0)
 
         for f_idx in range(num_frames):
             if turn_id in self._aborted:
@@ -122,10 +146,10 @@ class MockAvatarBackend(AvatarBackend):
             seg = samples[start:end]
             rms = float(np.sqrt(np.mean(seg * seg))) if len(seg) else 0.0
             mouth_open = min(1.0, rms * 8.5)
-            phase = (chunk_index * num_frames + f_idx) / self._fps * 2.2
+            phase = (pts_ms / 1000.0) * 2.2
             blink = ((chunk_index * 13 + f_idx) % 85) == 0
 
-            img = self._draw_frame(
+            img, bbox = self._draw_frame(
                 mouth_open=mouth_open,
                 breath_phase=phase,
                 blink=blink,
@@ -133,13 +157,17 @@ class MockAvatarBackend(AvatarBackend):
             )
             jpeg_b64 = _encode_jpeg_b64(img, self._jpeg_quality)
             pcm_slice = pcm16[start * 2 : end * 2]
+            dur_ms = (len(seg) / sample_rate) * 1000.0 if sample_rate > 0 else (frame_budget_s * 1000.0)
             render_ms = (time.perf_counter() - t0) * 1000.0
             eff_fps = min(240.0, 1000.0 / max(render_ms, 0.5))
+            is_last_in_chunk = f_idx == num_frames - 1
 
             yield RenderedFrameEvent(
                 turn_id=turn_id,
                 chunk_index=chunk_index,
                 frame_index=f_idx,
+                pts_ms=round(pts_ms, 2),
+                duration_ms=round(dur_ms, 2),
                 jpeg_b64=jpeg_b64,
                 pcm16_b64=base64.b64encode(pcm_slice).decode("ascii"),
                 sample_rate=sample_rate,
@@ -148,18 +176,30 @@ class MockAvatarBackend(AvatarBackend):
                 vram_mb=0.0,
                 backend=self.name,
                 is_idle=False,
-                is_chunk_final=(f_idx == num_frames - 1),
+                is_chunk_final=is_last_in_chunk,
+                is_turn_final=(is_final and is_last_in_chunk),
+                inpaint_bbox=bbox if self._show_inpaint_box else None,
             )
+            pts_ms += dur_ms
             # Pace gently close to real time without adding excess latency
             remaining = frame_budget_s - (time.perf_counter() - t0)
             if remaining > 0.002:
                 await asyncio.sleep(min(remaining, 0.025))
 
+        if is_final or turn_id in self._aborted:
+            self._turn_pts_ms.pop(turn_id, None)
+        else:
+            self._turn_pts_ms[turn_id] = pts_ms
+
     def _draw_frame(
         self, *, mouth_open: float, breath_phase: float, blink: bool, speaking: bool
-    ) -> Image.Image:
+    ) -> tuple[Image.Image, list[int]]:
         sway_y = int(round(math.sin(breath_phase) * 3.0))
         sway_x = int(round(math.cos(breath_phase * 0.6) * 2.0))
+        cx = _WIDTH // 2 + sway_x
+        cy = 305 + sway_y
+        # Lower-face inpaint region (demonstrates MuseTalk-style face-crop patching)
+        inpaint_bbox = [cx - 74, cy + 18, cx + 74, cy + 104]
 
         if self._portrait is not None:
             canvas = Image.new("RGB", (_WIDTH, _HEIGHT), (14, 16, 22))
@@ -167,35 +207,36 @@ class MockAvatarBackend(AvatarBackend):
             draw = ImageDraw.Draw(canvas, "RGBA")
             # Subtle audio-reactive lower-face pulse bar at bottom so mock lip-sync is unmistakable
             bar_w = int(60 + mouth_open * 240)
-            cx = _WIDTH // 2
             y0 = _HEIGHT - 36
             color = (110, 231, 183, 210) if speaking else (148, 163, 184, 90)
             draw.rounded_rectangle(
-                [cx - bar_w // 2, y0, cx + bar_w // 2, y0 + 8],
+                [_WIDTH // 2 - bar_w // 2, y0, _WIDTH // 2 + bar_w // 2, y0 + 8],
                 radius=4,
                 fill=color,
             )
-            return canvas
+            if self._show_inpaint_box:
+                self._draw_inpaint_overlay(draw, inpaint_bbox)
+            return canvas, inpaint_bbox
 
         # Procedural 9:16 stylized talking-head portrait (zero external assets required)
         palettes = {
+            "teacher": ((24, 38, 34), (48, 118, 108), (228, 194, 166), (42, 64, 92)),
             "babushka": ((30, 24, 21), (156, 122, 86), (225, 190, 162), (126, 134, 145)),
             "therapist": ((20, 28, 36), (62, 92, 118), (224, 186, 158), (74, 88, 104)),
             "skeptic": ((17, 20, 28), (52, 61, 82), (218, 184, 156), (48, 56, 72)),
         }
-        bg, accent, skin, coat = palettes.get(self._persona_id, palettes["babushka"])
+        bg, accent, skin, coat = palettes.get(self._persona_id, palettes["teacher"])
         img = Image.new("RGB", (_WIDTH, _HEIGHT), bg)
         draw = ImageDraw.Draw(img, "RGBA")
 
-        # Soft curtain/backdrop stripes
+        # Soft curtain/backdrop stripes (or classroom chalkboard rail for teacher)
         for x in range(0, _WIDTH, 36):
             shade = (bg[0] + 10, bg[1] + 10, bg[2] + 12, 110)
             draw.rectangle([x, 0, x + 16, _HEIGHT], fill=shade)
+        if self._persona_id == "teacher":
+            draw.rectangle([28, 52, _WIDTH - 28, 220], fill=(22, 52, 44, 190), outline=(146, 112, 72, 220), width=4)
         # Backlight window glow
         draw.ellipse([76, 40, _WIDTH - 76, 440], fill=(255, 245, 225, 26))
-
-        cx = _WIDTH // 2 + sway_x
-        cy = 305 + sway_y
 
         # Shoulders / blazer
         draw.rounded_rectangle(
@@ -213,6 +254,9 @@ class MockAvatarBackend(AvatarBackend):
         if self._persona_id == "babushka":
             draw.ellipse([cx - 118, cy - 135, cx + 118, cy + 135], fill=(214, 198, 174))
             draw.ellipse([cx - 102, cy - 118, cx + 102, cy + 116], fill=accent)
+        elif self._persona_id == "teacher":
+            # Soft hair silhouette behind head
+            draw.ellipse([cx - 102, cy - 126, cx + 102, cy + 118], fill=(64, 44, 34))
 
         # Neck + head
         draw.rectangle([cx - 34, cy + 85, cx + 34, cy + 165], fill=skin)
@@ -234,6 +278,16 @@ class MockAvatarBackend(AvatarBackend):
                 draw.ellipse([ex - 16, ey - 10, ex + 16, ey + 10], fill=(248, 248, 246))
                 draw.ellipse([ex - 7, ey - 7, ex + 7, ey + 7], fill=(56, 66, 74))
                 draw.ellipse([ex - 3, ey - 3, ex + 3, ey + 3], fill=(16, 18, 22))
+            if self._persona_id == "teacher":
+                # Subtle teacher glasses frames
+                draw.rounded_rectangle(
+                    [ex - 24, ey - 15, ex + 24, ey + 15],
+                    radius=8,
+                    outline=(44, 48, 58, 220),
+                    width=3,
+                )
+        if self._persona_id == "teacher":
+            draw.line([(cx - 10, cy - 16), (cx + 10, cy - 16)], fill=(44, 48, 58, 220), width=3)
 
         # Nose
         draw.arc([cx - 12, cy - 4, cx + 12, cy + 28], start=20, end=160, fill=(176, 134, 108), width=3)
@@ -255,4 +309,14 @@ class MockAvatarBackend(AvatarBackend):
                 fill=(238, 232, 224),
             )
 
-        return img
+        if self._show_inpaint_box:
+            self._draw_inpaint_overlay(draw, inpaint_bbox)
+
+        return img, inpaint_bbox
+
+    @staticmethod
+    def _draw_inpaint_overlay(draw: ImageDraw.ImageDraw, bbox: list[int]) -> None:
+        x1, y1, x2, y2 = bbox
+        draw.rectangle([x1, y1, x2, y2], outline=(110, 231, 183, 240), fill=(110, 231, 183, 28), width=2)
+        draw.rectangle([x1, max(0, y1 - 18), x1 + 148, y1], fill=(10, 14, 20, 210))
+        draw.text((x1 + 5, max(1, y1 - 15)), "INPAINT MASK (MOUTH)", fill=(110, 231, 183, 255))

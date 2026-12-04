@@ -1,10 +1,21 @@
-"""RTX 4090 MuseTalk 1.5 backend (idle video loop + real-time lower-face lip-sync).
+"""RTX 4090 MuseTalk 1.5 backend (prepared 1080p idle loop + real-time lower-face lip-sync).
 
-Design intent:
-- Best option on a single 24 GB RTX 4090 when you want crisp 1080p upper-body /
-  hand gestures (pre-generated once offline with Wan 2.2 / LTX-Video, or recorded).
-- Fails loudly at warmup() if CUDA, musetalk_repo_dir, or musetalk_idle_video is
-  missing (zero silent fallback).
+Architecture:
+- Consumes a prepared MuseTalk avatar kit directory created by
+  `talking-head-prep-avatar` (or MuseTalk's `scripts/realtime_inference.py`),
+  holding `full_imgs/`, `mask/`, `coords.pkl`, `mask_coords.pkl`, and `latents.pt`.
+- Also supports multi-persona hot-swap: if `musetalk_avatar_dir` is a parent
+  folder containing `<persona_id>/latents.pt` subdirectories (e.g. `teacher/`,
+  `babushka/`, `therapist/`), switching persona in the X-Ray UI swaps the active
+  1080p avatar kit live.
+- Resamples incoming streaming PCM16 (e.g. 24 kHz from Qwen3-TTS) -> 16 kHz float32,
+  maintains a sliding left-context audio buffer across chunks for seamless lip
+  transitions, extracts Whisper-tiny encoder features in memory, runs single-step
+  MuseTalk 1.5 U-Net + VAE decoding in FP16 on CUDA, and blends the 256x256 lower
+  face back into the 1080p idle frame.
+- When `show_inpaint_box` is toggled ON in the X-Ray HUD, overlays the exact live
+  `[x1, y1, x2, y2]` face-crop bounding box so viewers immediately see that only
+  the lower face is being synthesized over a looping video.
 """
 
 from __future__ import annotations
@@ -12,17 +23,242 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import pickle
 import sys
+import tempfile
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from talking_head.config import RendererConfig
 from talking_head.protocol import RenderedFrameEvent
 from talking_head.renderer.base import AvatarBackend, query_cuda_vram_mb
+
+_WHISPER_SR = 16000
+
+
+def resample_pcm16_to_16k_float32(pcm16: bytes, sample_rate: int) -> np.ndarray:
+    """Convert raw little-endian mono PCM16 bytes at `sample_rate` into 16 kHz float32 [-1, 1]."""
+    if not pcm16:
+        return np.zeros(0, dtype=np.float32)
+    samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
+    if len(samples) == 0 or sample_rate <= 0 or sample_rate == _WHISPER_SR:
+        return samples
+    out_len = max(1, int(round(len(samples) * (_WHISPER_SR / float(sample_rate)))))
+    src_x = np.linspace(0.0, 1.0, num=len(samples), endpoint=False, dtype=np.float64)
+    dst_x = np.linspace(0.0, 1.0, num=out_len, endpoint=False, dtype=np.float64)
+    return np.interp(dst_x, src_x, samples).astype(np.float32)
+
+
+@dataclass
+class TurnAudioWindow:
+    """Per-turn streaming audio accumulator aligned to video frame boundaries.
+
+    Stores both the original-rate PCM16 bytes (for lossless browser playback) and
+    resampled 16 kHz float32 samples (for Whisper feature extraction), plus a short
+    left-context tail from the previous chunk so phoneme transitions stay smooth.
+    """
+
+    fps: int = 25
+    src_sample_rate: int = 24000
+    context_frames_left: int = 2
+    pcm16_buf: bytearray = field(default_factory=bytearray)
+    f16k_buf: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    left_context_16k: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    pts_ms: float = 0.0
+
+    @property
+    def samples_per_frame_16k(self) -> int:
+        return max(1, int(round(_WHISPER_SR / float(self.fps))))
+
+    @property
+    def bytes_per_frame_src(self) -> int:
+        samples = max(1, int(round(self.src_sample_rate / float(self.fps))))
+        return samples * 2
+
+    def push(self, pcm16: bytes, sample_rate: int) -> None:
+        if not pcm16:
+            return
+        self.src_sample_rate = sample_rate
+        self.pcm16_buf.extend(pcm16)
+        f16k = resample_pcm16_to_16k_float32(pcm16, sample_rate)
+        if len(f16k):
+            self.f16k_buf = np.concatenate([self.f16k_buf, f16k])
+
+    def pop_ready(self, *, flush: bool = False) -> tuple[int, np.ndarray, list[bytes], int]:
+        """Pop complete video frames' worth of audio.
+
+        Returns `(num_frames, audio_16k_with_left_ctx, src_pcm_slices, left_ctx_frames)`.
+        """
+        spf16 = self.samples_per_frame_16k
+        bpf_src = self.bytes_per_frame_src
+
+        if flush and len(self.f16k_buf) > 0:
+            rem16 = len(self.f16k_buf) % spf16
+            if rem16 != 0:
+                pad16 = np.zeros(spf16 - rem16, dtype=np.float32)
+                self.f16k_buf = np.concatenate([self.f16k_buf, pad16])
+            rem_src = len(self.pcm16_buf) % bpf_src
+            if rem_src != 0:
+                self.pcm16_buf.extend(b"\x00" * (bpf_src - rem_src))
+
+        n_frames_16k = len(self.f16k_buf) // spf16
+        n_frames_src = len(self.pcm16_buf) // bpf_src if self.pcm16_buf else n_frames_16k
+        num_frames = min(n_frames_16k, n_frames_src) if not flush else max(n_frames_16k, 0)
+        if num_frames <= 0:
+            return 0, np.zeros(0, dtype=np.float32), [], 0
+
+        take_16k = num_frames * spf16
+        cur_16k = self.f16k_buf[:take_16k]
+        self.f16k_buf = self.f16k_buf[take_16k:]
+
+        pcm_slices: list[bytes] = []
+        for _ in range(num_frames):
+            if len(self.pcm16_buf) >= bpf_src:
+                pcm_slices.append(bytes(self.pcm16_buf[:bpf_src]))
+                del self.pcm16_buf[:bpf_src]
+            elif len(self.pcm16_buf) > 0:
+                chunk = bytes(self.pcm16_buf) + b"\x00" * (bpf_src - len(self.pcm16_buf))
+                self.pcm16_buf.clear()
+                pcm_slices.append(chunk)
+            else:
+                pcm_slices.append(b"\x00" * bpf_src)
+
+        left_ctx = self.left_context_16k
+        left_ctx_frames = len(left_ctx) // spf16
+        combined = np.concatenate([left_ctx, cur_16k]) if len(left_ctx) else cur_16k
+
+        max_ctx_samples = self.context_frames_left * spf16
+        if max_ctx_samples > 0:
+            self.left_context_16k = combined[-max_ctx_samples:].copy()
+        else:
+            self.left_context_16k = np.zeros(0, dtype=np.float32)
+
+        return num_frames, combined, pcm_slices, left_ctx_frames
+
+
+@dataclass
+class PreparedAvatarKit:
+    """In-memory MuseTalk 1.5 avatar assets loaded from a prepared kit directory."""
+
+    avatar_dir: Path
+    frames_bgr: list[np.ndarray]
+    masks: list[np.ndarray]
+    coords: list[tuple[int, int, int, int]]
+    mask_coords: list[tuple[int, int, int, int]]
+    latents: list[Any]
+
+    @property
+    def cycle_len(self) -> int:
+        return len(self.latents)
+
+    @classmethod
+    def is_valid_dir(cls, path: Path) -> bool:
+        return (
+            path.is_dir()
+            and (path / "latents.pt").is_file()
+            and (path / "coords.pkl").is_file()
+            and (path / "mask_coords.pkl").is_file()
+            and (path / "full_imgs").is_dir()
+            and (path / "mask").is_dir()
+        )
+
+    @classmethod
+    def load(cls, avatar_dir: Path) -> "PreparedAvatarKit":
+        import cv2  # type: ignore[import-not-found]
+        import torch  # type: ignore[import-not-found]
+
+        if not cls.is_valid_dir(avatar_dir):
+            raise RuntimeError(
+                f"Prepared MuseTalk avatar kit incomplete at {avatar_dir}. "
+                "Expected full_imgs/, mask/, latents.pt, coords.pkl, mask_coords.pkl. "
+                "Run `talking-head-prep-avatar --video <idle.mp4> --out-dir <dir> --musetalk-repo <repo>`."
+            )
+
+        def _sorted_imgs(folder: Path) -> list[Path]:
+            paths = [p for p in folder.iterdir() if p.suffix.lower() in {".png", ".jpg", ".jpeg"}]
+            return sorted(paths, key=lambda p: (int(p.stem) if p.stem.isdigit() else 0, p.name))
+
+        img_paths = _sorted_imgs(avatar_dir / "full_imgs")
+        mask_paths = _sorted_imgs(avatar_dir / "mask")
+        if not img_paths or not mask_paths:
+            raise RuntimeError(f"Empty full_imgs/ or mask/ in prepared avatar kit {avatar_dir}")
+
+        frames_bgr = []
+        for p in img_paths:
+            img = cv2.imread(str(p))
+            if img is None:
+                raise RuntimeError(f"Failed to decode frame {p}")
+            frames_bgr.append(img)
+
+        masks = []
+        for p in mask_paths:
+            m = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+            if m is None:
+                raise RuntimeError(f"Failed to decode mask {p}")
+            masks.append(m)
+
+        with (avatar_dir / "coords.pkl").open("rb") as f:
+            coords = [tuple(int(v) for v in c) for c in pickle.load(f)]
+        with (avatar_dir / "mask_coords.pkl").open("rb") as f:
+            mask_coords = [tuple(int(v) for v in c) for c in pickle.load(f)]
+
+        # MuseTalk saves a list of torch.Tensor latents (weights_only=False needed on PyTorch 2.6+)
+        try:
+            latents = torch.load(str(avatar_dir / "latents.pt"), map_location="cpu", weights_only=False)
+        except TypeError:
+            latents = torch.load(str(avatar_dir / "latents.pt"), map_location="cpu")
+
+        n = min(len(frames_bgr), len(masks), len(coords), len(mask_coords), len(latents))
+        if n == 0:
+            raise RuntimeError(f"Prepared avatar kit {avatar_dir} has zero usable frames")
+
+        return cls(
+            avatar_dir=avatar_dir,
+            frames_bgr=frames_bgr[:n],
+            masks=masks[:n],
+            coords=coords[:n],
+            mask_coords=mask_coords[:n],
+            latents=list(latents)[:n],
+        )
+
+
+def draw_inpaint_box_bgr(bgr: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:
+    """Draw the MuseTalk face-inpaint mask bounding box onto a BGR frame for X-Ray demos."""
+    x1, y1, x2, y2 = bbox
+    out = bgr.copy()
+    try:
+        import cv2  # type: ignore[import-not-found]
+
+        # Subtle green tint over the inpainted region + crisp border & label
+        roi = out[max(0, y1) : max(0, y2), max(0, x1) : max(0, x2)]
+        if roi.size > 0:
+            tint = np.full_like(roi, (183, 231, 110))  # BGR for #6ee7b7
+            cv2.addWeighted(roi, 0.86, tint, 0.14, 0.0, dst=roi)
+        cv2.rectangle(out, (x1, y1), (x2, y2), (183, 231, 110), 2)
+        label = f"MUSETALK INPAINT ({x2 - x1}x{y2 - y1})"
+        ty = max(18, y1 - 8)
+        cv2.rectangle(out, (x1, ty - 16), (x1 + 235, ty + 4), (16, 18, 24), -1)
+        cv2.putText(
+            out,
+            label,
+            (x1 + 6, ty - 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46,
+            (183, 231, 110),
+            1,
+            cv2.LINE_AA,
+        )
+        return out
+    except ImportError:
+        rgb = Image.fromarray(out[:, :, ::-1])
+        draw = ImageDraw.Draw(rgb, "RGBA")
+        draw.rectangle([x1, y1, x2, y2], outline=(110, 231, 183, 240), width=2)
+        return np.asarray(rgb)[:, :, ::-1].copy()
 
 
 class MuseTalkBackend(AvatarBackend):
@@ -31,86 +267,203 @@ class MuseTalkBackend(AvatarBackend):
     def __init__(self, config: RendererConfig) -> None:
         self._cfg = config
         self._aborted: set[str] = set()
-        self._idle_frames: list[np.ndarray] = []
+        self._show_inpaint_box: bool = config.show_inpaint_box
+        self._persona_id: str = "teacher"
         self._cursor: int = 0
-        self._avatar_engine: Any = None
+        self._kits: dict[str, PreparedAvatarKit] = {}
+        self._active_kit: PreparedAvatarKit | None = None
+        self._turn_windows: dict[str, TurnAudioWindow] = {}
+
+        # Loaded CUDA models (populated in warmup)
+        self._device: Any = None
+        self._weight_dtype: Any = None
+        self._vae: Any = None
+        self._unet: Any = None
+        self._pe: Any = None
+        self._timesteps: Any = None
+        self._audio_processor: Any = None
+        self._whisper: Any = None
+        self._get_image_blending: Any = None
+
+    def _resolve_model_paths(self, repo_dir: Path) -> tuple[Path, Path, Path, Path]:
+        is_v15 = self._cfg.musetalk_version == "v15"
+        default_unet = (
+            repo_dir / "models" / "musetalkV15" / "unet.pth"
+            if is_v15
+            else repo_dir / "models" / "musetalk" / "pytorch_model.bin"
+        )
+        default_cfg = (
+            repo_dir / "models" / "musetalkV15" / "musetalk.json"
+            if is_v15
+            else repo_dir / "models" / "musetalk" / "musetalk.json"
+        )
+        unet_path = Path(self._cfg.musetalk_unet_model_path) if self._cfg.musetalk_unet_model_path else default_unet
+        unet_cfg = Path(self._cfg.musetalk_unet_config) if self._cfg.musetalk_unet_config else default_cfg
+        vae_dir = Path(self._cfg.musetalk_vae_dir) if self._cfg.musetalk_vae_dir else (repo_dir / "models" / "sd-vae")
+        whisper_dir = Path(self._cfg.musetalk_whisper_dir) if self._cfg.musetalk_whisper_dir else (repo_dir / "models" / "whisper")
+        return unet_path, unet_cfg, vae_dir, whisper_dir
+
+    def _discover_avatar_kits(self, root: Path) -> dict[str, Path]:
+        if PreparedAvatarKit.is_valid_dir(root):
+            return {"default": root}
+        found: dict[str, Path] = {}
+        if root.is_dir():
+            for child in sorted(root.iterdir()):
+                if PreparedAvatarKit.is_valid_dir(child):
+                    found[child.name] = child
+        return found
 
     async def warmup(self) -> None:
         try:
-            import cv2  # type: ignore[import-not-found]
+            import cv2  # noqa: F401
             import torch  # type: ignore[import-not-found]
+            from transformers import WhisperModel  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError(
-                "MuseTalk backend requires CUDA PyTorch + opencv-python-headless. "
-                "Install with `uv sync --extra renderer-cuda` plus a CUDA torch wheel."
+                "MuseTalk backend requires CUDA PyTorch, transformers, and opencv-python-headless. "
+                "Run `scripts/setup_4090_musetalk.sh` on your RTX 4090 machine."
             ) from exc
 
         if not torch.cuda.is_available():
             raise RuntimeError("MuseTalk backend requires an NVIDIA CUDA GPU (RTX 4090 recommended).")
 
         repo_dir = Path(self._cfg.musetalk_repo_dir)
-        idle_video = Path(self._cfg.musetalk_idle_video)
         if not self._cfg.musetalk_repo_dir or not repo_dir.exists():
             raise RuntimeError(
-                "Set [renderer].musetalk_repo_dir to a local clone of "
+                "Set [renderer].musetalk_repo_dir to your local clone of "
                 "https://github.com/TMElyralab/MuseTalk (v1.5 weights downloaded)."
             )
-        if not self._cfg.musetalk_idle_video or not idle_video.exists():
-            raise RuntimeError(
-                "Set [renderer].musetalk_idle_video to a 5-15s idle portrait loop MP4."
+
+        avatar_root = Path(self._cfg.musetalk_avatar_dir) if self._cfg.musetalk_avatar_dir else Path()
+        if not self._cfg.musetalk_avatar_dir or not avatar_root.exists():
+            hint = (
+                f"Run `talking-head-prep-avatar --video {self._cfg.musetalk_idle_video} "
+                f"--out-dir ./avatars/teacher --musetalk-repo {repo_dir}` first, "
+                if self._cfg.musetalk_idle_video
+                else "Run `talking-head-prep-avatar --video <idle.mp4> --out-dir ./avatars/teacher` first, "
             )
+            raise RuntimeError(
+                f"Set [renderer].musetalk_avatar_dir to a prepared MuseTalk avatar directory. {hint}"
+                "then point musetalk_avatar_dir at that folder."
+            )
+
+        kit_paths = self._discover_avatar_kits(avatar_root)
+        if not kit_paths:
+            raise RuntimeError(
+                f"No valid prepared MuseTalk avatar kits found under {avatar_root}. "
+                "Expected full_imgs/, mask/, latents.pt, coords.pkl, mask_coords.pkl."
+            )
+
+        unet_path, unet_cfg, vae_dir, whisper_dir = self._resolve_model_paths(repo_dir)
+        for label, p in (
+            ("UNet weights", unet_path),
+            ("UNet config", unet_cfg),
+            ("SD-VAE dir", vae_dir),
+            ("Whisper dir", whisper_dir),
+        ):
+            if not p.exists():
+                raise RuntimeError(
+                    f"Missing MuseTalk {label} at {p}. Run `scripts/setup_4090_musetalk.sh` to fetch weights."
+                )
 
         if str(repo_dir) not in sys.path:
             sys.path.insert(0, str(repo_dir))
 
-        # Preload ping-pong idle video frames into RAM for seamless looping
-        cap = cv2.VideoCapture(str(idle_video))
-        frames: list[np.ndarray] = []
-        while True:
-            ok, bgr = cap.read()
-            if not ok:
-                break
-            frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-        cap.release()
-        if not frames:
-            raise RuntimeError(f"Could not decode frames from {idle_video}")
-        self._idle_frames = frames + frames[-2:0:-1]
-
-        # Import MuseTalk 1.5's real-time Avatar wrapper if present in repo_dir
         try:
+            from musetalk.utils.audio_processor import AudioProcessor  # type: ignore[import-not-found]
+            from musetalk.utils.blending import get_image_blending  # type: ignore[import-not-found]
             from musetalk.utils.utils import load_all_model  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError(
-                f"Could not import musetalk from {repo_dir}. "
-                "Verify MuseTalk 1.5 dependencies & checkpoints are installed in that repo."
+                f"Could not import musetalk utilities from {repo_dir}. "
+                "Verify MuseTalk 1.5 is installed in this Python 3.10 venv."
             ) from exc
 
-        self._avatar_engine = await asyncio.to_thread(load_all_model)
+        def _load_sync() -> None:
+            device = torch.device("cuda:0")
+            vae, unet, pe = load_all_model(
+                unet_model_path=str(unet_path),
+                vae_type=str(vae_dir),
+                unet_config=str(unet_cfg),
+                device=device,
+            )
+            pe = pe.half().to(device)
+            vae.vae = vae.vae.half().to(device)
+            unet.model = unet.model.half().to(device)
+            weight_dtype = unet.model.dtype
+
+            audio_processor = AudioProcessor(feature_extractor_path=str(whisper_dir))
+            whisper = WhisperModel.from_pretrained(str(whisper_dir))
+            whisper = whisper.to(device=device, dtype=weight_dtype).eval()
+            whisper.requires_grad_(False)
+
+            loaded_kits = {name: PreparedAvatarKit.load(path) for name, path in kit_paths.items()}
+
+            self._device = device
+            self._weight_dtype = weight_dtype
+            self._vae = vae
+            self._unet = unet
+            self._pe = pe
+            self._timesteps = torch.tensor([0], device=device)
+            self._audio_processor = audio_processor
+            self._whisper = whisper
+            self._get_image_blending = get_image_blending
+            self._kits = loaded_kits
+            self._active_kit = loaded_kits.get(self._persona_id) or next(iter(loaded_kits.values()))
+
+        await asyncio.to_thread(_load_sync)
 
     async def configure(
-        self, *, portrait_b64: str | None = None, persona_id: str | None = None
+        self,
+        *,
+        portrait_b64: str | None = None,
+        persona_id: str | None = None,
+        show_inpaint_box: bool | None = None,
     ) -> None:
-        # MuseTalk operates on pre-prepared idle video loops; portrait uploads are ignored here.
-        return None
+        if show_inpaint_box is not None:
+            self._show_inpaint_box = bool(show_inpaint_box)
+        if persona_id:
+            self._persona_id = persona_id
+            if persona_id in self._kits:
+                self._active_kit = self._kits[persona_id]
+                self._cursor = 0
 
     async def abort(self, turn_id: str) -> None:
         self._aborted.add(turn_id)
+        self._turn_windows.pop(turn_id, None)
 
-    def _encode_rgb(self, rgb: np.ndarray) -> str:
+    def _encode_bgr(self, bgr: np.ndarray) -> str:
+        try:
+            import cv2  # type: ignore[import-not-found]
+
+            ok, enc = cv2.imencode(
+                ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(self._cfg.jpeg_quality)]
+            )
+            if ok:
+                return base64.b64encode(enc.tobytes()).decode("ascii")
+        except Exception:
+            pass
         buf = io.BytesIO()
-        Image.fromarray(rgb).save(buf, format="JPEG", quality=self._cfg.jpeg_quality)
+        Image.fromarray(bgr[:, :, ::-1]).save(buf, format="JPEG", quality=self._cfg.jpeg_quality)
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
     async def render_idle_frame(self, frame_index: int) -> RenderedFrameEvent:
+        assert self._active_kit is not None, "MuseTalkBackend.warmup() must be called first"
         t0 = time.perf_counter()
-        rgb = self._idle_frames[self._cursor % len(self._idle_frames)]
+        idx = self._cursor % self._active_kit.cycle_len
         self._cursor += 1
-        jpeg_b64 = self._encode_rgb(rgb)
+        bgr = self._active_kit.frames_bgr[idx]
+        bbox = self._active_kit.coords[idx]
+        if self._show_inpaint_box:
+            bgr = draw_inpaint_box_bgr(bgr, bbox)
+        jpeg_b64 = self._encode_bgr(bgr)
         render_ms = (time.perf_counter() - t0) * 1000.0
         return RenderedFrameEvent(
             turn_id="idle",
             chunk_index=0,
             frame_index=frame_index,
+            pts_ms=0.0,
+            duration_ms=round(1000.0 / self._cfg.target_fps, 2),
             jpeg_b64=jpeg_b64,
             render_ms=round(render_ms, 2),
             fps=float(self._cfg.target_fps),
@@ -118,7 +471,109 @@ class MuseTalkBackend(AvatarBackend):
             backend=self.name,
             is_idle=True,
             is_chunk_final=True,
+            inpaint_bbox=list(bbox) if self._show_inpaint_box else None,
         )
+
+    def _extract_whisper_chunks_sync(
+        self, audio_16k: np.ndarray, total_frames: int
+    ) -> Any:
+        """Extract MuseTalk-aligned Whisper encoder chunks from an in-memory 16 kHz float32 waveform."""
+        import soundfile as sf  # type: ignore[import-not-found]
+
+        # Fast path: extract directly via WhisperFeatureExtractor without disk I/O if supported
+        fe = getattr(self._audio_processor, "feature_extractor", None)
+        if fe is not None:
+            feats = fe(audio_16k, return_tensors="pt", sampling_rate=_WHISPER_SR).input_features
+            whisper_input_features = [feats.to(dtype=self._weight_dtype)]
+            librosa_length = len(audio_16k)
+        else:
+            # Compatibility path if an upstream AudioProcessor variant expects a file path
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
+                sf.write(tmp.name, audio_16k, _WHISPER_SR, subtype="PCM_16")
+                whisper_input_features, librosa_length = self._audio_processor.get_audio_feature(
+                    tmp.name, weight_dtype=self._weight_dtype
+                )
+
+        chunks = self._audio_processor.get_whisper_chunk(
+            whisper_input_features,
+            self._device,
+            self._weight_dtype,
+            self._whisper,
+            librosa_length,
+            fps=self._cfg.target_fps,
+            audio_padding_length_left=2,
+            audio_padding_length_right=2,
+        )
+        return chunks[:total_frames]
+
+    def _infer_batch_sync(
+        self,
+        audio_16k: np.ndarray,
+        num_frames: int,
+        left_ctx_frames: int,
+        start_cursor: int,
+    ) -> list[tuple[str, list[int]]]:
+        """Run MuseTalk 1.5 Whisper -> U-Net -> VAE -> Blending for `num_frames` on CUDA."""
+        import cv2  # type: ignore[import-not-found]
+        import torch  # type: ignore[import-not-found]
+
+        kit = self._active_kit
+        assert kit is not None
+
+        total_ctx_frames = left_ctx_frames + num_frames
+        with torch.no_grad():
+            whisper_chunks = self._extract_whisper_chunks_sync(audio_16k, total_ctx_frames)
+            # Slice off the left-context prefix so we only synthesize the newly arrived frames
+            active_chunks = whisper_chunks[left_ctx_frames : left_ctx_frames + num_frames]
+            actual_n = len(active_chunks)
+            if actual_n == 0:
+                return []
+
+            results: list[tuple[str, list[int]]] = []
+            bs = max(1, int(self._cfg.musetalk_batch_size))
+            cycle_len = kit.cycle_len
+
+            for offset in range(0, actual_n, bs):
+                sub_chunks = active_chunks[offset : offset + bs]
+                cur_bs = len(sub_chunks)
+                if isinstance(sub_chunks, torch.Tensor):
+                    whisper_batch = sub_chunks.to(device=self._device, dtype=self._weight_dtype)
+                else:
+                    whisper_batch = torch.stack(list(sub_chunks)).to(
+                        device=self._device, dtype=self._weight_dtype
+                    )
+
+                cycle_indices = [(start_cursor + offset + i) % cycle_len for i in range(cur_bs)]
+                latent_tensors = [kit.latents[ci] for ci in cycle_indices]
+                latent_batch = torch.cat(latent_tensors, dim=0).to(
+                    device=self._device, dtype=self._weight_dtype
+                )
+
+                audio_feature_batch = self._pe(whisper_batch)
+                pred_latents = self._unet.model(
+                    latent_batch, self._timesteps, encoder_hidden_states=audio_feature_batch
+                ).sample
+                pred_latents = pred_latents.to(device=self._device, dtype=self._vae.vae.dtype)
+                recon_faces = self._vae.decode_latents(pred_latents)
+
+                for i, res_face in enumerate(recon_faces):
+                    ci = cycle_indices[i]
+                    bbox = kit.coords[ci]
+                    x1, y1, x2, y2 = bbox
+                    ori_bgr = kit.frames_bgr[ci].copy()
+                    resized_face = cv2.resize(res_face.astype(np.uint8), (x2 - x1, y2 - y1))
+                    blended = self._get_image_blending(
+                        ori_bgr,
+                        resized_face,
+                        list(bbox),
+                        kit.masks[ci],
+                        list(kit.mask_coords[ci]),
+                    )
+                    if self._show_inpaint_box:
+                        blended = draw_inpaint_box_bgr(blended, bbox)
+                    results.append((self._encode_bgr(blended), list(bbox)))
+
+            return results
 
     async def render_audio_chunk(
         self,
@@ -128,16 +583,64 @@ class MuseTalkBackend(AvatarBackend):
         pcm16: bytes,
         sample_rate: int,
         text: str = "",
+        is_final: bool = False,
     ) -> AsyncIterator[RenderedFrameEvent]:
-        """Run MuseTalk 1.5 U-Net + VAE lip inpainting over the incoming PCM16 audio slice.
+        assert self._active_kit is not None, "MuseTalkBackend.warmup() must be called first"
+        if turn_id in self._aborted:
+            return
 
-        Note: MuseTalk expects 16 kHz whisper-tiny audio features; resample PCM16 -> 16 kHz,
-        run batch U-Net/VAE over the N frames matching this chunk duration, and emit synced
-        (frame_jpeg, pcm_slice) events.
-        """
-        raise NotImplementedError(
-            "MuseTalk 1.5 U-Net/VAE chunk inference hook: wire your local MuseTalk 1.5 "
-            "realtime_inference Avatar.inference() step here once checkpoints are downloaded "
-            "on your RTX 4090 box. See docs/ARCHITECTURE.md#musetalk-15-setup."
+        win = self._turn_windows.get(turn_id)
+        if win is None:
+            win = TurnAudioWindow(fps=self._cfg.target_fps, src_sample_rate=sample_rate)
+            self._turn_windows[turn_id] = win
+
+        if pcm16:
+            win.push(pcm16, sample_rate)
+
+        num_frames, audio_16k, pcm_slices, left_ctx_frames = win.pop_ready(flush=is_final)
+        if num_frames == 0:
+            if is_final:
+                self._turn_windows.pop(turn_id, None)
+            return
+
+        t0 = time.perf_counter()
+        start_cursor = self._cursor
+        self._cursor = (self._cursor + num_frames) % self._active_kit.cycle_len
+
+        rendered = await asyncio.to_thread(
+            self._infer_batch_sync, audio_16k, num_frames, left_ctx_frames, start_cursor
         )
-        yield  # pragma: no cover
+
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        per_frame_ms = total_ms / max(1, len(rendered))
+        eff_fps = min(240.0, 1000.0 / max(per_frame_ms, 0.5))
+        vram_mb = query_cuda_vram_mb()
+        frame_dur_ms = 1000.0 / float(self._cfg.target_fps)
+
+        for f_idx, (jpeg_b64, bbox) in enumerate(rendered):
+            if turn_id in self._aborted:
+                break
+            pcm_slice = pcm_slices[f_idx] if f_idx < len(pcm_slices) else b""
+            is_last = f_idx == len(rendered) - 1
+            yield RenderedFrameEvent(
+                turn_id=turn_id,
+                chunk_index=chunk_index,
+                frame_index=f_idx,
+                pts_ms=round(win.pts_ms, 2),
+                duration_ms=round(frame_dur_ms, 2),
+                jpeg_b64=jpeg_b64,
+                pcm16_b64=base64.b64encode(pcm_slice).decode("ascii") if pcm_slice else "",
+                sample_rate=win.src_sample_rate,
+                render_ms=round(per_frame_ms, 2),
+                fps=round(eff_fps, 1),
+                vram_mb=vram_mb,
+                backend=self.name,
+                is_idle=False,
+                is_chunk_final=is_last,
+                is_turn_final=(is_final and is_last),
+                inpaint_bbox=bbox if self._show_inpaint_box else None,
+            )
+            win.pts_ms += frame_dur_ms
+
+        if is_final or turn_id in self._aborted:
+            self._turn_windows.pop(turn_id, None)

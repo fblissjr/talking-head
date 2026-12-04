@@ -7,6 +7,7 @@ when `onnxruntime` and `smart_turn_onnx_path` are configured.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -24,7 +25,7 @@ class VADEvent:
 
 
 class TurnEndpointDetector:
-    """Streaming 16 kHz PCM16 voice activity + end-of-turn detector."""
+    """Streaming 16 kHz PCM16 voice activity + end-of-turn detector with circular pre-roll."""
 
     def __init__(self, config: VADConfig, *, sample_rate: int = 16000) -> None:
         self._cfg = config
@@ -33,6 +34,9 @@ class TurnEndpointDetector:
         self._speech_ms = 0.0
         self._silence_ms = 0.0
         self._buffer = bytearray()
+        self._pre_roll: deque[bytes] = deque()
+        self._pre_roll_bytes = 0
+        self._max_pre_roll_bytes = max(0, int(sample_rate * 2 * (config.pre_roll_ms / 1000.0)))
         self._smart_turn_session = None
 
         if config.backend == "silero_smart_turn":
@@ -63,6 +67,17 @@ class TurnEndpointDetector:
         self._speech_ms = 0.0
         self._silence_ms = 0.0
         self._buffer.clear()
+        self._pre_roll.clear()
+        self._pre_roll_bytes = 0
+
+    def _append_pre_roll(self, pcm16: bytes) -> None:
+        if self._max_pre_roll_bytes <= 0:
+            return
+        self._pre_roll.append(pcm16)
+        self._pre_roll_bytes += len(pcm16)
+        while self._pre_roll and self._pre_roll_bytes > self._max_pre_roll_bytes:
+            dropped = self._pre_roll.popleft()
+            self._pre_roll_bytes -= len(dropped)
 
     def push_pcm16(self, pcm16: bytes) -> list[VADEvent]:
         """Ingest one 16 kHz PCM16 audio chunk; emit speech_start / utterance_ready events."""
@@ -82,6 +97,11 @@ class TurnEndpointDetector:
                 self._speech_ms = 0.0
                 self._silence_ms = 0.0
                 self._buffer.clear()
+                # Prepend circular pre-roll so initial consonants/plosives aren't clipped
+                for pre in self._pre_roll:
+                    self._buffer.extend(pre)
+                self._pre_roll.clear()
+                self._pre_roll_bytes = 0
                 events.append(VADEvent(kind="speech_start", rms=round(rms, 5)))
             self._buffer.extend(pcm16)
             self._speech_ms += chunk_ms
@@ -102,4 +122,6 @@ class TurnEndpointDetector:
                             duration_ms=round(duration_ms, 1),
                         )
                     )
+        else:
+            self._append_pre_roll(pcm16)
         return events

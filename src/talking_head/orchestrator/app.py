@@ -120,7 +120,7 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
             renderer = WebSocketRendererClient(config.renderer.ws_url)
 
         default_persona = DEFAULT_PERSONAS.get(
-            config.orchestrator.default_persona, DEFAULT_PERSONAS["babushka"]
+            config.orchestrator.default_persona, DEFAULT_PERSONAS["teacher"]
         )
         manager = TurnManager(
             llm=llm,
@@ -132,6 +132,8 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
             thinking_enabled=config.heylook.thinking_enabled,
             thinking_budget_tokens=config.heylook.thinking_budget_tokens,
             vision_enabled=False,
+            chunking_enabled=config.orchestrator.chunking_enabled,
+            show_inpaint_box=config.renderer.show_inpaint_box,
             model=config.heylook.model or None,
         )
         vad = TurnEndpointDetector(config.vad)
@@ -149,6 +151,8 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                 "persona": manager.persona.model_dump(),
                 "thinking_enabled": manager.thinking_enabled,
                 "vision_enabled": manager.vision_enabled,
+                "chunking_enabled": manager.chunking_enabled,
+                "show_inpaint_box": manager.show_inpaint_box,
                 "backends": {
                     "llm": config.heylook.backend,
                     "stt": config.stt.backend,
@@ -158,7 +162,10 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                 },
             }
         )
-        await renderer.configure(persona_id=manager.persona.id)
+        await renderer.configure(
+            persona_id=manager.persona.id,
+            show_inpaint_box=manager.show_inpaint_box,
+        )
 
         try:
             while True:
@@ -211,6 +218,11 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                         manager.thinking_enabled = bool(msg["thinking_enabled"])
                     if "vision_enabled" in msg:
                         manager.vision_enabled = bool(msg["vision_enabled"])
+                    if "chunking_enabled" in msg:
+                        manager.chunking_enabled = bool(msg["chunking_enabled"])
+                    if "show_inpaint_box" in msg:
+                        manager.show_inpaint_box = bool(msg["show_inpaint_box"])
+                        await renderer.configure(show_inpaint_box=manager.show_inpaint_box)
                     if "persona_id" in msg and msg["persona_id"] in DEFAULT_PERSONAS:
                         manager.set_persona(DEFAULT_PERSONAS[msg["persona_id"]])
                         await renderer.configure(persona_id=manager.persona.id)
@@ -227,6 +239,8 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                             "persona": manager.persona.model_dump(),
                             "thinking_enabled": manager.thinking_enabled,
                             "vision_enabled": manager.vision_enabled,
+                            "chunking_enabled": manager.chunking_enabled,
+                            "show_inpaint_box": manager.show_inpaint_box,
                         }
                     )
         except WebSocketDisconnect:

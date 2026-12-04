@@ -40,6 +40,8 @@ class TurnManager:
         thinking_enabled: bool = False,
         thinking_budget_tokens: int = 128,
         vision_enabled: bool = False,
+        chunking_enabled: bool = True,
+        show_inpaint_box: bool = False,
         model: str | None = None,
     ) -> None:
         self._llm = llm
@@ -48,10 +50,12 @@ class TurnManager:
         self._renderer = renderer
         self._emit = emit
 
-        self.persona: Persona = persona or DEFAULT_PERSONAS["babushka"].model_copy(deep=True)
+        self.persona: Persona = persona or DEFAULT_PERSONAS["teacher"].model_copy(deep=True)
         self.thinking_enabled = thinking_enabled
         self.thinking_budget_tokens = thinking_budget_tokens
         self.vision_enabled = vision_enabled
+        self.chunking_enabled = chunking_enabled
+        self.show_inpaint_box = show_inpaint_box
         self.model = model
 
         self.history: list[dict[str, str]] = []
@@ -175,10 +179,12 @@ class TurnManager:
         self._active_heylook_req_id = None
 
         image_b64 = self._last_webcam_b64 if self.vision_enabled else None
+        use_chunking = self.chunking_enabled
         metrics = TurnMetrics(
             turn_id=turn_id,
             started_at_ms=round(time.time() * 1000.0, 1),
             vision_attached=image_b64 is not None,
+            chunking_enabled=use_chunking,
         )
         self._active_metrics = metrics
 
@@ -189,6 +195,7 @@ class TurnManager:
                 "persona": self.persona.model_dump(),
                 "thinking_enabled": self.thinking_enabled,
                 "vision_attached": metrics.vision_attached,
+                "chunking_enabled": use_chunking,
                 "vision_preview_b64": image_b64 or "",
             }
         )
@@ -245,6 +252,7 @@ class TurnManager:
             # ── Stage 2+3+4 overlapped: LLM -> SpeechChunker -> TTS -> 4090 ──
             async def tts_and_render_worker() -> None:
                 audio_chunk_seq = 0
+                last_sample_rate = 24000
                 while True:
                     item = await tts_queue.get()
                     if item is None:
@@ -261,6 +269,7 @@ class TurnManager:
                     async for audio in self._tts.synthesize_stream(
                         clause_text, voice=self.persona.voice
                     ):
+                        last_sample_rate = audio.sample_rate
                         if metrics.tts_first_audio_ms is None:
                             metrics.tts_first_audio_ms = round(
                                 (time.perf_counter() - self._turn_t0) * 1000.0, 1
@@ -275,6 +284,18 @@ class TurnManager:
                             is_final=False,
                         )
                         audio_chunk_seq += 1
+
+                # Always send explicit end-of-turn flush so buffered neural renderers
+                # drain their tail frames and resume idle animation.
+                if audio_chunk_seq > 0:
+                    await self._renderer.send_audio_chunk(
+                        turn_id=turn_id,
+                        chunk_index=audio_chunk_seq,
+                        pcm16=b"",
+                        sample_rate=last_sample_rate,
+                        text="",
+                        is_final=True,
+                    )
 
             tts_worker_task = asyncio.create_task(tts_and_render_worker())
 
@@ -295,6 +316,14 @@ class TurnManager:
                 if ev.kind == "request_id" and ev.request_id:
                     self._active_heylook_req_id = ev.request_id
                     metrics.heylook_request_id = ev.request_id
+                elif ev.kind == "prefill_progress":
+                    await self._emit(
+                        {
+                            "type": "llm_prefill",
+                            "turn_id": turn_id,
+                            "prefill": ev.prefill,
+                        }
+                    )
                 elif ev.kind == "thinking":
                     if metrics.llm_ttft_ms is None:
                         metrics.llm_ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
@@ -309,20 +338,46 @@ class TurnManager:
                     await self._emit(
                         {"type": "llm_text", "turn_id": turn_id, "delta": ev.text}
                     )
-                    for ready in chunker.push(ev.text):
-                        await tts_queue.put((clause_idx, ready))
-                        clause_idx += 1
+                    if use_chunking:
+                        for ready in chunker.push(ev.text):
+                            await tts_queue.put((clause_idx, ready))
+                            clause_idx += 1
                 elif ev.kind == "usage":
                     metrics.llm_prompt_tokens = int(ev.usage.get("input_tokens") or 0)
                     metrics.llm_output_tokens = int(ev.usage.get("output_tokens") or 0)
+                    cache_read = ev.usage.get("cache_read_input_tokens")
+                    if cache_read is not None:
+                        metrics.llm_cache_read_tokens = int(cache_read)
                 elif ev.kind == "performance":
                     metrics.heylook_perf = ev.performance
-                    if "tokens_per_second" in ev.performance:
-                        metrics.llm_tok_per_sec = float(ev.performance["tokens_per_second"])
+                    tps = ev.performance.get("generation_tps")
+                    if tps is None:
+                        tps = ev.performance.get("tokens_per_second")
+                    if tps is not None:
+                        metrics.llm_tok_per_sec = round(float(tps), 1)
+                    cache_info = ev.performance.get("cache")
+                    if isinstance(cache_info, dict):
+                        if cache_info.get("outcome") is not None:
+                            metrics.llm_cache_outcome = str(cache_info["outcome"])
+                        if cache_info.get("cause") is not None:
+                            metrics.llm_cache_cause = str(cache_info["cause"])
+                        if (
+                            metrics.llm_cache_read_tokens is None
+                            and cache_info.get("cached_tokens") is not None
+                        ):
+                            metrics.llm_cache_read_tokens = int(cache_info["cached_tokens"])
 
-            trailing = chunker.flush()
-            if trailing:
-                await tts_queue.put((clause_idx, trailing))
+            if use_chunking:
+                trailing = chunker.flush()
+                if trailing:
+                    await tts_queue.put((clause_idx, trailing))
+            else:
+                # "Bad SaaS Mode": wait until the full LLM response finishes before starting TTS
+                from talking_head.chunking import clean_for_speech
+
+                whole = clean_for_speech("".join(assistant_chunks))
+                if whole:
+                    await tts_queue.put((clause_idx, whole))
 
             metrics.llm_total_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
             full_reply = "".join(assistant_chunks).strip()

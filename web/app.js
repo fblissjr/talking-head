@@ -28,12 +28,15 @@
     valTts: $("val-tts"),
     valE2e: $("val-e2e"),
     chipTps: $("chip-tps"),
+    chipCache: $("chip-cache"),
     chipRenderMs: $("chip-render-ms"),
     chipVram: $("chip-vram"),
     chipClauses: $("chip-clauses"),
     personaSelect: $("persona-select"),
+    chunkingToggle: $("chunking-toggle"),
     thinkingToggle: $("thinking-toggle"),
     visionToggle: $("vision-toggle"),
+    inpaintBoxToggle: $("inpaint-box-toggle"),
     systemPrompt: $("system-prompt"),
     rmsFill: $("rms-fill"),
     wireStt: $("wire-stt"),
@@ -46,10 +49,14 @@
   let ws = null;
   let audioCtx = null;
   let nextAudioTime = 0;
+  let turnClockOrigin = null;
+  const activeAudioSources = new Set();
+  const pendingFrames = [];
   let audioMuted = false;
   let micActive = false;
   let micStream = null;
   let micNode = null;
+  let micSink = null;
   let webcamStream = null;
   let webcamTimer = null;
   let activeTurnId = null;
@@ -66,10 +73,19 @@
     }
   }
 
+  function mediaClockSec() {
+    if (audioCtx) return audioCtx.currentTime;
+    return performance.now() / 1000.0;
+  }
+
   function ensureAudioContext() {
     if (!audioCtx) {
+      const prevNow = performance.now() / 1000.0;
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const delta = audioCtx.currentTime - prevNow;
       nextAudioTime = audioCtx.currentTime;
+      if (turnClockOrigin != null) turnClockOrigin += delta;
+      for (const f of pendingFrames) f.playAt += delta;
     }
     if (audioCtx.state === "suspended") {
       audioCtx.resume();
@@ -77,21 +93,47 @@
   }
 
   function resetAudioQueue() {
-    if (audioCtx) {
-      nextAudioTime = audioCtx.currentTime;
+    // Immediately stop all scheduled audio buffers so barge-in silences speech instantly
+    for (const src of activeAudioSources) {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch (_) {
+        // Already stopped
+      }
     }
+    activeAudioSources.clear();
+    pendingFrames.length = 0;
+    turnClockOrigin = null;
+    nextAudioTime = mediaClockSec();
   }
 
-  function playPcm16Base64(b64, sampleRate) {
-    if (audioMuted || !b64) return;
-    ensureAudioContext();
+  function schedulePcm16Base64(b64, sampleRate) {
+    const now = mediaClockSec();
+    if (!b64) {
+      return { playAt: null, duration: 0 };
+    }
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const view = new DataView(bytes.buffer);
     const samples = bytes.length / 2;
-    if (samples === 0) return;
+    if (samples === 0) {
+      return { playAt: null, duration: 0 };
+    }
+    const duration = samples / sampleRate;
 
+    if (audioMuted) {
+      if (nextAudioTime < now + 0.015) {
+        nextAudioTime = now + 0.03;
+      }
+      const playAt = nextAudioTime;
+      nextAudioTime += duration;
+      return { playAt, duration };
+    }
+
+    ensureAudioContext();
+    const ctxNow = audioCtx.currentTime;
+    const view = new DataView(bytes.buffer);
     const buffer = audioCtx.createBuffer(1, samples, sampleRate);
     const channel = buffer.getChannelData(0);
     for (let i = 0; i < samples; i++) {
@@ -101,13 +143,33 @@
     const src = audioCtx.createBufferSource();
     src.buffer = buffer;
     src.connect(audioCtx.destination);
-    const now = audioCtx.currentTime;
-    if (nextAudioTime < now + 0.01) {
-      nextAudioTime = now + 0.02;
+    if (nextAudioTime < ctxNow + 0.015) {
+      nextAudioTime = ctxNow + 0.03;
     }
-    src.start(nextAudioTime);
+    const playAt = nextAudioTime;
+    activeAudioSources.add(src);
+    src.onended = () => {
+      activeAudioSources.delete(src);
+      src.disconnect();
+    };
+    src.start(playAt);
     nextAudioTime += buffer.duration;
+    return { playAt, duration: buffer.duration };
   }
+
+  function pumpVideoQueue() {
+    const now = mediaClockSec();
+    let latestDue = null;
+    while (pendingFrames.length > 0 && pendingFrames[0].playAt <= now + 0.004) {
+      latestDue = pendingFrames.shift();
+    }
+    if (latestDue) {
+      els.avatarImg.src = `data:image/jpeg;base64,${latestDue.jpeg_b64}`;
+      els.videoStats.textContent = latestDue.statsText;
+    }
+    requestAnimationFrame(pumpVideoQueue);
+  }
+  requestAnimationFrame(pumpVideoQueue);
 
   function setBar(barEl, valEl, ms, scaleMax = 1500) {
     if (ms == null) {
@@ -128,6 +190,15 @@
     setBar(els.barTts, els.valTts, m.tts_first_audio_ms, scale);
     setBar(els.barE2e, els.valE2e, m.e2e_first_frame_ms, scale);
     els.chipTps.textContent = m.llm_tok_per_sec != null ? `${m.llm_tok_per_sec}` : "--";
+    if (m.llm_cache_outcome) {
+      const tok = m.llm_cache_read_tokens != null ? ` (${m.llm_cache_read_tokens} tok)` : "";
+      const cause = m.llm_cache_cause ? ` · ${m.llm_cache_cause}` : "";
+      els.chipCache.textContent = `${m.llm_cache_outcome}${tok}${cause}`;
+    } else if (m.llm_cache_read_tokens != null) {
+      els.chipCache.textContent = `${m.llm_cache_read_tokens} tok`;
+    } else {
+      els.chipCache.textContent = "--";
+    }
     els.chipRenderMs.textContent =
       m.renderer_avg_frame_ms != null ? `${m.renderer_avg_frame_ms} ms` : "--";
     els.chipVram.textContent =
@@ -187,28 +258,68 @@
           els.frameBadge.textContent = msg.persona.badge || "WIDE · 1.00x";
           els.thinkingToggle.checked = !!msg.thinking_enabled;
           els.visionToggle.checked = !!msg.vision_enabled;
+          if (msg.chunking_enabled != null) {
+            els.chunkingToggle.checked = !!msg.chunking_enabled;
+          }
+          if (msg.show_inpaint_box != null) {
+            els.inpaintBoxToggle.checked = !!msg.show_inpaint_box;
+          }
           logEvent(`Session ready (${msg.persona.name})`);
           break;
 
         case "config_updated":
           els.personaSelect.value = msg.persona.id;
           els.systemPrompt.value = msg.persona.system_prompt;
+          els.frameBadge.textContent = msg.persona.badge || "WIDE · 1.00x";
           els.thinkingToggle.checked = !!msg.thinking_enabled;
           els.visionToggle.checked = !!msg.vision_enabled;
-          logEvent(`Config updated: persona=${msg.persona.id}, think=${msg.thinking_enabled}, vision=${msg.vision_enabled}`);
+          if (msg.chunking_enabled != null) {
+            els.chunkingToggle.checked = !!msg.chunking_enabled;
+          }
+          if (msg.show_inpaint_box != null) {
+            els.inpaintBoxToggle.checked = !!msg.show_inpaint_box;
+          }
+          logEvent(
+            `Config updated: persona=${msg.persona.id}, chunk=${msg.chunking_enabled}, think=${msg.thinking_enabled}, vision=${msg.vision_enabled}, box=${msg.show_inpaint_box}`
+          );
           break;
 
-        case "frame":
-          if (msg.jpeg_b64) {
-            els.avatarImg.src = `data:image/jpeg;base64,${msg.jpeg_b64}`;
-          }
-          if (!msg.is_idle && msg.turn_id === activeTurnId) {
-            playPcm16Base64(msg.pcm16_b64, msg.sample_rate || 24000);
-          }
-          els.videoStats.textContent = msg.is_idle
+        case "frame": {
+          const statsText = msg.is_idle
             ? `idle · ${msg.backend}`
             : `${msg.backend} · ${msg.render_ms}ms (${msg.fps} fps)`;
+          if (msg.is_idle) {
+            // Never clobber an active turn's queued playback with an idle heartbeat
+            const now = mediaClockSec();
+            if (pendingFrames.length === 0 && now >= nextAudioTime - 0.02 && msg.jpeg_b64) {
+              els.avatarImg.src = `data:image/jpeg;base64,${msg.jpeg_b64}`;
+              els.videoStats.textContent = statsText;
+            }
+            break;
+          }
+          if (msg.turn_id !== activeTurnId) {
+            break;
+          }
+          const { playAt } = schedulePcm16Base64(msg.pcm16_b64, msg.sample_rate || 24000);
+          let framePlayAt = playAt;
+          if (framePlayAt == null) {
+            if (turnClockOrigin == null) {
+              turnClockOrigin = mediaClockSec() + 0.03;
+            }
+            framePlayAt = turnClockOrigin + (msg.pts_ms || 0) / 1000.0;
+          } else if (turnClockOrigin == null) {
+            turnClockOrigin = framePlayAt - (msg.pts_ms || 0) / 1000.0;
+          }
+          if (msg.jpeg_b64) {
+            pendingFrames.push({
+              playAt: framePlayAt,
+              jpeg_b64: msg.jpeg_b64,
+              statsText,
+              turnId: msg.turn_id,
+            });
+          }
           break;
+        }
 
         case "vad_rms": {
           const pct = Math.min(100, (msg.rms / 0.08) * 100);
@@ -225,6 +336,7 @@
           break;
 
         case "turn_start":
+          resetAudioQueue();
           activeTurnId = msg.turn_id;
           clauseCount = 0;
           els.turnIdLabel.textContent = `turn: ${msg.turn_id}`;
@@ -236,7 +348,15 @@
           els.caption.textContent = "";
           els.caption.classList.remove("visible");
           updateMetrics({});
-          logEvent(`turn_start ${msg.turn_id} (vision=${msg.vision_attached}, think=${msg.thinking_enabled})`);
+          logEvent(
+            `turn_start ${msg.turn_id} (chunk=${msg.chunking_enabled}, vision=${msg.vision_attached}, think=${msg.thinking_enabled})`
+          );
+          break;
+
+        case "llm_prefill":
+          if (msg.prefill) {
+            logEvent(`LLM prefill: ${msg.prefill.processed}/${msg.prefill.total} tokens`);
+          }
           break;
 
         case "stt_result":
@@ -289,7 +409,14 @@
     };
   }
 
-  // Downsample Float32 browser mic audio to 16 kHz PCM16 base64
+  function int16BufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  // Fallback downsampler for environments where AudioWorklet is unavailable
   function downsampleTo16kPcm16(float32, inputRate) {
     const ratio = inputRate / 16000;
     const outLen = Math.floor(float32.length / ratio);
@@ -299,10 +426,7 @@
       const s = Math.max(-1, Math.min(1, float32[idx]));
       pcm[i] = s < 0 ? s * 32768 : s * 32767;
     }
-    const bytes = new Uint8Array(pcm.buffer);
-    let bin = "";
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin);
+    return int16BufferToBase64(pcm.buffer);
   }
 
   async function toggleMic() {
@@ -311,8 +435,10 @@
       els.micBtn.textContent = "Start Mic (VAD)";
       els.micBtn.classList.remove("active");
       if (micNode) micNode.disconnect();
+      if (micSink) micSink.disconnect();
       if (micStream) micStream.getTracks().forEach((t) => t.stop());
       micNode = null;
+      micSink = null;
       micStream = null;
       els.rmsFill.style.width = "0%";
       logEvent("Mic stopped");
@@ -321,22 +447,48 @@
 
     try {
       ensureAudioContext();
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
       const src = audioCtx.createMediaStreamSource(micStream);
-      const proc = audioCtx.createScriptProcessor(4096, 1, 1);
-      proc.onaudioprocess = (e) => {
-        if (!micActive) return;
-        const input = e.inputBuffer.getChannelData(0);
-        const pcm16_b64 = downsampleTo16kPcm16(input, audioCtx.sampleRate);
-        sendJson({ type: "audio_pcm", pcm16_b64 });
-      };
-      src.connect(proc);
-      proc.connect(audioCtx.destination);
-      micNode = proc;
+      // Muted sink keeps graph active without routing mic back to speakers
+      const zeroGain = audioCtx.createGain();
+      zeroGain.gain.value = 0.0;
+      zeroGain.connect(audioCtx.destination);
+      micSink = zeroGain;
+
+      if (audioCtx.audioWorklet) {
+        await audioCtx.audioWorklet.addModule("/static/pcm-worklet.js");
+        const worklet = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
+        worklet.port.onmessage = (ev) => {
+          if (!micActive) return;
+          sendJson({ type: "audio_pcm", pcm16_b64: int16BufferToBase64(ev.data) });
+        };
+        src.connect(worklet);
+        worklet.connect(zeroGain);
+        micNode = worklet;
+        logEvent("Mic started via AudioWorklet (16 kHz PCM16, AEC/NS/AGC on)");
+      } else {
+        const proc = audioCtx.createScriptProcessor(4096, 1, 1);
+        proc.onaudioprocess = (e) => {
+          if (!micActive) return;
+          const input = e.inputBuffer.getChannelData(0);
+          const pcm16_b64 = downsampleTo16kPcm16(input, audioCtx.sampleRate);
+          sendJson({ type: "audio_pcm", pcm16_b64 });
+        };
+        src.connect(proc);
+        proc.connect(zeroGain);
+        micNode = proc;
+        logEvent("Mic started via ScriptProcessor fallback (16 kHz PCM16)");
+      }
       micActive = true;
       els.micBtn.textContent = "Mic Live (VAD)";
       els.micBtn.classList.add("active");
-      logEvent("Mic started (streaming 16 kHz PCM16 to VAD)");
     } catch (err) {
       logEvent(`Mic permission failed: ${err.message}`);
     }
@@ -415,8 +567,16 @@
     sendJson({ type: "set_config", thinking_enabled: els.thinkingToggle.checked });
   });
 
+  els.chunkingToggle.addEventListener("change", () => {
+    sendJson({ type: "set_config", chunking_enabled: els.chunkingToggle.checked });
+  });
+
   els.visionToggle.addEventListener("change", () => {
     toggleWebcam(els.visionToggle.checked);
+  });
+
+  els.inpaintBoxToggle.addEventListener("change", () => {
+    sendJson({ type: "set_config", show_inpaint_box: els.inpaintBoxToggle.checked });
   });
 
   let promptDebounce = null;

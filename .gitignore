@@ -7,4 +7,5 @@ build/
 *.egg-info/
 talking-head.toml
 assets/uploads/
+vendor/
 .DS_Store

@@ -11,6 +11,9 @@ port = 8765
 default_persona = "teacher"
 # Eagerly split LLM tokens into speakable clauses (toggle OFF in X-Ray HUD to demonstrate SaaS stalls).
 chunking_enabled = true
+# Automatically use WebRTC H.264/Opus when `aiortc` is installed (`uv sync --extra webrtc`)
+# so open-speaker demos without headphones get full browser Acoustic Echo Cancellation.
+prefer_webrtc = true
 
 [heylook]
 # Your local heylookitsanllm server on the Mac (default port 8000).

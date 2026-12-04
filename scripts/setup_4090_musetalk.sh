@@ -1,25 +1,26 @@
 #!/usr/bin/env bash
-# Setup script for the RTX 4090 Ubuntu renderer worker using TMElyralab/MuseTalk v1.5.
+# Setup script for the RTX 4090 Ubuntu renderer worker using TMElyralab/MuseTalk v1.5
+# on modern Python 3.14 + latest CUDA PyTorch (zero OpenMMLab / mmcv / mmpose).
 #
-# Why a dedicated Python 3.10 venv:
-#   Upstream MuseTalk v1.5 relies on mmcv/mmpose/mmdet (DWPose) which break on
-#   Python 3.12+ and PyTorch 2.6+. Isolating the 4090 renderer worker in a clean
-#   Python 3.10 venv keeps MuseTalk rock-solid while the Mac orchestrator runs on
-#   modern Python 3.12+.
+# Why this works cleanly on Python 3.14:
+#   - Live MuseTalk 1.5 inference only uses torch + diffusers + transformers + opencv.
+#   - Offline avatar prep (`talking-head-prep-avatar`) uses OpenCV's built-in YuNet
+#     face detector (~230 KB ONNX) instead of legacy mmcv/mmpose DWPose.
 #
 # Usage (from the talking-head repo root on your Ubuntu RTX 4090 box):
 #   bash scripts/setup_4090_musetalk.sh [target_dir]
-#
-# Default target_dir: ./vendor/musetalk-stack
+#   PYTHON_VERSION=3.14 CUDA_TAG=cu128 bash scripts/setup_4090_musetalk.sh
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STACK_DIR="${1:-${REPO_ROOT}/vendor/musetalk-stack}"
-VENV_DIR="${STACK_DIR}/.venv-py310"
+PYTHON_VERSION="${PYTHON_VERSION:-3.14}"
+CUDA_TAG="${CUDA_TAG:-cu128}"
+VENV_DIR="${STACK_DIR}/.venv"
 MUSETALK_DIR="${STACK_DIR}/MuseTalk"
 
-echo "==> Setting up MuseTalk 1.5 RTX 4090 renderer in: ${STACK_DIR}"
+echo "==> Setting up MuseTalk 1.5 RTX 4090 renderer (Python ${PYTHON_VERSION}, ${CUDA_TAG}) in: ${STACK_DIR}"
 mkdir -p "${STACK_DIR}"
 
 if ! command -v nvidia-smi >/dev/null 2>&1; then
@@ -32,12 +33,12 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   echo "WARNING: ffmpeg not found. Install with: sudo apt-get update && sudo apt-get install -y ffmpeg" >&2
 fi
 
-echo "==> Creating isolated Python 3.10 venv at ${VENV_DIR}"
+echo "==> Creating Python ${PYTHON_VERSION} venv at ${VENV_DIR}"
 if command -v uv >/dev/null 2>&1; then
-  uv venv --python 3.10 "${VENV_DIR}"
+  uv venv --python "${PYTHON_VERSION}" "${VENV_DIR}"
   PIP_INSTALL="uv pip install --python ${VENV_DIR}/bin/python"
 else
-  python3.10 -m venv "${VENV_DIR}"
+  "python${PYTHON_VERSION}" -m venv "${VENV_DIR}"
   "${VENV_DIR}/bin/pip" install --upgrade pip wheel setuptools
   PIP_INSTALL="${VENV_DIR}/bin/pip install"
 fi
@@ -49,29 +50,40 @@ else
   echo "    (already cloned; skipping)"
 fi
 
-echo "==> Installing CUDA PyTorch + MuseTalk 1.5 dependencies"
-# PyTorch 2.0.1 / 2.1.2 cu118 matches upstream MuseTalk + openmim mmcv wheels cleanly.
-${PIP_INSTALL} "torch==2.0.1" "torchvision==0.15.2" "torchaudio==2.0.2" \
-  --index-url https://download.pytorch.org/whl/cu118
-${PIP_INSTALL} -r "${MUSETALK_DIR}/requirements.txt"
-${PIP_INSTALL} --no-cache-dir -U openmim
-"${VENV_DIR}/bin/mim" install mmengine
-"${VENV_DIR}/bin/mim" install "mmcv==2.0.1"
-"${VENV_DIR}/bin/mim" install "mmdet==3.1.0"
-"${VENV_DIR}/bin/mim" install "mmpose==1.1.0"
+echo "==> Installing latest CUDA PyTorch (${CUDA_TAG}) for Python ${PYTHON_VERSION}"
+if ! ${PIP_INSTALL} torch torchvision torchaudio --index-url "https://download.pytorch.org/whl/${CUDA_TAG}"; then
+  echo "    Stable ${CUDA_TAG} wheel unavailable for Python ${PYTHON_VERSION}; trying nightly/${CUDA_TAG}..."
+  ${PIP_INSTALL} --pre torch torchvision torchaudio --index-url "https://download.pytorch.org/whl/nightly/${CUDA_TAG}"
+fi
 
-echo "==> Installing talking-head renderer dependencies into the Py 3.10 venv"
-${PIP_INSTALL} "fastapi>=0.115.0" "uvicorn[standard]>=0.32.0" "httpx>=0.28.0" \
-  "websockets>=14.0" "pydantic>=2.10.0" "Pillow>=11.0.0" "soundfile>=0.12.1" \
-  "tomli>=2.0.1" "huggingface_hub[cli]>=0.25.0"
-${PIP_INSTALL} --no-deps -e "${REPO_ROOT}"
+echo "==> Verifying CUDA PyTorch build (refusing silent +cpu fallback)"
+"${VENV_DIR}/bin/python" -c "import torch; print('torch:', torch.__version__, 'cuda:', torch.version.cuda); assert torch.cuda.is_available(), 'CUDA not available — check CUDA_TAG or NVIDIA driver'"
 
-echo "==> Downloading MuseTalk v1.5 weights (MIT core + SD-VAE + Whisper + DWPose + BiSeNet)"
+echo "==> Installing clean MuseTalk 1.5 runtime + talking-head dependencies (no mmcv/mmpose)"
+${PIP_INSTALL} \
+  "diffusers>=0.32.0" \
+  "transformers>=4.48.0" \
+  "accelerate>=1.0.0" \
+  "einops>=0.8.0" \
+  "omegaconf>=2.3.0" \
+  "opencv-python-headless>=4.10.0" \
+  "soundfile>=0.13.0" \
+  "librosa>=0.11.0" \
+  "scipy>=1.14.0" \
+  "huggingface_hub[cli]>=0.26.0"
+
+${PIP_INSTALL} -e "${REPO_ROOT}"
+
+echo "==> Downloading MuseTalk v1.5 weights + OpenCV YuNet face detector"
 MODELS_DIR="${MUSETALK_DIR}/models"
 mkdir -p "${MODELS_DIR}/musetalkV15" "${MODELS_DIR}/sd-vae" "${MODELS_DIR}/whisper" \
-         "${MODELS_DIR}/dwpose" "${MODELS_DIR}/face-parse-bisent"
+         "${MODELS_DIR}/yunet" "${MODELS_DIR}/face-parse-bisent"
 
-HF_CLI="${VENV_DIR}/bin/huggingface-cli"
+HF_CLI="${VENV_DIR}/bin/hf"
+if [ ! -x "${HF_CLI}" ]; then
+  HF_CLI="${VENV_DIR}/bin/huggingface-cli"
+fi
+
 "${HF_CLI}" download TMElyralab/MuseTalk \
   --include "musetalkV15/*" \
   --local-dir "${MODELS_DIR}"
@@ -81,24 +93,28 @@ HF_CLI="${VENV_DIR}/bin/huggingface-cli"
 "${HF_CLI}" download openai/whisper-tiny \
   --include "config.json" "pytorch_model.bin" "preprocessor_config.json" \
   --local-dir "${MODELS_DIR}/whisper"
-"${HF_CLI}" download yzd-v/DWPose \
-  --include "dw-ll_ucoco_384.pth" \
-  --local-dir "${MODELS_DIR}/dwpose"
+
+if [ ! -f "${MODELS_DIR}/yunet/face_detection_yunet_2023mar.onnx" ]; then
+  echo "    Downloading OpenCV YuNet face detector (~230 KB, MIT)..."
+  curl -fsSL \
+    "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx" \
+    -o "${MODELS_DIR}/yunet/face_detection_yunet_2023mar.onnx"
+fi
 
 if [ ! -f "${MODELS_DIR}/face-parse-bisent/79999_iter.pth" ]; then
-  echo "    Downloading face-parse-bisent weights..."
+  echo "    Downloading optional face-parse-bisent weights..."
   "${HF_CLI}" download ManyOtherFunctions/face-parse-bisent \
     --include "79999_iter.pth" "resnet18-5c106cde.pth" \
     --local-dir "${MODELS_DIR}/face-parse-bisent" || \
-    echo "    NOTE: If face-parse-bisent download failed, talking-head-prep-avatar falls back to feathered elliptical masks automatically."
+    echo "    NOTE: face-parse-bisent skipped; talking-head-prep-avatar falls back to feathered elliptical masks automatically."
 fi
 
 cat <<EOF
 
 ===========================================================================
-MuseTalk 1.5 RTX 4090 environment is ready!
+MuseTalk 1.5 RTX 4090 environment (Python ${PYTHON_VERSION}) is ready!
 
-1. Prep a 5-15s idle portrait loop MP4 (from MiniMax H3 or Gemini Omni 1.2):
+1. Prep a 5-12s idle portrait loop MP4 (from MiniMax H3 or Gemini Omni 1.2):
    ${VENV_DIR}/bin/talking-head-prep-avatar \\
      --video /path/to/ms_sterling_idle.mp4 \\
      --out-dir ${STACK_DIR}/avatars/teacher \\

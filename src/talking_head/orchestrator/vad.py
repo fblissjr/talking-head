@@ -294,8 +294,15 @@ class TurnEndpointDetector:
             dropped = self._pre_roll.popleft()
             self._pre_roll_bytes -= len(dropped)
 
-    def push_pcm16(self, pcm16: bytes) -> list[VADEvent]:
-        """Ingest one 16 kHz PCM16 chunk; emit speech_start / turn_incomplete / utterance_ready."""
+    def push_pcm16(
+        self, pcm16: bytes, *, speaking_playback: bool = False
+    ) -> list[VADEvent]:
+        """Ingest one 16 kHz PCM16 chunk; emit speech_start / turn_incomplete / utterance_ready.
+
+        When `speaking_playback=True` (avatar audio is actively playing over room speakers),
+        speech onset uses stricter thresholds (`barge_in_rms_multiplier` /
+        `silero_barge_in_threshold`) as a secondary echo guard alongside browser WebRTC AEC.
+        """
         if not pcm16:
             return []
         samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
@@ -307,9 +314,19 @@ class TurnEndpointDetector:
         vad_prob: float | None = None
         if self._silero is not None:
             vad_prob = self._silero.score_chunk(samples)
-            is_speech_frame = vad_prob >= self._cfg.silero_threshold
+            thresh = (
+                self._cfg.silero_barge_in_threshold
+                if (speaking_playback and not self._speaking)
+                else self._cfg.silero_threshold
+            )
+            is_speech_frame = vad_prob >= thresh
         else:
-            is_speech_frame = rms >= self._cfg.rms_threshold
+            rms_thresh = (
+                self._cfg.rms_threshold * self._cfg.barge_in_rms_multiplier
+                if (speaking_playback and not self._speaking)
+                else self._cfg.rms_threshold
+            )
+            is_speech_frame = rms >= rms_thresh
 
         events: list[VADEvent] = [
             VADEvent(

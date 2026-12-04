@@ -26,6 +26,8 @@ class OrchestratorConfig(BaseModel):
     default_persona: str = "teacher"
     # Eagerly dispatch first speakable clauses to TTS while LLM is still streaming.
     chunking_enabled: bool = True
+    # Use WebRTC (H.264/Opus) when `aiortc` is installed for open-speaker browser AEC.
+    prefer_webrtc: bool = True
 
 
 class HeylookConfig(BaseModel):
@@ -68,8 +70,12 @@ class VADConfig(BaseModel):
     min_speech_ms: int = 220
     pre_roll_ms: int = 250
     rms_threshold: float = 0.015
+    # Stricter speech thresholds while avatar speakers are playing (open-speaker AEC safety net)
+    barge_in_rms_multiplier: float = 2.2
     silero_onnx_path: str = ""
     silero_threshold: float = 0.5
+    silero_barge_in_threshold: float = 0.78
+    barge_in_grace_ms: int = 350
     smart_turn_onnx_path: str = ""
     smart_turn_threshold: float = 0.5
     max_incomplete_silence_ms: int = 2200

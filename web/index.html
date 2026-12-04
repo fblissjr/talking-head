@@ -32,6 +32,7 @@
           <div class="video-stats" id="video-stats">idle · -- fps</div>
 
           <img id="avatar-img" alt="Talking head avatar stream" />
+          <video id="avatar-video" autoplay playsinline class="hidden"></video>
 
           <div class="caption-overlay" id="caption-overlay"></div>
 
@@ -152,8 +153,11 @@
           </div>
 
           <div class="wire-block">
-            <div class="wire-title">1. Raw STT Transcript</div>
-            <div class="wire-body mono" id="wire-stt">Waiting for speech or text...</div>
+            <div class="wire-title">1. Raw STT Transcript + VLM Snapshot Sent</div>
+            <div class="wire-stt-row">
+              <div class="wire-body mono" id="wire-stt">Waiting for speech or text...</div>
+              <img id="wire-vision-img" class="vision-thumb hidden" alt="Webcam frame sent to VLM" />
+            </div>
           </div>
 
           <div class="wire-block">

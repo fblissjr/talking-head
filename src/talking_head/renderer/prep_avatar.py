@@ -8,28 +8,41 @@ Google Gemini Omni 1.2 Flash) into a ready-to-stream MuseTalk 1.5 avatar kit:
       mask/                 # Soft lower-face blending masks
       coords.pkl            # [x1, y1, x2, y2] face bounding boxes per frame
       mask_coords.pkl       # [x_s, y_s, x_e, y_e] blend crop coordinates per frame
-      latents.pt            # Pre-encoded SD-VAE face latents (fp16)
+      latents.pt            # Pre-encoded SD-VAE face latents
       preview_inpaint.jpg   # First frame with inpaint box drawn for visual sanity check
       meta.json             # Resolution, FPS, frame count, loop mode
+
+Default face detector (`--detector yunet`):
+- Uses OpenCV's built-in `cv2.FaceDetectorYN` (YuNet, ~230 KB ONNX, MIT license)
+  with temporal box smoothing — runs natively on **Python 3.14 + latest PyTorch**
+  with ZERO OpenMMLab (`mmcv` / `mmdet` / `mmpose`) or `mediapipe` dependencies.
 
 Usage on the RTX 4090 box:
     talking-head-prep-avatar \
         --video /path/to/ms_sterling_idle.mp4 \
         --out-dir ./avatars/teacher \
-        --musetalk-repo /opt/MuseTalk
+        --musetalk-repo ./vendor/musetalk-stack/MuseTalk
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import pickle
 import sys
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+YUNET_MODEL_URL = (
+    "https://github.com/opencv/opencv_zoo/raw/main/models/"
+    "face_detection_yunet/face_detection_yunet_2023mar.onnx"
+)
+YUNET_FILENAME = "face_detection_yunet_2023mar.onnx"
 
 
 def sample_video_indices(src_frame_count: int, src_fps: float, target_fps: int) -> list[int]:
@@ -40,7 +53,9 @@ def sample_video_indices(src_frame_count: int, src_fps: float, target_fps: int) 
         return list(range(src_frame_count))
     duration_s = src_frame_count / src_fps
     out_count = max(1, int(round(duration_s * target_fps)))
-    indices = [min(src_frame_count - 1, int(round(i * (src_fps / target_fps)))) for i in range(out_count)]
+    indices = [
+        min(src_frame_count - 1, int(round(i * (src_fps / target_fps)))) for i in range(out_count)
+    ]
     return indices
 
 
@@ -51,10 +66,111 @@ def build_cycle_frames(frames: list[Any], *, ping_pong: bool = True) -> list[Any
     return list(frames) + list(frames[-2:0:-1])
 
 
+def yunet_face_to_musetalk_bbox(
+    face_row: np.ndarray | list[float],
+    img_w: int,
+    img_h: int,
+    *,
+    bbox_shift: int = 0,
+) -> tuple[int, int, int, int]:
+    """Convert a YuNet detection row `[x, y, bw, bh, ...]` into a MuseTalk-aligned face crop.
+
+    Expands slightly laterally and below the chin so MuseTalk's 256x256 lower-face
+    inpainting has clean jaw/neck margin without clipping open-mouth vowels.
+    """
+    x, y, bw, bh = (float(face_row[0]), float(face_row[1]), float(face_row[2]), float(face_row[3]))
+    pad_x = bw * 0.14
+    pad_top = bh * 0.08
+    pad_bot = bh * 0.18 + float(bbox_shift)
+
+    x1 = max(0, int(round(x - pad_x)))
+    y1 = max(0, int(round(y - pad_top)))
+    x2 = min(img_w, int(round(x + bw + pad_x)))
+    y2 = min(img_h, int(round(y + bh + pad_bot)))
+    return (x1, y1, max(x1 + 2, x2), max(y1 + 2, y2))
+
+
+def smooth_bboxes(
+    coords: list[tuple[int, int, int, int]], *, alpha: float = 0.35
+) -> list[tuple[int, int, int, int]]:
+    """Apply exponential moving-average smoothing to eliminate 1-2 px detector jitter."""
+    if len(coords) <= 1 or alpha >= 1.0:
+        return list(coords)
+    smoothed: list[tuple[int, int, int, int]] = [coords[0]]
+    cur = np.array(coords[0], dtype=np.float64)
+    for box in coords[1:]:
+        cur = alpha * np.array(box, dtype=np.float64) + (1.0 - alpha) * cur
+        x1, y1, x2, y2 = (int(round(v)) for v in cur)
+        smoothed.append((x1, y1, max(x1 + 2, x2), max(y1 + 2, y2)))
+    return smoothed
+
+
+def _resolve_yunet_model(yunet_model: Path | None, musetalk_repo: Path | None) -> Path:
+    """Locate or auto-download the ~230 KB OpenCV YuNet ONNX face detector."""
+    if yunet_model is not None and yunet_model.is_file():
+        return yunet_model.resolve()
+
+    candidates: list[Path] = []
+    if musetalk_repo is not None:
+        candidates.append(musetalk_repo / "models" / "yunet" / YUNET_FILENAME)
+    candidates.append(Path.cwd() / "models" / "yunet" / YUNET_FILENAME)
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+
+    target = yunet_model or candidates[0]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[prep-avatar] Downloading OpenCV YuNet face detector (~230 KB) -> {target}")
+    urllib.request.urlretrieve(YUNET_MODEL_URL, str(target))
+    return target.resolve()
+
+
+def _extract_bboxes_yunet(
+    frames_bgr: list[np.ndarray],
+    *,
+    yunet_model_path: Path,
+    bbox_shift: int = 0,
+) -> list[tuple[int, int, int, int]]:
+    """Extract temporally smoothed face bboxes via OpenCV's built-in YuNet DNN (Python 3.14 native)."""
+    import cv2  # type: ignore[import-not-found]
+
+    if not hasattr(cv2, "FaceDetectorYN"):
+        raise RuntimeError(
+            "Installed OpenCV build lacks cv2.FaceDetectorYN. "
+            "Install `opencv-python-headless>=4.10.0`."
+        )
+
+    h, w = frames_bgr[0].shape[:2]
+    detector = cv2.FaceDetectorYN.create(
+        str(yunet_model_path), "", (w, h), score_threshold=0.6, nms_threshold=0.3, top_k=5
+    )
+
+    coords: list[tuple[int, int, int, int]] = []
+    last_good: tuple[int, int, int, int] | None = None
+    for idx, bgr in enumerate(frames_bgr):
+        fh, fw = bgr.shape[:2]
+        if (fw, fh) != (w, h):
+            w, h = fw, fh
+            detector.setInputSize((w, h))
+        _, faces = detector.detect(bgr)
+        if faces is not None and len(faces) > 0:
+            # Pick largest / highest-confidence primary speaker face
+            best = max(faces, key=lambda r: float(r[2]) * float(r[3]) * float(r[14]))
+            last_good = yunet_face_to_musetalk_bbox(best, fw, fh, bbox_shift=bbox_shift)
+            coords.append(last_good)
+        elif last_good is not None:
+            coords.append(last_good)
+        else:
+            raise RuntimeError(
+                f"YuNet detected no face in frame {idx}; verify the subject faces the camera."
+            )
+    return smooth_bboxes(coords, alpha=0.35)
+
+
 def _extract_bboxes_mediapipe(
     img_paths: list[Path], *, bbox_shift: int = 0
 ) -> list[tuple[int, int, int, int]]:
-    """Fallback face bbox extractor using MediaPipe Face Mesh (avoids mmcv/mmpose ABI issues)."""
+    """Optional face bbox extractor using MediaPipe Face Mesh."""
     import cv2  # type: ignore[import-not-found]
     import mediapipe as mp  # type: ignore[import-not-found]
 
@@ -75,7 +191,6 @@ def _extract_bboxes_mediapipe(
                 lms = res.multi_face_landmarks[0].landmark
                 xs = [int(lm.x * w) for lm in lms]
                 ys = [int(lm.y * h) for lm in lms]
-                # Match MuseTalk's slightly expanded lower-face box
                 pad_x = int((max(xs) - min(xs)) * 0.12)
                 pad_top = int((max(ys) - min(ys)) * 0.08)
                 pad_bot = int((max(ys) - min(ys)) * 0.14) + bbox_shift
@@ -88,8 +203,10 @@ def _extract_bboxes_mediapipe(
             elif last_good is not None:
                 coords.append(last_good)
             else:
-                raise RuntimeError(f"MediaPipe detected no face in {p}; check your idle video framing.")
-    return coords
+                raise RuntimeError(
+                    f"MediaPipe detected no face in {p}; check your idle video framing."
+                )
+    return smooth_bboxes(coords, alpha=0.35)
 
 
 def _make_elliptical_lower_face_mask(
@@ -125,7 +242,8 @@ def prepare_avatar_kit(
     max_seconds: float = 12.0,
     ping_pong: bool = True,
     bbox_shift: int = 0,
-    detector: str = "auto",
+    detector: str = "yunet",
+    yunet_model: Path | None = None,
     musetalk_version: str = "v15",
     dry_run_frames: bool = False,
 ) -> dict[str, Any]:
@@ -200,34 +318,33 @@ def prepare_avatar_kit(
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required to pre-encode MuseTalk 1.5 latents.")
 
+    os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
     if str(musetalk_repo) not in sys.path:
         sys.path.insert(0, str(musetalk_repo))
 
     from musetalk.utils.utils import load_all_model  # type: ignore[import-not-found]
     from talking_head.renderer.musetalk_backend import _pushd, _unpack_musetalk_models
 
-    # 1. Detect face bounding boxes (native MuseTalk dwpose/s3fd or MediaPipe fallback)
+    # 1. Detect face bounding boxes (default: OpenCV YuNet -> zero OpenMMLab/Python 3.10 lock-in)
     used_detector = detector
     coords: list[tuple[int, int, int, int]] = []
-    if detector in ("auto", "musetalk"):
-        try:
-            with _pushd(musetalk_repo):
-                from musetalk.utils.preprocessing import get_landmark_and_bbox  # type: ignore[import-not-found]
+    if detector in ("yunet", "auto"):
+        yunet_path = _resolve_yunet_model(yunet_model, musetalk_repo)
+        coords = _extract_bboxes_yunet(
+            cycled_frames, yunet_model_path=yunet_path, bbox_shift=bbox_shift
+        )
+        used_detector = "yunet"
+    elif detector == "musetalk":
+        with _pushd(musetalk_repo):
+            from musetalk.utils.preprocessing import get_landmark_and_bbox  # type: ignore[import-not-found]
 
-                coord_list, _ = get_landmark_and_bbox([str(p) for p in img_paths], bbox_shift)
-            coords = [tuple(int(v) for v in c) for c in coord_list]
-            used_detector = "musetalk"
-        except Exception as exc:
-            if detector == "musetalk":
-                raise RuntimeError(f"Native MuseTalk landmark detector failed: {exc}") from exc
-            print(f"[prep-avatar] Native mmpose/dwpose unavailable ({exc}); falling back to MediaPipe.")
-            coords = _extract_bboxes_mediapipe(img_paths, bbox_shift=bbox_shift)
-            used_detector = "mediapipe"
+            coord_list, _ = get_landmark_and_bbox([str(p) for p in img_paths], bbox_shift)
+        coords = [tuple(int(v) for v in c) for c in coord_list]
+        used_detector = "musetalk"
     else:
         coords = _extract_bboxes_mediapipe(img_paths, bbox_shift=bbox_shift)
         used_detector = "mediapipe"
 
-    # Replace any placeholder/invalid bbox with nearest valid bbox
     valid_fallback = next((c for c in coords if c[2] > c[0] and c[3] > c[1]), None)
     if valid_fallback is None:
         raise RuntimeError("No valid face bounding boxes detected in video.")
@@ -285,7 +402,10 @@ def prepare_avatar_kit(
         else:
             mask, crop_tuple = _make_elliptical_lower_face_mask(frame_bgr, bbox)
 
-        cv2.imwrite(str(mask_dir / f"{i:08d}.png"), mask)
+        mask_arr = np.asarray(mask)
+        if mask_arr.dtype != np.uint8:
+            mask_arr = mask_arr.astype(np.uint8)
+        cv2.imwrite(str(mask_dir / f"{i:08d}.png"), mask_arr)
         mask_coords.append(crop_tuple)
 
     with (out_dir / "coords.pkl").open("wb") as f:
@@ -333,9 +453,15 @@ def main() -> None:
     parser.add_argument("--bbox-shift", type=int, default=0, help="MuseTalk jaw-margin shift")
     parser.add_argument(
         "--detector",
-        choices=["auto", "musetalk", "mediapipe"],
-        default="auto",
-        help="Face detector backend (default: auto -> musetalk with MediaPipe fallback)",
+        choices=["yunet", "auto", "musetalk", "mediapipe"],
+        default="yunet",
+        help="Face detector backend (default: yunet -> OpenCV built-in YuNet, Python 3.14 native)",
+    )
+    parser.add_argument(
+        "--yunet-model",
+        type=Path,
+        default=None,
+        help="Optional local path to face_detection_yunet_2023mar.onnx (auto-downloaded if omitted)",
     )
     parser.add_argument("--version", choices=["v15", "v1"], default="v15")
     parser.add_argument(
@@ -354,6 +480,7 @@ def main() -> None:
         ping_pong=not args.no_ping_pong,
         bbox_shift=args.bbox_shift,
         detector=args.detector,
+        yunet_model=args.yunet_model,
         musetalk_version=args.version,
         dry_run_frames=args.dry_run_frames,
     )

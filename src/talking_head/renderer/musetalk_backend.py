@@ -404,10 +404,12 @@ class MuseTalkBackend(AvatarBackend):
         except ImportError as exc:
             raise RuntimeError(
                 f"Could not import musetalk utilities from {repo_dir}. "
-                "Verify MuseTalk 1.5 is installed in this Python 3.10 venv."
+                "Verify MuseTalk 1.5 dependencies are installed in this venv (see scripts/setup_4090_musetalk.sh)."
             ) from exc
 
         def _load_sync() -> None:
+            # Upstream MuseTalk checkpoints may trigger PyTorch 2.6+ weights_only=True defaults
+            os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
             device = torch.device("cuda:0")
             vae_arg = vae_dir.name if vae_dir.resolve().parent == (repo_dir / "models").resolve() else str(vae_dir)
             with _pushd(repo_dir):

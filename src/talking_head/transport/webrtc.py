@@ -1,0 +1,352 @@
+"""WebRTC media plane (`aiortc`) for open-speaker browser Acoustic Echo Cancellation (AEC).
+
+Why this exists:
+- Browsers reliably feed `<video>` elements playing a WebRTC `MediaStream` into their
+  hardware/software AEC reference loop, whereas raw Web Audio API playback often leaks
+  back into the microphone when demoing on room speakers without headphones.
+- Keeps `/ws/session` as the lightweight X-Ray telemetry & control plane while moving
+  25 FPS video + 48 kHz Opus audio + inbound browser mic audio onto WebRTC.
+- Falls back cleanly when optional `aiortc`/`av` dependencies (`uv sync --extra webrtc`)
+  are not installed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import time
+from collections import deque
+from fractions import Fraction
+from typing import Any, Awaitable, Callable
+
+import numpy as np
+from PIL import Image
+
+from talking_head.protocol import RenderedFrameEvent
+
+_WEBRTC_AUDIO_SR = 48000
+_WEBRTC_FRAME_MS = 20
+_WEBRTC_SAMPLES_PER_FRAME = (_WEBRTC_AUDIO_SR * _WEBRTC_FRAME_MS) // 1000  # 960 samples
+_VAD_AUDIO_SR = 16000
+
+MicCallback = Callable[[bytes], Awaitable[None]]
+
+
+def is_webrtc_available() -> bool:
+    """Return True if optional `aiortc` and `av` packages are importable."""
+    try:
+        import aiortc  # noqa: F401  # type: ignore[import-not-found]
+        import av  # noqa: F401  # type: ignore[import-not-found]
+
+        return True
+    except ImportError:
+        return False
+
+
+def resample_pcm16_mono(pcm16: bytes, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Resample raw little-endian mono PCM16 bytes from `src_rate` to `dst_rate` int16."""
+    if not pcm16:
+        return np.zeros(0, dtype=np.int16)
+    samples = np.frombuffer(pcm16, dtype="<i2")
+    if len(samples) == 0 or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+        return samples.astype(np.int16, copy=True)
+    out_len = max(1, int(round(len(samples) * (dst_rate / float(src_rate)))))
+    src_x = np.linspace(0.0, 1.0, num=len(samples), endpoint=False, dtype=np.float64)
+    dst_x = np.linspace(0.0, 1.0, num=out_len, endpoint=False, dtype=np.float64)
+    interp = np.interp(dst_x, src_x, samples.astype(np.float64))
+    return np.clip(np.round(interp), -32768, 32767).astype(np.int16)
+
+
+class MediaSyncBridge:
+    """Session-scoped A/V ring locking WebRTC video frames to the 48 kHz Opus audio clock.
+
+    Pure Python/NumPy so timing, resampling, and instant barge-in flush can be tested
+    without requiring `aiortc` or `av` installed.
+    """
+
+    def __init__(self, *, target_fps: int = 25, default_size: tuple[int, int] = (432, 768)) -> None:
+        self.target_fps = max(5, target_fps)
+        self._audio_queue: deque[np.ndarray] = deque()
+        self._audio_remainder = np.zeros(0, dtype=np.int16)
+        self._video_queue: deque[tuple[float, np.ndarray]] = deque()
+        self._active_turn_id: str | None = None
+        self._aborted_turns: set[str] = set()
+        self._audio_clock_ms: float = 0.0
+        self._last_playback_end_s: float = 0.0
+
+        w, h = default_size
+        self._fallback_rgb = np.full((h, w, 3), 18, dtype=np.uint8)
+        self._last_idle_rgb: np.ndarray | None = None
+        self._last_spoken_rgb: np.ndarray | None = None
+
+    @property
+    def audio_clock_ms(self) -> float:
+        return self._audio_clock_ms
+
+    @property
+    def queued_audio_packets(self) -> int:
+        return len(self._audio_queue)
+
+    @property
+    def queued_video_frames(self) -> int:
+        return len(self._video_queue)
+
+    def is_playing(self, *, grace_ms: int = 350) -> bool:
+        """True while speaker audio is queued or within `grace_ms` of the last played packet."""
+        if self._audio_queue:
+            return True
+        if self._last_playback_end_s <= 0.0:
+            return False
+        return (time.monotonic() - self._last_playback_end_s) * 1000.0 < grace_ms
+
+    @staticmethod
+    def _decode_jpeg_rgb(jpeg_b64: str) -> np.ndarray | None:
+        if not jpeg_b64:
+            return None
+        raw = base64.b64decode(jpeg_b64)
+        img = Image.open(io.BytesIO(raw)).convert("RGB")
+        arr = np.asarray(img, dtype=np.uint8)
+        # H.264 YUV420P requires even width and height
+        h, w = arr.shape[:2]
+        eh, ew = h - (h % 2), w - (w % 2)
+        if eh != h or ew != w:
+            arr = arr[:eh, :ew, :]
+        return np.ascontiguousarray(arr)
+
+    def push_frame(self, frame: RenderedFrameEvent) -> None:
+        """Ingest one `RenderedFrameEvent` from the 4090 renderer into the A/V sync queues."""
+        rgb = self._decode_jpeg_rgb(frame.jpeg_b64)
+
+        if frame.is_idle:
+            if rgb is not None:
+                self._last_idle_rgb = rgb
+            return
+
+        if frame.turn_id in self._aborted_turns:
+            return
+
+        if frame.turn_id != self._active_turn_id:
+            self._active_turn_id = frame.turn_id
+            self._audio_queue.clear()
+            self._audio_remainder = np.zeros(0, dtype=np.int16)
+            self._video_queue.clear()
+            self._audio_clock_ms = 0.0
+            self._last_spoken_rgb = None
+
+        if rgb is not None:
+            self._video_queue.append((float(frame.pts_ms), rgb))
+
+        if frame.pcm16_b64:
+            raw_pcm = base64.b64decode(frame.pcm16_b64)
+            pcm_48k = resample_pcm16_mono(raw_pcm, frame.sample_rate or 24000, _WEBRTC_AUDIO_SR)
+            if len(pcm_48k):
+                merged = (
+                    np.concatenate([self._audio_remainder, pcm_48k])
+                    if len(self._audio_remainder)
+                    else pcm_48k
+                )
+                offset = 0
+                while offset + _WEBRTC_SAMPLES_PER_FRAME <= len(merged):
+                    self._audio_queue.append(
+                        merged[offset : offset + _WEBRTC_SAMPLES_PER_FRAME].copy()
+                    )
+                    offset += _WEBRTC_SAMPLES_PER_FRAME
+                self._audio_remainder = merged[offset:].copy()
+
+        if frame.is_turn_final and len(self._audio_remainder) > 0:
+            pad = np.zeros(_WEBRTC_SAMPLES_PER_FRAME - len(self._audio_remainder), dtype=np.int16)
+            self._audio_queue.append(np.concatenate([self._audio_remainder, pad]))
+            self._audio_remainder = np.zeros(0, dtype=np.int16)
+
+    def abort(self, turn_id: str | None = None) -> None:
+        """Flush queued audio & video immediately so WebRTC silences within 20 ms."""
+        if turn_id:
+            self._aborted_turns.add(turn_id)
+        self._audio_queue.clear()
+        self._audio_remainder = np.zeros(0, dtype=np.int16)
+        self._video_queue.clear()
+        self._active_turn_id = None
+        self._last_spoken_rgb = None
+        self._audio_clock_ms = 0.0
+
+    def pop_audio_20ms(self) -> tuple[np.ndarray, bool]:
+        """Return `(960-sample 48 kHz int16 packet, is_speaking)` and advance audio clock."""
+        if self._audio_queue:
+            pkt = self._audio_queue.popleft()
+            self._audio_clock_ms += float(_WEBRTC_FRAME_MS)
+            self._last_playback_end_s = time.monotonic()
+            return pkt, True
+        return np.zeros(_WEBRTC_SAMPLES_PER_FRAME, dtype=np.int16), False
+
+    def pop_video_rgb(self) -> np.ndarray:
+        """Return the RGB video frame aligned to `audio_clock_ms` (or idle frame when quiet)."""
+        while self._video_queue and self._video_queue[0][0] <= self._audio_clock_ms + 25.0:
+            _, rgb = self._video_queue.popleft()
+            self._last_spoken_rgb = rgb
+
+        if self._audio_queue or self._video_queue:
+            if self._last_spoken_rgb is not None:
+                return self._last_spoken_rgb
+        else:
+            self._last_spoken_rgb = None
+
+        if self._last_idle_rgb is not None:
+            return self._last_idle_rgb
+        return self._fallback_rgb
+
+
+class WebRTCManager:
+    """Manages per-session `aiortc` PeerConnections for browser <-> orchestrator media."""
+
+    def __init__(self) -> None:
+        self._pcs: dict[str, Any] = {}
+        self._mic_tasks: dict[str, list[asyncio.Task[None]]] = {}
+
+    @property
+    def available(self) -> bool:
+        return is_webrtc_available()
+
+    async def handle_offer(
+        self,
+        *,
+        session_id: str,
+        sdp: str,
+        offer_type: str,
+        bridge: MediaSyncBridge,
+        on_mic_pcm16: MicCallback,
+    ) -> dict[str, str]:
+        if not self.available:
+            raise RuntimeError(
+                "WebRTC transport requires optional packages `aiortc` and `av`. "
+                "Install with `uv sync --extra webrtc`."
+            )
+
+        import av  # type: ignore[import-not-found]
+        from aiortc import (  # type: ignore[import-not-found]
+            MediaStreamTrack,
+            RTCPeerConnection,
+            RTCSessionDescription,
+        )
+
+        class AvatarAudioTrack(MediaStreamTrack):
+            kind = "audio"
+
+            def __init__(self, sync_bridge: MediaSyncBridge) -> None:
+                super().__init__()
+                self._bridge = sync_bridge
+                self._samples_sent = 0
+                self._start_t: float | None = None
+
+            async def recv(self) -> Any:
+                if self._start_t is None:
+                    self._start_t = time.monotonic()
+                else:
+                    target_t = self._start_t + (self._samples_sent / float(_WEBRTC_AUDIO_SR))
+                    delay = target_t - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+
+                pkt, _ = self._bridge.pop_audio_20ms()
+                frame = av.AudioFrame.from_ndarray(
+                    pkt.reshape(1, -1), format="s16", layout="mono"
+                )
+                frame.sample_rate = _WEBRTC_AUDIO_SR
+                frame.pts = self._samples_sent
+                frame.time_base = Fraction(1, _WEBRTC_AUDIO_SR)
+                self._samples_sent += len(pkt)
+                return frame
+
+        class AvatarVideoTrack(MediaStreamTrack):
+            kind = "video"
+
+            def __init__(self, sync_bridge: MediaSyncBridge) -> None:
+                super().__init__()
+                self._bridge = sync_bridge
+                self._fps = sync_bridge.target_fps
+                self._frame_idx = 0
+                self._start_t: float | None = None
+
+            async def recv(self) -> Any:
+                if self._start_t is None:
+                    self._start_t = time.monotonic()
+                else:
+                    target_t = self._start_t + (self._frame_idx / float(self._fps))
+                    delay = target_t - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+
+                rgb = self._bridge.pop_video_rgb()
+                vframe = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+                vframe.pts = int(round((self._frame_idx / float(self._fps)) * 90000.0))
+                vframe.time_base = Fraction(1, 90000)
+                self._frame_idx += 1
+                return vframe
+
+        # Replace any existing connection for this session
+        await self.close_session(session_id)
+
+        pc = RTCPeerConnection()
+        self._pcs[session_id] = pc
+        self._mic_tasks[session_id] = []
+
+        @pc.on("track")
+        def on_track(track: Any) -> None:
+            if track.kind != "audio":
+                return
+
+            async def _consume_mic() -> None:
+                resampler = av.AudioResampler(
+                    format="s16", layout="mono", rate=_VAD_AUDIO_SR
+                )
+                try:
+                    while True:
+                        in_frame = await track.recv()
+                        for out_frame in resampler.resample(in_frame):
+                            arr = out_frame.to_ndarray()
+                            pcm16 = np.asarray(arr, dtype="<i2").tobytes()
+                            if pcm16:
+                                await on_mic_pcm16(pcm16)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    return
+
+            self._mic_tasks.setdefault(session_id, []).append(asyncio.create_task(_consume_mic()))
+
+        @pc.on("connectionstatechange")
+        async def on_state_change() -> None:
+            if pc.connectionState in ("failed", "closed"):
+                await self.close_session(session_id)
+
+        # Apply remote SDP first so aiortc binds tracks onto the browser's exact m-lines
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=offer_type))
+        pc.addTrack(AvatarAudioTrack(bridge))
+        pc.addTrack(AvatarVideoTrack(bridge))
+        answer = await pc.createAnswer()
+        await pc.setLocalDescription(answer)
+
+        # Wait briefly for LAN host ICE gathering to complete (non-trickle SDP answer)
+        deadline = time.monotonic() + 2.0
+        while pc.iceGatheringState != "complete" and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+
+        return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
+
+    async def close_session(self, session_id: str) -> None:
+        for task in self._mic_tasks.pop(session_id, []):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        pc = self._pcs.pop(session_id, None)
+        if pc is not None:
+            try:
+                await pc.close()
+            except Exception:
+                pass
+
+    async def aclose(self) -> None:
+        for sid in list(self._pcs.keys()):
+            await self.close_session(sid)

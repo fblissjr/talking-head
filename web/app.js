@@ -7,6 +7,7 @@
     toggleXrayBtn: $("toggle-xray-btn"),
     workspace: $("workspace"),
     avatarImg: $("avatar-img"),
+    avatarVideo: $("avatar-video"),
     frameBadge: $("frame-badge"),
     videoStats: $("video-stats"),
     caption: $("caption-overlay"),
@@ -40,6 +41,7 @@
     systemPrompt: $("system-prompt"),
     rmsFill: $("rms-fill"),
     wireStt: $("wire-stt"),
+    wireVisionImg: $("wire-vision-img"),
     wireThinking: $("wire-thinking"),
     wireSpoken: $("wire-spoken"),
     clauseList: $("clause-list"),
@@ -47,6 +49,11 @@
   };
 
   let ws = null;
+  let sessionId = null;
+  let pc = null;
+  let webrtcAudioTransceiver = null;
+  let webrtcActive = false;
+  let latestBackends = {};
   let audioCtx = null;
   let nextAudioTime = 0;
   let turnClockOrigin = null;
@@ -59,6 +66,7 @@
   let micSink = null;
   let webcamStream = null;
   let webcamTimer = null;
+  let pushWebcamFrameFn = null;
   let activeTurnId = null;
   let clauseCount = 0;
   let xrayOn = true;
@@ -206,13 +214,117 @@
   }
 
   function renderBackendPills(backends) {
+    latestBackends = { ...(backends || {}) };
     els.backendPills.innerHTML = "";
-    Object.entries(backends || {}).forEach(([k, v]) => {
+    const entries = Object.entries(latestBackends);
+    entries.push(["media", webrtcActive ? "WebRTC (AEC)" : "WS-PTS"]);
+    entries.forEach(([k, v]) => {
       const span = document.createElement("span");
       span.className = "pill";
       span.innerHTML = `${k}: <strong>${v}</strong>`;
       els.backendPills.appendChild(span);
     });
+  }
+
+  function unlockMediaPlayback() {
+    ensureAudioContext();
+    if (webrtcActive && els.avatarVideo.srcObject) {
+      els.avatarVideo.muted = audioMuted;
+      els.avatarVideo.play().catch(() => {});
+    }
+  }
+
+  async function stopWebRTC({ notifyServer = false } = {}) {
+    webrtcActive = false;
+    webrtcAudioTransceiver = null;
+    if (pc) {
+      try {
+        pc.close();
+      } catch (_) {
+        // Ignore close errors
+      }
+      pc = null;
+    }
+    els.avatarVideo.srcObject = null;
+    els.avatarVideo.classList.add("hidden");
+    els.avatarImg.classList.remove("hidden");
+    renderBackendPills(latestBackends);
+    if (notifyServer && sessionId) {
+      fetch(`/api/webrtc/${encodeURIComponent(sessionId)}`, { method: "DELETE" }).catch(() => {});
+    }
+  }
+
+  async function startWebRTC(sid) {
+    if (!window.RTCPeerConnection || !sid) return false;
+    await stopWebRTC({ notifyServer: false });
+
+    const peer = new RTCPeerConnection();
+    pc = peer;
+    const remoteStream = new MediaStream();
+
+    // Pre-negotiate sendrecv audio so toggling Mic ON/OFF needs zero SDP renegotiation
+    webrtcAudioTransceiver = peer.addTransceiver("audio", { direction: "sendrecv" });
+    peer.addTransceiver("video", { direction: "recvonly" });
+
+    peer.ontrack = (ev) => {
+      remoteStream.addTrack(ev.track);
+      els.avatarVideo.srcObject = remoteStream;
+      els.avatarVideo.muted = audioMuted;
+      els.avatarVideo.classList.remove("hidden");
+      els.avatarImg.classList.add("hidden");
+      els.avatarVideo.play().catch(() => {
+        logEvent("Click anywhere or Start Mic to unlock WebRTC speaker audio");
+      });
+    };
+
+    peer.onconnectionstatechange = () => {
+      if (peer.connectionState === "failed" || peer.connectionState === "closed") {
+        if (webrtcActive) {
+          logEvent(`WebRTC ${peer.connectionState}; falling back to WebSocket frames`);
+          stopWebRTC({ notifyServer: true });
+        }
+      }
+    };
+
+    try {
+      const offer = await peer.createOffer();
+      await peer.setLocalDescription(offer);
+
+      await new Promise((resolve) => {
+        if (peer.iceGatheringState === "complete") return resolve();
+        const timer = setTimeout(resolve, 2000);
+        peer.onicegatheringstatechange = () => {
+          if (peer.iceGatheringState === "complete") {
+            clearTimeout(timer);
+            resolve();
+          }
+        };
+      });
+
+      const resp = await fetch("/api/webrtc/offer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sid,
+          sdp: peer.localDescription.sdp,
+          type: peer.localDescription.type,
+        }),
+      });
+      if (!resp.ok) {
+        const msg = await resp.text();
+        throw new Error(`HTTP ${resp.status}: ${msg.slice(0, 160)}`);
+      }
+      const answer = await resp.json();
+      await peer.setRemoteDescription(answer);
+      webrtcActive = true;
+      renderBackendPills(latestBackends);
+      logEvent("WebRTC media active (browser <video> AEC enabled for open speakers)");
+      return true;
+    } catch (err) {
+      logEvent(`WebRTC negotiation skipped (${err.message}); using PTS WebSocket`);
+      await stopWebRTC({ notifyServer: false });
+      return false;
+    }
   }
 
   function sendJson(obj) {
@@ -244,6 +356,7 @@
 
     ws.onclose = () => {
       els.connDot.classList.remove("ok");
+      stopWebRTC({ notifyServer: false });
       logEvent("WebSocket closed; reconnecting in 1.5s...");
       setTimeout(connect, 1500);
     };
@@ -252,6 +365,7 @@
       const msg = JSON.parse(ev.data);
       switch (msg.type) {
         case "session_ready":
+          sessionId = msg.session_id || null;
           renderBackendPills(msg.backends);
           els.personaSelect.value = msg.persona.id;
           els.systemPrompt.value = msg.persona.system_prompt;
@@ -265,6 +379,9 @@
             els.inpaintBoxToggle.checked = !!msg.show_inpaint_box;
           }
           logEvent(`Session ready (${msg.persona.name})`);
+          if (msg.webrtc_available && sessionId) {
+            startWebRTC(sessionId);
+          }
           break;
 
         case "config_updated":
@@ -282,6 +399,12 @@
           logEvent(
             `Config updated: persona=${msg.persona.id}, chunk=${msg.chunking_enabled}, think=${msg.thinking_enabled}, vision=${msg.vision_enabled}, box=${msg.show_inpaint_box}`
           );
+          break;
+
+        case "frame_stats":
+          els.videoStats.textContent = msg.is_idle
+            ? `idle · ${msg.backend} (WebRTC)`
+            : `${msg.backend} · ${msg.render_ms}ms (${msg.fps} fps · WebRTC)`;
           break;
 
         case "frame": {
@@ -355,6 +478,12 @@
           els.chipClauses.textContent = "0";
           els.caption.textContent = "";
           els.caption.classList.remove("visible");
+          if (msg.vision_preview_b64) {
+            els.wireVisionImg.src = `data:image/jpeg;base64,${msg.vision_preview_b64}`;
+            els.wireVisionImg.classList.remove("hidden");
+          } else {
+            els.wireVisionImg.classList.add("hidden");
+          }
           updateMetrics({});
           logEvent(
             `turn_start ${msg.turn_id} (chunk=${msg.chunking_enabled}, vision=${msg.vision_attached}, think=${msg.thinking_enabled})`
@@ -442,6 +571,9 @@
       micActive = false;
       els.micBtn.textContent = "Start Mic (VAD)";
       els.micBtn.classList.remove("active");
+      if (webrtcAudioTransceiver?.sender) {
+        await webrtcAudioTransceiver.sender.replaceTrack(null).catch(() => {});
+      }
       if (micNode) micNode.disconnect();
       if (micSink) micSink.disconnect();
       if (micStream) micStream.getTracks().forEach((t) => t.stop());
@@ -454,7 +586,7 @@
     }
 
     try {
-      ensureAudioContext();
+      unlockMediaPlayback();
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -463,6 +595,17 @@
           channelCount: 1,
         },
       });
+
+      if (webrtcActive && webrtcAudioTransceiver?.sender) {
+        const [audioTrack] = micStream.getAudioTracks();
+        await webrtcAudioTransceiver.sender.replaceTrack(audioTrack);
+        micActive = true;
+        els.micBtn.textContent = "Mic Live (WebRTC AEC)";
+        els.micBtn.classList.add("active");
+        logEvent("Mic started over WebRTC Opus (hardware/browser AEC active)");
+        return;
+      }
+
       const src = audioCtx.createMediaStreamSource(micStream);
       // Muted sink keeps graph active without routing mic back to speakers
       const zeroGain = audioCtx.createGain();
@@ -508,32 +651,43 @@
       if (webcamStream) webcamStream.getTracks().forEach((t) => t.stop());
       webcamTimer = null;
       webcamStream = null;
+      pushWebcamFrameFn = null;
       els.webcamVideo.classList.add("hidden");
+      els.wireVisionImg.classList.add("hidden");
       sendJson({ type: "set_config", vision_enabled: false });
       return;
     }
 
     try {
       webcamStream = await navigator.mediaDevices.getUserMedia({
-        video: { width: 384, height: 512 },
+        video: { width: { ideal: 640 }, height: { ideal: 480 } },
       });
       els.webcamVideo.srcObject = webcamStream;
       els.webcamVideo.classList.remove("hidden");
       const canvas = document.createElement("canvas");
-      canvas.width = 384;
-      canvas.height = 384;
       const ctx = canvas.getContext("2d");
 
       const pushFrame = () => {
         if (!webcamStream || els.webcamVideo.readyState < 2) return;
-        ctx.drawImage(els.webcamVideo, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+        const vw = els.webcamVideo.videoWidth || 640;
+        const vh = els.webcamVideo.videoHeight || 480;
+        // Preserve aspect ratio capped at 512px longest edge for clean VLM recognition
+        const scale = Math.min(1.0, 512 / Math.max(vw, vh));
+        const cw = Math.max(2, Math.round(vw * scale));
+        const ch = Math.max(2, Math.round(vh * scale));
+        if (canvas.width !== cw || canvas.height !== ch) {
+          canvas.width = cw;
+          canvas.height = ch;
+        }
+        ctx.drawImage(els.webcamVideo, 0, 0, cw, ch);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
         sendJson({ type: "webcam_frame", jpeg_b64: dataUrl });
       };
+      pushWebcamFrameFn = pushFrame;
       pushFrame();
-      webcamTimer = setInterval(pushFrame, 1200);
+      webcamTimer = setInterval(pushFrame, 1000);
       sendJson({ type: "set_config", vision_enabled: true });
-      logEvent("Webcam vision enabled (capturing 384x384 JPEG every 1.2s)");
+      logEvent("Webcam vision enabled (aspect-preserving <=512px JPEG every 1.0s + on submit)");
     } catch (err) {
       els.visionToggle.checked = false;
       logEvent(`Webcam failed: ${err.message}`);
@@ -554,15 +708,20 @@
   });
   els.muteBtn.addEventListener("click", () => {
     audioMuted = !audioMuted;
+    els.avatarVideo.muted = audioMuted;
     els.muteBtn.textContent = `Audio: ${audioMuted ? "MUTED" : "ON"}`;
   });
   els.clearBtn.addEventListener("click", () => sendJson({ type: "reset_history" }));
 
   els.textForm.addEventListener("submit", (e) => {
     e.preventDefault();
-    ensureAudioContext();
+    unlockMediaPlayback();
     const text = els.textInput.value.trim();
     if (!text) return;
+    if (pushWebcamFrameFn) {
+      // Grab a fresh webcam snapshot at the exact instant the user asks a question
+      pushWebcamFrameFn();
+    }
     els.textInput.value = "";
     sendJson({ type: "text_turn", text });
   });
@@ -606,5 +765,6 @@
     reader.readAsDataURL(file);
   });
 
+  document.addEventListener("pointerdown", unlockMediaPlayback, { once: true });
   loadPersonas().then(connect);
 })();

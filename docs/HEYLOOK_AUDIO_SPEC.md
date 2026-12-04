@@ -24,7 +24,7 @@ Add a darwin-only optional extra so non-audio installs stay lean:
 ```toml
 [project.optional-dependencies]
 audio = [
-    "mlx-audio>=0.6.1; sys_platform == 'darwin'",
+    "mlx-audio>=0.6.9; sys_platform == 'darwin'",
     "soundfile>=0.13.0",
 ]
 ```
@@ -88,29 +88,29 @@ Response (`200 OK`, `StreamingResponse`):
 - Headers:
   - `X-Audio-Sample-Rate: 24000`
   - `X-Audio-Channels: 1`
-  - `X-Heylook-Request-Id: <req_id>` (cancellable via existing `DELETE /v1/requests/{id}`)
+  - `X-Request-ID: <req_id>` (echoed client request ID; cancellable via existing `DELETE /v1/requests/{id}`)
 - Body: yields raw PCM16 byte chunks as `mlx-audio` generates audio frames (~80–160 ms per chunk), so `talking-head` can forward audio directly to the RTX 4090 renderer before the sentence finishes synthesizing.
 
 ---
 
 ## 4. `talking-head.toml` Wiring
 
-Once `audio_api.py` is live on `heylookitsanllm` (default `http://127.0.0.1:8080`), set:
+Once `audio_api.py` is live on `heylookitsanllm` (default `http://127.0.0.1:8000`), set:
 
 ```toml
 [heylook]
 backend = "heylook_messages"
-base_url = "http://127.0.0.1:8080"
+base_url = "http://127.0.0.1:8000"
 thinking_enabled = false
 
 [stt]
 backend = "heylook_audio"
-base_url = "http://127.0.0.1:8080"
+base_url = "http://127.0.0.1:8000"
 model = "mlx-community/parakeet-tdt-0.6b-v3"
 
 [tts]
 backend = "heylook_audio"
-base_url = "http://127.0.0.1:8080"
+base_url = "http://127.0.0.1:8000"
 model = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
 ```
 

@@ -132,6 +132,11 @@ def prepare_avatar_kit(
     """Extract frames, face bboxes, blend masks, and VAE latents into `out_dir`."""
     import cv2  # type: ignore[import-not-found]
 
+    video_path = video_path.resolve()
+    out_dir = out_dir.resolve()
+    if musetalk_repo is not None:
+        musetalk_repo = musetalk_repo.resolve()
+
     if not video_path.is_file():
         raise FileNotFoundError(f"Idle loop video not found: {video_path}")
 
@@ -199,15 +204,17 @@ def prepare_avatar_kit(
         sys.path.insert(0, str(musetalk_repo))
 
     from musetalk.utils.utils import load_all_model  # type: ignore[import-not-found]
+    from talking_head.renderer.musetalk_backend import _pushd, _unpack_musetalk_models
 
     # 1. Detect face bounding boxes (native MuseTalk dwpose/s3fd or MediaPipe fallback)
     used_detector = detector
     coords: list[tuple[int, int, int, int]] = []
     if detector in ("auto", "musetalk"):
         try:
-            from musetalk.utils.preprocessing import get_landmark_and_bbox  # type: ignore[import-not-found]
+            with _pushd(musetalk_repo):
+                from musetalk.utils.preprocessing import get_landmark_and_bbox  # type: ignore[import-not-found]
 
-            coord_list, _ = get_landmark_and_bbox([str(p) for p in img_paths], bbox_shift)
+                coord_list, _ = get_landmark_and_bbox([str(p) for p in img_paths], bbox_shift)
             coords = [tuple(int(v) for v in c) for c in coord_list]
             used_detector = "musetalk"
         except Exception as exc:
@@ -240,23 +247,27 @@ def prepare_avatar_kit(
     )
     vae_dir = musetalk_repo / "models" / "sd-vae"
     device = torch.device("cuda:0")
-    vae, _, _ = load_all_model(
-        unet_model_path=str(unet_path),
-        vae_type=str(vae_dir),
-        unet_config=str(unet_cfg),
-        device=device,
-    )
+    with _pushd(musetalk_repo):
+        loaded = load_all_model(
+            unet_model_path=str(unet_path),
+            vae_type=vae_dir.name,
+            unet_config=str(unet_cfg),
+            device=device,
+        )
+        vae, _, _ = _unpack_musetalk_models(loaded)
 
-    fp_parser = None
-    get_image_prepare_material = None
-    try:
-        from musetalk.utils.blending import get_image_prepare_material as _gipm  # type: ignore[import-not-found]
-        from musetalk.utils.face_parsing import FaceParsing  # type: ignore[import-not-found]
+        fp_parser = None
+        get_image_prepare_material = None
+        try:
+            from musetalk.utils.blending import get_image_prepare_material as _gipm  # type: ignore[import-not-found]
+            from musetalk.utils.face_parsing import FaceParsing  # type: ignore[import-not-found]
 
-        fp_parser = FaceParsing(left_cheek_width=90, right_cheek_width=90) if is_v15 else FaceParsing()
-        get_image_prepare_material = _gipm
-    except Exception as exc:
-        print(f"[prep-avatar] FaceParsing unavailable ({exc}); using feathered elliptical masks.")
+            fp_parser = (
+                FaceParsing(left_cheek_width=90, right_cheek_width=90) if is_v15 else FaceParsing()
+            )
+            get_image_prepare_material = _gipm
+        except Exception as exc:
+            print(f"[prep-avatar] FaceParsing unavailable ({exc}); using feathered elliptical masks.")
 
     latents: list[Any] = []
     mask_coords: list[tuple[int, int, int, int]] = []

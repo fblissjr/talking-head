@@ -25,13 +25,13 @@ This document tracks **what works end-to-end today** vs. **what still needs to b
 ### Phase 1 — Wire Live `heylookitsanllm` (Mac Only, Works Right Now)
 Test real MLX LLM + Vision + `<think>` stalling + `DELETE /v1/requests/{id}` barge-in **before** touching audio or CUDA.
 
-1. Start `heylookitsanllm` on your Mac (`http://127.0.0.1:8080`) with a fast local model (or VLM like `Qwen3-VL`).
+1. Start `heylookitsanllm` on your Mac (default `http://127.0.0.1:8000`) with a fast local model (e.g., `Qwen3-30B-A3B` or a fast `Qwen3-VL`).
 2. Create `talking-head.toml` on your Mac:
    ```toml
    [heylook]
    backend = "heylook_messages"
-   base_url = "http://127.0.0.1:8080"
-   model = "" # or exact model id from /v1/models
+   base_url = "http://127.0.0.1:8000"
+   model = "" # or exact chat model id from /v1/models
    thinking_enabled = false
 
    [stt]
@@ -43,52 +43,54 @@ Test real MLX LLM + Vision + `<think>` stalling + `DELETE /v1/requests/{id}` bar
    [renderer]
    backend = "mock"
    ```
-3. Run:
+3. Smoke-test connectivity, then run:
    ```bash
+   uv run talking-head-check --config talking-head.toml
    uv run talking-head --config talking-head.toml --in-process-renderer
    ```
 4. **Verify:**
-   - Typed turns stream real tokens from `heylookitsanllm` and populate `tok/s` + `LLM TTFT` in the X-Ray waterfall.
+   - Typed turns stream real tokens from `heylookitsanllm` and populate `tok/s`, `KV cache`, and `LLM TTFT` in the X-Ray waterfall.
+   - Unchecking **Eager Clause Chunking** shows the multi-second "Bad SaaS" stall before speech starts.
    - Toggling **Expose `<think>`** shows real `thinking_delta` tokens in amber and visibly delays first speech.
-   - Toggling **Attach Webcam Frame (VLM)** sends a real webcam JPEG to `heylook` and the persona reacts to what's on camera.
-   - Clicking **Interrupt** mid-generation triggers `DELETE /v1/requests/{id}` on `heylook`.
+   - Toggling **Attach Webcam Frame (VLM)** sends a real webcam JPEG to `heylook` and surfaces `new_image_set` in the KV cache chip.
+   - Clicking **Interrupt** mid-generation triggers `DELETE /v1/requests/{id}` on `heylook` and immediately silences browser playback.
 
 ---
 
 ### Phase 2 — Real MLX STT + Streaming TTS (Mac)
-You have two paths (Option A is fastest to test today; Option B integrates cleanly into your server):
+See [`docs/HEYLOOK_SESSION_HANDOFF.md`](HEYLOOK_SESSION_HANDOFF.md) for full details on both paths:
 
-* **Option A (Fastest Test — Standalone `mlx-audio` Server):**
-  1. Install `mlx-audio` in a separate venv on your Mac and launch its OpenAI-compatible server on port `8081`.
+* **Option A (Recommended First — Standalone `Neywa-Labs/mlx-audio` Server):**
+  1. In a separate venv on your Mac: `uv pip install "mlx-audio>=0.6.9" soundfile` and run `mlx_audio.server --host 127.0.0.1 --port 8081`.
   2. Point `[stt]` and `[tts]` in `talking-head.toml` at `http://127.0.0.1:8081` with `backend = "openai_compat"`:
-     - STT: `mlx-community/parakeet-tdt-0.6b-v3` (or `Qwen3-ASR-1.7B` / `Voxtral-Mini-4B-Realtime`)
-     - TTS: `mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16` (or `Fish Audio S2 Pro` / `Voxtral TTS`)
-  3. **Verify:** Speak into the mic with **Start Mic (VAD)** → real transcript in X-Ray HUD → real voice audio playing back in the browser.
+     - STT: `mlx-community/parakeet-tdt-0.6b-v3`
+     - TTS: `mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16` (`response_format="pcm"` raw streaming avoids `mlx-audio` Issue `#898` WAV header seams)
+  3. Verify TTFA and raw PCM16 framing: `uv run talking-head-check --config talking-head.toml --probe-tts`.
 
-* **Option B (Permanent Home — Build Into `heylookitsanllm`):**
-  1. Follow [`docs/HEYLOOK_AUDIO_SPEC.md`](HEYLOOK_AUDIO_SPEC.md) to add `providers/mlx_audio_provider.py` and `audio_api.py` (`/v1/audio/transcriptions` + streaming PCM16 `/v1/audio/speech`) integrated with `ram_fit.py`, `perf_collector.py`, and `DELETE /v1/requests/{id}`.
-  2. Point `[stt]` and `[tts]` at `http://127.0.0.1:8080` with `backend = "heylook_audio"`.
+* **Option B (Unified Server — Isolated Audio Pool in `heylookitsanllm`):**
+  1. Share [`docs/HEYLOOK_SESSION_HANDOFF.md`](HEYLOOK_SESSION_HANDOFF.md) with a `heylookitsanllm` session so audio models stay outside the single-model LLM LRU and LLM generation lock.
+  2. Point `[stt]` and `[tts]` at `http://127.0.0.1:8000` with `backend = "heylook_audio"`.
 
 ---
 
-### Phase 3 — Wire the RTX 4090 Neural Avatar Backend
-Pick **one** backend to complete first on your CUDA box (both share the exact same `AvatarBackend.render_audio_chunk()` contract):
+### Phase 3 — Run the RTX 4090 Neural Avatar Backend
 
-* **Path A — MuseTalk 1.5 (Recommended first for crisp 9:16 upper-body/hand gestures like Babushka):**
-  1. On the 4090 box: clone `TMElyralab/MuseTalk` (v1.5 weights), install CUDA PyTorch + `uv sync --extra renderer-cuda`, and generate or record a 5–15s 9:16 idle video loop MP4.
-  2. Implement `MuseTalkBackend.render_audio_chunk()` in `src/talking_head/renderer/musetalk_backend.py`:
-     - Resample incoming `pcm16` from `sample_rate` (24 kHz) → 16 kHz float32.
-     - Extract Whisper-tiny audio chunks aligned to `target_fps` (25 FPS).
-     - Run MuseTalk 1.5 U-Net + VAE decoder over the next `N` pre-prepared idle-loop latent frames (`self._cursor`), blend face crops back into the RGB frames, JPEG-encode, and yield `RenderedFrameEvent` with matching `pcm16` slices + `query_cuda_vram_mb()`.
-  3. Launch `uv run talking-head-renderer --config talking-head.toml` on the 4090 box.
-  4. On the Mac, remove `--in-process-renderer` and set `[renderer].ws_url = "ws://<4090-lan-ip>:8766/ws/render"`.
+* **Path A — MuseTalk 1.5 (Implemented — Recommended First for Crisp 1080p AI Teacher Loops):**
+  1. On the Ubuntu RTX 4090 box, run `bash scripts/setup_4090_musetalk.sh` (creates an isolated Python 3.10 venv for upstream `mmcv`/`mmpose` and fetches v1.5 checkpoints).
+  2. Prep any 5–12 s idle portrait loop MP4 (MiniMax H3 6-step or Gemini Omni 1.2 Flash):
+     ```bash
+     ./vendor/musetalk-stack/.venv-py310/bin/talking-head-prep-avatar \
+       --video /path/to/ms_sterling_idle.mp4 \
+       --out-dir ./vendor/musetalk-stack/avatars/teacher \
+       --musetalk-repo ./vendor/musetalk-stack/MuseTalk
+     ```
+     Check `avatars/teacher/preview_inpaint.jpg` to confirm the lower-face crop box.
+  3. Launch `./vendor/musetalk-stack/.venv-py310/bin/talking-head-renderer --config talking-head.toml` on the 4090 box.
+  4. On the Mac, remove `--in-process-renderer`, set `[renderer].ws_url = "ws://<4090-lan-ip>:8766/ws/render"`, and verify with `uv run talking-head-check --config talking-head.toml`.
 
-* **Path B — SoulX-FlashHead-1.3B Lite (Single-photo infinite streaming diffusion, ~6–9 GB VRAM, 25–96 FPS):**
-  1. On the 4090 box: clone `Soul-AILab/SoulX-FlashHead`, download `Soul-AILab/SoulX-FlashHead-1_3B` (`Model_Lite` + LTX VAE + `wav2vec2-base-960h`), install CUDA 12.8 PyTorch + `flash_attn` (and optional `sageattention`).
-  2. Implement `FlashHeadLiteBackend.render_audio_chunk()` in `src/talking_head/renderer/flashhead_backend.py`:
-     - Resample incoming `pcm16` → 16 kHz float32 and push into FlashHead's streaming audio context cache.
-     - Generate the next video latent chunk conditioned on `self._portrait`, decode via LTX VAE, JPEG-encode frames, and yield `RenderedFrameEvent` with synced PCM slices + `query_cuda_vram_mb()`.
-  3. Launch `uv run talking-head-renderer --config talking-head.toml` on the 4090 box.
+* **Path B — SoulX-FlashHead-1.3B Lite (Phase 3B Second Backend — Single-Photo Full-Head Diffusion):**
+  1. Clone `Soul-AILab/SoulX-FlashHead`, download `Soul-AILab/SoulX-FlashHead-1_3B` (`Model_Lite` + LTX VAE + `wav2vec2-base-960h`), and install CUDA 12.8 PyTorch + `flash_attn`.
+  2. Implement `FlashHeadLiteBackend.render_audio_chunk()` in `src/talking_head/renderer/flashhead_backend.py` using a 33-frame (1.32 s) streaming audio accumulator + continuous near-silent idle loop so the face breathes smoothly without freezing.
 
 ---
 
@@ -96,11 +98,7 @@ Pick **one** backend to complete first on your CUDA box (both share the exact sa
 Once Phases 1–3 are running end-to-end on real hardware:
 
 1. **Smart Turn v3.2 + Silero VAD (`src/talking_head/orchestrator/vad.py`):**
-   - Download `smart-turn-v3.0.onnx` (8 MB INT8) from `huggingface.co/pipecat-ai/smart-turn-v3` and install `uv sync --extra vad`.
-   - Wire Silero VAD for speech framing + run `self._smart_turn_session.run(...)` on pause boundaries so the avatar waits naturally when you pause mid-thought ("umm...") instead of cutting you off after 650 ms.
-2. **Echo Cancellation & AudioWorklet (`web/app.js`):**
-   - Replace `ScriptProcessorNode` with an `AudioWorkletNode` and pass `{ echoCancellation: true, noiseSuppression: true, autoGainControl: true }` to `getUserMedia` so speaker audio doesn't falsely trigger `vad_barge_in` when not wearing headphones.
-3. **Optional Transport Upgrade (if LAN JPEG+PCM shows A/V drift):**
-   - Swap the browser frame/audio WebSocket stream to WebRTC (`aiortc` or Pipecat `SmallWebRTCTransport`) for hardware H.264/VP8 encoding and native jitter-buffer A/V sync.
-4. **Optional CUDA Streaming STT Experiment:**
-   - Benchmark **NVIDIA Nemotron Speech Streaming 0.6B** (~1.5 GB VRAM on the 4090) against Mac MLX `Parakeet TDT v3` / `Voxtral Mini 4B Realtime` using the X-Ray latency waterfall.
+   - Download `smart-turn-v3.2-cpu.onnx` (~8 MB INT8, BSD-2-Clause) from `huggingface.co/pipecat-ai/smart-turn-v3` and install `uv sync --extra vad`.
+   - Wire Silero VAD framing + `self._smart_turn_session.run(...)` on pause boundaries so the avatar waits naturally when you pause mid-thought ("umm...") instead of cutting off after 650 ms.
+2. **Optional WebRTC Transport (No-Headphones Speaker Demos):**
+   - Browser Web Audio + `AudioWorklet` with `echoCancellation: true` works well with headphones; for open-speaker family demos without headsets, upgrading frame/audio transport to WebRTC (`aiortc` or LiveKit) gives hardware NVENC H.264 plus reliable browser Acoustic Echo Cancellation on `<video>` tracks.

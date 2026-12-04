@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Inspectable, low-latency, two-machine talking-head avatar pipeline (Mac MLX/heylookitsanllm + RTX 4090 CUDA renderer)"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.12"
+requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
@@ -17,6 +17,7 @@ dependencies = [
     "pydantic>=2.10.0",
     "numpy>=2.0.0",
     "Pillow>=11.0.0",
+    "tomli>=2.0.1; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]

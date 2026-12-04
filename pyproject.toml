@@ -30,7 +30,7 @@ webrtc = [
 ]
 renderer-cuda = [
     # Install PyTorch CUDA wheel separately for your CUDA toolkit version, e.g.:
-    # uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+    # uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu134
     "opencv-python-headless>=4.10.0",
     "einops>=0.8.0",
     "diffusers>=0.32.0",

@@ -9,14 +9,14 @@
 #
 # Usage (from the talking-head repo root on your Ubuntu RTX 4090 box):
 #   bash scripts/setup_4090_musetalk.sh [target_dir]
-#   PYTHON_VERSION=3.14 CUDA_TAG=cu128 bash scripts/setup_4090_musetalk.sh
+#   PYTHON_VERSION=3.14 CUDA_TAG=cu134 bash scripts/setup_4090_musetalk.sh
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STACK_DIR="${1:-${REPO_ROOT}/vendor/musetalk-stack}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.14}"
-CUDA_TAG="${CUDA_TAG:-cu128}"
+CUDA_TAG="${CUDA_TAG:-cu134}"
 VENV_DIR="${STACK_DIR}/.venv"
 MUSETALK_DIR="${STACK_DIR}/MuseTalk"
 
@@ -59,9 +59,18 @@ else
 fi
 
 echo "==> Installing latest CUDA PyTorch (${CUDA_TAG}) for Python ${PYTHON_VERSION}"
-if ! ${PIP_INSTALL} torch torchvision torchaudio --index-url "https://download.pytorch.org/whl/${CUDA_TAG}"; then
-  echo "    Stable ${CUDA_TAG} wheel unavailable for Python ${PYTHON_VERSION}; trying nightly/${CUDA_TAG}..."
-  ${PIP_INSTALL} --pre torch torchvision torchaudio --index-url "https://download.pytorch.org/whl/nightly/${CUDA_TAG}"
+if ! "${VENV_DIR}/bin/python" -c "import torch; assert '+${CUDA_TAG}' in torch.__version__ and torch.cuda.is_available()" >/dev/null 2>&1; then
+  REINSTALL_FLAGS=""
+  if command -v uv >/dev/null 2>&1; then
+    REINSTALL_FLAGS="--reinstall-package torch --reinstall-package torchvision"
+  else
+    REINSTALL_FLAGS="--force-reinstall"
+  fi
+  if ! ${PIP_INSTALL} ${REINSTALL_FLAGS} torch torchvision --index-url "https://download.pytorch.org/whl/${CUDA_TAG}"; then
+    echo "    Stable ${CUDA_TAG} wheel unavailable for Python ${PYTHON_VERSION}; trying nightly/${CUDA_TAG}..."
+    ${PIP_INSTALL} --pre ${REINSTALL_FLAGS} torch torchvision --index-url "https://download.pytorch.org/whl/nightly/${CUDA_TAG}"
+  fi
+  ${PIP_INSTALL} torchaudio --index-url "https://download.pytorch.org/whl/${CUDA_TAG}" --no-deps || true
 fi
 
 echo "==> Verifying CUDA PyTorch build (refusing silent +cpu fallback)"

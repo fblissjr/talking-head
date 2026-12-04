@@ -16,7 +16,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STACK_DIR="${1:-${REPO_ROOT}/vendor/flashhead-stack}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.14}"
-CUDA_TAG="${CUDA_TAG:-cu128}"
+CUDA_TAG="${CUDA_TAG:-cu134}"
 VENV_DIR="${STACK_DIR}/.venv"
 FLASHHEAD_DIR="${STACK_DIR}/SoulX-FlashHead"
 CKPT_ROOT="${STACK_DIR}/checkpoints"
@@ -56,9 +56,17 @@ else
 fi
 
 echo "==> Installing latest CUDA PyTorch (${CUDA_TAG}) + FlashHead dependencies"
-if ! ${PIP_INSTALL} torch torchvision --index-url "https://download.pytorch.org/whl/${CUDA_TAG}"; then
-  echo "    Stable ${CUDA_TAG} wheel unavailable for Python ${PYTHON_VERSION}; trying nightly/${CUDA_TAG}..."
-  ${PIP_INSTALL} --pre torch torchvision --index-url "https://download.pytorch.org/whl/nightly/${CUDA_TAG}"
+if ! "${VENV_DIR}/bin/python" -c "import torch; assert '+${CUDA_TAG}' in torch.__version__ and torch.cuda.is_available()" >/dev/null 2>&1; then
+  REINSTALL_FLAGS=""
+  if command -v uv >/dev/null 2>&1; then
+    REINSTALL_FLAGS="--reinstall-package torch --reinstall-package torchvision"
+  else
+    REINSTALL_FLAGS="--force-reinstall"
+  fi
+  if ! ${PIP_INSTALL} ${REINSTALL_FLAGS} torch torchvision --index-url "https://download.pytorch.org/whl/${CUDA_TAG}"; then
+    echo "    Stable ${CUDA_TAG} wheel unavailable for Python ${PYTHON_VERSION}; trying nightly/${CUDA_TAG}..."
+    ${PIP_INSTALL} --pre ${REINSTALL_FLAGS} torch torchvision --index-url "https://download.pytorch.org/whl/nightly/${CUDA_TAG}"
+  fi
 fi
 "${VENV_DIR}/bin/python" -c "import torch; print('torch:', torch.__version__, 'cuda:', torch.version.cuda); assert torch.cuda.is_available(), 'CUDA not available'"
 
@@ -68,31 +76,47 @@ FILTERED_REQ="${STACK_DIR}/requirements.filtered.txt"
 "${VENV_DIR}/bin/python" - "${FLASHHEAD_DIR}/requirements.txt" "${FILTERED_REQ}" <<'PY'
 import re, sys
 src, dst = sys.argv[1], sys.argv[2]
-skip = {"torch", "torchvision", "torchaudio", "mediapipe", "flash-attn", "flash_attn"}
+skip = {
+    "torch",
+    "torchvision",
+    "torchaudio",
+    "xformers",
+    "mediapipe",
+    "flash-attn",
+    "flash_attn",
+    "triton",
+}
 kept, skipped = [], []
 with open(src, encoding="utf-8") as f:
     for raw in f:
-        line = raw.strip()
-        if not line or line.startswith("#"):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
             continue
         pkg = re.split(r"[=<>!~;\[@\s]", line, maxsplit=1)[0].lower()
-        if pkg in skip:
+        if pkg in skip or pkg.startswith("nvidia-"):
             skipped.append(line)
             continue
-        kept.append(raw)
+        # Relax exact == pins and legacy upper-bounds so cp314 wheels resolve cleanly
+        relaxed = re.sub(r"==\s*", ">=", line)
+        relaxed = re.sub(r",\s*<[^,;]+", "", relaxed)
+        kept.append(relaxed + "\n")
 with open(dst, "w", encoding="utf-8") as f:
     f.writelines(kept)
 if skipped:
-    print("    Filtered upstream pins (handled separately for Python 3.14/CUDA):", ", ".join(skipped))
+    print("    Skipped legacy/CUDA pins:", ", ".join(skipped))
+print("    Installing relaxed requirements:", ", ".join(x.strip() for x in kept))
 PY
 
 ${PIP_INSTALL} -r "${FILTERED_REQ}"
 ${PIP_INSTALL} mediapipe || \
   echo "    NOTE: mediapipe has no wheel for Python ${PYTHON_VERSION}; talking-head will use aspect-preserving portrait crop (use_face_crop=False)."
+${PIP_INSTALL} xformers --index-url "https://download.pytorch.org/whl/${CUDA_TAG}" --no-deps || \
+  echo "    NOTE: xformers wheel unavailable for Python ${PYTHON_VERSION}/${CUDA_TAG}; PyTorch native SDPA/FlashAttention will be used."
 ${PIP_INSTALL} flash-attn --no-build-isolation || \
   echo "    NOTE: flash-attn build/wheel skipped for Python ${PYTHON_VERSION}; re-run with PYTHON_VERSION=3.12 or install a matching cp${PYTHON_VERSION//./} wheel."
 
 ${PIP_INSTALL} -e "${REPO_ROOT}"
+"${VENV_DIR}/bin/python" -c "import torch; print('Final torch:', torch.__version__, 'cuda:', torch.version.cuda); assert torch.cuda.is_available(), 'CUDA lost after dependency install'"
 
 echo "==> Downloading SoulX-FlashHead-1_3B Lite + wav2vec2-base-960h checkpoints"
 HF_CLI="${VENV_DIR}/bin/hf"

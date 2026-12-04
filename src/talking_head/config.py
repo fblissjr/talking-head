@@ -18,23 +18,29 @@ from pydantic import BaseModel, Field
 class OrchestratorConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8765
-    default_persona: str = "babushka"
+    # Default avatar portrait shown in the UI and sent to the renderer on session start.
+    default_persona: str = "teacher"
+    # Eagerly dispatch first speakable clauses to TTS while LLM is still streaming.
+    chunking_enabled: bool = True
 
 
 class HeylookConfig(BaseModel):
     backend: Literal["heylook_messages", "mock"] = "heylook_messages"
-    base_url: str = "http://127.0.0.1:8080"
+    base_url: str = "http://127.0.0.1:8000"
+    api_key: str = ""
     model: str = ""
     thinking_enabled: bool = False
     thinking_budget_tokens: int = 128
-    max_tokens: int = 180
-    temperature: float = 0.7
+    # Optional overrides; None defers to heylook's 4-layer sampler cascade.
+    max_tokens: int | None = 180
+    temperature: float | None = None
     timeout_seconds: float = 30.0
 
 
 class STTConfig(BaseModel):
     backend: Literal["heylook_audio", "openai_compat", "mock"] = "heylook_audio"
-    base_url: str = "http://127.0.0.1:8080"
+    base_url: str = "http://127.0.0.1:8081"
+    api_key: str = ""
     model: str = "mlx-community/parakeet-tdt-0.6b-v3"
     language: str = "en"
     timeout_seconds: float = 15.0
@@ -42,7 +48,8 @@ class STTConfig(BaseModel):
 
 class TTSConfig(BaseModel):
     backend: Literal["heylook_audio", "openai_compat", "mock"] = "heylook_audio"
-    base_url: str = "http://127.0.0.1:8080"
+    base_url: str = "http://127.0.0.1:8081"
+    api_key: str = ""
     model: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
     voice: str = "default"
     ref_audio_path: str = ""
@@ -55,6 +62,7 @@ class VADConfig(BaseModel):
     backend: Literal["energy", "silero_smart_turn"] = "energy"
     silence_ms: int = 650
     min_speech_ms: int = 220
+    pre_roll_ms: int = 250
     rms_threshold: float = 0.015
     smart_turn_onnx_path: str = ""
 
@@ -66,8 +74,17 @@ class RendererConfig(BaseModel):
     backend: Literal["mock", "musetalk", "flashhead_lite"] = "mock"
     target_fps: int = 25
     jpeg_quality: int = 82
+    show_inpaint_box: bool = False
     musetalk_repo_dir: str = ""
+    # Directory created by `talking-head-prep-avatar` (or a parent dir containing `<persona_id>/` kits).
+    musetalk_avatar_dir: str = ""
     musetalk_idle_video: str = ""
+    musetalk_version: Literal["v15", "v1"] = "v15"
+    musetalk_batch_size: int = 8
+    musetalk_whisper_dir: str = ""
+    musetalk_vae_dir: str = ""
+    musetalk_unet_model_path: str = ""
+    musetalk_unet_config: str = ""
     flashhead_repo_dir: str = ""
     flashhead_ckpt_dir: str = ""
     flashhead_portrait: str = ""

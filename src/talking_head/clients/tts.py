@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import uuid
 from dataclasses import dataclass
 from typing import AsyncIterator, Protocol
 
@@ -42,8 +43,18 @@ class HTTPTTSClient:
 
     def __init__(self, config: TTSConfig) -> None:
         self._cfg = config
+        headers: dict[str, str] = {}
+        if config.api_key:
+            headers["x-api-key"] = config.api_key
+        elif config.backend == "heylook_audio":
+            from talking_head.clients.heylook import resolve_heylook_api_key
+
+            key = resolve_heylook_api_key()
+            if key:
+                headers["x-api-key"] = key
         self._client = httpx.AsyncClient(
             base_url=config.base_url.rstrip("/"),
+            headers=headers,
             timeout=httpx.Timeout(connect=5.0, read=config.timeout_seconds, write=10.0, pool=5.0),
         )
 
@@ -68,7 +79,10 @@ class HTTPTTSClient:
         buf = bytearray()
         checked_wav_header = False
 
-        async with self._client.stream("POST", "/v1/audio/speech", json=payload) as resp:
+        req_headers = {"X-Request-ID": f"th-tts-{uuid.uuid4().hex}"}
+        async with self._client.stream(
+            "POST", "/v1/audio/speech", json=payload, headers=req_headers
+        ) as resp:
             if resp.status_code >= 400:
                 body = await resp.aread()
                 raise RuntimeError(

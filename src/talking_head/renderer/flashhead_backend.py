@@ -78,7 +78,11 @@ class FlashHeadLiteBackend(AvatarBackend):
         )
 
     async def configure(
-        self, *, portrait_b64: str | None = None, persona_id: str | None = None
+        self,
+        *,
+        portrait_b64: str | None = None,
+        persona_id: str | None = None,
+        show_inpaint_box: bool | None = None,
     ) -> None:
         if portrait_b64:
             raw = base64.b64decode(portrait_b64.split(",", 1)[-1])
@@ -114,6 +118,7 @@ class FlashHeadLiteBackend(AvatarBackend):
         pcm16: bytes,
         sample_rate: int,
         text: str = "",
+        is_final: bool = False,
     ) -> AsyncIterator[RenderedFrameEvent]:
         """Run SoulX-FlashHead-1.3B Lite streaming chunk synthesis on the 4090.
 

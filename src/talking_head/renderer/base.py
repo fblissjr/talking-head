@@ -30,9 +30,13 @@ class AvatarBackend(ABC):
 
     @abstractmethod
     async def configure(
-        self, *, portrait_b64: str | None = None, persona_id: str | None = None
+        self,
+        *,
+        portrait_b64: str | None = None,
+        persona_id: str | None = None,
+        show_inpaint_box: bool | None = None,
     ) -> None:
-        """Swap active reference portrait or persona at runtime."""
+        """Swap active reference portrait, persona, or X-Ray debug overlay at runtime."""
 
     @abstractmethod
     async def render_idle_frame(self, frame_index: int) -> RenderedFrameEvent:
@@ -47,8 +51,13 @@ class AvatarBackend(ABC):
         pcm16: bytes,
         sample_rate: int,
         text: str = "",
+        is_final: bool = False,
     ) -> AsyncIterator[RenderedFrameEvent]:
-        """Turn one streaming PCM16 audio slice into synchronized video frames."""
+        """Turn one streaming PCM16 audio slice into synchronized video frames.
+
+        When `is_final=True` (possibly with empty `pcm16`), flush any buffered
+        trailing audio so chunk-windowed neural renderers emit the tail cleanly.
+        """
 
     async def abort(self, turn_id: str) -> None:
         """Flush any queued work for an interrupted turn."""
@@ -62,7 +71,11 @@ def create_renderer_backend(config: RendererConfig) -> AvatarBackend:
     if config.backend == "mock":
         from talking_head.renderer.mock_backend import MockAvatarBackend
 
-        return MockAvatarBackend(target_fps=config.target_fps, jpeg_quality=config.jpeg_quality)
+        return MockAvatarBackend(
+            target_fps=config.target_fps,
+            jpeg_quality=config.jpeg_quality,
+            show_inpaint_box=config.show_inpaint_box,
+        )
     if config.backend == "musetalk":
         from talking_head.renderer.musetalk_backend import MuseTalkBackend
 

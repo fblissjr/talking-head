@@ -102,3 +102,68 @@ async def test_barge_in_abort_cancels_heylook_and_renderer() -> None:
         assert aborts[0]["reason"] == "vad_barge_in"
     finally:
         await renderer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_bad_saas_chunking_off_buffers_single_clause_and_tracks_cache() -> None:
+    events: list[dict] = []
+
+    async def emit(ev: dict) -> None:
+        events.append(ev)
+
+    llm = MockHeylookClient(token_delay_s=0.001)
+    stt = MockSTTClient()
+    tts = MockTTSClient(sample_rate=24000, chunk_ms=160)
+    renderer = InProcessRendererClient(MockAvatarBackend(target_fps=15))
+
+    manager = TurnManager(
+        llm=llm,
+        stt=stt,
+        tts=tts,
+        renderer=renderer,
+        emit=emit,
+        chunking_enabled=False,
+    )
+    await renderer.connect(manager.on_renderer_frame)
+
+    try:
+        await manager.start_text_turn("Why is the sky blue?")
+        m1 = await manager.wait_active_turn()
+        assert m1 is not None
+        assert m1.chunking_enabled is False
+        t1_clauses = [e for e in events if e["type"] == "tts_clause" and e["turn_id"] == m1.turn_id]
+        assert len(t1_clauses) == 1
+        # Speaking state cleared by explicit turn-end flush
+        assert len(renderer._speaking_turns) == 0
+
+        await manager.start_text_turn("Tell me more")
+        m2 = await manager.wait_active_turn()
+        assert m2 is not None
+        assert m2.llm_cache_outcome == "reused"
+        assert m2.llm_cache_read_tokens == 96
+    finally:
+        await renderer.aclose()
+
+
+def test_vad_pre_roll_preserves_audio_before_speech_start() -> None:
+    from talking_head.config import VADConfig
+    from talking_head.orchestrator.vad import TurnEndpointDetector
+
+    cfg = VADConfig(rms_threshold=0.05, silence_ms=100, min_speech_ms=100, pre_roll_ms=100)
+    vad = TurnEndpointDetector(cfg, sample_rate=16000)
+
+    # 100ms quiet pre-roll with recognizable low-amplitude marker (value 100 -> rms ~0.003)
+    quiet = (np.ones(1600, dtype="<i2") * 100).tobytes()
+    loud = (np.ones(2000, dtype="<i2") * 10000).tobytes()  # 125ms speech
+    silence = (np.zeros(2000, dtype="<i2")).tobytes()  # 125ms silence
+
+    assert all(ev.kind == "rms" for ev in vad.push_pcm16(quiet))
+    start_evs = vad.push_pcm16(loud)
+    assert any(ev.kind == "speech_start" for ev in start_evs)
+    end_evs = vad.push_pcm16(silence)
+    ready = [ev for ev in end_evs if ev.kind == "utterance_ready"]
+    assert len(ready) == 1
+    # Utterance includes pre-roll + speech + trailing silence
+    assert len(ready[0].pcm16) == len(quiet) + len(loud) + len(silence)
+    first_sample = np.frombuffer(ready[0].pcm16[:2], dtype="<i2")[0]
+    assert first_sample == 100

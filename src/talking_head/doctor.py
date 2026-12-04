@@ -1,0 +1,277 @@
+"""Live-stack diagnostic & smoke-test CLI (`talking-head-check`).
+
+Probes your configured Mac (`heylookitsanllm` + STT/TTS) and RTX 4090
+(`talking-head-renderer`) endpoints and prints an actionable status table
+before you open the browser UI.
+
+Usage:
+    uv run talking-head-check --config talking-head.toml
+    uv run talking-head-check --config talking-head.toml --probe-tts
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+import time
+from dataclasses import dataclass
+from urllib.parse import urlparse
+
+import httpx
+
+from talking_head.clients.heylook import HeylookMessagesClient, resolve_heylook_api_key
+from talking_head.config import AppConfig, load_config
+
+
+@dataclass
+class CheckResult:
+    name: str
+    status: str  # "OK" | "WARN" | "FAIL" | "MOCK"
+    detail: str
+
+
+def ws_url_to_http_health(ws_url: str) -> str:
+    """Convert `ws://host:port/ws/render` -> `http://host:port/health`."""
+    parsed = urlparse(ws_url)
+    scheme = "https" if parsed.scheme == "wss" else "http"
+    netloc = parsed.netloc or "127.0.0.1:8766"
+    return f"{scheme}://{netloc}/health"
+
+
+async def check_heylook(cfg: AppConfig) -> CheckResult:
+    h = cfg.heylook
+    if h.backend == "mock":
+        return CheckResult("LLM (heylook)", "MOCK", "mock backend configured (offline)")
+
+    key = resolve_heylook_api_key(h.api_key)
+    headers = {"x-api-key": key} if key else {}
+    base = h.base_url.rstrip("/")
+
+    try:
+        async with httpx.AsyncClient(base_url=base, headers=headers, timeout=5.0) as client:
+            health = await client.get("/health")
+            if health.status_code >= 400:
+                return CheckResult(
+                    "LLM (heylook)", "FAIL", f"{base}/health -> HTTP {health.status_code}"
+                )
+
+            caps_resp = await client.get("/v1/capabilities")
+            if caps_resp.status_code == 401:
+                return CheckResult(
+                    "LLM (heylook)",
+                    "FAIL",
+                    f"401 auth_required at {base} (set [heylook].api_key, HEYLOOK_API_KEY, or ~/.heylook/api_key)",
+                )
+            if caps_resp.status_code == 503:
+                return CheckResult(
+                    "LLM (heylook)", "FAIL", f"503 at {base}/v1/capabilities: {caps_resp.text[:160]}"
+                )
+            server_ver = (
+                caps_resp.json().get("server_version", "?") if caps_resp.status_code == 200 else "?"
+            )
+
+            # Query currently resident models if metrics route is available
+            resident: list[str] = []
+            try:
+                met = await client.get("/v1/system/metrics")
+                if met.status_code == 200:
+                    models_map = met.json().get("models")
+                    if isinstance(models_map, dict):
+                        resident = list(models_map.keys())
+            except Exception:
+                pass
+
+        hl_client = HeylookMessagesClient(h)
+        try:
+            infos = await hl_client.list_model_info()
+        finally:
+            await hl_client.aclose()
+
+        chat_models = [m for m in infos if m.supports_chat]
+        if not chat_models:
+            return CheckResult(
+                "LLM (heylook)",
+                "FAIL",
+                f"v{server_ver} reachable at {base}, but 0 chat-capable models found in /v1/models",
+            )
+
+        target = h.model or chat_models[0].id
+        match = next((m for m in chat_models if m.id == target), None)
+        if match is None:
+            ids = ", ".join(m.id for m in chat_models[:5])
+            return CheckResult(
+                "LLM (heylook)",
+                "FAIL",
+                f"Configured model {target!r} not in chat models ({ids})",
+            )
+
+        caps_str = ",".join(sorted(match.capabilities)) or "unreported"
+        res_str = f"resident={resident}" if resident else "cold (will load on first turn)"
+        return CheckResult(
+            "LLM (heylook)",
+            "OK",
+            f"v{server_ver} @ {base} | model={match.id} [{caps_str}] | {res_str}",
+        )
+    except Exception as exc:
+        return CheckResult("LLM (heylook)", "FAIL", f"{base}: {exc}")
+
+
+async def check_audio_endpoint(
+    name: str,
+    *,
+    backend: str,
+    base_url: str,
+    model: str,
+    api_key: str,
+    probe_tts: bool = False,
+    tts_voice: str = "default",
+) -> CheckResult:
+    if backend == "mock":
+        return CheckResult(name, "MOCK", "mock backend configured (offline)")
+
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["x-api-key"] = api_key
+    elif backend == "heylook_audio":
+        key = resolve_heylook_api_key()
+        if key:
+            headers["x-api-key"] = key
+
+    base = base_url.rstrip("/")
+    try:
+        async with httpx.AsyncClient(base_url=base, headers=headers, timeout=15.0) as client:
+            # Probe either /health or /v1/models (mlx_audio.server exposes /v1/models & /)
+            reachable = False
+            last_status = 0
+            for path in ("/health", "/v1/models", "/"):
+                r = await client.get(path)
+                last_status = r.status_code
+                if r.status_code == 401:
+                    return CheckResult(name, "FAIL", f"401 auth_required at {base}{path}")
+                if r.status_code < 400:
+                    reachable = True
+                    break
+
+            if not reachable:
+                return CheckResult(name, "FAIL", f"{base} unreachable (HTTP {last_status})")
+
+            if not probe_tts:
+                return CheckResult(name, "OK", f"{backend} @ {base} | model={model}")
+
+            t0 = time.perf_counter()
+            ttfa_ms: float | None = None
+            total_bytes = 0
+            first_bytes = b""
+            sr_hdr = ""
+            async with client.stream(
+                "POST",
+                "/v1/audio/speech",
+                json={
+                    "model": model,
+                    "input": "Hello there.",
+                    "voice": tts_voice,
+                    "response_format": "pcm",
+                    "stream": True,
+                },
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                    return CheckResult(
+                        name, "FAIL", f"POST /v1/audio/speech -> {resp.status_code}: {body}"
+                    )
+                sr_hdr = resp.headers.get("x-audio-sample-rate", "(unspecified)")
+                async for chunk in resp.aiter_bytes():
+                    if not chunk:
+                        continue
+                    if ttfa_ms is None:
+                        ttfa_ms = (time.perf_counter() - t0) * 1000.0
+                    if len(first_bytes) < 16:
+                        first_bytes += chunk[: 16 - len(first_bytes)]
+                    total_bytes += len(chunk)
+
+            is_wav = first_bytes[:4] == b"RIFF" and first_bytes[8:12] == b"WAVE"
+            fmt_note = "WARN: RIFF/WAV header returned (strip-handled; prefer raw pcm)" if is_wav else "raw PCM16"
+            status = "WARN" if is_wav else "OK"
+            return CheckResult(
+                name,
+                status,
+                f"{base} | TTFA={ttfa_ms or 0:.0f} ms | {total_bytes} B | sr={sr_hdr} | {fmt_note}",
+            )
+    except Exception as exc:
+        return CheckResult(name, "FAIL", f"{base}: {exc}")
+
+
+async def check_renderer(cfg: AppConfig) -> CheckResult:
+    r = cfg.renderer
+    health_url = ws_url_to_http_health(r.ws_url)
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(health_url)
+            if resp.status_code >= 400:
+                return CheckResult(
+                    "Renderer (4090)", "FAIL", f"{health_url} -> HTTP {resp.status_code}"
+                )
+            body = resp.json()
+            backend = body.get("backend", "?")
+            fps = body.get("target_fps", "?")
+            vram = body.get("vram_mb")
+            vram_s = f"{vram:.0f} MiB VRAM" if isinstance(vram, (int, float)) else "CPU/no-CUDA"
+            return CheckResult(
+                "Renderer (4090)",
+                "OK",
+                f"{health_url} | backend={backend} | {fps} FPS | {vram_s}",
+            )
+    except Exception as exc:
+        return CheckResult("Renderer (4090)", "FAIL", f"{health_url}: {exc}")
+
+
+async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckResult]:
+    return list(
+        await asyncio.gather(
+            check_heylook(cfg),
+            check_audio_endpoint(
+                "STT",
+                backend=cfg.stt.backend,
+                base_url=cfg.stt.base_url,
+                model=cfg.stt.model,
+                api_key=cfg.stt.api_key,
+            ),
+            check_audio_endpoint(
+                "TTS",
+                backend=cfg.tts.backend,
+                base_url=cfg.tts.base_url,
+                model=cfg.tts.model,
+                api_key=cfg.tts.api_key,
+                probe_tts=probe_tts,
+                tts_voice=cfg.tts.voice,
+            ),
+            check_renderer(cfg),
+        )
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Verify talking-head live endpoints (Mac + 4090)")
+    parser.add_argument("--config", type=str, default=None, help="Path to talking-head.toml")
+    parser.add_argument(
+        "--probe-tts",
+        action="store_true",
+        help="Run a 2-word live streaming PCM16 TTS synthesis probe and measure TTFA",
+    )
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    results = asyncio.run(run_checks(cfg, probe_tts=args.probe_tts))
+
+    failed = False
+    for r in results:
+        print(f"[{r.status:4s}] {r.name:16s}  {r.detail}")
+        if r.status == "FAIL":
+            failed = True
+
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

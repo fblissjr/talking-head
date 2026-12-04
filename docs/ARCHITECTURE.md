@@ -50,21 +50,35 @@ Browser plays synchronized audio + JPEG frame stream and updates the X-Ray laten
 
 ## Wiring Your RTX 4090 Backends
 
-> **Implementation status:** The WebSocket renderer server (`talking-head-renderer`), CUDA/checkpoint validation in `warmup()`, idle frame streaming, and `mock` backend are working today. The per-chunk inference loops inside `MuseTalkBackend.render_audio_chunk()` and `FlashHeadLiteBackend.render_audio_chunk()` are currently explicit `NotImplementedError` stubs — see [`docs/NEXT_STEPS.md`](NEXT_STEPS.md#phase-3--wire-the-rtx-4090-neural-avatar-backend) for the exact Phase 3 hookup steps.
+> **Implementation status:** The WebSocket renderer server (`talking-head-renderer`, with strict per-session FIFO queueing), **MuseTalk 1.5** streaming inference (`musetalk_backend.py`) + offline loop preprocessor (`talking-head-prep-avatar`), and `mock` backend are implemented. `FlashHeadLiteBackend.render_audio_chunk()` remains an explicit Phase 3B stub — see [`docs/NEXT_STEPS.md`](NEXT_STEPS.md) for the exact bring-up checklist.
 
-### MuseTalk 1.5 Setup
-1. Clone `https://github.com/TMElyralab/MuseTalk` on your 4090 box and download v1.5 weights.
-2. Prepare a 5–15 second idle/gesturing 9:16 portrait loop MP4 (recorded or generated offline with Wan 2.2 / LTX-Video).
-3. Implement `MuseTalkBackend.render_audio_chunk()` in `src/talking_head/renderer/musetalk_backend.py`.
-4. Set `[renderer]` in `talking-head.toml`:
+### MuseTalk 1.5 Setup (Recommended First — Lowest Latency, 1080p)
+1. On your Ubuntu RTX 4090 box, run the isolated Python 3.10 setup script (isolates upstream `mmcv`/`mmpose` from Python 3.12+):
+   ```bash
+   bash scripts/setup_4090_musetalk.sh
+   ```
+2. Generate a 5–12 s idle/listening 9:16 portrait loop MP4 (e.g., via MiniMax H3 6-step or Google Gemini Omni 1.2 Flash) and preprocess it into a ready-to-stream avatar kit:
+   ```bash
+   ./vendor/musetalk-stack/.venv-py310/bin/talking-head-prep-avatar \
+     --video /path/to/ms_sterling_idle.mp4 \
+     --out-dir ./vendor/musetalk-stack/avatars/teacher \
+     --musetalk-repo ./vendor/musetalk-stack/MuseTalk
+   ```
+   Inspect `avatars/teacher/preview_inpaint.jpg` to verify the lower-face crop box. (Prep additional personas like `avatars/babushka/` to enable live persona hot-swapping from the UI.)
+3. Set `[renderer]` in `talking-head.toml`:
    ```toml
    backend = "musetalk"
    musetalk_repo_dir = "/path/to/MuseTalk"
-   musetalk_idle_video = "/path/to/babushka_idle.mp4"
+   musetalk_avatar_dir = "/path/to/avatars"
+   musetalk_version = "v15"
    ```
-5. Launch on the 4090 box:
+4. Launch on the 4090 box:
    ```bash
-   uv run talking-head-renderer --config talking-head.toml
+   ./vendor/musetalk-stack/.venv-py310/bin/talking-head-renderer --config talking-head.toml
+   ```
+5. Verify Mac + 4090 connectivity from the Mac before opening the browser:
+   ```bash
+   uv run talking-head-check --config talking-head.toml --probe-tts
    ```
 
 ### SoulX-FlashHead-1.3B Lite Setup

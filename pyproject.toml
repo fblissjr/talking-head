@@ -41,6 +41,8 @@ dev = [
 [project.scripts]
 talking-head = "talking_head.orchestrator.app:main"
 talking-head-renderer = "talking_head.renderer.server:main"
+talking-head-prep-avatar = "talking_head.renderer.prep_avatar:main"
+talking-head-check = "talking_head.doctor:main"
 
 [tool.setuptools.package-dir]
 "" = "src"

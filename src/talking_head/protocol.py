@@ -17,6 +17,19 @@ class Persona(BaseModel):
 
 
 DEFAULT_PERSONAS: dict[str, Persona] = {
+    "teacher": Persona(
+        id="teacher",
+        name="Ms. Sterling (AI Teacher)",
+        tagline="Overly enthusiastic ed-tech avatar — straight out of 'Learning from AI Teachers'",
+        system_prompt=(
+            "You are Ms. Sterling, an overly cheerful AI classroom tutor on a live video call. "
+            "Keep replies to 1-3 short spoken sentences with zero markdown, bullets, or asterisks. "
+            "Praise the student's question with slightly uncanny corporate-teacher enthusiasm, "
+            "pivot back to an elementary learning objective, and end with a perky check-in question."
+        ),
+        voice="default",
+        badge="AI TUTOR · LIVE",
+    ),
     "babushka": Persona(
         id="babushka",
         name="Babushka Olga",
@@ -65,6 +78,9 @@ class TurnMetrics(BaseModel):
     llm_thinking_tokens: int = 0
     llm_output_tokens: int = 0
     llm_prompt_tokens: int = 0
+    llm_cache_read_tokens: int | None = None
+    llm_cache_outcome: str | None = None
+    llm_cache_cause: str | None = None
     llm_tok_per_sec: float | None = None
     tts_first_audio_ms: float | None = None
     tts_chunks: int = 0
@@ -75,6 +91,7 @@ class TurnMetrics(BaseModel):
     e2e_first_frame_ms: float | None = None
     aborted: bool = False
     vision_attached: bool = False
+    chunking_enabled: bool = True
     heylook_request_id: str | None = None
     heylook_perf: dict[str, Any] = Field(default_factory=dict)
 
@@ -86,7 +103,7 @@ class RenderChunkRequest(BaseModel):
     turn_id: str
     chunk_index: int
     sample_rate: int
-    pcm16_b64: str
+    pcm16_b64: str = ""
     text: str = ""
     is_final: bool = False
 
@@ -100,6 +117,7 @@ class RenderConfigureRequest(BaseModel):
     type: Literal["configure"] = "configure"
     portrait_b64: str | None = None
     persona_id: str | None = None
+    show_inpaint_box: bool | None = None
 
 
 class RenderedFrameEvent(BaseModel):
@@ -109,6 +127,8 @@ class RenderedFrameEvent(BaseModel):
     turn_id: str
     chunk_index: int
     frame_index: int
+    pts_ms: float = 0.0
+    duration_ms: float = 40.0
     jpeg_b64: str
     pcm16_b64: str = ""
     sample_rate: int = 24000
@@ -118,3 +138,5 @@ class RenderedFrameEvent(BaseModel):
     backend: str = "mock"
     is_idle: bool = False
     is_chunk_final: bool = False
+    is_turn_final: bool = False
+    inpaint_bbox: list[int] | None = None

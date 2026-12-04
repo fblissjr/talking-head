@@ -50,8 +50,18 @@ class HTTPSTTClient:
 
     def __init__(self, config: STTConfig) -> None:
         self._cfg = config
+        headers: dict[str, str] = {}
+        if config.api_key:
+            headers["x-api-key"] = config.api_key
+        elif config.backend == "heylook_audio":
+            from talking_head.clients.heylook import resolve_heylook_api_key
+
+            key = resolve_heylook_api_key()
+            if key:
+                headers["x-api-key"] = key
         self._client = httpx.AsyncClient(
             base_url=config.base_url.rstrip("/"),
+            headers=headers,
             timeout=httpx.Timeout(connect=5.0, read=config.timeout_seconds, write=10.0, pool=5.0),
         )
 

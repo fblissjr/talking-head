@@ -8,15 +8,15 @@ This document tracks **what works end-to-end today** vs. **what still needs to b
 
 | Component | File(s) | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| **Orchestrator + X-Ray UI** | `src/talking_head/orchestrator/app.py`, `web/` | **Working** | Full-duplex WebSocket, live latency waterfall, portrait upload, webcam JPEG capture, live persona/prompt editor, Interrupt/barge-in, clean disconnect teardown. |
-| **Streaming Clause Chunker** | `src/talking_head/chunking.py` | **Working** | Eagerly splits LLM `text_delta` into speakable clauses before full reply finishes. |
-| **`heylookitsanllm` LLM/VLM Client** | `src/talking_head/clients/heylook.py` | **Working** | Speaks native `POST /v1/messages` SSE (`thinking_delta`, `text_delta`, `message_stop.performance`), multimodal base64 image blocks, and `DELETE /v1/requests/{id}` on barge-in. *(Needs live smoke test against your local `heylook` server.)* |
-| **HTTP STT & Streaming TTS Clients** | `src/talking_head/clients/stt.py`, `clients/tts.py` | **Working** | Speaks `POST /v1/audio/transcriptions` (WAV upload) and streaming `POST /v1/audio/speech` (raw PCM16 / WAV-stripped). Waiting on a real server (`mlx_audio.server` or `heylook` `audio_api.py`). |
-| **4090 Renderer Transport + Mock** | `src/talking_head/renderer/server.py`, `mock_backend.py` | **Working** | Standalone WS server (`talking-head-renderer`), `/health`, abort handling, 25 FPS audio-reactive mock renderer. |
-| **MuseTalk 1.5 Backend** | `src/talking_head/renderer/musetalk_backend.py` | **Stubbed (`NotImplementedError`)** | `warmup()` validates CUDA/paths and preloads idle loop frames, but `render_audio_chunk()` still needs the actual MuseTalk 1.5 resample + whisper-feature + U-Net/VAE inpaint call. |
-| **SoulX-FlashHead Lite Backend** | `src/talking_head/renderer/flashhead_backend.py` | **Stubbed (`NotImplementedError`)** | `warmup()` validates CUDA/paths and calls `get_pipeline(..., model_type="lite")`, but `render_audio_chunk()` still needs the streaming audio cache + latent chunk generation call. |
-| **VAD / Smart Turn v3.2** | `src/talking_head/orchestrator/vad.py` | **Partial** | RMS energy VAD works; `silero_smart_turn` loads the ONNX session, but `push_pcm16()` does not yet run Silero VAD or Smart Turn v3.2 inference to score end-of-turn prosody. |
-| **Browser Mic Capture** | `web/app.js` | **Working (MVP)** | Uses `ScriptProcessorNode` (works everywhere, deprecated) + WS JPEG/PCM16 streaming. Upgrading to `AudioWorklet` + echo cancellation / WebRTC is Phase 4 polish. |
+| **Orchestrator + X-Ray UI** | `src/talking_head/orchestrator/app.py`, `web/` | **Working** | Full-duplex WS, PTS-locked A/V playback clock, instant `.stop()` barge-in, `AudioWorklet` mic capture (AEC/NS/AGC), live latency waterfall, KV-cache chip, **AI Teacher** persona, live "Eager Chunking" & "Show Inpaint Box" toggles. |
+| **Streaming Clause Chunker** | `src/talking_head/chunking.py` | **Working** | Eagerly splits LLM `text_delta` into speakable clauses (toggleable OFF in HUD to demonstrate commercial SaaS pauses). |
+| **`heylookitsanllm` LLM/VLM Client** | `src/talking_head/clients/heylook.py` | **Working (v2.0.272 aligned)** | Native `POST /v1/messages` SSE (`heylook_progress`, `ping`, `thinking_delta`, `text_delta`, `cache_read_input_tokens`, `performance.cache`), `x-api-key` resolution, `capabilities` filtering, 4-layer sampler cascade omission, and fresh per-request `X-Request-ID` + `DELETE /v1/requests/{id}`. |
+| **HTTP STT & Streaming TTS Clients** | `src/talking_head/clients/stt.py`, `clients/tts.py` | **Working** | `POST /v1/audio/transcriptions` + raw PCM16 streaming `POST /v1/audio/speech` with `X-Request-ID` and optional `x-api-key`. Ready for standalone `Neywa-Labs/mlx-audio` (`v0.6.9+`) or `heylook` audio routes (see [`docs/HEYLOOK_SESSION_HANDOFF.md`](HEYLOOK_SESSION_HANDOFF.md)). |
+| **4090 Renderer Transport + Mock** | `src/talking_head/renderer/server.py`, `mock_backend.py` | **Working** | Standalone WS server (`talking-head-renderer`) with strict per-session FIFO GPU queue, monotonic `pts_ms`, explicit `is_final` turn-end flush, idle heartbeat, and live inpaint-box debug overlay. |
+| **MuseTalk 1.5 Backend + Prep CLI** | `src/talking_head/renderer/musetalk_backend.py`, `prep_avatar.py`, `scripts/setup_4090_musetalk.sh` | **Implemented (needs 4090 hardware test)** | Resamples PCM16 -> 16 kHz with sliding 2-frame left context, runs FP16 Whisper + MuseTalk 1.5 U-Net + SD-VAE + blending, supports multi-persona hot-swap and live X-Ray inpaint bounding box. Includes isolated Py 3.10 4090 setup script and `talking-head-prep-avatar` CLI. |
+| **Live Stack Doctor CLI** | `src/talking_head/doctor.py` | **Working** | `uv run talking-head-check --config talking-head.toml --probe-tts` checks `heylook`, STT/TTS (including raw PCM16 streaming check), and 4090 renderer `/health`. |
+| **SoulX-FlashHead Lite Backend** | `src/talking_head/renderer/flashhead_backend.py` | **Stubbed (`NotImplementedError`)** | Phase 3B second backend (single-photo 512×512 full-head diffusion; ~1.3–2.5 s chunk latency on 4090). |
+| **VAD / Smart Turn v3.2** | `src/talking_head/orchestrator/vad.py` | **Partial** | Energy VAD + 250 ms circular pre-roll ring buffer works; `silero_smart_turn` loads ONNX session, still needs Silero + Smart Turn v3.2 feature call wired in `push_pcm16()`. |
 
 ---
 
@@ -65,7 +65,7 @@ You have two paths (Option A is fastest to test today; Option B integrates clean
      - TTS: `mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16` (or `Fish Audio S2 Pro` / `Voxtral TTS`)
   3. **Verify:** Speak into the mic with **Start Mic (VAD)** → real transcript in X-Ray HUD → real voice audio playing back in the browser.
 
-* **Option B (Permanent Home — Build Into `~/workspace/heylookitsanllm`):**
+* **Option B (Permanent Home — Build Into `heylookitsanllm`):**
   1. Follow [`docs/HEYLOOK_AUDIO_SPEC.md`](HEYLOOK_AUDIO_SPEC.md) to add `providers/mlx_audio_provider.py` and `audio_api.py` (`/v1/audio/transcriptions` + streaming PCM16 `/v1/audio/speech`) integrated with `ram_fit.py`, `perf_collector.py`, and `DELETE /v1/requests/{id}`.
   2. Point `[stt]` and `[tts]` at `http://127.0.0.1:8080` with `backend = "heylook_audio"`.
 

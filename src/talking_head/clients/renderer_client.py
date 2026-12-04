@@ -32,7 +32,11 @@ class RendererClient(Protocol):
     async def connect(self, on_frame: FrameCallback) -> None: ...
 
     async def configure(
-        self, *, portrait_b64: str | None = None, persona_id: str | None = None
+        self,
+        *,
+        portrait_b64: str | None = None,
+        persona_id: str | None = None,
+        show_inpaint_box: bool | None = None,
     ) -> None: ...
 
     async def send_audio_chunk(
@@ -80,11 +84,19 @@ class WebSocketRendererClient:
             return
 
     async def configure(
-        self, *, portrait_b64: str | None = None, persona_id: str | None = None
+        self,
+        *,
+        portrait_b64: str | None = None,
+        persona_id: str | None = None,
+        show_inpaint_box: bool | None = None,
     ) -> None:
         if self._ws is None:
             return
-        msg = RenderConfigureRequest(portrait_b64=portrait_b64, persona_id=persona_id)
+        msg = RenderConfigureRequest(
+            portrait_b64=portrait_b64,
+            persona_id=persona_id,
+            show_inpaint_box=show_inpaint_box,
+        )
         await self._ws.send(msg.model_dump_json())
 
     async def send_audio_chunk(
@@ -103,7 +115,7 @@ class WebSocketRendererClient:
             turn_id=turn_id,
             chunk_index=chunk_index,
             sample_rate=sample_rate,
-            pcm16_b64=base64.b64encode(pcm16).decode("ascii"),
+            pcm16_b64=base64.b64encode(pcm16).decode("ascii") if pcm16 else "",
             text=text,
             is_final=is_final,
         )
@@ -127,7 +139,11 @@ class WebSocketRendererClient:
 
 
 class InProcessRendererClient:
-    """Runs an AvatarBackend locally inside the orchestrator (zero extra process for mock/single-box)."""
+    """Runs an AvatarBackend locally inside the orchestrator (zero extra process for mock/single-box).
+
+    Serializes chunks through an internal lock matching the remote server's FIFO worker
+    contract so stateful backends never race.
+    """
 
     def __init__(self, backend: AvatarBackend) -> None:
         self._backend = backend
@@ -135,6 +151,7 @@ class InProcessRendererClient:
         self._aborted_turns: set[str] = set()
         self._idle_task: asyncio.Task[None] | None = None
         self._speaking_turns: set[str] = set()
+        self._render_lock = asyncio.Lock()
 
     async def connect(self, on_frame: FrameCallback) -> None:
         self._on_frame = on_frame
@@ -155,9 +172,17 @@ class InProcessRendererClient:
             raise
 
     async def configure(
-        self, *, portrait_b64: str | None = None, persona_id: str | None = None
+        self,
+        *,
+        portrait_b64: str | None = None,
+        persona_id: str | None = None,
+        show_inpaint_box: bool | None = None,
     ) -> None:
-        await self._backend.configure(portrait_b64=portrait_b64, persona_id=persona_id)
+        await self._backend.configure(
+            portrait_b64=portrait_b64,
+            persona_id=persona_id,
+            show_inpaint_box=show_inpaint_box,
+        )
         if self._on_frame is not None:
             frame = await self._backend.render_idle_frame(0)
             await self._on_frame(frame)
@@ -176,16 +201,20 @@ class InProcessRendererClient:
             return
         self._speaking_turns.add(turn_id)
         try:
-            async for frame in self._backend.render_audio_chunk(
-                turn_id=turn_id,
-                chunk_index=chunk_index,
-                pcm16=pcm16,
-                sample_rate=sample_rate,
-                text=text,
-            ):
+            async with self._render_lock:
                 if turn_id in self._aborted_turns:
-                    break
-                await self._on_frame(frame)
+                    return
+                async for frame in self._backend.render_audio_chunk(
+                    turn_id=turn_id,
+                    chunk_index=chunk_index,
+                    pcm16=pcm16,
+                    sample_rate=sample_rate,
+                    text=text,
+                    is_final=is_final,
+                ):
+                    if turn_id in self._aborted_turns:
+                        break
+                    await self._on_frame(frame)
         finally:
             if is_final or turn_id in self._aborted_turns:
                 self._speaking_turns.discard(turn_id)

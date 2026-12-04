@@ -53,9 +53,12 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
     @app.websocket("/ws/render")
     async def ws_render(ws: WebSocket) -> None:
         await ws.accept()
-        active_tasks: dict[str, list[asyncio.Task[None]]] = {}
         send_lock = asyncio.Lock()
-
+        chunk_queue: asyncio.Queue[RenderChunkRequest | None] = asyncio.Queue()
+        aborted_turns: set[str] = set()
+        speaking_turns: set[str] = set()
+        current_turn_id: str | None = None
+        current_render_task: asyncio.Task[None] | None = None
         disconnected = False
 
         async def send_json_safe(payload: str) -> None:
@@ -70,20 +73,68 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                 except (WebSocketDisconnect, RuntimeError):
                     disconnected = True
 
-        async def handle_chunk(req: RenderChunkRequest) -> None:
-            pcm = base64.b64decode(req.pcm16_b64)
+        async def render_one_chunk(req: RenderChunkRequest) -> None:
+            pcm = base64.b64decode(req.pcm16_b64) if req.pcm16_b64 else b""
             async for frame in backend.render_audio_chunk(
                 turn_id=req.turn_id,
                 chunk_index=req.chunk_index,
                 pcm16=pcm,
                 sample_rate=req.sample_rate,
                 text=req.text,
+                is_final=req.is_final,
             ):
+                if req.turn_id in aborted_turns or disconnected:
+                    break
                 await send_json_safe(frame.model_dump_json())
+
+        async def worker_loop() -> None:
+            """Strict FIFO consumer: guarantees in-order frames and zero CUDA races."""
+            nonlocal current_turn_id, current_render_task
+            try:
+                while True:
+                    req = await chunk_queue.get()
+                    if req is None:
+                        break
+                    if req.turn_id in aborted_turns:
+                        speaking_turns.discard(req.turn_id)
+                        continue
+
+                    current_turn_id = req.turn_id
+                    speaking_turns.add(req.turn_id)
+                    current_render_task = asyncio.create_task(render_one_chunk(req))
+                    try:
+                        await current_render_task
+                    except asyncio.CancelledError:
+                        if disconnected:
+                            raise
+                    finally:
+                        current_render_task = None
+                        current_turn_id = None
+                        if req.is_final or req.turn_id in aborted_turns:
+                            speaking_turns.discard(req.turn_id)
+            except asyncio.CancelledError:
+                if current_render_task is not None and not current_render_task.done():
+                    current_render_task.cancel()
+                raise
+
+        async def idle_loop() -> None:
+            frame_idx = 1
+            try:
+                while not disconnected:
+                    await asyncio.sleep(0.25)
+                    if not speaking_turns and chunk_queue.empty():
+                        idle_frame = await backend.render_idle_frame(frame_idx)
+                        frame_idx += 1
+                        await send_json_safe(idle_frame.model_dump_json())
+            except asyncio.CancelledError:
+                raise
 
         # Send initial idle frame immediately so caller UI paints right away
         idle0 = await backend.render_idle_frame(0)
         await send_json_safe(idle0.model_dump_json())
+
+        worker_task = asyncio.create_task(worker_loop())
+        idle_task = asyncio.create_task(idle_loop())
 
         try:
             while True:
@@ -96,22 +147,37 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                     await backend.configure(
                         portrait_b64=cfg_req.portrait_b64,
                         persona_id=cfg_req.persona_id,
+                        show_inpaint_box=cfg_req.show_inpaint_box,
                     )
                     frame = await backend.render_idle_frame(0)
                     await send_json_safe(frame.model_dump_json())
                 elif msg_type == "audio_chunk":
                     chunk_req = RenderChunkRequest.model_validate(data)
-                    task = asyncio.create_task(handle_chunk(chunk_req))
-                    active_tasks.setdefault(chunk_req.turn_id, []).append(task)
+                    if chunk_req.turn_id not in aborted_turns:
+                        speaking_turns.add(chunk_req.turn_id)
+                        await chunk_queue.put(chunk_req)
                 elif msg_type == "abort":
                     abort_req = RenderAbortRequest.model_validate(data)
+                    aborted_turns.add(abort_req.turn_id)
+                    speaking_turns.discard(abort_req.turn_id)
                     await backend.abort(abort_req.turn_id)
-                    for task in active_tasks.pop(abort_req.turn_id, []):
-                        task.cancel()
+                    if (
+                        current_turn_id == abort_req.turn_id
+                        and current_render_task is not None
+                        and not current_render_task.done()
+                    ):
+                        current_render_task.cancel()
         except WebSocketDisconnect:
-            for tasks in active_tasks.values():
-                for t in tasks:
-                    t.cancel()
+            pass
+        finally:
+            disconnected = True
+            idle_task.cancel()
+            worker_task.cancel()
+            for t in (idle_task, worker_task):
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
 
     return app
 

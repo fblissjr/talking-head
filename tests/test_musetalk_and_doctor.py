@@ -7,6 +7,8 @@ from talking_head.config import AppConfig, HeylookConfig
 from talking_head.doctor import check_heylook, ws_url_to_http_health
 from talking_head.renderer.musetalk_backend import (
     TurnAudioWindow,
+    _pushd,
+    _unpack_musetalk_models,
     draw_inpaint_box_bgr,
     resample_pcm16_to_16k_float32,
 )
@@ -61,6 +63,17 @@ def test_draw_inpaint_box_bgr_preserves_shape() -> None:
     assert out.shape == img.shape
     assert out.dtype == np.uint8
     assert int(out.sum()) > 0
+
+
+def test_musetalk_unpack_and_pushd_restores_cwd(tmp_path) -> None:
+    from pathlib import Path
+
+    assert _unpack_musetalk_models(("vae", "unet", "pe")) == ("vae", "unet", "pe")
+    assert _unpack_musetalk_models(("audio", "vae", "unet", "pe")) == ("vae", "unet", "pe")
+    orig = Path.cwd()
+    with _pushd(tmp_path):
+        assert Path.cwd().resolve() == tmp_path.resolve()
+    assert Path.cwd() == orig
 
 
 def test_prep_avatar_resampling_and_ping_pong_cycle() -> None:

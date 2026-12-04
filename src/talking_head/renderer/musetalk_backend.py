@@ -23,13 +23,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import os
 import pickle
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterator
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -39,6 +41,28 @@ from talking_head.protocol import RenderedFrameEvent
 from talking_head.renderer.base import AvatarBackend, query_cuda_vram_mb
 
 _WHISPER_SR = 16000
+
+
+@contextmanager
+def _pushd(target: Path) -> Iterator[None]:
+    """Temporarily chdir into `target` because upstream MuseTalk loads `./models/...` relative to CWD."""
+    prev = Path.cwd()
+    os.chdir(target)
+    try:
+        yield
+    finally:
+        os.chdir(prev)
+
+
+def _unpack_musetalk_models(loaded: Any) -> tuple[Any, Any, Any]:
+    """Accept both MuseTalk v1.5's 3-tuple `(vae, unet, pe)` and v1.0's 4-tuple `(_, vae, unet, pe)`."""
+    if isinstance(loaded, tuple) and len(loaded) == 4:
+        _, vae, unet, pe = loaded
+        return vae, unet, pe
+    if isinstance(loaded, tuple) and len(loaded) == 3:
+        vae, unet, pe = loaded
+        return vae, unet, pe
+    raise RuntimeError(f"Unexpected load_all_model() return shape: {type(loaded)}")
 
 
 def resample_pcm16_to_16k_float32(pcm16: bytes, sample_rate: int) -> np.ndarray:
@@ -327,14 +351,18 @@ class MuseTalkBackend(AvatarBackend):
         if not torch.cuda.is_available():
             raise RuntimeError("MuseTalk backend requires an NVIDIA CUDA GPU (RTX 4090 recommended).")
 
-        repo_dir = Path(self._cfg.musetalk_repo_dir)
+        repo_dir = Path(self._cfg.musetalk_repo_dir).resolve()
         if not self._cfg.musetalk_repo_dir or not repo_dir.exists():
             raise RuntimeError(
                 "Set [renderer].musetalk_repo_dir to your local clone of "
                 "https://github.com/TMElyralab/MuseTalk (v1.5 weights downloaded)."
             )
 
-        avatar_root = Path(self._cfg.musetalk_avatar_dir) if self._cfg.musetalk_avatar_dir else Path()
+        avatar_root = (
+            Path(self._cfg.musetalk_avatar_dir).resolve()
+            if self._cfg.musetalk_avatar_dir
+            else Path()
+        )
         if not self._cfg.musetalk_avatar_dir or not avatar_root.exists():
             hint = (
                 f"Run `talking-head-prep-avatar --video {self._cfg.musetalk_idle_video} "
@@ -381,19 +409,22 @@ class MuseTalkBackend(AvatarBackend):
 
         def _load_sync() -> None:
             device = torch.device("cuda:0")
-            vae, unet, pe = load_all_model(
-                unet_model_path=str(unet_path),
-                vae_type=str(vae_dir),
-                unet_config=str(unet_cfg),
-                device=device,
-            )
+            vae_arg = vae_dir.name if vae_dir.resolve().parent == (repo_dir / "models").resolve() else str(vae_dir)
+            with _pushd(repo_dir):
+                loaded = load_all_model(
+                    unet_model_path=str(unet_path.resolve()),
+                    vae_type=vae_arg,
+                    unet_config=str(unet_cfg.resolve()),
+                    device=device,
+                )
+            vae, unet, pe = _unpack_musetalk_models(loaded)
             pe = pe.half().to(device)
             vae.vae = vae.vae.half().to(device)
             unet.model = unet.model.half().to(device)
             weight_dtype = unet.model.dtype
 
-            audio_processor = AudioProcessor(feature_extractor_path=str(whisper_dir))
-            whisper = WhisperModel.from_pretrained(str(whisper_dir))
+            audio_processor = AudioProcessor(feature_extractor_path=str(whisper_dir.resolve()))
+            whisper = WhisperModel.from_pretrained(str(whisper_dir.resolve()))
             whisper = whisper.to(device=device, dtype=weight_dtype).eval()
             whisper.requires_grad_(False)
 

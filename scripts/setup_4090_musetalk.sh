@@ -63,7 +63,7 @@ ${PIP_INSTALL} --no-cache-dir -U openmim
 echo "==> Installing talking-head renderer dependencies into the Py 3.10 venv"
 ${PIP_INSTALL} "fastapi>=0.115.0" "uvicorn[standard]>=0.32.0" "httpx>=0.28.0" \
   "websockets>=14.0" "pydantic>=2.10.0" "Pillow>=11.0.0" "soundfile>=0.12.1" \
-  "huggingface_hub[cli]>=0.25.0"
+  "tomli>=2.0.1" "huggingface_hub[cli]>=0.25.0"
 ${PIP_INSTALL} --no-deps -e "${REPO_ROOT}"
 
 echo "==> Downloading MuseTalk v1.5 weights (MIT core + SD-VAE + Whisper + DWPose + BiSeNet)"

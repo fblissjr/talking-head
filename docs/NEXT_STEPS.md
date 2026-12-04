@@ -77,7 +77,7 @@ See [`docs/HEYLOOK_SESSION_HANDOFF.md`](HEYLOOK_SESSION_HANDOFF.md) for full det
 ### Phase 3 — Run the RTX 4090 Neural Avatar Backend
 
 * **Path A — MuseTalk 1.5 (Implemented — Recommended First for Crisp 1080p AI Teacher Loops):**
-  1. On the Ubuntu RTX 4090 box, run `bash scripts/setup_4090_musetalk.sh` (Python 3.14 + latest `cu128` PyTorch + OpenCV YuNet—no `mmcv`/`mmpose`—and fetches v1.5 checkpoints).
+  1. On the Ubuntu RTX 4090 box, run `bash scripts/setup_4090_musetalk.sh` (Python 3.14 + latest `cu134` PyTorch + OpenCV YuNet—no `mmcv`/`mmpose`—and fetches v1.5 checkpoints).
   2. Prep any 5–12 s idle portrait loop MP4 (MiniMax H3 6-step or Gemini Omni 1.2 Flash):
      ```bash
      ./vendor/musetalk-stack/.venv/bin/talking-head-prep-avatar \
@@ -89,9 +89,9 @@ See [`docs/HEYLOOK_SESSION_HANDOFF.md`](HEYLOOK_SESSION_HANDOFF.md) for full det
   3. Launch `./vendor/musetalk-stack/.venv/bin/talking-head-renderer --config talking-head.toml` on the 4090 box.
   4. On the Mac, remove `--in-process-renderer`, set `[renderer].ws_url = "ws://<4090-lan-ip>:8766/ws/render"`, and verify with `uv run talking-head-check --config talking-head.toml`.
 
-* **Path B — SoulX-FlashHead-1.3B Lite (Phase 3B Second Backend — Single-Photo Full-Head Diffusion):**
-  1. Clone `Soul-AILab/SoulX-FlashHead`, download `Soul-AILab/SoulX-FlashHead-1_3B` (`Model_Lite` + LTX VAE + `wav2vec2-base-960h`), and install CUDA 12.8 PyTorch + `flash_attn`.
-  2. Implement `FlashHeadLiteBackend.render_audio_chunk()` in `src/talking_head/renderer/flashhead_backend.py` using a 33-frame (1.32 s) streaming audio accumulator + continuous near-silent idle loop so the face breathes smoothly without freezing.
+* **Path B — SoulX-FlashHead-1.3B Lite (Implemented — Single-Photo Full-Head Diffusion):**
+  1. On the Ubuntu RTX 4090 box, run `bash scripts/setup_4090_flashhead.sh` (Python 3.14 + `cu134` PyTorch + filtered upstream requirements + `SoulX-FlashHead-1_3B` & `wav2vec2-base-960h` checkpoints).
+  2. Set `backend = "flashhead_lite"` + checkpoint paths in `talking-head.toml` and launch `./vendor/flashhead-stack/.venv/bin/talking-head-renderer --config talking-head.toml`.
 
 ---
 

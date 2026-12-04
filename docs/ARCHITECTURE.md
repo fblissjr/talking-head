@@ -82,14 +82,15 @@ Browser plays synchronized audio + JPEG frame stream and updates the X-Ray laten
    ```
 
 ### SoulX-FlashHead-1.3B Lite Setup
-1. Clone `https://github.com/Soul-AILab/SoulX-FlashHead` and download `Soul-AILab/SoulX-FlashHead-1_3B` (`Model_Lite` + `wav2vec2-base-960h` + LTX VAE).
-2. Install CUDA 12.8 PyTorch + `flash_attn` (and optionally `sageattention`).
-3. Implement `FlashHeadLiteBackend.render_audio_chunk()` in `src/talking_head/renderer/flashhead_backend.py`.
-4. Set `[renderer]` in `talking-head.toml`:
+1. On your Ubuntu RTX 4090 box, run the Python 3.14 + `cu134` PyTorch setup script (clones `Soul-AILab/SoulX-FlashHead`, filters legacy pins, and downloads `SoulX-FlashHead-1_3B` + `wav2vec2-base-960h`):
+   ```bash
+   bash scripts/setup_4090_flashhead.sh
+   ```
+2. Set `[renderer]` in `talking-head.toml`:
    ```toml
    backend = "flashhead_lite"
    flashhead_repo_dir = "/path/to/SoulX-FlashHead"
    flashhead_ckpt_dir = "/path/to/SoulX-FlashHead-1_3B"
    flashhead_portrait = "/path/to/babushka.png"
    ```
-5. Launch `uv run talking-head-renderer --config talking-head.toml` on the 4090 box and point `[renderer].ws_url` on the Mac at `ws://<4090-lan-ip>:8766/ws/render`.
+3. Launch `./vendor/flashhead-stack/.venv/bin/talking-head-renderer --config talking-head.toml` on the 4090 box and point `[renderer].ws_url` on the Mac at `ws://<4090-lan-ip>:8766/ws/render`.

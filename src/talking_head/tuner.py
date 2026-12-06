@@ -20,6 +20,8 @@ import base64
 import hashlib
 import io
 import json
+import shutil
+import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -67,8 +69,58 @@ class GPUInfo:
         return self.available and (self.sm_major, self.sm_minor) >= (8, 9)
 
 
+def _parse_nvidia_smi_gpu_line(line: str) -> GPUInfo | None:
+    """Parse one CSV line from `nvidia-smi --query-gpu=name,compute_cap,memory.total,memory.free`."""
+    parts = [p.strip() for p in line.strip().split(",")]
+    if len(parts) < 4:
+        return None
+    try:
+        name = parts[0]
+        cap_parts = parts[1].split(".")
+        sm_major = int(cap_parts[0])
+        sm_minor = int(cap_parts[1]) if len(cap_parts) > 1 else 0
+        total_mb = round(float(parts[2]), 1)
+        free_mb = round(float(parts[3]), 1)
+    except (ValueError, IndexError):
+        return None
+    return GPUInfo(
+        available=True,
+        name=name,
+        sm_major=sm_major,
+        sm_minor=sm_minor,
+        total_vram_mb=total_mb,
+        free_vram_mb=free_mb,
+    )
+
+
 def probe_local_gpu() -> GPUInfo:
-    """Inspect local CUDA GPU architecture and free VRAM without allocating tensors."""
+    """Inspect local CUDA GPU architecture and free VRAM without creating a CUDA context.
+
+    Prefers `nvidia-smi` so lightweight processes (like the orchestrator or `talking-head-check`)
+    do not allocate a ~380 MiB PyTorch CUDA context just to read GPU telemetry.
+    """
+    nvsmi = shutil.which("nvidia-smi")
+    if nvsmi:
+        try:
+            proc = subprocess.run(
+                [
+                    nvsmi,
+                    "--query-gpu=name,compute_cap,memory.total,memory.free",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    parsed = _parse_nvidia_smi_gpu_line(line)
+                    if parsed is not None:
+                        return parsed
+        except Exception:
+            pass
+
     try:
         import torch
 

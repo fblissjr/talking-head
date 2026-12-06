@@ -427,6 +427,20 @@ async def test_heylook_client_load_plan_end_reasoning_and_503_retry() -> None:
         await client.aclose()
 
 
+def test_parse_nvidia_smi_gpu_line() -> None:
+    from talking_head.tuner import _parse_nvidia_smi_gpu_line
+
+    info = _parse_nvidia_smi_gpu_line("NVIDIA GeForce RTX 4090, 8.9, 24564, 23345")
+    assert info is not None
+    assert info.available is True
+    assert info.name == "NVIDIA GeForce RTX 4090"
+    assert info.sm_tag == "sm89"
+    assert info.supports_native_fp8 is True
+    assert info.total_vram_mb == 24564.0
+    assert info.free_vram_mb == 23345.0
+    assert _parse_nvidia_smi_gpu_line("invalid") is None
+
+
 def test_resolve_heylook_api_key_supports_key_file_env(tmp_path: Path, monkeypatch) -> None:
     key_file = tmp_path / "key"
     key_file.write_text("test-token-value\n", encoding="utf-8")

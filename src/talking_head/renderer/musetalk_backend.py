@@ -251,6 +251,64 @@ class PreparedAvatarKit:
         )
 
 
+def blend_face_roi_bgr(
+    frame_bgr: np.ndarray,
+    resized_face_bgr: np.ndarray,
+    face_box: tuple[int, int, int, int],
+    mask_array: np.ndarray,
+    crop_box: tuple[int, int, int, int],
+) -> np.ndarray:
+    """Fast ROI-only alpha blend replacing MuseTalk's full-frame PIL conversion.
+
+    Equivalent to upstream `get_image_blending()` (within +-1 uint8 rounding) while
+    touching only the face crop ROI instead of copying an entire 1080p frame through PIL.
+    """
+    out = frame_bgr.copy()
+    img_h, img_w = out.shape[:2]
+    x1, y1, x2, y2 = face_box
+    x_s, y_s, x_e, y_e = crop_box
+
+    # Clamp crop_box safely inside frame bounds
+    cx_s = max(0, x_s)
+    cy_s = max(0, y_s)
+    cx_e = min(img_w, x_e)
+    cy_e = min(img_h, y_e)
+    if cx_e <= cx_s or cy_e <= cy_s:
+        return out
+
+    # Paste synthesized face into a copy of the crop ROI, then alpha-blend with mask
+    roi_h, roi_w = cy_e - cy_s, cx_e - cx_s
+    face_roi = out[cy_s:cy_e, cx_s:cx_e].copy()
+
+    fx1 = max(cx_s, x1)
+    fy1 = max(cy_s, y1)
+    fx2 = min(cx_e, x2)
+    fy2 = min(cy_e, y2)
+    if fx2 > fx1 and fy2 > fy1:
+        src_x1, src_y1 = fx1 - x1, fy1 - y1
+        src_x2, src_y2 = src_x1 + (fx2 - fx1), src_y1 + (fy2 - fy1)
+        face_roi[fy1 - cy_s : fy2 - cy_s, fx1 - cx_s : fx2 - cx_s] = resized_face_bgr[
+            src_y1:src_y2, src_x1:src_x2
+        ]
+
+    m = mask_array
+    if m.ndim == 3:
+        m = m[:, :, 0]
+    m_off_y = cy_s - y_s
+    m_off_x = cx_s - x_s
+    m_crop = m[m_off_y : m_off_y + roi_h, m_off_x : m_off_x + roi_w]
+    if m_crop.shape[:2] != (roi_h, roi_w):
+        import cv2  # type: ignore[import-not-found]
+
+        m_crop = cv2.resize(m_crop, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
+
+    alpha = (m_crop.astype(np.float32) * (1.0 / 255.0))[:, :, None]
+    dst = out[cy_s:cy_e, cx_s:cx_e].astype(np.float32)
+    blended = face_roi.astype(np.float32) * alpha + dst * (1.0 - alpha)
+    out[cy_s:cy_e, cx_s:cx_e] = np.clip(np.rint(blended), 0.0, 255.0).astype(np.uint8)
+    return out
+
+
 def draw_inpaint_box_bgr(bgr: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:
     """Draw the MuseTalk face-inpaint mask bounding box onto a BGR frame for X-Ray demos."""
     x1, y1, x2, y2 = bbox
@@ -345,7 +403,7 @@ class MuseTalkBackend(AvatarBackend):
         except ImportError as exc:
             raise RuntimeError(
                 "MuseTalk backend requires CUDA PyTorch, transformers, and opencv-python-headless. "
-                "Run `scripts/setup_4090_musetalk.sh` on your RTX 4090 machine."
+                "Run `bash scripts/setup_4090.sh musetalk` on your RTX 4090 machine."
             ) from exc
 
         if not torch.cuda.is_available():
@@ -391,7 +449,7 @@ class MuseTalkBackend(AvatarBackend):
         ):
             if not p.exists():
                 raise RuntimeError(
-                    f"Missing MuseTalk {label} at {p}. Run `scripts/setup_4090_musetalk.sh` to fetch weights."
+                    f"Missing MuseTalk {label} at {p}. Run `bash scripts/setup_4090.sh musetalk` to fetch weights."
                 )
 
         if str(repo_dir) not in sys.path:
@@ -399,17 +457,18 @@ class MuseTalkBackend(AvatarBackend):
 
         try:
             from musetalk.utils.audio_processor import AudioProcessor  # type: ignore[import-not-found]
-            from musetalk.utils.blending import get_image_blending  # type: ignore[import-not-found]
             from musetalk.utils.utils import load_all_model  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError(
                 f"Could not import musetalk utilities from {repo_dir}. "
-                "Verify MuseTalk 1.5 dependencies are installed in this venv (see scripts/setup_4090_musetalk.sh)."
+                "Verify MuseTalk 1.5 dependencies (`uv pip install -e '.[renderer-cuda]'`) are installed."
             ) from exc
 
         def _load_sync() -> None:
             # Upstream MuseTalk checkpoints may trigger PyTorch 2.6+ weights_only=True defaults
             os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cudnn.benchmark = True
             device = torch.device("cuda:0")
             vae_arg = vae_dir.name if vae_dir.resolve().parent == (repo_dir / "models").resolve() else str(vae_dir)
             with _pushd(repo_dir):
@@ -420,9 +479,12 @@ class MuseTalkBackend(AvatarBackend):
                     device=device,
                 )
             vae, unet, pe = _unpack_musetalk_models(loaded)
-            pe = pe.half().to(device)
-            vae.vae = vae.vae.half().to(device)
-            unet.model = unet.model.half().to(device)
+            pe = pe.half().to(device).eval()
+            pe.requires_grad_(False)
+            vae.vae = vae.vae.half().to(device=device, memory_format=torch.channels_last).eval()
+            vae.vae.requires_grad_(False)
+            unet.model = unet.model.half().to(device=device, memory_format=torch.channels_last).eval()
+            unet.model.requires_grad_(False)
             weight_dtype = unet.model.dtype
 
             audio_processor = AudioProcessor(feature_extractor_path=str(whisper_dir.resolve()))
@@ -440,7 +502,7 @@ class MuseTalkBackend(AvatarBackend):
             self._timesteps = torch.tensor([0], device=device)
             self._audio_processor = audio_processor
             self._whisper = whisper
-            self._get_image_blending = get_image_blending
+            self._get_image_blending = blend_face_roi_bgr
             self._kits = loaded_kits
             self._active_kit = loaded_kits.get(self._persona_id) or next(iter(loaded_kits.values()))
 
@@ -511,8 +573,6 @@ class MuseTalkBackend(AvatarBackend):
         self, audio_16k: np.ndarray, total_frames: int
     ) -> Any:
         """Extract MuseTalk-aligned Whisper encoder chunks from an in-memory 16 kHz float32 waveform."""
-        import soundfile as sf  # type: ignore[import-not-found]
-
         # Fast path: extract directly via WhisperFeatureExtractor without disk I/O if supported
         fe = getattr(self._audio_processor, "feature_extractor", None)
         if fe is not None:
@@ -521,6 +581,8 @@ class MuseTalkBackend(AvatarBackend):
             librosa_length = len(audio_16k)
         else:
             # Compatibility path if an upstream AudioProcessor variant expects a file path
+            import soundfile as sf  # type: ignore[import-not-found]
+
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
                 sf.write(tmp.name, audio_16k, _WHISPER_SR, subtype="PCM_16")
                 whisper_input_features, librosa_length = self._audio_processor.get_audio_feature(
@@ -579,28 +641,29 @@ class MuseTalkBackend(AvatarBackend):
                 cycle_indices = [(start_cursor + offset + i) % cycle_len for i in range(cur_bs)]
                 latent_tensors = [kit.latents[ci] for ci in cycle_indices]
                 latent_batch = torch.cat(latent_tensors, dim=0).to(
-                    device=self._device, dtype=self._weight_dtype
+                    device=self._device, dtype=self._weight_dtype, memory_format=torch.channels_last
                 )
 
                 audio_feature_batch = self._pe(whisper_batch)
                 pred_latents = self._unet.model(
                     latent_batch, self._timesteps, encoder_hidden_states=audio_feature_batch
                 ).sample
-                pred_latents = pred_latents.to(device=self._device, dtype=self._vae.vae.dtype)
+                pred_latents = pred_latents.to(
+                    device=self._device, dtype=self._vae.vae.dtype, memory_format=torch.channels_last
+                )
                 recon_faces = self._vae.decode_latents(pred_latents)
 
                 for i, res_face in enumerate(recon_faces):
                     ci = cycle_indices[i]
                     bbox = kit.coords[ci]
                     x1, y1, x2, y2 = bbox
-                    ori_bgr = kit.frames_bgr[ci].copy()
                     resized_face = cv2.resize(res_face.astype(np.uint8), (x2 - x1, y2 - y1))
                     blended = self._get_image_blending(
-                        ori_bgr,
+                        kit.frames_bgr[ci],
                         resized_face,
-                        list(bbox),
+                        bbox,
                         kit.masks[ci],
-                        list(kit.mask_coords[ci]),
+                        kit.mask_coords[ci],
                     )
                     if self._show_inpaint_box:
                         blended = draw_inpaint_box_bgr(blended, bbox)

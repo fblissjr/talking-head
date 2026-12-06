@@ -8,34 +8,27 @@ Share this document (or the copy-paste prompt at the bottom) with a coding sessi
 
 | Path | Changes Needed in `heylookitsanllm`? | Best For |
 | :--- | :--- | :--- |
-| **Path A (Recommended first):** Keep `heylookitsanllm` strictly on `/v1/messages` (LLM/VLM), run standalone `Neywa-Labs/mlx-audio` (`v0.6.9+`) on port `8081` for STT + TTS | **Zero code changes** — just verify your running config & model roster | Fastest live bring-up; zero risk of colliding with `heylook`'s single-resident-model LRU or generation FIFO lock |
-| **Path B (Unified server):** Add isolated `/v1/audio/transcriptions` + `/v1/audio/speech` routes directly to `heylookitsanllm` | Add `audio_api.py` + isolated `mlx_audio_provider.py` following the guardrails below | Single port, single auth gate, unified `perf_collector` telemetry |
+| **Path A (Recommended first):** Keep `heylookitsanllm` strictly on `/v1/messages` (LLM/VLM), run standalone `Neywa-Labs/mlx-audio` (`v0.6.9+`) on port `8081` for STT + TTS | **Zero code changes** — just verify your running config & model roster | Fastest live bring-up; separate process guarantees zero MLX Metal contention and zero LLM LRU eviction |
+| **Path B (Unified server):** Add isolated `/v1/audio/transcriptions` + `/v1/audio/speech` routes directly to `heylookitsanllm` backed by a supervised child audio subprocess | Add `audio_api.py` + `mlx_audio_worker.py` / `mlx_audio_provider.py` following the guardrails below | Single port, single auth gate, unified `perf_collector` telemetry, automatic discovery via `/v1/capabilities` + `/v1/models` |
 
 ---
 
-## 1. What `talking-head` Already Expects on `/v1/messages` (Path A + B)
+## 1. What `talking-head` Already Uses on `heylookitsanllm` (`v2.0.304+`)
 
-`talking-head`'s `HeylookMessagesClient` (`src/talking_head/clients/heylook.py`) is already aligned to **`heylookitsanllm 2.0.272+`**:
+`talking-head`'s `HeylookMessagesClient` (`src/talking_head/clients/heylook.py`) and built-in auto-tuner (`src/talking_head/tuner.py`) align directly to **`heylookitsanllm 2.0.304+`** `/openapi.json`:
 
-- **Base URL:** defaults to `http://127.0.0.1:8000`.
-- **Auth:** sends `x-api-key` when `[heylook].api_key`, `HEYLOOK_API_KEY`, or `$HEYLOOK_API_KEY_FILE` is present (passes cleanly when the access gate is off).
-- **Discovery:** calls `GET /v1/models`, filters on `"chat" in capabilities`, and gates `vision`, `thinking`, and `thinking.budget_tokens` on `capabilities` (`vision`, `thinking`, `thinking_budget`).
-- **Sampler cascade:** omits `temperature` by default so `heylook`'s 4-layer cascade (`GLOBAL_SAMPLER_FLOOR` -> vendor metadata -> model `heylook.toml`) controls sampling; sends `max_tokens = 180` to keep voice turns punchy.
-- **Per-request cancellation:** sends a fresh UUID `X-Request-ID` on every `POST /v1/messages` request and issues `DELETE /v1/requests/{request_id}` immediately on VAD barge-in or clicking **Interrupt** (cancellable even during prefill).
-- **Streaming SSE events consumed:**
-  - `heylook_progress` (`prefill.processed` / `prefill.total`) -> X-Ray event log
-  - `ping` -> ignored cleanly
-  - `content_block_delta` (`thinking_delta` + `text_delta`) -> live X-Ray `<think>` stall display + eager clause chunking
-  - `message_delta` (`usage.input_tokens`, `usage.cache_read_input_tokens`, `usage.output_tokens`) -> KV cache reuse chip
-  - `message_stop` (`performance.generation_tps`, `performance.cache.{outcome,cause,cached_tokens}`) -> latency waterfall & cache diagnostics
-- **Vision (optional toggle):** sends a 384×384 base64 JPEG (`source: {type: "base64", media_type: "image/jpeg", data}`) on the latest `user` turn only. Expects `performance.cache.cause == "new_image_set"` on vision turns and displays it in the X-Ray HUD.
+- **Auth:** sends `x-api-key` resolved from `[heylook].api_key`, `HEYLOOK_API_KEY`, `HEYLOOK_API_KEY_FILE`, `~/.heylook/api_key`, or `/etc/heylook/api_key` (passes cleanly when the access gate is off).
+- **Discovery (`GET /v1/capabilities` + `GET /v1/models`):** reads `capabilities`, `sampler_defaults`, and the full `engine` object (`decoding.mode`, `thinking.depth`, `speculative.drafter`, `cache`, `template.prefix_stable`, `audio`), gating `vision`, `thinking`, `thinking_budget`, and valid per-model `reasoning_effort` values dynamically.
+- **Explicit warm loading (`GET /v1/system/metrics` + `POST /v1/models/{id}/load?warm=true`):** separates silent multi-GB cold loads from per-turn streaming timeouts, keeping `/v1/messages` read timeouts tight.
+- **Vision sizing (`POST /v1/models/{id}/image-plan`):** queries exact per-model token cost and engine resize targets once a vision model is resident instead of hardcoding webcam pixel dimensions.
+- **Graceful thinking cutoff (`POST /v1/requests/{id}/reasoning-end`):** optional dead-air ceiling closes open `thinking` blocks cleanly at the next token boundary so voice replies start speaking without aborting.
+- **Per-request cancellation (`DELETE /v1/requests/{id}`):** sends a fresh UUID `X-Request-ID` on every `POST /v1/messages` and `POST /v1/audio/speech` request and cancels both immediately on VAD barge-in or **Interrupt**.
+- **Streaming SSE events consumed:** `heylook_progress`, `ping`, `content_block_delta` (`thinking_delta` + `text_delta`), `message_delta` (`usage.cache_read_input_tokens`), and `message_stop` (`performance.generation_tps`, `performance.cache.{outcome,cause,cached_tokens}`).
 
-### Quick Recommended Model Choice on M2 Ultra (192 GB)
-For snappy <200 ms TTFT and >80 tok/s voice turns, pick a fast **sparse MoE** or **compact VLM** already in your `heylook` roster (e.g., `Qwen3-30B-A3B` or a fast `Qwen3-VL` / `Gemma 4` MLX checkpoint), and keep `thinking_enabled = false` by default (flip ON in the X-Ray HUD to demonstrate `<think>` dead-air stalls).
-
-Verify from the `talking-head` repo before opening the browser:
+Verify & auto-tune from the `talking-head` repo before opening the browser:
 ```bash
 uv run talking-head-check --config talking-head.toml
+uv run talking-head-tune --config talking-head.toml
 ```
 
 ---
@@ -69,39 +62,39 @@ uv run talking-head-check --config talking-head.toml --probe-tts
 
 ## 3. Non-Negotiable Guardrails If Building Audio Into `heylookitsanllm` (Path B)
 
-If you decide to implement `/v1/audio/transcriptions` and `/v1/audio/speech` inside `heylookitsanllm` (via `Neywa-Labs/mlx-audio>=0.6.9`), **five architectural constraints are mandatory** for real-time voice/avatar streaming:
+If you implement `/v1/audio/transcriptions` and `/v1/audio/speech` inside `heylookitsanllm` (via `Neywa-Labs/mlx-audio>=0.6.9`), **six architectural constraints are mandatory** for real-time voice/avatar streaming:
 
-1. **Do NOT share the single-resident-model LLM LRU cache.**
-   - `heylook` evicts the resident LLM when another model loads. Audio models (`parakeet-tdt-0.6b-v3` ~1.2 GB, `Qwen3-TTS-12Hz-1.7B` ~3.5 GB) must live in a dedicated **non-evicting audio pool** so STT/TTS never evicts the resident LLM/VLM (and vice versa).
-2. **Do NOT put `/v1/audio/speech` behind the LLM generation FIFO lock.**
-   - `talking-head` overlaps LLM clause #2+ streaming with TTS synthesis of clause #1. If TTS waits on the LLM generation gate, overlapped streaming stalls until the entire reply finishes.
-3. **Stream raw containerless PCM16 ONLY when `response_format="pcm"` (`stream=true`).**
-   - `mlx-audio` Issue `#898` showed that containerized streaming (`wav`/`mp3`/`opus`/`ogg`) emits a full file header per chunk, producing audible click/silence seams. Return raw signed 16-bit little-endian mono PCM (`Content-Type: audio/pcm`, headers `X-Audio-Sample-Rate: 24000`, `X-Audio-Channels: 1`). Refuse unsupported `ref_audio` / streaming flags with `422` rather than silently ignoring them.
-4. **Honor `X-Request-ID` + `DELETE /v1/requests/{id}` on `/v1/audio/speech`.**
-   - `talking-head` sends a unique `X-Request-ID` (`th-tts-<uuid>`) on TTS calls so barge-in can stop mid-sentence synthesis immediately.
-5. **Preserve `AccessGateMiddleware` + `perf_collector` telemetry.**
-   - Audio routes should inherit `x-api-key` / Bearer auth automatically and report latency, RTF, TTFA, and model ID to `perf_collector`.
+1. **Run `mlx-audio` in a supervised child worker subprocess — NOT in-process on a parallel thread.**
+   - `heylook` serializes in-process MLX generation through ONE process-wide queue because two threads running concurrent MLX Metal graphs in the same process contend on Metal command buffers and allocators. Running audio in a dedicated child subprocess (matching how `heylook` already isolates `gguf` `llama-server` subprocesses) lets `/v1/audio/speech` overlap with streaming `/v1/messages` clauses safely with zero Metal thread collision and zero FIFO blocking.
+2. **Do NOT share the single-resident-model LLM LRU cache.**
+   - Audio models (`parakeet-tdt-0.6b-v3` ~1.2 GB, `Qwen3-TTS-12Hz-1.7B` ~3.5 GB) must live in a dedicated **non-evicting audio pool** so STT/TTS never evicts the resident 60+ GB LLM/VLM (and vice versa).
+3. **Never accept raw server filesystem paths for `ref_audio`.**
+   - Match `heylook`'s `AudioBlock` media policy (and cross-machine Linux->Mac safety): accept either a named server-registered `voice` preset ID or inline base64 audio (`{"type": "base64", "media_type": "audio/wav", "data": "..."}`), rejecting unknown fields and local paths with `422` (`extra_forbidden`, matching `/v1/embeddings`).
+4. **Stream raw containerless PCM16 ONLY when `response_format="pcm"` (`stream=true`).**
+   - `mlx-audio` Issue `#898` showed that containerized streaming (`wav`/`mp3`/`opus`/`ogg`) emits a full file header per chunk, producing audible click/silence seams. Return raw signed 16-bit little-endian mono PCM (`Content-Type: audio/pcm`, headers `X-Audio-Sample-Rate: 24000`, `X-Audio-Channels: 1`). Refuse unsupported `ref_audio` / streaming flags with `422`.
+5. **Honor `X-Request-ID` + `DELETE /v1/requests/{id}` AND client disconnects on `/v1/audio/speech`.**
+   - Register the client-supplied `X-Request-ID` (`th-tts-<uuid>`) in `heylook`'s abort registry *and* check `await request.is_disconnected()` between audio chunks so barge-in stops synthesis immediately.
+6. **Follow `heylook`'s discovery & telemetry conventions.**
+   - Inherit `AccessGateMiddleware` / `HostCheckMiddleware`, log latency/TTFA/RTF to `perf_collector`, advertise `endpoints.audio_transcriptions` and `endpoints.audio_speech` in `GET /v1/capabilities`, and expose audio models in `GET /v1/models` with `capabilities: ["stt"]` or `["tts", "tts_streaming", ...]` (**never** `"chat"`) plus an `engine.audio` block mirroring `engine.embedding`.
 
 ### Exact Wire Shapes Expected by `talking-head`
 
 - **`POST /v1/audio/transcriptions`** (multipart form: `file` WAV, `model`, `language`)
   -> `200 JSON`: `{"text": "...", "language": "en", "duration_s": 2.1, "performance": {"latency_ms": 84.0, "rtf": 0.04, "model": "..."}}`
-- **`POST /v1/audio/speech`** (JSON: `model`, `input`, `voice`, `response_format: "pcm"`, `stream: true`, optional `ref_audio`, `ref_text`)
+- **`POST /v1/audio/speech`** (JSON, strict `extra_forbidden`: `model`, `input`, `voice`, `response_format: "pcm"`, `stream: true`, optional `ref_audio: {"type": "base64", "media_type": "audio/wav", "data": "..."}`, optional `ref_text`)
   -> `200 StreamingResponse` (`Content-Type: audio/pcm`, `X-Audio-Sample-Rate: 24000`, `X-Audio-Channels: 1`, `X-Request-ID` echoed), yielding raw little-endian int16 PCM chunks (~80–160 ms each).
 
 ---
 
 ## 4. Copy-Paste Prompt for Your `heylookitsanllm` Session
 
-> **Prompt (Path B — if adding audio endpoints to `heylookitsanllm`):**
+> **Prompt (Path B — adding isolated audio endpoints to `heylookitsanllm`):**
 >
-> We are pairing `heylookitsanllm` on a Mac Studio M2 Ultra (192 GB RAM) with our `talking-head` real-time avatar orchestrator (which streams LLM tokens on `/v1/messages` while concurrently synthesizing speech on `/v1/audio/speech` and transcribing mic turns on `/v1/audio/transcriptions`).
+> We are pairing `heylookitsanllm` (`v2.0.304+`) on a Mac Studio M2 Ultra (192 GB RAM) with our `talking-head` real-time avatar orchestrator, which streams LLM tokens on `/v1/messages` while concurrently synthesizing speech clauses on `/v1/audio/speech` and transcribing mic turns on `/v1/audio/transcriptions`.
 >
-> Please inspect our current `heylookitsanllm` server architecture and:
-> 1. Confirm `/v1/messages` is ready for low-latency voice turns (fast chat/vision model in `/v1/models` with `capabilities`, `X-Request-ID` cancellation via `DELETE /v1/requests/{id}`, `cache_read_input_tokens`, and `performance.cache`).
-> 2. Design and implement an optional `[audio]` extra (`mlx-audio>=0.6.9; sys_platform == 'darwin'`, `soundfile`) exposing `POST /v1/audio/transcriptions` (e.g. `mlx-community/parakeet-tdt-0.6b-v3`) and streaming `POST /v1/audio/speech` (e.g. `mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16`), with these hard requirements:
->    - Keep audio models in a dedicated non-evicting pool **separate** from the LLM single-model LRU cache.
->    - Do **not** block `/v1/audio/speech` behind the LLM generation gate so TTS runs concurrently while `/v1/messages` is still streaming.
->    - When `response_format="pcm"` and `stream=true`, yield **raw containerless signed 16-bit LE mono PCM** (`Content-Type: audio/pcm`, `X-Audio-Sample-Rate`, `X-Audio-Channels: 1`) — never repeat RIFF/WAV headers per chunk (`mlx-audio` #898).
->    - Support `X-Request-ID` + `DELETE /v1/requests/{id}` cancellation on active TTS streams, fail loudly with `422` on unsupported options (`ref_audio` on models without cloning), inherit `AccessGateMiddleware`, and log audio latency/TTFA/RTF telemetry.
->    - Expose loaded audio models in `/v1/capabilities` or `/v1/models` (without advertising `"chat"` capability on audio models so chat selectors don't pick them).
+> Please design and implement an optional `[audio]` extra (`mlx-audio>=0.6.9; sys_platform == 'darwin'`, `soundfile`) exposing `POST /v1/audio/transcriptions` (e.g. `mlx-community/parakeet-tdt-0.6b-v3`) and streaming `POST /v1/audio/speech` (e.g. `mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16`), following these hard architectural requirements:
+> 1. **Subprocess isolation:** Host the `mlx-audio` models inside a dedicated supervised child worker process (just like `gguf` `llama-server` subprocesses) rather than running concurrent MLX graphs on a second thread in the main process. Keep it in a separate non-evicting audio pool so STT/TTS never evicts the resident LLM LRU cache and never blocks behind the main LLM generation FIFO gate.
+> 2. **Strict wire contract (matching `heylook` conventions):** Use strict `extra_forbidden` Pydantic validation (like `/v1/embeddings`). Accept `ref_audio` only as an inline `base64` (or `url`) media block matching `AudioBlock` — never a local filesystem path — and fail loudly with `422` on unsupported options (`ref_audio` on models without cloning, or `stream=true` when unsupported).
+> 3. **Raw containerless PCM16 streaming:** When `response_format="pcm"` and `stream=true`, stream raw signed 16-bit little-endian mono PCM (`Content-Type: audio/pcm`, `X-Audio-Sample-Rate`, `X-Audio-Channels: 1`, `X-Request-ID` echoed) — never emit per-chunk RIFF/WAV headers (`mlx-audio` #898).
+> 4. **Cooperative cancellation:** Register client-supplied `X-Request-ID` in `heylook`'s abort table for `DELETE /v1/requests/{id}` AND check `await request.is_disconnected()` between audio chunks to stop synthesis immediately on barge-in.
+> 5. **First-class discovery & observability:** Inherit `AccessGateMiddleware` / `HostCheckMiddleware`, record latency/TTFA/RTF in `perf_collector`, advertise `endpoints.audio_transcriptions` and `endpoints.audio_speech` in `GET /v1/capabilities`, and list audio models in `GET /v1/models` with `capabilities` (`"stt"` / `"tts"` / `"tts_streaming"` / `"voice_cloning"`, **never** `"chat"`) and an `engine.audio` metadata block mirroring `engine.embedding`.

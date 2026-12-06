@@ -174,6 +174,12 @@ def _extract_bboxes_mediapipe(
     import cv2  # type: ignore[import-not-found]
     import mediapipe as mp  # type: ignore[import-not-found]
 
+    if not hasattr(mp, "solutions"):
+        raise RuntimeError(
+            "Installed mediapipe build removed `mp.solutions`. "
+            "Re-run with the default `--detector yunet` (OpenCV built-in YuNet)."
+        )
+
     coords: list[tuple[int, int, int, int]] = []
     last_good: tuple[int, int, int, int] | None = None
 

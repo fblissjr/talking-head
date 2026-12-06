@@ -30,15 +30,19 @@ Open `http://127.0.0.1:8765`:
    ```bash
    uv run talking-head-renderer --config talking-head.toml
    ```
-3. Start the orchestrator + X-Ray UI on the Mac:
+3. Auto-tune defaults for your active `heylook` model & GPU (writes gitignored `talking-head.tuned.toml`; explicit keys in `talking-head.toml` always win):
+   ```bash
+   uv run talking-head-tune --config talking-head.toml
+   ```
+4. Start the orchestrator + X-Ray UI:
    ```bash
    uv run talking-head --config talking-head.toml
    ```
 
 ## Current Status & Next Steps
 
-- **Working today:** End-to-end `--mock` pipeline, hardened `heylookitsanllm` (`2.0.272+`) `/v1/messages` SSE + capability gating + KV-cache telemetry + `X-Request-ID` abort client, PTS-locked A/V sync + `AudioWorklet` mic capture + X-Ray "Bad SaaS" HUD, serialized FIFO renderer server, **MuseTalk 1.5** backend + `talking-head-prep-avatar` loop preprocessor + `scripts/setup_4090_musetalk.sh`, and `talking-head-check` stack doctor CLI.
-- **Remaining to go live on Mac + 4090:** Run `mlx_audio.server` (or share [`docs/HEYLOOK_SESSION_HANDOFF.md`](docs/HEYLOOK_SESSION_HANDOFF.md) with a `heylookitsanllm` session), run `scripts/setup_4090_musetalk.sh` + `talking-head-prep-avatar` on your 4090 box with an idle loop MP4, and verify with `uv run talking-head-check --config talking-head.toml --probe-tts`.
+- **Working today:** End-to-end `--mock` pipeline, hardened `heylookitsanllm` (`2.0.304+`) `/v1/messages` SSE + explicit `/models/{id}/load?warm=true` + `/image-plan` + `/reasoning-end` + capability gating + KV-cache telemetry + `X-Request-ID` abort client, built-in two-layer auto-tuner (`talking-head-tune` + runtime capability drift detection), PTS-locked A/V sync + `AudioWorklet` mic capture + X-Ray "Bad SaaS" HUD, serialized FIFO renderer server, unified Python 3.14 + latest CUDA PyTorch (`scripts/setup_4090.sh`, zero `flash-attn`/`xformers`/`xfuser`/`mmcv`), hardware-verified **SoulX-FlashHead-1.3B Lite** (~102 FPS E2E, ~4.9 GB VRAM), **MuseTalk 1.5** + `talking-head-prep-avatar`, and `talking-head-check` stack doctor CLI.
+- **Remaining to go live on Mac + 4090:** Run `mlx_audio.server` (or share [`docs/HEYLOOK_SESSION_HANDOFF.md`](docs/HEYLOOK_SESSION_HANDOFF.md) with a `heylookitsanllm` session), launch `.venv/bin/talking-head-renderer --config talking-head.toml` on your 4090 box, and verify with `uv run talking-head-check --config talking-head.toml --probe-tts`.
 
 See **[`docs/NEXT_STEPS.md`](docs/NEXT_STEPS.md)** for the full status matrix and Phase 1 → Phase 4 bring-up checklist.
 

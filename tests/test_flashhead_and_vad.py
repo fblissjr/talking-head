@@ -152,11 +152,51 @@ def test_flashhead_tensor_to_pil_frames_normalizes_layouts() -> None:
     assert frames_a[0].size == (32, 32)
     assert frames_a[0].mode == "RGB"
 
-    # (T, H, W, C) uint8
-    thwc = np.full((3, 64, 64, 3), 200, dtype=np.uint8)
-    frames_b = FlashHeadLiteBackend._tensor_to_pil_frames(thwc)
-    assert len(frames_b) == 3
-    assert frames_b[0].getpixel((0, 0)) == (200, 200, 200)
+    # (T, H, W, C) uint8 with overlap start_frame & max_frames slicing
+    thwc = np.stack([np.full((64, 64, 3), i * 10, dtype=np.uint8) for i in range(12)], axis=0)
+    frames_b = FlashHeadLiteBackend._tensor_to_pil_frames(thwc, start_frame=3, max_frames=4)
+    assert len(frames_b) == 4
+    assert frames_b[0].getpixel((0, 0)) == (30, 30, 30)
+    assert frames_b[-1].getpixel((0, 0)) == (60, 60, 60)
+
+
+def test_flashhead_real_fp32_rope_matches_complex128() -> None:
+    torch = pytest.importorskip("torch")
+    from talking_head.renderer.flashhead_backend import _rope_apply_real_fp32
+
+    torch.manual_seed(0)
+    f, h, w = 5, 4, 4
+    seq_len, n_heads, head_dim = f * h * w, 4, 64
+    c = head_dim // 2
+    c0 = c - 2 * (c // 3)
+    c1 = c // 3
+    c2 = c // 3
+
+    def _precompute_1d(dim: int, end: int = 32) -> torch.Tensor:
+        freqs = 1.0 / (10000.0 ** (torch.arange(0, dim, 2)[: (dim // 2)].double() / dim))
+        freqs = torch.outer(torch.arange(end, dtype=torch.float64), freqs)
+        return torch.polar(torch.ones_like(freqs), freqs)
+
+    freqs = torch.cat([_precompute_1d(2 * c0), _precompute_1d(2 * c1), _precompute_1d(2 * c2)], dim=1)
+    x = torch.randn(1, seq_len, n_heads, head_dim, dtype=torch.bfloat16)
+
+    # Reference upstream complex128 RoPE
+    f_parts = freqs.split([c0, c1, c2], dim=1)
+    freqs_i = torch.cat(
+        [
+            f_parts[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+            f_parts[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+            f_parts[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+        ],
+        dim=-1,
+    ).reshape(seq_len, 1, -1)
+    x_c = torch.view_as_complex(x[0].to(torch.float64).reshape(seq_len, n_heads, -1, 2))
+    ref = torch.view_as_real(x_c * freqs_i).flatten(2).unsqueeze(0).to(x.dtype)
+
+    got = _rope_apply_real_fp32(x, freqs, (f, h, w))
+    assert got.shape == ref.shape
+    assert got.dtype == x.dtype
+    assert (got - ref).abs().max().item() <= 0.032
 
 
 @pytest.mark.asyncio

@@ -1,12 +1,14 @@
-"""Native client for fblissjr/heylookitsanllm (/v1/messages SSE + abort).
+"""Native client for fblissjr/heylookitsanllm (/v1/messages SSE + lifecycle + abort).
 
-Speaks heylook's exact Anthropic-Messages-conformant SSE protocol (v2.0.272+):
-- Sends optional `x-api-key` (config / HEYLOOK_API_KEY / ~/.heylook/api_key)
-  and a fresh per-request `X-Request-ID` UUID so in-flight calls are immediately
-  cancellable via `DELETE /v1/requests/{id}` even during load or vision prefill.
-- Filters `/v1/models` on `capabilities` (`chat`, `vision`, `thinking`,
-  `thinking_budget`) and omits unset sampler overrides so heylook's 4-layer
-  sampler cascade applies.
+Speaks heylook's exact Anthropic-Messages-conformant wire protocol (v2.0.304+):
+- Sends optional `x-api-key` (config -> HEYLOOK_API_KEY -> HEYLOOK_API_KEY_FILE ->
+  ~/.heylook/api_key -> /etc/heylook/api_key) and a fresh per-request `X-Request-ID`
+  UUID so in-flight calls are immediately cancellable via `DELETE /v1/requests/{id}`
+  or closed early during thinking via `POST /v1/requests/{id}/reasoning-end`.
+- Reads full `/v1/models` metadata (`capabilities`, `sampler_defaults`, and the
+  `engine` tree: `decoding`, `thinking.depth`, `speculative`, `cache`, `audio`)
+  so model selection, `reasoning_effort`, vision planning (`/image-plan`), and
+  explicit warm loading (`/models/{id}/load?warm=true`) adapt dynamically.
 - Parses `message_start`, `heylook_progress` (prefill progress), `ping`
   keepalives, `content_block_delta` (`thinking_delta` + `text_delta`),
   `message_delta` (usage including `cache_read_input_tokens`), and
@@ -18,22 +20,111 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol
+from urllib.parse import quote
 
 import httpx
 
 from talking_head.config import HeylookConfig
+
+_VOICE_EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
+_PARAM_B_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*[bB](?!\w)")
+_MOE_ACTIVE_RE = re.compile(r"[-_]A(\d+(?:\.\d+)?)[bB](?!\w)", re.IGNORECASE)
+
+
+def _fact_value(obj: Any) -> Any:
+    """Unwrap heylook's `{value, provenance, source}` metadata wrapper."""
+    if isinstance(obj, dict) and "value" in obj:
+        return obj.get("value")
+    return obj
 
 
 @dataclass
 class HeylookModelInfo:
     id: str
     capabilities: set[str] = field(default_factory=set)
+    modalities: set[str] = field(default_factory=set)
     thinking_default: bool = False
     provider: str = ""
+    decoding_mode: str | None = None
+    decoding_runner: str | None = None
+    speculative_drafter: str | None = None
+    speculative_in_force: bool | None = None
+    cache_reuse: str | None = None
+    prefix_stable: bool | None = None
+    context_length: int | None = None
+    sampler_defaults: dict[str, Any] = field(default_factory=dict)
+    thinking_depth_values: list[str] = field(default_factory=list)
+    thinking_depth_default: str | None = None
+    thinking_depth_off: list[str] = field(default_factory=list)
+    thinking_depth_changes_prefix: bool = False
+    audio_engine: dict[str, Any] | None = None
+
+    @classmethod
+    def from_api_dict(cls, m: dict[str, Any]) -> HeylookModelInfo:
+        caps_raw = m.get("capabilities")
+        caps = {str(c) for c in caps_raw} if isinstance(caps_raw, list) else set()
+        mods_raw = m.get("modalities")
+        mods = {str(c) for c in mods_raw} if isinstance(mods_raw, list) else set()
+
+        engine = m.get("engine") if isinstance(m.get("engine"), dict) else {}
+        decoding = engine.get("decoding") if isinstance(engine.get("decoding"), dict) else {}
+        spec = engine.get("speculative") if isinstance(engine.get("speculative"), dict) else {}
+        cache = engine.get("cache") if isinstance(engine.get("cache"), dict) else {}
+        tmpl = engine.get("template") if isinstance(engine.get("template"), dict) else {}
+        ctx = engine.get("context") if isinstance(engine.get("context"), dict) else {}
+        think = engine.get("thinking") if isinstance(engine.get("thinking"), dict) else {}
+        depth = think.get("depth") if isinstance(think.get("depth"), dict) else {}
+
+        ctx_len_raw = _fact_value(ctx.get("length"))
+        ctx_len = int(ctx_len_raw) if isinstance(ctx_len_raw, (int, float)) else None
+
+        cache_reuse = _fact_value(cache.get("reuse_mode")) or _fact_value(cache.get("reuse_class"))
+        spec_drafter = _fact_value(spec.get("drafter"))
+        spec_in_force = _fact_value(spec.get("in_force"))
+        prefix_stable = _fact_value(tmpl.get("prefix_stable"))
+        dec_mode = _fact_value(decoding.get("mode"))
+        dec_runner = _fact_value(decoding.get("runner"))
+
+        depth_vals_raw = depth.get("values")
+        depth_vals = [str(v) for v in depth_vals_raw] if isinstance(depth_vals_raw, list) else []
+        depth_off_raw = depth.get("off")
+        depth_off = [str(v) for v in depth_off_raw] if isinstance(depth_off_raw, list) else []
+        depth_default_raw = depth.get("default")
+        depth_default = str(depth_default_raw) if depth_default_raw is not None else None
+
+        sampler_defaults = (
+            dict(m["sampler_defaults"]) if isinstance(m.get("sampler_defaults"), dict) else {}
+        )
+        audio_engine = (
+            dict(engine["audio"]) if isinstance(engine.get("audio"), dict) else None
+        )
+
+        return cls(
+            id=str(m["id"]),
+            capabilities=caps,
+            modalities=mods,
+            thinking_default=bool(m.get("thinking_default", False)),
+            provider=str(m.get("provider") or ""),
+            decoding_mode=str(dec_mode) if dec_mode is not None else None,
+            decoding_runner=str(dec_runner) if dec_runner is not None else None,
+            speculative_drafter=str(spec_drafter) if spec_drafter else None,
+            speculative_in_force=bool(spec_in_force) if isinstance(spec_in_force, bool) else None,
+            cache_reuse=str(cache_reuse) if cache_reuse is not None else None,
+            prefix_stable=bool(prefix_stable) if isinstance(prefix_stable, bool) else None,
+            context_length=ctx_len,
+            sampler_defaults=sampler_defaults,
+            thinking_depth_values=depth_vals,
+            thinking_depth_default=depth_default,
+            thinking_depth_off=depth_off,
+            thinking_depth_changes_prefix=bool(depth.get("changes_prefix", False)),
+            audio_engine=audio_engine,
+        )
 
     @property
     def supports_chat(self) -> bool:
@@ -51,6 +142,108 @@ class HeylookModelInfo:
     @property
     def supports_thinking_budget(self) -> bool:
         return not self.capabilities or "thinking_budget" in self.capabilities
+
+    @property
+    def supports_reasoning_effort(self) -> bool:
+        return "reasoning_effort" in self.capabilities and bool(self.thinking_depth_values)
+
+    @property
+    def supports_stt(self) -> bool:
+        return "stt" in self.capabilities
+
+    @property
+    def supports_tts(self) -> bool:
+        return "tts" in self.capabilities
+
+    @property
+    def is_diffusion(self) -> bool:
+        return self.decoding_mode == "diffusion" or "diffusion" in self.id.lower()
+
+    @property
+    def has_speculative_drafter(self) -> bool:
+        return bool(self.speculative_drafter)
+
+    def pick_voice_reasoning_effort(
+        self,
+        preferred: str | None = None,
+        *,
+        thinking_enabled: bool = True,
+    ) -> str | None:
+        """Select a guaranteed-valid `reasoning_effort` value for this model.
+
+        Never returns a value outside `thinking_depth_values` (which would 400 on heylook).
+        """
+        if not self.supports_reasoning_effort:
+            return None
+
+        allowed = self.thinking_depth_values
+        if preferred and preferred in allowed:
+            return preferred
+
+        off_set = set(self.thinking_depth_off)
+        if not thinking_enabled:
+            # Models with a depth-only off switch (no boolean `thinking` cap) can disable via depth.off
+            if not self.supports_thinking:
+                for off_val in (*self.thinking_depth_off, "none"):
+                    if off_val in allowed:
+                        return off_val
+            return None
+
+        # Thinking enabled: choose the lowest-latency non-off tier for live voice calls.
+        for tier in _VOICE_EFFORT_ORDER:
+            if tier in allowed and tier not in off_set:
+                return tier
+        for val in allowed:
+            if val not in off_set and val != "none":
+                return val
+        return None
+
+
+def select_best_voice_model(
+    infos: list[HeylookModelInfo],
+    *,
+    resident: list[str] | None = None,
+) -> HeylookModelInfo | None:
+    """Rank chat-capable models for low-latency live voice + optional webcam calls.
+
+    Prefers autoregressive MLX models with vision + speculative drafter + sparse MoE
+    active parameter geometry (and already-resident models), while penalizing diffusion
+    models, 100B+ giants, and sub-2B toy checkpoints.
+    """
+    chat_models = [m for m in infos if m.supports_chat]
+    if not chat_models:
+        return None
+
+    resident_set = set(resident or [])
+
+    def _score(idx_model: tuple[int, HeylookModelInfo]) -> tuple[float, int]:
+        idx, m = idx_model
+        score = 0.0
+        if m.is_diffusion:
+            score -= 60.0
+        if m.supports_vision:
+            score += 20.0
+        if m.has_speculative_drafter:
+            score += 20.0
+        if m.provider == "mlx":
+            score += 10.0
+        if _MOE_ACTIVE_RE.search(m.id):
+            score += 12.0
+        if m.id in resident_set:
+            score += 15.0
+
+        # Estimate total parameter scale from ID (avoid picking 235B or 0.6B by default)
+        sizes = [float(s) for s in _PARAM_B_RE.findall(m.id)]
+        if sizes:
+            largest_b = max(sizes)
+            if largest_b >= 100.0:
+                score -= 25.0
+            elif largest_b < 2.0:
+                score -= 15.0
+        # Higher score wins; preserve server list order on ties (-idx)
+        return (score, -idx)
+
+    return max(enumerate(chat_models), key=_score)[1]
 
 
 @dataclass
@@ -75,6 +268,7 @@ class LLMClient(Protocol):
         model: str | None = None,
         thinking_enabled: bool | None = None,
         thinking_budget_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
         image_b64: str | None = None,
@@ -83,25 +277,42 @@ class LLMClient(Protocol):
 
     async def abort_request(self, request_id: str) -> bool: ...
 
+    async def end_reasoning(self, request_id: str) -> bool: ...
+
     async def aclose(self) -> None: ...
 
 
 def resolve_heylook_api_key(explicit_key: str = "") -> str | None:
-    """Resolve optional heylook access key: explicit -> HEYLOOK_API_KEY -> key file."""
+    """Resolve optional heylook access key.
+
+    Search order:
+      1. explicit_key (`[heylook].api_key`)
+      2. `HEYLOOK_API_KEY`
+      3. `HEYLOOK_API_KEY_FILE`
+      4. `~/.heylook/api_key`
+      5. `/etc/heylook/api_key`
+    """
     if explicit_key.strip():
         return explicit_key.strip()
     env_key = os.environ.get("HEYLOOK_API_KEY", "").strip()
     if env_key:
         return env_key
-    key_file_env = os.environ.get("HEYLOOK_API_KEY_FILE", "").strip()
-    candidate = Path(key_file_env) if key_file_env else (Path.home() / ".heylook" / "api_key")
-    try:
-        if candidate.is_file():
-            raw = candidate.read_text(encoding="utf-8").strip()
-            if raw:
-                return raw
-    except OSError:
-        return None
+
+    candidates: list[Path] = []
+    file_env = os.environ.get("HEYLOOK_API_KEY_FILE", "").strip()
+    if file_env:
+        candidates.append(Path(file_env))
+    candidates.append(Path.home() / ".heylook" / "api_key")
+    candidates.append(Path("/etc/heylook/api_key"))
+
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                raw = candidate.read_text(encoding="utf-8").strip()
+                if raw:
+                    return raw
+        except OSError:
+            continue
     return None
 
 
@@ -114,6 +325,7 @@ def build_messages_payload(
     thinking_budget_tokens: int,
     max_tokens: int | None = None,
     temperature: float | None = None,
+    reasoning_effort: str | None = None,
     image_b64: str | None = None,
     image_media_type: str = "image/jpeg",
     include_thinking: bool = True,
@@ -123,6 +335,8 @@ def build_messages_payload(
 
     Unset sampler fields (`max_tokens=None`, `temperature=None`) are omitted so
     heylook's 4-layer sampler cascade (vendor metadata -> model config) applies.
+    When thinking is enabled with a budget and `max_tokens` is tight, expands
+    `max_tokens` so the thinking budget does not starve the spoken reply.
     """
     wire_messages: list[dict[str, Any]] = []
     for idx, msg in enumerate(messages):
@@ -147,14 +361,25 @@ def build_messages_payload(
         else:
             wire_messages.append({"role": msg["role"], "content": msg["content"]})
 
+    effective_max_tokens = max_tokens
+    if (
+        effective_max_tokens is not None
+        and include_thinking
+        and thinking_enabled
+        and include_thinking_budget
+        and thinking_budget_tokens > 0
+        and effective_max_tokens < thinking_budget_tokens + 96
+    ):
+        effective_max_tokens = thinking_budget_tokens + effective_max_tokens
+
     body: dict[str, Any] = {
         "model": model,
         "system": system_prompt,
         "messages": wire_messages,
         "stream": True,
     }
-    if max_tokens is not None:
-        body["max_tokens"] = max_tokens
+    if effective_max_tokens is not None:
+        body["max_tokens"] = effective_max_tokens
     if temperature is not None:
         body["temperature"] = temperature
     if include_thinking:
@@ -162,6 +387,8 @@ def build_messages_payload(
         if thinking_enabled and include_thinking_budget and thinking_budget_tokens > 0:
             thinking["budget_tokens"] = thinking_budget_tokens
         body["thinking"] = thinking
+    if reasoning_effort:
+        body["reasoning_effort"] = reasoning_effort
     return body
 
 
@@ -221,7 +448,7 @@ def parse_sse_data(raw_data: str) -> list[LLMStreamEvent]:
 
 
 class HeylookMessagesClient:
-    """Real HTTP/SSE client for heylookitsanllm."""
+    """Real HTTP/SSE client for heylookitsanllm (v2.0.304+ lifecycle & capabilities)."""
 
     def __init__(self, config: HeylookConfig) -> None:
         self._cfg = config
@@ -240,10 +467,48 @@ class HeylookMessagesClient:
             ),
         )
         self._cached_model: str | None = config.model or None
+        self._warmed_model: str | None = None
         self._model_meta: dict[str, HeylookModelInfo] = {}
 
+    async def get_capabilities(self) -> dict[str, Any]:
+        resp = await self._client.get("/v1/capabilities", timeout=10.0)
+        if resp.status_code >= 400:
+            raise self._format_http_error("/v1/capabilities", resp.status_code, resp.text)
+        body = resp.json()
+        return body if isinstance(body, dict) else {}
+
+    async def get_system_metrics(self) -> dict[str, Any]:
+        resp = await self._client.get("/v1/system/metrics", timeout=10.0)
+        if resp.status_code >= 400:
+            raise self._format_http_error("/v1/system/metrics", resp.status_code, resp.text)
+        body = resp.json()
+        return body if isinstance(body, dict) else {}
+
+    async def get_resident_models(self) -> list[str]:
+        try:
+            met = await self.get_system_metrics()
+            models_map = met.get("models")
+            if isinstance(models_map, dict):
+                return [str(k) for k in models_map.keys()]
+        except Exception:
+            pass
+        return []
+
+    async def get_performance_profile(self, time_range: str = "1h") -> dict[str, Any] | None:
+        try:
+            resp = await self._client.get(
+                f"/v1/performance/profile/{quote(time_range, safe='')}",
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                body = resp.json()
+                return body if isinstance(body, dict) else None
+        except Exception:
+            pass
+        return None
+
     async def list_model_info(self) -> list[HeylookModelInfo]:
-        resp = await self._client.get("/v1/models")
+        resp = await self._client.get("/v1/models", timeout=10.0)
         if resp.status_code >= 400:
             raise self._format_http_error("/v1/models", resp.status_code, resp.text)
         body = resp.json()
@@ -252,22 +517,90 @@ class HeylookMessagesClient:
         for m in data:
             if not isinstance(m, dict) or "id" not in m:
                 continue
-            caps_raw = m.get("capabilities")
-            caps = {str(c) for c in caps_raw} if isinstance(caps_raw, list) else set()
-            info = HeylookModelInfo(
-                id=str(m["id"]),
-                capabilities=caps,
-                thinking_default=bool(m.get("thinking_default", False)),
-                provider=str(m.get("provider") or ""),
-            )
+            info = HeylookModelInfo.from_api_dict(m)
             self._model_meta[info.id] = info
             infos.append(info)
         return infos
 
     async def list_models(self) -> list[str]:
-        """Return chat-capable model IDs (excluding embedding-only models)."""
+        """Return chat-capable model IDs (excluding embedding/audio-only models)."""
         infos = await self.list_model_info()
         return [info.id for info in infos if info.supports_chat]
+
+    async def load_model(
+        self,
+        model_id: str,
+        *,
+        warm: bool = True,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly load a model via POST /v1/models/{id}/load?warm=true.
+
+        Moves multi-GB silent weight loading out of /v1/messages into a dedicated
+        lifecycle call with its own `load_timeout_seconds` timeout.
+        """
+        read_timeout = (
+            float(timeout_seconds)
+            if timeout_seconds is not None
+            else float(self._cfg.load_timeout_seconds)
+        )
+        t0 = time.perf_counter()
+        encoded = quote(model_id, safe="")
+        resp = await self._client.post(
+            f"/v1/models/{encoded}/load",
+            params={"warm": "true" if warm else "false"},
+            timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=10.0, pool=5.0),
+        )
+        if resp.status_code >= 400:
+            raise self._format_http_error(f"/v1/models/{model_id}/load", resp.status_code, resp.text)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self._warmed_model = model_id
+        # Refresh model metadata so observed `decoding.mode` / `speculative.in_force` populate
+        try:
+            await self.list_model_info()
+        except Exception:
+            pass
+        payload = resp.json() if resp.content else {}
+        if not isinstance(payload, dict):
+            payload = {"result": payload}
+        payload.setdefault("model_id", model_id)
+        payload["elapsed_ms"] = round(elapsed_ms, 1)
+        return payload
+
+    async def ensure_model_loaded(
+        self,
+        model_id: str | None = None,
+        *,
+        warm: bool = True,
+    ) -> tuple[str, bool, float]:
+        """Ensure `model_id` is resident on heylook, returning `(id, loaded_now, elapsed_ms)`."""
+        resolved, _ = await self._resolve_model(model_id)
+        resident = await self.get_resident_models()
+        if resolved in resident:
+            self._warmed_model = resolved
+            return resolved, False, 0.0
+        res = await self.load_model(resolved, warm=warm)
+        return resolved, True, float(res.get("elapsed_ms") or 0.0)
+
+    async def plan_image_sizes(
+        self,
+        model_id: str,
+        sizes: list[tuple[int, int]],
+    ) -> dict[str, Any] | None:
+        """Query POST /v1/models/{id}/image-plan (resident vision models only)."""
+        encoded = quote(model_id, safe="")
+        try:
+            resp = await self._client.post(
+                f"/v1/models/{encoded}/image-plan",
+                json={"sizes": [[int(w), int(h)] for w, h in sizes]},
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                body = resp.json()
+                return body if isinstance(body, dict) else None
+        except Exception:
+            pass
+        return None
 
     async def _resolve_model(self, override: str | None) -> tuple[str, HeylookModelInfo | None]:
         if override:
@@ -284,14 +617,16 @@ class HeylookMessagesClient:
                 except Exception:
                     pass
             return self._cached_model, self._model_meta.get(self._cached_model)
-        models = await self.list_models()
-        if not models:
+        infos = await self.list_model_info()
+        resident = await self.get_resident_models()
+        best = select_best_voice_model(infos, resident=resident)
+        if best is None:
             raise RuntimeError(
                 f"No chat-capable models reported by {self._cfg.base_url}/v1/models; "
                 "set [heylook].model in talking-head.toml"
             )
-        self._cached_model = models[0]
-        return self._cached_model, self._model_meta.get(self._cached_model)
+        self._cached_model = best.id
+        return self._cached_model, best
 
     @staticmethod
     def _format_http_error(path: str, status_code: int, raw_body: str) -> RuntimeError:
@@ -308,7 +643,7 @@ class HeylookMessagesClient:
         if status_code == 401:
             return RuntimeError(
                 f"heylook {path} returned 401 auth_required: set [heylook].api_key, "
-                "HEYLOOK_API_KEY, or ~/.heylook/api_key"
+                "HEYLOOK_API_KEY, HEYLOOK_API_KEY_FILE, ~/.heylook/api_key, or /etc/heylook/api_key"
             )
         if status_code == 403:
             return RuntimeError(
@@ -316,7 +651,7 @@ class HeylookMessagesClient:
             )
         if status_code == 503 and err_code == "auth_misconfigured":
             return RuntimeError(
-                "heylook returned 503 auth_misconfigured: check ~/.heylook/api_key "
+                "heylook returned 503 auth_misconfigured: check key file "
                 "permissions (must be chmod 0600 and non-empty)"
             )
         if status_code == 503:
@@ -331,6 +666,7 @@ class HeylookMessagesClient:
         model: str | None = None,
         thinking_enabled: bool | None = None,
         thinking_budget_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
         image_b64: str | None = None,
@@ -343,6 +679,11 @@ class HeylookMessagesClient:
                 "disable webcam vision or switch to a vision model."
             )
 
+        # Ensure cold models load under `load_timeout_seconds` instead of tripping short read timeout.
+        if self._cfg.preload_on_start and self._warmed_model != resolved_model:
+            await self.ensure_model_loaded(resolved_model, warm=True)
+            meta = self._model_meta.get(resolved_model, meta)
+
         want_thinking = (
             self._cfg.thinking_enabled if thinking_enabled is None else thinking_enabled
         )
@@ -351,6 +692,15 @@ class HeylookMessagesClient:
             if thinking_budget_tokens is None
             else thinking_budget_tokens
         )
+        requested_effort = (
+            self._cfg.reasoning_effort if reasoning_effort is None else reasoning_effort
+        )
+        resolved_effort = (
+            meta.pick_voice_reasoning_effort(requested_effort, thinking_enabled=want_thinking)
+            if meta is not None
+            else (requested_effort if want_thinking else None)
+        )
+
         payload = build_messages_payload(
             model=resolved_model,
             system_prompt=system_prompt,
@@ -359,50 +709,77 @@ class HeylookMessagesClient:
             thinking_budget_tokens=budget,
             max_tokens=self._cfg.max_tokens if max_tokens is None else max_tokens,
             temperature=self._cfg.temperature if temperature is None else temperature,
+            reasoning_effort=resolved_effort,
             image_b64=image_b64,
             image_media_type=image_media_type,
             include_thinking=(meta.supports_thinking if meta is not None else True),
             include_thinking_budget=(meta.supports_thinking_budget if meta is not None else True),
         )
 
-        # Fresh per-request X-Request-ID enables DELETE /v1/requests/{id} even during prefill/load.
+        # Fresh per-request X-Request-ID enables DELETE /v1/requests/{id} and /reasoning-end.
         client_req_id = f"th-{uuid.uuid4().hex}"
         yield LLMStreamEvent(kind="request_id", request_id=client_req_id)
 
-        async with self._client.stream(
-            "POST",
-            "/v1/messages",
-            json=payload,
-            headers={
-                "Accept": "text/event-stream",
-                "X-Request-ID": client_req_id,
-            },
-        ) as resp:
-            if resp.status_code >= 400:
-                body = (await resp.aread()).decode("utf-8", errors="replace")
-                raise self._format_http_error("/v1/messages", resp.status_code, body)
-
-            req_header = resp.headers.get("x-request-id")
-            if req_header and req_header != client_req_id:
-                yield LLMStreamEvent(kind="request_id", request_id=req_header)
-
-            async for line in resp.aiter_lines():
-                if not line or line.startswith(":") or line.startswith("event:"):
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            async with self._client.stream(
+                "POST",
+                "/v1/messages",
+                json=payload,
+                headers={
+                    "Accept": "text/event-stream",
+                    "X-Request-ID": client_req_id,
+                },
+            ) as resp:
+                if resp.status_code == 503 and attempt + 1 < max_attempts:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")
+                    if "auth_misconfigured" in body:
+                        raise self._format_http_error("/v1/messages", resp.status_code, body)
+                    retry_after_raw = resp.headers.get("retry-after", "")
+                    try:
+                        delay = max(1.0, min(5.0, float(retry_after_raw)))
+                    except ValueError:
+                        delay = 1.0 * (attempt + 1)
+                    await asyncio.sleep(delay)
                     continue
-                if line.startswith("data:"):
-                    raw = line[5:].strip()
-                    if not raw or raw == "[DONE]":
+
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")
+                    raise self._format_http_error("/v1/messages", resp.status_code, body)
+
+                self._warmed_model = resolved_model
+                req_header = resp.headers.get("x-request-id")
+                if req_header and req_header != client_req_id:
+                    yield LLMStreamEvent(kind="request_id", request_id=req_header)
+
+                async for line in resp.aiter_lines():
+                    if not line or line.startswith(":") or line.startswith("event:"):
                         continue
-                    for ev in parse_sse_data(raw):
-                        # Keep client_req_id authoritative for DELETE /v1/requests/{id}
-                        if ev.kind == "request_id" and client_req_id:
+                    if line.startswith("data:"):
+                        raw = line[5:].strip()
+                        if not raw or raw == "[DONE]":
                             continue
-                        yield ev
+                        for ev in parse_sse_data(raw):
+                            # Keep client_req_id authoritative for DELETE /v1/requests/{id}
+                            if ev.kind == "request_id" and client_req_id:
+                                continue
+                            yield ev
+                return
 
     async def abort_request(self, request_id: str) -> bool:
         """Send server-side abort to heylookitsanllm (DELETE /v1/requests/{id})."""
         try:
             resp = await self._client.delete(f"/v1/requests/{request_id}", timeout=2.0)
+            return resp.status_code < 400
+        except httpx.HTTPError:
+            return False
+
+    async def end_reasoning(self, request_id: str) -> bool:
+        """Close an open thinking block at the next token (POST /v1/requests/{id}/reasoning-end)."""
+        try:
+            resp = await self._client.post(
+                f"/v1/requests/{request_id}/reasoning-end", timeout=2.0
+            )
             return resp.status_code < 400
         except httpx.HTTPError:
             return False
@@ -417,9 +794,50 @@ class MockHeylookClient:
     def __init__(self, token_delay_s: float = 0.028) -> None:
         self._delay = token_delay_s
         self.aborted_ids: list[str] = []
+        self.reasoning_ended_ids: list[str] = []
 
     async def list_models(self) -> list[str]:
         return ["mock-mlx-qwen3-vl-8b"]
+
+    async def list_model_info(self) -> list[HeylookModelInfo]:
+        return [
+            HeylookModelInfo(
+                id="mock-mlx-qwen3-vl-8b",
+                capabilities={"chat", "vision", "thinking", "thinking_budget"},
+                provider="mlx",
+                decoding_mode="autoregressive",
+            )
+        ]
+
+    async def get_capabilities(self) -> dict[str, Any]:
+        return {"server_version": "mock", "endpoints": {"messages": {"endpoint": "/v1/messages"}}}
+
+    async def get_resident_models(self) -> list[str]:
+        return ["mock-mlx-qwen3-vl-8b"]
+
+    async def load_model(
+        self,
+        model_id: str,
+        *,
+        warm: bool = True,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return {"model_id": model_id, "elapsed_ms": 0.0, "warm": warm}
+
+    async def ensure_model_loaded(
+        self,
+        model_id: str | None = None,
+        *,
+        warm: bool = True,
+    ) -> tuple[str, bool, float]:
+        return (model_id or "mock-mlx-qwen3-vl-8b"), False, 0.0
+
+    async def plan_image_sizes(
+        self,
+        model_id: str,
+        sizes: list[tuple[int, int]],
+    ) -> dict[str, Any] | None:
+        return None
 
     async def stream_turn(
         self,
@@ -429,6 +847,7 @@ class MockHeylookClient:
         model: str | None = None,
         thinking_enabled: bool | None = None,
         thinking_budget_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
         image_b64: str | None = None,
@@ -444,6 +863,8 @@ class MockHeylookClient:
                 "no markdown, sound reactive and slightly uncanny."
             )
             for word in thought.split(" "):
+                if req_id in self.reasoning_ended_ids:
+                    break
                 await asyncio.sleep(self._delay)
                 yield LLMStreamEvent(kind="thinking", text=word + " ")
 
@@ -508,6 +929,10 @@ class MockHeylookClient:
 
     async def abort_request(self, request_id: str) -> bool:
         self.aborted_ids.append(request_id)
+        return True
+
+    async def end_reasoning(self, request_id: str) -> bool:
+        self.reasoning_ended_ids.append(request_id)
         return True
 
     async def aclose(self) -> None:

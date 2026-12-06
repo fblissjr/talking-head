@@ -9,6 +9,7 @@ from talking_head.renderer.musetalk_backend import (
     TurnAudioWindow,
     _pushd,
     _unpack_musetalk_models,
+    blend_face_roi_bgr,
     draw_inpaint_box_bgr,
     resample_pcm16_to_16k_float32,
 )
@@ -68,6 +69,32 @@ def test_draw_inpaint_box_bgr_preserves_shape() -> None:
     assert out.shape == img.shape
     assert out.dtype == np.uint8
     assert int(out.sum()) > 0
+
+
+def test_blend_face_roi_bgr_matches_pil_paste() -> None:
+    from PIL import Image
+
+    rng = np.random.default_rng(7)
+    frame = rng.integers(0, 255, size=(320, 240, 3), dtype=np.uint8)
+    face_box = (60, 80, 160, 190)
+    crop_box = (40, 60, 180, 210)
+    face = rng.integers(0, 255, size=(110, 100, 3), dtype=np.uint8)
+    mask = np.zeros((150, 140), dtype=np.uint8)
+    mask[40:120, 30:110] = 200
+    mask[60:100, 50:90] = 255
+
+    got = blend_face_roi_bgr(frame, face, face_box, mask, crop_box)
+
+    # PIL reference matching upstream musetalk.utils.blending.get_image_blending
+    body_pil = Image.fromarray(frame[:, :, ::-1])
+    face_pil = Image.fromarray(face[:, :, ::-1])
+    face_large = body_pil.crop(crop_box)
+    face_large.paste(face_pil, (face_box[0] - crop_box[0], face_box[1] - crop_box[1]))
+    body_pil.paste(face_large, crop_box[:2], Image.fromarray(mask).convert("L"))
+    ref = np.asarray(body_pil)[:, :, ::-1]
+
+    assert got.shape == ref.shape
+    assert np.max(np.abs(got.astype(np.int16) - ref.astype(np.int16))) <= 1
 
 
 def test_musetalk_unpack_and_pushd_restores_cwd(tmp_path) -> None:

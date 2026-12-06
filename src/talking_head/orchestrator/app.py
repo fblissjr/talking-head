@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from talking_head.clients.heylook import create_llm_client
+from talking_head.clients.heylook import HeylookMessagesClient, create_llm_client
 from talking_head.clients.renderer_client import (
     InProcessRendererClient,
     RendererClient,
@@ -35,15 +35,28 @@ from talking_head.clients.tts import create_tts_client
 from talking_head.config import AppConfig, load_config
 from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.orchestrator.vad import TurnEndpointDetector
-from talking_head.protocol import DEFAULT_PERSONAS, Persona
+from talking_head.protocol import DEFAULT_PERSONAS
 from talking_head.renderer.base import create_renderer_backend
 from talking_head.transport.webrtc import MediaSyncBridge, WebRTCManager
+from talking_head.tuner import (
+    RuntimeProfile,
+    apply_runtime_profile,
+    resolve_runtime_profile,
+    run_empirical_tune,
+)
 
 
 class WebRTCOfferRequest(BaseModel):
     session_id: str
     sdp: str
     type: str = "offer"
+
+
+class TuneRequest(BaseModel):
+    model: str | None = None
+    probe_vision: bool = False
+    probe_tts: bool = True
+    dry_run: bool = False
 
 
 def _find_web_dir() -> Path:
@@ -60,28 +73,117 @@ def _find_web_dir() -> Path:
 def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = False) -> FastAPI:
     web_dir = _find_web_dir()
     llm = create_llm_client(config.heylook)
-    stt = create_stt_client(config.stt)
-    tts = create_tts_client(config.tts)
+    clients: dict[str, Any] = {
+        "stt": create_stt_client(config.stt),
+        "tts": create_tts_client(config.tts),
+    }
     webrtc = WebRTCManager()
     active_sessions: dict[str, dict[str, Any]] = {}
+    runtime_state: dict[str, Any] = {
+        "profile": None,
+        "auto_applied": {},
+        "profile_error": None,
+        "loading_model": None,
+        "preload_task": None,
+    }
+
+    async def _broadcast(event: dict[str, Any]) -> None:
+        for sess in list(active_sessions.values()):
+            emit_fn = sess.get("emit")
+            if emit_fn is not None:
+                try:
+                    await emit_fn(event)
+                except Exception:
+                    pass
+
+    async def _preload_model_bg(model_id: str) -> None:
+        if not isinstance(llm, HeylookMessagesClient):
+            return
+        runtime_state["loading_model"] = model_id
+        await _broadcast({"type": "model_loading", "model": model_id})
+        try:
+            _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(model_id, warm=True)
+            profile = await resolve_runtime_profile(config, llm=llm, model_override=model_id)
+            applied = apply_runtime_profile(config, profile)
+            runtime_state["profile"] = profile
+            runtime_state["auto_applied"].update(applied)
+            await _broadcast(
+                {
+                    "type": "model_ready",
+                    "model": model_id,
+                    "loaded_now": loaded_now,
+                    "elapsed_ms": round(elapsed_ms, 1),
+                    "vision_max_edge": config.orchestrator.vision_max_edge,
+                    "reasoning_effort": config.heylook.reasoning_effort,
+                }
+            )
+        except Exception as exc:
+            runtime_state["profile_error"] = f"preload failed ({model_id}): {exc}"
+            await _broadcast({"type": "error", "message": f"Model preload failed ({model_id}): {exc}"})
+        finally:
+            if runtime_state["loading_model"] == model_id:
+                runtime_state["loading_model"] = None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if config.heylook.backend != "mock" and config.orchestrator.auto_tune_runtime:
+            try:
+                hl_client = llm if isinstance(llm, HeylookMessagesClient) else None
+                profile = await resolve_runtime_profile(config, llm=hl_client)
+                applied = apply_runtime_profile(config, profile)
+                runtime_state["profile"] = profile
+                runtime_state["auto_applied"] = applied
+                runtime_state["profile_error"] = None
+
+                # If native heylook /v1/audio/* was auto-discovered, rebuild STT/TTS clients
+                if "stt.backend" in applied:
+                    await clients["stt"].aclose()
+                    clients["stt"] = create_stt_client(config.stt)
+                if "tts.backend" in applied:
+                    await clients["tts"].aclose()
+                    clients["tts"] = create_tts_client(config.tts)
+
+                if (
+                    config.heylook.preload_on_start
+                    and isinstance(llm, HeylookMessagesClient)
+                    and profile.selected_model
+                    and profile.selected_model not in profile.resident_models
+                ):
+                    runtime_state["preload_task"] = asyncio.create_task(
+                        _preload_model_bg(profile.selected_model)
+                    )
+            except Exception as exc:
+                runtime_state["profile_error"] = str(exc)
+
         yield
+
+        preload_task = runtime_state.get("preload_task")
+        if preload_task is not None and not preload_task.done():
+            preload_task.cancel()
+            try:
+                await preload_task
+            except asyncio.CancelledError:
+                pass
         await webrtc.aclose()
         await llm.aclose()
-        await stt.aclose()
-        await tts.aclose()
+        await clients["stt"].aclose()
+        await clients["tts"].aclose()
 
     app = FastAPI(title="talking-head", lifespan=lifespan)
 
     @app.get("/api/status")
     async def status() -> dict[str, Any]:
+        prof: RuntimeProfile | None = runtime_state.get("profile")
         return {
             "status": "ok",
             "webrtc_available": bool(config.orchestrator.prefer_webrtc and webrtc.available),
             "backends": {
-                "llm": {"backend": config.heylook.backend, "base_url": config.heylook.base_url, "model": config.heylook.model or "(auto)"},
+                "llm": {
+                    "backend": config.heylook.backend,
+                    "base_url": config.heylook.base_url,
+                    "model": config.heylook.model or (prof.selected_model if prof else "(auto)"),
+                    "reasoning_effort": config.heylook.reasoning_effort,
+                },
                 "stt": {"backend": config.stt.backend, "base_url": config.stt.base_url, "model": config.stt.model},
                 "tts": {"backend": config.tts.backend, "base_url": config.tts.base_url, "model": config.tts.model},
                 "vad": {"backend": config.vad.backend, "silence_ms": config.vad.silence_ms},
@@ -92,7 +194,102 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                 },
             },
             "thinking_enabled": config.heylook.thinking_enabled,
+            "vision_max_edge": config.orchestrator.vision_max_edge,
+            "loading_model": runtime_state.get("loading_model"),
+            "drift_reasons": prof.drift_reasons if prof is not None else [],
+            "profile_error": runtime_state.get("profile_error"),
         }
+
+    @app.get("/api/models")
+    async def models() -> dict[str, Any]:
+        resident: list[str] = []
+        if hasattr(llm, "get_resident_models"):
+            try:
+                resident = await llm.get_resident_models()
+            except Exception:
+                resident = []
+        if hasattr(llm, "list_model_info"):
+            infos = await llm.list_model_info()
+            rows = [
+                {
+                    "id": m.id,
+                    "provider": m.provider,
+                    "capabilities": sorted(m.capabilities),
+                    "supports_vision": m.supports_vision,
+                    "supports_thinking": m.supports_thinking,
+                    "supports_reasoning_effort": m.supports_reasoning_effort,
+                    "thinking_depth_values": m.thinking_depth_values,
+                    "decoding_mode": m.decoding_mode,
+                    "speculative_drafter": m.speculative_drafter,
+                    "resident": m.id in resident,
+                }
+                for m in infos
+                if m.supports_chat
+            ]
+        else:
+            rows = [{"id": mid, "resident": mid in resident} for mid in await llm.list_models()]
+        return {
+            "active_model": config.heylook.model,
+            "resident": resident,
+            "models": rows,
+        }
+
+    @app.get("/api/profile")
+    async def get_profile(refresh: bool = False) -> dict[str, Any]:
+        prof: RuntimeProfile | None = runtime_state.get("profile")
+        if prof is None or refresh:
+            hl_client = llm if isinstance(llm, HeylookMessagesClient) else None
+            prof = await resolve_runtime_profile(config, llm=hl_client)
+            runtime_state["profile"] = prof
+            runtime_state["profile_error"] = None
+        return {
+            "profile": prof.to_dict(),
+            "auto_applied": runtime_state.get("auto_applied", {}),
+            "tuned_path": str(config.tuned_path) if config.tuned_path else None,
+            "tune_meta": config.tune_meta,
+        }
+
+    @app.post("/api/tune")
+    async def trigger_tune(req: TuneRequest) -> dict[str, Any]:
+        report = await run_empirical_tune(
+            config,
+            model_override=req.model,
+            probe_vision=req.probe_vision,
+            probe_tts=req.probe_tts,
+            dry_run=req.dry_run,
+        )
+        runtime_state["profile"] = report.profile
+        runtime_state["profile_error"] = None
+
+        if not req.dry_run:
+            # Propagate tuned non-explicit defaults into running config + active sessions
+            orch_sec = report.tuned_sections.get("orchestrator", {})
+            hl_sec = report.tuned_sections.get("heylook", {})
+            if not config.is_explicit("orchestrator", "vision_max_edge") and "vision_max_edge" in orch_sec:
+                config.orchestrator.vision_max_edge = int(orch_sec["vision_max_edge"])
+            for key in ("first_chunk_min_chars", "chunk_min_chars", "chunk_max_chars"):
+                if not config.is_explicit("orchestrator", key) and key in orch_sec:
+                    setattr(config.orchestrator, key, int(orch_sec[key]))
+            if not config.is_explicit("heylook", "model") and "model" in hl_sec:
+                config.heylook.model = str(hl_sec["model"])
+            if not config.is_explicit("heylook", "reasoning_effort") and "reasoning_effort" in hl_sec:
+                config.heylook.reasoning_effort = str(hl_sec["reasoning_effort"])
+            if (
+                not config.is_explicit("heylook", "thinking_max_wait_seconds")
+                and "thinking_max_wait_seconds" in hl_sec
+            ):
+                config.heylook.thinking_max_wait_seconds = float(hl_sec["thinking_max_wait_seconds"])
+            config.tune_meta = dict(report.tuned_sections.get("tune_meta", {}))
+
+            for sess in list(active_sessions.values()):
+                mgr: TurnManager = sess["manager"]
+                mgr.first_chunk_min_chars = config.orchestrator.first_chunk_min_chars
+                mgr.chunk_min_chars = config.orchestrator.chunk_min_chars
+                mgr.chunk_max_chars = config.orchestrator.chunk_max_chars
+                mgr.reasoning_effort = config.heylook.reasoning_effort
+                mgr.thinking_max_wait_seconds = config.heylook.thinking_max_wait_seconds
+
+        return report.to_dict()
 
     @app.post("/api/webrtc/offer")
     async def webrtc_offer(req: WebRTCOfferRequest) -> dict[str, str]:
@@ -170,15 +367,20 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
         )
         manager = TurnManager(
             llm=llm,
-            stt=stt,
-            tts=tts,
+            stt=clients["stt"],
+            tts=clients["tts"],
             renderer=renderer,
             emit=emit,
             persona=default_persona,
             thinking_enabled=config.heylook.thinking_enabled,
             thinking_budget_tokens=config.heylook.thinking_budget_tokens,
+            reasoning_effort=config.heylook.reasoning_effort,
+            thinking_max_wait_seconds=config.heylook.thinking_max_wait_seconds,
             vision_enabled=False,
             chunking_enabled=config.orchestrator.chunking_enabled,
+            first_chunk_min_chars=config.orchestrator.first_chunk_min_chars,
+            chunk_min_chars=config.orchestrator.chunk_min_chars,
+            chunk_max_chars=config.orchestrator.chunk_max_chars,
             show_inpaint_box=config.renderer.show_inpaint_box,
             model=config.heylook.model or None,
         )
@@ -216,6 +418,7 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
             "manager": manager,
             "bridge": bridge,
             "on_mic_pcm16": process_mic_pcm16,
+            "emit": emit,
         }
 
         try:
@@ -226,16 +429,22 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
             await ws.close()
             return
 
+        prof: RuntimeProfile | None = runtime_state.get("profile")
         await emit(
             {
                 "type": "session_ready",
                 "session_id": session_id,
                 "webrtc_available": bool(config.orchestrator.prefer_webrtc and webrtc.available),
                 "persona": manager.persona.model_dump(),
+                "model": manager.model or (prof.selected_model if prof else ""),
                 "thinking_enabled": manager.thinking_enabled,
+                "reasoning_effort": manager.reasoning_effort,
                 "vision_enabled": manager.vision_enabled,
+                "vision_max_edge": config.orchestrator.vision_max_edge,
                 "chunking_enabled": manager.chunking_enabled,
                 "show_inpaint_box": manager.show_inpaint_box,
+                "loading_model": runtime_state.get("loading_model"),
+                "drift_reasons": prof.drift_reasons if prof is not None else [],
                 "backends": {
                     "llm": config.heylook.backend,
                     "stt": config.stt.backend,
@@ -285,6 +494,12 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                 elif mtype == "set_config":
                     if "thinking_enabled" in msg:
                         manager.thinking_enabled = bool(msg["thinking_enabled"])
+                    if "reasoning_effort" in msg:
+                        val = msg["reasoning_effort"]
+                        manager.reasoning_effort = str(val) if val else None
+                    if "thinking_max_wait_seconds" in msg:
+                        val = msg["thinking_max_wait_seconds"]
+                        manager.thinking_max_wait_seconds = float(val) if val else None
                     if "vision_enabled" in msg:
                         manager.vision_enabled = bool(msg["vision_enabled"])
                     if "chunking_enabled" in msg:
@@ -302,12 +517,51 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                         manager.set_persona(updated)
                     if "portrait_b64" in msg:
                         await renderer.configure(portrait_b64=msg["portrait_b64"])
+                    if "model" in msg and isinstance(msg["model"], str) and msg["model"].strip():
+                        new_model = msg["model"].strip()
+                        manager.model = new_model
+                        if isinstance(llm, HeylookMessagesClient):
+                            await emit({"type": "model_loading", "model": new_model})
+                            try:
+                                _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(
+                                    new_model, warm=True
+                                )
+                                sw_prof = await resolve_runtime_profile(
+                                    config, llm=llm, model_override=new_model
+                                )
+                                runtime_state["profile"] = sw_prof
+                                if not config.is_explicit("heylook", "reasoning_effort"):
+                                    manager.reasoning_effort = sw_prof.recommended_reasoning_effort
+                                if not config.is_explicit("orchestrator", "vision_max_edge"):
+                                    config.orchestrator.vision_max_edge = (
+                                        sw_prof.recommended_vision_max_edge
+                                    )
+                                await emit(
+                                    {
+                                        "type": "model_ready",
+                                        "model": new_model,
+                                        "loaded_now": loaded_now,
+                                        "elapsed_ms": round(elapsed_ms, 1),
+                                        "vision_max_edge": config.orchestrator.vision_max_edge,
+                                        "reasoning_effort": manager.reasoning_effort,
+                                    }
+                                )
+                            except Exception as exc:
+                                await emit(
+                                    {
+                                        "type": "error",
+                                        "message": f"Failed to load model {new_model}: {exc}",
+                                    }
+                                )
                     await emit(
                         {
                             "type": "config_updated",
                             "persona": manager.persona.model_dump(),
+                            "model": manager.model or "",
                             "thinking_enabled": manager.thinking_enabled,
+                            "reasoning_effort": manager.reasoning_effort,
                             "vision_enabled": manager.vision_enabled,
+                            "vision_max_edge": config.orchestrator.vision_max_edge,
                             "chunking_enabled": manager.chunking_enabled,
                             "show_inpaint_box": manager.show_inpaint_box,
                         }

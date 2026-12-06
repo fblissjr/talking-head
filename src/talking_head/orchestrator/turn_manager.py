@@ -39,8 +39,13 @@ class TurnManager:
         persona: Persona | None = None,
         thinking_enabled: bool = False,
         thinking_budget_tokens: int = 128,
+        reasoning_effort: str | None = None,
+        thinking_max_wait_seconds: float | None = None,
         vision_enabled: bool = False,
         chunking_enabled: bool = True,
+        first_chunk_min_chars: int = 24,
+        chunk_min_chars: int = 40,
+        chunk_max_chars: int = 160,
         show_inpaint_box: bool = False,
         model: str | None = None,
     ) -> None:
@@ -53,8 +58,13 @@ class TurnManager:
         self.persona: Persona = persona or DEFAULT_PERSONAS["teacher"].model_copy(deep=True)
         self.thinking_enabled = thinking_enabled
         self.thinking_budget_tokens = thinking_budget_tokens
+        self.reasoning_effort = reasoning_effort
+        self.thinking_max_wait_seconds = thinking_max_wait_seconds
         self.vision_enabled = vision_enabled
         self.chunking_enabled = chunking_enabled
+        self.first_chunk_min_chars = first_chunk_min_chars
+        self.chunk_min_chars = chunk_min_chars
+        self.chunk_max_chars = chunk_max_chars
         self.show_inpaint_box = show_inpaint_box
         self.model = model
 
@@ -148,6 +158,14 @@ class TurnManager:
         if self._active_metrics is not None and task is not None and not task.done():
             self._active_metrics.aborted = True
 
+        # Signal server-side TTS abort before task cancellation clears in-flight IDs
+        tts_aborted_ids: list[str] = []
+        if hasattr(self._tts, "abort_active"):
+            try:
+                tts_aborted_ids = await self._tts.abort_active()
+            except Exception:
+                tts_aborted_ids = []
+
         if task is not None and not task.done():
             task.cancel()
             try:
@@ -166,6 +184,7 @@ class TurnManager:
                         "turn_id": turn_id,
                         "reason": reason,
                         "heylook_request_id": req_id,
+                        "tts_aborted_ids": tts_aborted_ids,
                     }
                 )
 
@@ -340,73 +359,121 @@ class TurnManager:
 
             await self._emit({"type": "stage", "turn_id": turn_id, "stage": "llm"})
             llm_t0 = time.perf_counter()
-            chunker = SpeechChunker()
+            chunker = SpeechChunker(
+                first_chunk_min_chars=self.first_chunk_min_chars,
+                min_chars=self.chunk_min_chars,
+                max_chars=self.chunk_max_chars,
+            )
             clause_idx = 0
             assistant_thinking_chunks: list[str] = []
             assistant_chunks: list[str] = []
+            reasoning_watchdog: asyncio.Task[None] | None = None
+            got_text_delta = False
 
-            async for ev in self._llm.stream_turn(
-                system_prompt=self.persona.system_prompt,
-                messages=list(self.history),
-                model=self.model,
-                thinking_enabled=self.thinking_enabled,
-                thinking_budget_tokens=self.thinking_budget_tokens,
-                image_b64=image_b64,
-            ):
-                if ev.kind == "request_id" and ev.request_id:
-                    self._active_heylook_req_id = ev.request_id
-                    metrics.heylook_request_id = ev.request_id
-                elif ev.kind == "prefill_progress":
-                    await self._emit(
-                        {
-                            "type": "llm_prefill",
-                            "turn_id": turn_id,
-                            "prefill": ev.prefill,
-                        }
-                    )
-                elif ev.kind == "thinking":
-                    if metrics.llm_ttft_ms is None:
-                        metrics.llm_ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
-                    metrics.llm_thinking_tokens += max(1, len(ev.text.split()))
-                    assistant_thinking_chunks.append(ev.text)
-                    await self._emit(
-                        {"type": "llm_thinking", "turn_id": turn_id, "delta": ev.text}
-                    )
-                elif ev.kind == "text":
-                    if metrics.llm_ttft_ms is None:
-                        metrics.llm_ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
-                    assistant_chunks.append(ev.text)
-                    await self._emit(
-                        {"type": "llm_text", "turn_id": turn_id, "delta": ev.text}
-                    )
-                    if use_chunking:
-                        for ready in chunker.push(ev.text):
-                            await tts_queue.put((clause_idx, ready))
-                            clause_idx += 1
-                elif ev.kind == "usage":
-                    metrics.llm_prompt_tokens = int(ev.usage.get("input_tokens") or 0)
-                    metrics.llm_output_tokens = int(ev.usage.get("output_tokens") or 0)
-                    cache_read = ev.usage.get("cache_read_input_tokens")
-                    if cache_read is not None:
-                        metrics.llm_cache_read_tokens = int(cache_read)
-                elif ev.kind == "performance":
-                    metrics.heylook_perf = ev.performance
-                    tps = ev.performance.get("generation_tps")
-                    if tps is None:
-                        tps = ev.performance.get("tokens_per_second")
-                    if tps is not None:
-                        metrics.llm_tok_per_sec = round(float(tps), 1)
-                    cache_info = ev.performance.get("cache")
-                    if isinstance(cache_info, dict):
-                        if cache_info.get("outcome") is not None:
-                            metrics.llm_cache_outcome = str(cache_info["outcome"])
-                        if cache_info.get("cause") is not None:
-                            metrics.llm_cache_cause = str(cache_info["cause"])
+            async def _close_reasoning_after(delay_s: float, req_id: str) -> None:
+                await asyncio.sleep(delay_s)
+                if got_text_delta:
+                    return
+                ok = False
+                if hasattr(self._llm, "end_reasoning"):
+                    ok = await self._llm.end_reasoning(req_id)
+                await self._emit(
+                    {
+                        "type": "llm_reasoning_ended",
+                        "turn_id": turn_id,
+                        "heylook_request_id": req_id,
+                        "after_seconds": delay_s,
+                        "ok": ok,
+                    }
+                )
+
+            try:
+                async for ev in self._llm.stream_turn(
+                    system_prompt=self.persona.system_prompt,
+                    messages=list(self.history),
+                    model=self.model,
+                    thinking_enabled=self.thinking_enabled,
+                    thinking_budget_tokens=self.thinking_budget_tokens,
+                    reasoning_effort=self.reasoning_effort,
+                    image_b64=image_b64,
+                ):
+                    if ev.kind == "request_id" and ev.request_id:
+                        self._active_heylook_req_id = ev.request_id
+                        metrics.heylook_request_id = ev.request_id
+                    elif ev.kind == "prefill_progress":
+                        await self._emit(
+                            {
+                                "type": "llm_prefill",
+                                "turn_id": turn_id,
+                                "prefill": ev.prefill,
+                            }
+                        )
+                    elif ev.kind == "thinking":
+                        if metrics.llm_ttft_ms is None:
+                            metrics.llm_ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
                         if (
-                            metrics.llm_cache_read_tokens is None
-                            and cache_info.get("cached_tokens") is not None
+                            reasoning_watchdog is None
+                            and not got_text_delta
+                            and self.thinking_max_wait_seconds is not None
+                            and self.thinking_max_wait_seconds > 0
+                            and self._active_heylook_req_id
                         ):
-                            metrics.llm_cache_read_tokens = int(cache_info["cached_tokens"])
+                            reasoning_watchdog = asyncio.create_task(
+                                _close_reasoning_after(
+                                    self.thinking_max_wait_seconds,
+                                    self._active_heylook_req_id,
+                                )
+                            )
+                        metrics.llm_thinking_tokens += max(1, len(ev.text.split()))
+                        assistant_thinking_chunks.append(ev.text)
+                        await self._emit(
+                            {"type": "llm_thinking", "turn_id": turn_id, "delta": ev.text}
+                        )
+                    elif ev.kind == "text":
+                        got_text_delta = True
+                        if reasoning_watchdog is not None and not reasoning_watchdog.done():
+                            reasoning_watchdog.cancel()
+                        if metrics.llm_ttft_ms is None:
+                            metrics.llm_ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
+                        assistant_chunks.append(ev.text)
+                        await self._emit(
+                            {"type": "llm_text", "turn_id": turn_id, "delta": ev.text}
+                        )
+                        if use_chunking:
+                            for ready in chunker.push(ev.text):
+                                await tts_queue.put((clause_idx, ready))
+                                clause_idx += 1
+                    elif ev.kind == "usage":
+                        metrics.llm_prompt_tokens = int(ev.usage.get("input_tokens") or 0)
+                        metrics.llm_output_tokens = int(ev.usage.get("output_tokens") or 0)
+                        cache_read = ev.usage.get("cache_read_input_tokens")
+                        if cache_read is not None:
+                            metrics.llm_cache_read_tokens = int(cache_read)
+                    elif ev.kind == "performance":
+                        metrics.heylook_perf = ev.performance
+                        tps = ev.performance.get("generation_tps")
+                        if tps is None:
+                            tps = ev.performance.get("tokens_per_second")
+                        if tps is not None:
+                            metrics.llm_tok_per_sec = round(float(tps), 1)
+                        cache_info = ev.performance.get("cache")
+                        if isinstance(cache_info, dict):
+                            if cache_info.get("outcome") is not None:
+                                metrics.llm_cache_outcome = str(cache_info["outcome"])
+                            if cache_info.get("cause") is not None:
+                                metrics.llm_cache_cause = str(cache_info["cause"])
+                            if (
+                                metrics.llm_cache_read_tokens is None
+                                and cache_info.get("cached_tokens") is not None
+                            ):
+                                metrics.llm_cache_read_tokens = int(cache_info["cached_tokens"])
+            finally:
+                if reasoning_watchdog is not None and not reasoning_watchdog.done():
+                    reasoning_watchdog.cancel()
+                    try:
+                        await reasoning_watchdog
+                    except asyncio.CancelledError:
+                        pass
 
             if use_chunking:
                 trailing = chunker.flush()

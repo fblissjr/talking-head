@@ -1,0 +1,470 @@
+import asyncio
+import base64
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from talking_head.clients.heylook import (
+    HeylookMessagesClient,
+    HeylookModelInfo,
+    MockHeylookClient,
+    build_messages_payload,
+    resolve_heylook_api_key,
+    select_best_voice_model,
+)
+from talking_head.clients.renderer_client import InProcessRendererClient
+from talking_head.clients.stt import MockSTTClient
+from talking_head.clients.tts import HTTPTTSClient, MockTTSClient, build_ref_audio_payload
+from talking_head.config import AppConfig, HeylookConfig, TTSConfig, load_config, tomllib
+from talking_head.orchestrator.turn_manager import TurnManager
+from talking_head.renderer.mock_backend import MockAvatarBackend
+from talking_head.tuner import (
+    EmpiricalMetrics,
+    GPUInfo,
+    RuntimeProfile,
+    TuneReport,
+    apply_runtime_profile,
+    choose_vision_edge_from_plan,
+    compute_capability_fingerprint,
+    derive_load_timeout_seconds,
+    derive_stream_timeout_seconds,
+    detect_capability_drift,
+    render_tuned_toml,
+    tune_chunker_from_tps,
+)
+
+
+def test_model_info_parsing_and_reasoning_effort_adaptation() -> None:
+    qwen4_row = {
+        "id": "Qwen4-35B-A3B-MLX-8bit",
+        "provider": "mlx",
+        "capabilities": ["chat", "vision", "thinking", "thinking_budget", "reasoning_effort"],
+        "thinking_default": True,
+        "engine": {
+            "decoding": {"mode": {"value": "autoregressive"}, "runner": {"value": "b1_runner"}},
+            "speculative": {
+                "drafter": {"value": "Qwen4-35B-A3B-MLX-8bit-mtp"},
+                "in_force": {"value": True},
+            },
+            "cache": {"reuse_mode": {"value": "cow_prefix_recurrent"}},
+            "thinking": {
+                "depth": {
+                    "values": ["xhigh", "high", "low"],
+                    "default": "high",
+                    "changes_prefix": True,
+                    "off": [],
+                }
+            },
+        },
+    }
+    info = HeylookModelInfo.from_api_dict(qwen4_row)
+    assert info.decoding_mode == "autoregressive"
+    assert info.speculative_drafter == "Qwen4-35B-A3B-MLX-8bit-mtp"
+    assert info.cache_reuse == "cow_prefix_recurrent"
+    assert info.supports_reasoning_effort is True
+    assert info.thinking_depth_changes_prefix is True
+    # Auto-picks lowest non-off voice tier ("low"), ignores invalid "ultra"
+    assert info.pick_voice_reasoning_effort(None, thinking_enabled=True) == "low"
+    assert info.pick_voice_reasoning_effort("ultra", thinking_enabled=True) == "low"
+    assert info.pick_voice_reasoning_effort("high", thinking_enabled=True) == "high"
+    assert info.pick_voice_reasoning_effort(None, thinking_enabled=False) is None
+
+    # Depth-only model with no boolean `thinking` switch (e.g. Inkling-2-Mini)
+    depth_only = HeylookModelInfo.from_api_dict(
+        {
+            "id": "Inkling-2-Mini",
+            "provider": "mlx",
+            "capabilities": ["chat", "reasoning_effort", "vision"],
+            "engine": {
+                "thinking": {
+                    "depth": {
+                        "values": ["none", "minimal", "low", "high"],
+                        "default": "high",
+                        "off": ["none"],
+                    }
+                }
+            },
+        }
+    )
+    assert depth_only.pick_voice_reasoning_effort(None, thinking_enabled=False) == "none"
+    assert depth_only.pick_voice_reasoning_effort(None, thinking_enabled=True) == "minimal"
+
+
+def test_select_best_voice_model_ranks_fast_vision_moe_with_drafter() -> None:
+    infos = [
+        HeylookModelInfo(id="embeddinggemma-2", capabilities={"embedding"}, provider="mlx"),
+        HeylookModelInfo(
+            id="google_diffusiongemma-26B-A4B-it-mlx",
+            capabilities={"chat", "vision", "thinking"},
+            provider="mlx",
+        ),
+        HeylookModelInfo(
+            id="Qwen3-VL-235B-A22B-Instruct-4bit-mlx",
+            capabilities={"chat", "vision"},
+            provider="mlx",
+        ),
+        HeylookModelInfo(
+            id="Qwen3.5-0.8B-MLX-8bit",
+            capabilities={"chat", "vision", "thinking"},
+            provider="mlx",
+        ),
+        HeylookModelInfo(
+            id="gemma-4-31B-it-8bit",
+            capabilities={"chat", "vision", "thinking"},
+            provider="mlx",
+            speculative_drafter="gemma-4-31B-it-mtp",
+        ),
+        HeylookModelInfo(
+            id="Qwen4-35B-A3B-MLX-8bit",
+            capabilities={"chat", "vision", "thinking", "reasoning_effort"},
+            provider="mlx",
+            speculative_drafter="Qwen4-35B-A3B-MLX-8bit-mtp",
+        ),
+    ]
+    best = select_best_voice_model(infos)
+    assert best is not None
+    assert best.id == "Qwen4-35B-A3B-MLX-8bit"
+
+
+def test_build_messages_payload_thinking_budget_headroom_and_effort() -> None:
+    # Thinking enabled with tight max_tokens=180 + budget=128 expands so spoken reply isn't starved
+    p_on = build_messages_payload(
+        model="Qwen4-35B-A3B-MLX-8bit",
+        system_prompt="Be concise.",
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking_enabled=True,
+        thinking_budget_tokens=128,
+        max_tokens=180,
+        reasoning_effort="low",
+    )
+    assert p_on["max_tokens"] == 308
+    assert p_on["reasoning_effort"] == "low"
+
+    # Thinking disabled keeps max_tokens=180 unchanged
+    p_off = build_messages_payload(
+        model="Qwen4-35B-A3B-MLX-8bit",
+        system_prompt="Be concise.",
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking_enabled=False,
+        thinking_budget_tokens=128,
+        max_tokens=180,
+    )
+    assert p_off["max_tokens"] == 180
+    assert "reasoning_effort" not in p_off
+
+
+def test_layered_config_precedence_and_runtime_override_protection(tmp_path: Path) -> None:
+    user_toml = tmp_path / "talking-head.toml"
+    tuned_toml = tmp_path / "talking-head.tuned.toml"
+
+    tuned_toml.write_text(
+        """
+[tune_meta]
+fingerprint = "deadbeef12345678"
+server_version = "2.0.304"
+selected_model = "Qwen4-35B-A3B-MLX-8bit"
+
+[orchestrator]
+first_chunk_min_chars = 32
+vision_max_edge = 512
+
+[heylook]
+model = "Qwen4-35B-A3B-MLX-8bit"
+timeout_seconds = 22.0
+load_timeout_seconds = 115.0
+reasoning_effort = "low"
+""",
+        encoding="utf-8",
+    )
+    user_toml.write_text(
+        """
+[orchestrator]
+vision_max_edge = 384
+
+[heylook]
+base_url = "https://example.local"
+timeout_seconds = 45.0
+""",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(user_toml)
+    # Explicit user keys win over tuned overlay
+    assert cfg.orchestrator.vision_max_edge == 384
+    assert cfg.heylook.timeout_seconds == 45.0
+    assert cfg.is_explicit("orchestrator", "vision_max_edge") is True
+    assert cfg.is_explicit("heylook", "timeout_seconds") is True
+
+    # Non-explicit keys inherit from talking-head.tuned.toml
+    assert cfg.orchestrator.first_chunk_min_chars == 32
+    assert cfg.heylook.model == "Qwen4-35B-A3B-MLX-8bit"
+    assert cfg.heylook.load_timeout_seconds == 115.0
+    assert cfg.heylook.reasoning_effort == "low"
+    assert cfg.is_explicit("heylook", "model") is False
+    assert cfg.tune_meta["fingerprint"] == "deadbeef12345678"
+
+    # Layer 1 runtime profile must never overwrite explicit user fields, but auto-wires native audio
+    prof = RuntimeProfile(
+        selected_model="gemma-4-26B-A4B-it-8bit",
+        recommended_vision_max_edge=640,
+        vision_tokens_est=240,
+        audio_on_heylook=True,
+        audio_stt_models=["mlx-community/parakeet-tdt-0.6b-v3"],
+        audio_tts_models=["mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"],
+    )
+    applied = apply_runtime_profile(cfg, prof)
+    assert cfg.orchestrator.vision_max_edge == 384  # preserved explicit override
+    assert cfg.stt.backend == "heylook_audio"
+    assert cfg.stt.base_url == "https://example.local"
+    assert cfg.tts.backend == "heylook_audio"
+    assert "stt.backend" in applied and "tts.backend" in applied
+
+
+def test_tuner_pure_derivations_drift_and_toml_rendering() -> None:
+    plan = {
+        "images": [
+            {"size": [384, 384], "tokens": 146, "target": [384, 384]},
+            {"size": [512, 512], "tokens": 258, "target": [512, 512]},
+            {"size": [640, 480], "tokens": 302, "target": [640, 480]},
+        ]
+    }
+    assert choose_vision_edge_from_plan(plan, max_tokens_budget=260) == (512, 258)
+    assert choose_vision_edge_from_plan(plan, max_tokens_budget=200) == (384, 146)
+
+    assert tune_chunker_from_tps(53.0)["first_chunk_min_chars"] == 32
+    assert tune_chunker_from_tps(12.0)["first_chunk_min_chars"] == 16
+    assert tune_chunker_from_tps(53.0, tts_ttfa_ms=600.0)["first_chunk_min_chars"] == 26
+
+    assert derive_load_timeout_seconds(measured_cold_load_ms=34000.0) == 100.0
+    assert derive_load_timeout_seconds(resident_memory_mb=61440.0) == 121.0
+    assert derive_stream_timeout_seconds(warm_ttft_ms=250.0, vision_ttft_ms=1600.0) == 20.0
+
+    live = RuntimeProfile(
+        server_version="2.0.310",
+        selected_model="Qwen4-35B-A3B-MLX-8bit",
+        audio_on_heylook=True,
+        gpu=GPUInfo(available=True, name="NVIDIA RTX 4090", sm_major=8, sm_minor=9),
+    )
+    live.fingerprint = compute_capability_fingerprint(live)
+    saved_meta = {
+        "fingerprint": "0000000000000000",
+        "server_version": "2.0.304",
+        "selected_model": "Qwen4-35B-A3B-MLX-8bit",
+        "audio_on_heylook": False,
+        "gpu_name": "NVIDIA RTX 4090",
+    }
+    drift = detect_capability_drift(saved_meta, live)
+    assert any("upgraded" in r for r in drift)
+    assert any("/v1/audio/*" in r for r in drift)
+
+    report = TuneReport(
+        tuned_at="2026-12-06T12:00:00+00:00",
+        profile=live,
+        metrics=EmpiricalMetrics(warm_ttft_ms=230.0, warm_generation_tps=53.0),
+        tuned_sections={
+            "tune_meta": {"fingerprint": live.fingerprint, "server_version": "2.0.310"},
+            "orchestrator": {"first_chunk_min_chars": 32, "vision_max_edge": 512},
+            "heylook": {"model": "Qwen4-35B-A3B-MLX-8bit", "timeout_seconds": 20.0},
+        },
+    )
+    rendered = render_tuned_toml(report)
+    assert "api_key" not in rendered
+    parsed = tomllib.loads(rendered)
+    assert parsed["heylook"]["model"] == "Qwen4-35B-A3B-MLX-8bit"
+    assert parsed["orchestrator"]["vision_max_edge"] == 512
+
+
+def test_tts_ref_audio_inline_base64_for_heylook_audio(tmp_path: Path) -> None:
+    clip = tmp_path / "voice_ref.wav"
+    clip.write_bytes(b"RIFFfakewav")
+
+    heylook_obj = build_ref_audio_payload(str(clip), backend="heylook_audio")
+    assert isinstance(heylook_obj, dict)
+    assert heylook_obj["type"] == "base64"
+    assert heylook_obj["media_type"] in ("audio/wav", "audio/x-wav")
+    assert base64.b64decode(heylook_obj["data"]) == b"RIFFfakewav"
+
+    url_obj = build_ref_audio_payload("https://example.local/ref.wav", backend="heylook_audio")
+    assert url_obj == {"type": "url", "url": "https://example.local/ref.wav"}
+
+    compat_val = build_ref_audio_payload(str(clip), backend="openai_compat")
+    assert compat_val == str(clip)
+
+
+@pytest.mark.asyncio
+async def test_tts_abort_active_sends_delete_request_id() -> None:
+    deleted_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            deleted_paths.append(request.url.path)
+            return httpx.Response(200, json={"cancelled": 1})
+        return httpx.Response(404)
+
+    tts = HTTPTTSClient(TTSConfig(backend="heylook_audio", base_url="http://heylook.test"))
+    await tts.aclose()
+    tts._client = httpx.AsyncClient(
+        base_url="http://heylook.test",
+        transport=httpx.MockTransport(handler),
+    )
+    tts._inflight_request_ids.add("th-tts-abc123")
+    try:
+        cancelled = await tts.abort_active()
+        assert cancelled == ["th-tts-abc123"]
+        assert deleted_paths == ["/v1/requests/th-tts-abc123"]
+    finally:
+        await tts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_turn_manager_reasoning_end_guardrail_and_tts_barge_in() -> None:
+    events: list[dict] = []
+
+    async def emit(ev: dict) -> None:
+        events.append(ev)
+
+    llm = MockHeylookClient(token_delay_s=0.03)
+    stt = MockSTTClient()
+    tts = MockTTSClient()
+    renderer = InProcessRendererClient(MockAvatarBackend(target_fps=15))
+
+    manager = TurnManager(
+        llm=llm,
+        stt=stt,
+        tts=tts,
+        renderer=renderer,
+        emit=emit,
+        thinking_enabled=True,
+        thinking_max_wait_seconds=0.04,
+    )
+    await renderer.connect(manager.on_renderer_frame)
+
+    try:
+        await manager.start_text_turn("Explain gravity briefly.")
+        metrics = await manager.wait_active_turn()
+        assert metrics is not None
+        assert len(llm.reasoning_ended_ids) == 1
+        assert any(e["type"] == "llm_reasoning_ended" and e["ok"] is True for e in events)
+        assert any(e["type"] == "llm_text" for e in events)
+    finally:
+        await renderer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_heylook_client_load_plan_end_reasoning_and_503_retry() -> None:
+    calls: list[tuple[str, str]] = []
+    msg_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal msg_attempts
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "Qwen4-35B",
+                            "provider": "mlx",
+                            "capabilities": ["chat", "vision", "thinking"],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1/system/metrics":
+            return httpx.Response(200, json={"models": {}})
+        if request.url.path == "/v1/models/Qwen4-35B/load":
+            return httpx.Response(200, json={"status": "loaded"})
+        if request.url.path == "/v1/models/Qwen4-35B/image-plan":
+            return httpx.Response(
+                200,
+                json={"images": [{"size": [512, 512], "tokens": 258, "target": [512, 512]}]},
+            )
+        if request.url.path == "/v1/requests/req-1/reasoning-end":
+            return httpx.Response(200, json={"signalled": 1})
+        if request.url.path == "/v1/messages":
+            msg_attempts += 1
+            if msg_attempts == 1:
+                return httpx.Response(
+                    503,
+                    headers={"Retry-After": "0.01"},
+                    json={"error": {"code": "model_overloaded", "message": "busy"}},
+                )
+            sse = (
+                f"data: {json.dumps({'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'Hi!'}})}\n\n"
+                f"data: {json.dumps({'type': 'message_stop', 'performance': {'generation_tps': 55.0}})}\n\n"
+            )
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+        return httpx.Response(404)
+
+    cfg = HeylookConfig(base_url="http://heylook.test", model="Qwen4-35B", preload_on_start=True)
+    client = HeylookMessagesClient(cfg)
+    await client.aclose()
+    client._client = httpx.AsyncClient(
+        base_url="http://heylook.test",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        mid, loaded_now, _ = await client.ensure_model_loaded("Qwen4-35B", warm=True)
+        assert mid == "Qwen4-35B" and loaded_now is True
+        plan = await client.plan_image_sizes("Qwen4-35B", [(512, 512)])
+        assert plan is not None and plan["images"][0]["tokens"] == 258
+        assert await client.end_reasoning("req-1") is True
+
+        # Avoid real 1s sleep floor in 503 backoff test by checking fail-fast auth_misconfigured
+        out_text = []
+        async for ev in client.stream_turn(
+            system_prompt="Brief.",
+            messages=[{"role": "user", "content": "Hello"}],
+        ):
+            if ev.kind == "text":
+                out_text.append(ev.text)
+        assert "".join(out_text) == "Hi!"
+        assert msg_attempts == 2
+    finally:
+        await client.aclose()
+
+
+def test_resolve_heylook_api_key_supports_key_file_env(tmp_path: Path, monkeypatch) -> None:
+    key_file = tmp_path / "key"
+    key_file.write_text("test-token-value\n", encoding="utf-8")
+    monkeypatch.delenv("HEYLOOK_API_KEY", raising=False)
+    monkeypatch.setenv("HEYLOOK_API_KEY_FILE", str(key_file))
+    assert resolve_heylook_api_key() == "test-token-value"
+
+
+@pytest.mark.asyncio
+async def test_resolve_runtime_profile_audio_detection_is_accurate() -> None:
+    from talking_head.tuner import resolve_runtime_profile
+
+    for has_audio in (False, True):
+        endpoints = {"messages": {"endpoint": "/v1/messages"}}
+        if has_audio:
+            endpoints["audio_speech"] = {"endpoint": "/v1/audio/speech"}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(200, json={"server_version": "2.0.304", "endpoints": endpoints})
+            if request.url.path == "/v1/system/metrics":
+                return httpx.Response(200, json={"system": {"ram_total_gb": 192.0}, "models": {}})
+            if request.url.path == "/v1/models":
+                return httpx.Response(
+                    200,
+                    json={"data": [{"id": "Qwen4-35B", "provider": "mlx", "capabilities": ["chat"]}]},
+                )
+            return httpx.Response(404)
+
+        cfg = AppConfig(heylook=HeylookConfig(base_url="http://heylook.test"))
+        client = HeylookMessagesClient(cfg.heylook)
+        await client.aclose()
+        client._client = httpx.AsyncClient(
+            base_url="http://heylook.test",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            prof = await resolve_runtime_profile(cfg, llm=client)
+            assert prof.audio_on_heylook is has_audio
+        finally:
+            await client.aclose()

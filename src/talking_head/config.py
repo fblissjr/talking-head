@@ -3,20 +3,25 @@
 Follows heylookitsanllm's no-silent-fallback discipline: every active backend
 and endpoint is explicitly reported to the UI so the user always knows what is
 actually executing.
+
+Layered precedence when loading configuration:
+    explicit user keys in talking-head.toml
+      > empirical auto-tuned keys in talking-head.tuned.toml (optional sibling)
+      > runtime capability defaults / Pydantic defaults
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10 (MuseTalk 1.5 RTX 4090 worker venv)
     import tomli as tomllib  # type: ignore[import-not-found,no-redef]
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class OrchestratorConfig(BaseModel):
@@ -28,6 +33,14 @@ class OrchestratorConfig(BaseModel):
     chunking_enabled: bool = True
     # Use WebRTC (H.264/Opus) when `aiortc` is installed for open-speaker browser AEC.
     prefer_webrtc: bool = True
+    # Run zero-cost runtime capability discovery & model-aware adaptation on startup / model switch.
+    auto_tune_runtime: bool = True
+    # SpeechChunker thresholds (overridden by talking-head.tuned.toml or explicit config).
+    first_chunk_min_chars: int = 24
+    chunk_min_chars: int = 40
+    chunk_max_chars: int = 160
+    # Longest edge (px) for browser webcam frames; auto-adjusted from /v1/models/{id}/image-plan.
+    vision_max_edge: int = 512
 
 
 class HeylookConfig(BaseModel):
@@ -37,10 +50,22 @@ class HeylookConfig(BaseModel):
     model: str = ""
     thinking_enabled: bool = False
     thinking_budget_tokens: int = 128
+    # Optional per-model reasoning depth (validated against engine.thinking.depth.values).
+    # None auto-selects the lowest-latency non-off tier when thinking is enabled.
+    reasoning_effort: str | None = None
+    # Optional dead-air ceiling (seconds): if thinking runs longer than this before any spoken
+    # text arrives, call POST /v1/requests/{id}/reasoning-end to close thinking gracefully.
+    thinking_max_wait_seconds: float | None = None
     # Optional overrides; None defers to heylook's 4-layer sampler cascade.
     max_tokens: int | None = 180
     temperature: float | None = None
+    # Per-turn streaming read timeout on POST /v1/messages (kept tight because cold loads
+    # run on POST /v1/models/{id}/load?warm=true under `load_timeout_seconds`).
     timeout_seconds: float = 30.0
+    # Dedicated timeout for explicit POST /v1/models/{id}/load?warm=true (multi-GB cold loads).
+    load_timeout_seconds: float = 180.0
+    # Explicitly warm-load cold models on startup / model switch before Turn 1.
+    preload_on_start: bool = True
 
 
 class STTConfig(BaseModel):
@@ -105,6 +130,12 @@ class RendererConfig(BaseModel):
     flashhead_portrait: str = ""
     # False avoids GPU lock contention on speech onset; True runs continuous silent diffusion.
     flashhead_use_idle_diffusion: bool = False
+    # Optional native PyTorch torch._scaled_mm rowwise W8A8 FP8 linear GEMMs for DiT blocks (SM89+).
+    flashhead_fp8: bool = False
+    # torch.compile mode for FlashHead DiT ("default", "reduce-overhead", "max-autotune-no-cudagraphs", "none").
+    flashhead_compile_mode: Literal[
+        "default", "reduce-overhead", "max-autotune-no-cudagraphs", "none"
+    ] = "default"
 
 
 class AppConfig(BaseModel):
@@ -114,6 +145,24 @@ class AppConfig(BaseModel):
     tts: TTSConfig = Field(default_factory=TTSConfig)
     vad: VADConfig = Field(default_factory=VADConfig)
     renderer: RendererConfig = Field(default_factory=RendererConfig)
+    # Provenance & empirical telemetry written by `talking-head-tune` into talking-head.tuned.toml.
+    tune_meta: dict[str, Any] = Field(default_factory=dict)
+
+    _explicit_fields: dict[str, set[str]] = PrivateAttr(default_factory=dict)
+    _config_path: Path | None = PrivateAttr(default=None)
+    _tuned_path: Path | None = PrivateAttr(default=None)
+
+    def is_explicit(self, section: str, field: str) -> bool:
+        """True if `section.field` was explicitly set in the user's primary TOML."""
+        return field in self._explicit_fields.get(section, set())
+
+    @property
+    def config_path(self) -> Path | None:
+        return self._config_path
+
+    @property
+    def tuned_path(self) -> Path | None:
+        return self._tuned_path
 
     def with_mock_mode(self) -> AppConfig:
         """Return a copy wired end-to-end with zero-GPU mock backends."""
@@ -122,11 +171,64 @@ class AppConfig(BaseModel):
         copy.stt.backend = "mock"
         copy.tts.backend = "mock"
         copy.renderer.backend = "mock"
+        copy._explicit_fields = {k: set(v) for k, v in self._explicit_fields.items()}
+        copy._config_path = self._config_path
+        copy._tuned_path = self._tuned_path
         return copy
 
 
-def load_config(path: str | Path | None = None, *, mock: bool = False) -> AppConfig:
-    """Load TOML config if provided or present at ./talking-head.toml."""
+def tuned_config_path_for(config_path: Path | None) -> Path:
+    """Return the companion `.tuned.toml` path for a given config file (or CWD default)."""
+    if config_path is None:
+        return Path("talking-head.tuned.toml")
+    if config_path.name.endswith(".tuned.toml"):
+        return config_path
+    suffix = config_path.suffix or ".toml"
+    return config_path.with_name(f"{config_path.stem}.tuned{suffix}")
+
+
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_dicts(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _extract_explicit_fields(raw: dict[str, Any]) -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for sec, val in raw.items():
+        if isinstance(val, dict):
+            out[sec] = set(val.keys())
+    return out
+
+
+def resolve_heylook_base_url(explicit_url: str = "") -> str:
+    """Resolve heylook base URL from explicit setting or HEYLOOK_URL env."""
+    if explicit_url.strip():
+        return explicit_url.strip()
+    env_url = os.environ.get("HEYLOOK_URL", "").strip()
+    if env_url:
+        return env_url
+    return "http://127.0.0.1:8000"
+
+
+def load_config(
+    path: str | Path | None = None,
+    *,
+    mock: bool = False,
+    load_tuned: bool = True,
+) -> AppConfig:
+    """Load TOML config (plus optional sibling `.tuned.toml` overlay).
+
+    Precedence:
+      1. Explicit keys in `path` / `TALKING_HEAD_CONFIG` / `./talking-head.toml`
+      2. Empirical tuned keys in sibling `*.tuned.toml` (when `load_tuned=True` and `not mock`)
+      3. Environment URL fallback (`HEYLOOK_URL`) when `heylook.base_url` is unset
+      4. Pydantic field defaults
+    """
     chosen: Path | None = None
     if path is not None:
         chosen = Path(path)
@@ -141,12 +243,35 @@ def load_config(path: str | Path | None = None, *, mock: bool = False) -> AppCon
         elif Path("talking-head.toml").exists():
             chosen = Path("talking-head.toml")
 
-    raw: dict = {}
+    user_raw: dict[str, Any] = {}
     if chosen is not None:
         with chosen.open("rb") as f:
-            raw = tomllib.load(f)
+            user_raw = tomllib.load(f)
 
-    cfg = AppConfig.model_validate(raw)
+    tuned_path = tuned_config_path_for(chosen)
+    tuned_raw: dict[str, Any] = {}
+    loaded_tuned_path: Path | None = None
+    if load_tuned and not mock and tuned_path.exists():
+        with tuned_path.open("rb") as f:
+            tuned_raw = tomllib.load(f)
+        loaded_tuned_path = tuned_path
+
+    merged = _deep_merge_dicts(tuned_raw, user_raw) if tuned_raw else dict(user_raw)
+    explicit = _extract_explicit_fields(user_raw)
+
+    # Apply HEYLOOK_URL only if neither user TOML nor tuned TOML specified base_url.
+    heylook_sec = merged.get("heylook")
+    if not isinstance(heylook_sec, dict) or not str(heylook_sec.get("base_url") or "").strip():
+        env_url = resolve_heylook_base_url("")
+        if env_url != "http://127.0.0.1:8000":
+            merged.setdefault("heylook", {})
+            if isinstance(merged["heylook"], dict):
+                merged["heylook"]["base_url"] = env_url
+
+    cfg = AppConfig.model_validate(merged)
+    cfg._explicit_fields = explicit
+    cfg._config_path = chosen
+    cfg._tuned_path = loaded_tuned_path
     if mock:
         cfg = cfg.with_mock_mode()
     return cfg

@@ -70,6 +70,7 @@
   let activeTurnId = null;
   let clauseCount = 0;
   let xrayOn = true;
+  let visionMaxEdge = 512;
 
   function logEvent(msg) {
     const line = document.createElement("div");
@@ -378,10 +379,42 @@
           if (msg.show_inpaint_box != null) {
             els.inpaintBoxToggle.checked = !!msg.show_inpaint_box;
           }
-          logEvent(`Session ready (${msg.persona.name})`);
+          if (msg.vision_max_edge) {
+            visionMaxEdge = Number(msg.vision_max_edge) || 512;
+          }
+          logEvent(
+            `Session ready (${msg.persona.name}${msg.model ? ` · ${msg.model}` : ""})`
+          );
+          if (msg.loading_model) {
+            logEvent(`Loading model ${msg.loading_model} on heylook...`);
+          }
+          if (Array.isArray(msg.drift_reasons) && msg.drift_reasons.length > 0) {
+            logEvent(
+              `Capability drift: ${msg.drift_reasons.join("; ")} (run talking-head-tune)`
+            );
+          }
           if (msg.webrtc_available && sessionId) {
             startWebRTC(sessionId);
           }
+          break;
+
+        case "model_loading":
+          logEvent(`Loading model ${msg.model} on heylook...`);
+          break;
+
+        case "model_ready":
+          if (msg.vision_max_edge) {
+            visionMaxEdge = Number(msg.vision_max_edge) || 512;
+          }
+          logEvent(
+            `Model ready: ${msg.model} (${msg.loaded_now ? `loaded in ${msg.elapsed_ms} ms` : "resident"}, vision<=${visionMaxEdge}px)`
+          );
+          break;
+
+        case "llm_reasoning_ended":
+          logEvent(
+            `Closed thinking early after ${msg.after_seconds}s via /reasoning-end (ok=${msg.ok})`
+          );
           break;
 
         case "config_updated":
@@ -671,8 +704,8 @@
         if (!webcamStream || els.webcamVideo.readyState < 2) return;
         const vw = els.webcamVideo.videoWidth || 640;
         const vh = els.webcamVideo.videoHeight || 480;
-        // Preserve aspect ratio capped at 512px longest edge for clean VLM recognition
-        const scale = Math.min(1.0, 512 / Math.max(vw, vh));
+        // Preserve aspect ratio capped at visionMaxEdge (auto-sized via /image-plan)
+        const scale = Math.min(1.0, visionMaxEdge / Math.max(vw, vh));
         const cw = Math.max(2, Math.round(vw * scale));
         const ch = Math.max(2, Math.round(vh * scale));
         if (canvas.width !== cw || canvas.height !== ch) {

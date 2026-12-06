@@ -6,6 +6,7 @@ dist/
 build/
 *.egg-info/
 talking-head.toml
+talking-head.tuned.toml
 assets/uploads/
 vendor/
 .DS_Store

@@ -52,45 +52,48 @@ Browser plays synchronized audio + JPEG frame stream and updates the X-Ray laten
 
 > **Implementation status:** The WebSocket renderer server (`talking-head-renderer`, with strict per-session FIFO queueing), **MuseTalk 1.5** (`musetalk_backend.py` + `talking-head-prep-avatar`), **SoulX-FlashHead-1.3B Lite** (`flashhead_backend.py`), and `mock` backends are all implemented; see [`docs/WEBRTC_DESIGN.md`](WEBRTC_DESIGN.md) for the optional Phase 4B WebRTC media-plane upgrade.
 
-### MuseTalk 1.5 Setup (Recommended First — Lowest Latency, 1080p)
-1. On your Ubuntu RTX 4090 box, run the Python 3.14 + latest CUDA PyTorch setup script (uses OpenCV's built-in YuNet face detector—zero OpenMMLab `mmcv`/`mmpose` dependencies):
-   ```bash
-   bash scripts/setup_4090_musetalk.sh
+### Unified RTX 4090 Setup (Single `.venv` for Both Backends)
+Both **SoulX-FlashHead-1.3B Lite** and **MuseTalk 1.5** run in the single repo-root `.venv` on **Python 3.14 + latest CUDA PyTorch** (auto-detected from `nvcc`, e.g. `cu135` / `cu134`) using PyTorch's built-in FlashAttention-2 / cuDNN SDPA — zero `flash-attn`, `xformers`, `xfuser`, `mediapipe`, or `mmcv`/`mmpose` installs:
+
+```bash
+bash scripts/setup_4090.sh            # installs .venv + both FlashHead Lite & MuseTalk 1.5
+# Or select one:
+bash scripts/setup_4090.sh flashhead
+bash scripts/setup_4090.sh musetalk
+```
+
+### SoulX-FlashHead-1.3B Lite (Single-Photo Full-Head Diffusion)
+1. Set `[renderer]` in `talking-head.toml`:
+   ```toml
+   backend = "flashhead_lite"
+   flashhead_repo_dir = "vendor/flashhead-stack/SoulX-FlashHead"
+   flashhead_ckpt_dir = "vendor/flashhead-stack/checkpoints/SoulX-FlashHead-1_3B"
+   flashhead_wav2vec_dir = "vendor/flashhead-stack/checkpoints/wav2vec2-base-960h"
+   flashhead_portrait = "vendor/flashhead-stack/SoulX-FlashHead/examples/girl.png"
    ```
-2. Generate a 5–12 s idle/listening 9:16 portrait loop MP4 (e.g., via MiniMax H3 6-step or Google Gemini Omni 1.2 Flash) and preprocess it into a ready-to-stream avatar kit:
+2. Launch `.venv/bin/talking-head-renderer --config talking-head.toml` on the 4090 box and point `[renderer].ws_url` on the Mac at `ws://<4090-lan-ip>:8766/ws/render`.
+
+### MuseTalk 1.5 (1080p Idle Loop + Lower-Face Lip-Sync)
+1. Generate a 5–12 s idle/listening 9:16 portrait loop MP4 (e.g., via MiniMax H3 6-step or Google Gemini Omni 1.2 Flash) and preprocess it into a ready-to-stream avatar kit:
    ```bash
-   ./vendor/musetalk-stack/.venv/bin/talking-head-prep-avatar \
+   .venv/bin/talking-head-prep-avatar \
      --video /path/to/ms_sterling_idle.mp4 \
-     --out-dir ./vendor/musetalk-stack/avatars/teacher \
-     --musetalk-repo ./vendor/musetalk-stack/MuseTalk
+     --out-dir vendor/musetalk-stack/avatars/teacher \
+     --musetalk-repo vendor/musetalk-stack/MuseTalk
    ```
    Inspect `avatars/teacher/preview_inpaint.jpg` to verify the lower-face crop box. (Prep additional personas like `avatars/babushka/` to enable live persona hot-swapping from the UI.)
-3. Set `[renderer]` in `talking-head.toml`:
+2. Set `[renderer]` in `talking-head.toml`:
    ```toml
    backend = "musetalk"
-   musetalk_repo_dir = "/path/to/MuseTalk"
-   musetalk_avatar_dir = "/path/to/avatars"
+   musetalk_repo_dir = "vendor/musetalk-stack/MuseTalk"
+   musetalk_avatar_dir = "vendor/musetalk-stack/avatars"
    musetalk_version = "v15"
    ```
-4. Launch on the 4090 box:
+3. Launch on the 4090 box:
    ```bash
-   ./vendor/musetalk-stack/.venv/bin/talking-head-renderer --config talking-head.toml
+   .venv/bin/talking-head-renderer --config talking-head.toml
    ```
-5. Verify Mac + 4090 connectivity from the Mac before opening the browser:
+4. Verify Mac + 4090 connectivity from the Mac before opening the browser:
    ```bash
    uv run talking-head-check --config talking-head.toml --probe-tts
    ```
-
-### SoulX-FlashHead-1.3B Lite Setup
-1. On your Ubuntu RTX 4090 box, run the Python 3.14 + `cu134` PyTorch setup script (clones `Soul-AILab/SoulX-FlashHead`, filters legacy pins, and downloads `SoulX-FlashHead-1_3B` + `wav2vec2-base-960h`):
-   ```bash
-   bash scripts/setup_4090_flashhead.sh
-   ```
-2. Set `[renderer]` in `talking-head.toml`:
-   ```toml
-   backend = "flashhead_lite"
-   flashhead_repo_dir = "/path/to/SoulX-FlashHead"
-   flashhead_ckpt_dir = "/path/to/SoulX-FlashHead-1_3B"
-   flashhead_portrait = "/path/to/babushka.png"
-   ```
-3. Launch `./vendor/flashhead-stack/.venv/bin/talking-head-renderer --config talking-head.toml` on the 4090 box and point `[renderer].ws_url` on the Mac at `ws://<4090-lan-ip>:8766/ws/render`.

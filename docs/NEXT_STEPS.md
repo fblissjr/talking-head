@@ -13,9 +13,9 @@ This document tracks **what works end-to-end today** vs. **what still needs to b
 | **`heylookitsanllm` LLM/VLM Client** | `src/talking_head/clients/heylook.py` | **Working (v2.0.272 aligned)** | Native `POST /v1/messages` SSE (`heylook_progress`, `ping`, `thinking_delta`, `text_delta`, `cache_read_input_tokens`, `performance.cache`), `x-api-key` resolution, `capabilities` filtering, 4-layer sampler cascade omission, and fresh per-request `X-Request-ID` + `DELETE /v1/requests/{id}`. |
 | **HTTP STT & Streaming TTS Clients** | `src/talking_head/clients/stt.py`, `clients/tts.py` | **Working** | `POST /v1/audio/transcriptions` + raw PCM16 streaming `POST /v1/audio/speech` with `X-Request-ID` and optional `x-api-key`. Ready for standalone `Neywa-Labs/mlx-audio` (`v0.6.9+`) or `heylook` audio routes (see [`docs/HEYLOOK_SESSION_HANDOFF.md`](HEYLOOK_SESSION_HANDOFF.md)). |
 | **4090 Renderer Transport + Mock** | `src/talking_head/renderer/server.py`, `mock_backend.py` | **Working** | Standalone WS server (`talking-head-renderer`) with strict per-session FIFO GPU queue, monotonic `pts_ms`, explicit `is_final` turn-end flush, idle heartbeat, and live inpaint-box debug overlay. |
-| **MuseTalk 1.5 Backend + Prep CLI** | `src/talking_head/renderer/musetalk_backend.py`, `prep_avatar.py`, `scripts/setup_4090_musetalk.sh` | **Implemented (needs 4090 hardware test)** | Resamples PCM16 -> 16 kHz with sliding 2-frame left context, runs FP16 Whisper + MuseTalk 1.5 U-Net + SD-VAE + blending, supports multi-persona hot-swap and live X-Ray inpaint bounding box. Runs on native **Python 3.14 + latest CUDA PyTorch** using OpenCV YuNet face detection (zero `mmcv`/`mmpose`). |
+| **MuseTalk 1.5 Backend + Prep CLI** | `src/talking_head/renderer/musetalk_backend.py`, `prep_avatar.py`, `scripts/setup_4090.sh` | **Verified load/YuNet/blend on py3.14 + cu135** | Resamples PCM16 -> 16 kHz with sliding 2-frame left context, runs FP16 `channels_last` Whisper + MuseTalk 1.5 U-Net + SD-VAE + fast NumPy ROI alpha-blending, supports multi-persona hot-swap and live X-Ray inpaint bounding box. Model loading, Whisper hidden states (`transformers 5.26`), `FaceParsing`, OpenCV YuNet, and ROI blending verified in unified `.venv`. |
 | **Live Stack Doctor CLI** | `src/talking_head/doctor.py` | **Working** | `uv run talking-head-check --config talking-head.toml --probe-tts` checks `heylook`, STT/TTS (including raw PCM16 streaming check), and 4090 renderer `/health`. |
-| **SoulX-FlashHead Lite Backend** | `src/talking_head/renderer/flashhead_backend.py`, `scripts/setup_4090_flashhead.sh` | **Implemented (needs 4090 hardware test)** | 33-frame streaming `FlashHeadAudioAccumulator` + 8 s rolling audio cache, startup CUDA JIT warmup, CPU-sway idle (no GPU lock stall), live single-photo upload via `get_base_data()`, and `scripts/setup_4090_flashhead.sh`. |
+| **SoulX-FlashHead Lite Backend** | `src/talking_head/renderer/flashhead_backend.py`, `scripts/setup_4090.sh` | **Verified on RTX 4090 (~102 FPS E2E)** | 24-frame streaming `FlashHeadAudioAccumulator` (`frame_num=33`, `motion_frames_num=9`, 8 s rolling cache), PyTorch built-in FlashAttention-2/cuDNN SDPA (zero `flash-attn`/`xformers`/`xfuser`/`mediapipe`), real fp32 RoPE + GPU-side uint8 slicing (~4.9 GB peak VRAM), startup JIT warmup, CPU-sway idle, and live single-photo upload. |
 | **VAD / Smart Turn v3.2** | `src/talking_head/orchestrator/vad.py` | **Implemented** | Energy VAD + 250 ms circular pre-roll ring buffer, optional **Silero VAD v5** ONNX (`silero_vad.onnx`, 512-sample @ 16 kHz), and **Smart Turn v3.2** ONNX (`smart-turn-v3.2-cpu.onnx`, pure-NumPy 80×800 Whisper log-mel extractor) that holds mid-thought pauses (`vad_turn_incomplete`). |
 | **WebRTC Media Plane + Open-Speaker AEC** | `src/talking_head/transport/webrtc.py`, `web/app.js`, `docs/WEBRTC_DESIGN.md` | **Working (optional extra)** | Install `uv sync --extra webrtc` to auto-upgrade media to `<video>` WebRTC (H.264 + 48 kHz Opus + browser hardware AEC for open speakers without headphones) with dual-defense VAD echo guard (`barge_in_rms_multiplier`) and automatic WS fallback. |
 
@@ -76,22 +76,27 @@ See [`docs/HEYLOOK_SESSION_HANDOFF.md`](HEYLOOK_SESSION_HANDOFF.md) for full det
 
 ### Phase 3 — Run the RTX 4090 Neural Avatar Backend
 
-* **Path A — MuseTalk 1.5 (Implemented — Recommended First for Crisp 1080p AI Teacher Loops):**
-  1. On the Ubuntu RTX 4090 box, run `bash scripts/setup_4090_musetalk.sh` (Python 3.14 + latest `cu134` PyTorch + OpenCV YuNet—no `mmcv`/`mmpose`—and fetches v1.5 checkpoints).
-  2. Prep any 5–12 s idle portrait loop MP4 (MiniMax H3 6-step or Gemini Omni 1.2 Flash):
+Both backends share **one unified `.venv`** at the repo root (Python 3.14 + latest CUDA PyTorch auto-detected from `nvcc`, e.g. `cu135` / `cu134`, using PyTorch built-in Flash/cuDNN SDPA with zero `flash-attn`, `xformers`, `xfuser`, `mediapipe`, or `mmcv` builds):
+
+```bash
+bash scripts/setup_4090.sh            # or: flashhead | musetalk
+```
+
+* **Path A — SoulX-FlashHead-1.3B Lite (Single-Photo Full-Head Diffusion, ~102 FPS E2E, ~4.9 GB VRAM):**
+  1. Set `backend = "flashhead_lite"` + checkpoint paths in `talking-head.toml`.
+  2. Launch `.venv/bin/talking-head-renderer --config talking-head.toml` on the 4090 box (first startup runs a one-time `torch.compile` warmup, cached on disk when `TORCHINDUCTOR_FX_GRAPH_CACHE=1`).
+
+* **Path B — MuseTalk 1.5 (Crisp 1080p AI Teacher Loops):**
+  1. Prep any 5–12 s idle portrait loop MP4 (MiniMax H3 6-step or Gemini Omni 1.2 Flash):
      ```bash
-     ./vendor/musetalk-stack/.venv/bin/talking-head-prep-avatar \
+     .venv/bin/talking-head-prep-avatar \
        --video /path/to/ms_sterling_idle.mp4 \
        --out-dir ./vendor/musetalk-stack/avatars/teacher \
        --musetalk-repo ./vendor/musetalk-stack/MuseTalk
      ```
      Check `avatars/teacher/preview_inpaint.jpg` to confirm the lower-face crop box.
-  3. Launch `./vendor/musetalk-stack/.venv/bin/talking-head-renderer --config talking-head.toml` on the 4090 box.
-  4. On the Mac, remove `--in-process-renderer`, set `[renderer].ws_url = "ws://<4090-lan-ip>:8766/ws/render"`, and verify with `uv run talking-head-check --config talking-head.toml`.
-
-* **Path B — SoulX-FlashHead-1.3B Lite (Implemented — Single-Photo Full-Head Diffusion):**
-  1. On the Ubuntu RTX 4090 box, run `bash scripts/setup_4090_flashhead.sh` (Python 3.14 + `cu134` PyTorch + filtered upstream requirements + `SoulX-FlashHead-1_3B` & `wav2vec2-base-960h` checkpoints).
-  2. Set `backend = "flashhead_lite"` + checkpoint paths in `talking-head.toml` and launch `./vendor/flashhead-stack/.venv/bin/talking-head-renderer --config talking-head.toml`.
+  2. Launch `.venv/bin/talking-head-renderer --config talking-head.toml` on the 4090 box.
+  3. On the Mac, remove `--in-process-renderer`, set `[renderer].ws_url = "ws://<4090-lan-ip>:8766/ws/render"`, and verify with `uv run talking-head-check --config talking-head.toml`.
 
 ---
 

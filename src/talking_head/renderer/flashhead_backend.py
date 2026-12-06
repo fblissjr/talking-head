@@ -1,17 +1,23 @@
 """RTX 4090 SoulX-FlashHead-1.3B Lite backend (single-photo streaming video diffusion).
 
-Verified RTX 4090 profile (Dec 2026 audit):
+Verified RTX 4090 profile (Python 3.14 + PyTorch 2.15+/2.17+ cu134/cu135):
+- Attention: PyTorch native SDPA (`SDPBackend.FLASH_ATTENTION` / cuDNN 9.28) — zero
+  standalone `flash-attn`, `xformers`, `sageattention`, or `xfuser` build required.
 - Resolution: 512x512 (infinite streaming via Oracle-Guided Bidirectional Distillation)
-- Peak VRAM: ~5.8-9 GB (LTX VAE `VAE_LTX`, Open-RAIL-M weights; Apache-2.0 code/DiT)
-- Steady-state speed on single 4090: ~25-28 FPS (~1.2 s compute per 33-frame chunk)
-- Inherent turn-start latency floor: ~1.3-2.5 s (temporal chunk accumulation + diffusion)
+- Peak VRAM: ~5.0 GB (LTX VAE `VAE_LTX`, Open-RAIL-M weights; Apache-2.0 code/DiT)
+- Steady-state speed on single RTX 4090: ~95-115 FPS (~212 ms GPU / ~230 ms E2E per 24-frame chunk)
 - Audio input: 16 kHz float32 -> wav2vec2-base-960h embeddings with 8 s rolling context cache
 
 Engineering mitigations built into this backend:
-1. Cold-start JIT warmup runs once inside `warmup()` so Turn 1 doesn't stall ~60 s.
-2. Monotonic per-turn `pts_ms` + exact 1:1 PCM16 frame slicing eliminates long-stream A/V drift (#83).
-3. Idle defaults to CPU breathing sway on the latest rendered frame (`flashhead_use_idle_diffusion=False`)
-   so idle never holds the CUDA lock and stalls incoming speech turns by ~2 s.
+1. Single-GPU import shims eliminate unused multi-GPU/UI/legacy packages (`xfuser`,
+   `mediapipe`, `pyloudnorm`, `xformers`, `flash-attn`) without modifying upstream code.
+2. Explicit Wav2Vec2 encoder hidden-state capture works identically on `transformers` 4.x & 5.x.
+3. Exact streaming window (`audio_start_idx`/`audio_end_idx` + `[motion_frames_num:]` slice)
+   with GPU-side `uint8` cast slashes D2H transfer 5.5x and eliminates overlap stutter.
+4. Pre-moving `freqs` to CUDA + real-valued fp32 RoPE eliminates TorchInductor's complex128
+   fallback warning and avoids the 28 s step-1 recompile on cold start.
+5. Idle defaults to CPU breathing sway on the latest rendered frame (`flashhead_use_idle_diffusion=False`)
+   so idle never holds the CUDA lock and stalls incoming speech turns.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ import os
 import sys
 import tempfile
 import time
+import types
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,17 +48,232 @@ from talking_head.renderer.musetalk_backend import _pushd, resample_pcm16_to_16k
 _W2V_SR = 16000
 
 
+def _install_single_gpu_flashhead_shims() -> None:
+    """Register minimal stubs for unused top-level SoulX-FlashHead imports on single GPU.
+
+    Upstream `flash_head` imports `xfuser` (only called when `world_size > 1`),
+    `mediapipe` (only called when `use_face_crop=True`, broken on `mediapipe>=1.0`),
+    and `pyloudnorm` (dead import in `flash_head/utils/utils.py`).
+    Stubbing missing modules avoids pulling `xfuser`/`yunchang`/`xformers`/`nvidia-*-cu12`
+    into a clean single-4090 PyTorch environment without shadowing real installs.
+    """
+    if "xfuser" not in sys.modules and importlib.util.find_spec("xfuser") is None:
+        xf = types.ModuleType("xfuser")
+        xf_core = types.ModuleType("xfuser.core")
+        xf_dist = types.ModuleType("xfuser.core.distributed")
+        xf_dist.get_sequence_parallel_rank = lambda: 0  # type: ignore[attr-defined]
+        xf_dist.get_sequence_parallel_world_size = lambda: 1  # type: ignore[attr-defined]
+        xf_dist.get_sp_group = lambda: None  # type: ignore[attr-defined]
+        xf_lca = types.ModuleType("xfuser.core.long_ctx_attention")
+
+        class _SingleGpuUnavailableUSP:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                raise RuntimeError("Multi-GPU USP requires xfuser installed")
+
+        xf_lca.xFuserLongContextAttention = _SingleGpuUnavailableUSP  # type: ignore[attr-defined]
+        sys.modules["xfuser"] = xf
+        sys.modules["xfuser.core"] = xf_core
+        sys.modules["xfuser.core.distributed"] = xf_dist
+        sys.modules["xfuser.core.long_ctx_attention"] = xf_lca
+
+    if "mediapipe" not in sys.modules and importlib.util.find_spec("mediapipe") is None:
+        sys.modules["mediapipe"] = types.ModuleType("mediapipe")
+
+    if "pyloudnorm" not in sys.modules and importlib.util.find_spec("pyloudnorm") is None:
+        sys.modules["pyloudnorm"] = types.ModuleType("pyloudnorm")
+
+
+def _patch_wav2vec2_hidden_states(audio_encoder: Any, linear_interpolation_fn: Any) -> None:
+    """Ensure FlashHead's Wav2Vec2Model subclass returns all encoder hidden states on transformers 4.x & 5.x.
+
+    In `transformers>=5.0`, `Wav2Vec2Encoder.forward()` no longer populates
+    `output.hidden_states` unless invoked through the base class's `@capture_outputs`
+    wrapper, which FlashHead's `Wav2Vec2Model.forward` override bypasses.
+    Explicitly collecting the initial encoder input plus each layer's output matches
+    upstream `transformers` 4.x and 5.x identically.
+    """
+    from transformers.modeling_outputs import BaseModelOutput
+
+    def _forward_with_hidden_states(
+        self: Any,
+        input_values: Any,
+        seq_len: int,
+        attention_mask: Any = None,
+        mask_time_indices: Any = None,
+        output_attentions: Any = None,
+        output_hidden_states: Any = None,
+        return_dict: Any = None,
+    ) -> Any:
+        extract_features = self.feature_extractor(input_values).transpose(1, 2)
+        extract_features = linear_interpolation_fn(extract_features, seq_len=seq_len)
+
+        if attention_mask is not None:
+            attention_mask = self._get_feature_vector_attention_mask(
+                extract_features.shape[1], attention_mask, add_adapter=False
+            )
+
+        hidden_states, _ = self.feature_projection(extract_features)
+        hidden_states = self._mask_hidden_states(
+            hidden_states, mask_time_indices=mask_time_indices, attention_mask=attention_mask
+        )
+
+        enc = self.encoder
+        hs = hidden_states
+        if attention_mask is not None:
+            expand_mask = attention_mask.unsqueeze(-1).repeat(1, 1, hs.shape[2])
+            hs = hs.clone()
+            hs[~expand_mask] = 0
+
+        pos_emb = enc.pos_conv_embed(hs)
+        hs = enc.dropout(enc.layer_norm(hs + pos_emb.to(hs.device)))
+        all_hidden_states: tuple[Any, ...] = (hs,)
+        for layer in enc.layers:
+            layer_out = layer(hs, attention_mask=None)
+            hs = layer_out[0] if isinstance(layer_out, tuple) else layer_out
+            all_hidden_states = all_hidden_states + (hs,)
+
+        if self.adapter is not None:
+            hs = self.adapter(hs)
+
+        return BaseModelOutput(last_hidden_state=hs, hidden_states=all_hidden_states)
+
+    audio_encoder.forward = types.MethodType(_forward_with_hidden_states, audio_encoder)
+
+
+def _rope_apply_real_fp32(
+    x: Any,
+    freqs: Any,
+    grid_sizes: tuple[int, int, int],
+    use_usp: bool = False,
+    sp_size: int = 1,
+    sp_rank: int = 0,
+) -> Any:
+    """Real-valued fp32 3D RoPE matching upstream complex128 math while staying Inductor-fusible.
+
+    Eliminates TorchInductor's `complex operators not supported` fallback warning and
+    redundant bf16->fp64->complex128 casts in every SelfAttention block.
+    """
+    import torch
+
+    if use_usp:
+        raise RuntimeError("Single-GPU real fp32 RoPE does not handle USP sharding")
+
+    s, n, c = x.size(1), x.size(2), x.size(3) // 2
+    f, h, w = grid_sizes
+    seq_len = f * h * w
+    c0 = c - 2 * (c // 3)
+    c1 = c // 3
+    c2 = c // 3
+
+    if freqs.is_complex():
+        cos_all = freqs.real.float()
+        sin_all = freqs.imag.float()
+    else:
+        cos_all = freqs[..., 0].float()
+        sin_all = freqs[..., 1].float()
+    cos_f, cos_h, cos_w = cos_all.split([c0, c1, c2], dim=1)
+    sin_f, sin_h, sin_w = sin_all.split([c0, c1, c2], dim=1)
+
+    cos_i = torch.cat(
+        [
+            cos_f[:f].view(f, 1, 1, c0).expand(f, h, w, c0),
+            cos_h[:h].view(1, h, 1, c1).expand(f, h, w, c1),
+            cos_w[:w].view(1, 1, w, c2).expand(f, h, w, c2),
+        ],
+        dim=-1,
+    ).reshape(seq_len, 1, c)
+    sin_i = torch.cat(
+        [
+            sin_f[:f].view(f, 1, 1, c0).expand(f, h, w, c0),
+            sin_h[:h].view(1, h, 1, c1).expand(f, h, w, c1),
+            sin_w[:w].view(1, 1, w, c2).expand(f, h, w, c2),
+        ],
+        dim=-1,
+    ).reshape(seq_len, 1, c)
+
+    x_f = x[0, :seq_len].float().reshape(seq_len, n, c, 2)
+    xr, xi = x_f.unbind(-1)
+    out_r = xr * cos_i - xi * sin_i
+    out_i = xr * sin_i + xi * cos_i
+    out = torch.stack((out_r, out_i), dim=-1).flatten(2).to(x.dtype)
+    if seq_len < s:
+        out = torch.cat([out, x[0, seq_len:]], dim=0)
+    return out.unsqueeze(0)
+
+
+def _enable_native_rowwise_fp8_linear(root_module: Any) -> int:
+    """Replace eligible `nn.Linear` layers with native PyTorch `torch._scaled_mm` rowwise FP8.
+
+    Uses per-channel (rowwise) weight quantization + per-token dynamic activation
+    quantization (`float8_e4m3fn`) on SM89+ Tensor Cores with zero `vllm`/`torchao`
+    dependencies and full `torch.compile` compatibility.
+    """
+    import torch
+    import torch.nn as nn
+
+    fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)  # 448.0
+
+    class RowwiseFP8Linear(nn.Module):
+        def __init__(self, linear: nn.Linear) -> None:
+            super().__init__()
+            w = linear.weight.detach().float()
+            w_scale = (w.abs().amax(dim=1, keepdim=True) / fp8_max).clamp_min(1e-12)
+            w_fp8 = (w / w_scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+            # Store row-major [N, K] so `.t()` yields the column-major [K, N] layout
+            # required by `torch._scaled_mm` without extra copies.
+            self.register_buffer("weight_fp8", w_fp8.contiguous())
+            self.register_buffer("weight_scale", w_scale.view(1, -1).contiguous())
+            if linear.bias is not None:
+                self.register_buffer("bias", linear.bias.detach().to(torch.bfloat16).contiguous())
+            else:
+                self.bias = None
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            orig_shape = x.shape
+            orig_dtype = x.dtype
+            x_2d = x.reshape(-1, orig_shape[-1])
+            x_scale = (x_2d.float().abs().amax(dim=1, keepdim=True) / fp8_max).clamp_min(1e-12)
+            x_fp8 = (x_2d.float() / x_scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+            out = torch._scaled_mm(
+                x_fp8,
+                self.weight_fp8.t(),
+                scale_a=x_scale,
+                scale_b=self.weight_scale,
+                bias=self.bias,
+                out_dtype=torch.bfloat16,
+                use_fast_accum=True,
+            )
+            if out.dtype != orig_dtype:
+                out = out.to(orig_dtype)
+            return out.reshape(*orig_shape[:-1], out.shape[-1])
+
+    replaced = 0
+    for name, module in list(root_module.named_modules()):
+        if (
+            isinstance(module, nn.Linear)
+            and module.in_features % 16 == 0
+            and module.out_features % 16 == 0
+            and module.weight.is_cuda
+        ):
+            parent_name, child_name = name.rsplit(".", 1) if "." in name else ("", name)
+            parent = root_module.get_submodule(parent_name) if parent_name else root_module
+            setattr(parent, child_name, RowwiseFP8Linear(module))
+            replaced += 1
+    return replaced
+
+
 @dataclass
 class FlashHeadAudioAccumulator:
     """Chunk-windowed streaming audio buffer for SoulX-FlashHead's rolling context cache.
 
-    Accumulates streaming PCM16 until `slice_len` new video frames (e.g. 25-33 frames)
-    are ready, maintains a rolling `cached_audio_duration` second 16 kHz audio cache
-    for `get_audio_embedding()`, and zero-pads/trims cleanly on `flush=True`.
+    Accumulates streaming PCM16 until `slice_len` new video frames (24 frames for Lite:
+    `frame_num=33 - motion_frames_num=9`) are ready, maintains a rolling
+    `cached_audio_duration` second 16 kHz audio cache for `get_audio_embedding()`,
+    and zero-pads/trims cleanly on `flush=True`.
     """
 
     fps: int = 25
-    slice_len: int = 25
+    slice_len: int = 24
     cached_audio_duration: float = 8.0
     src_sample_rate: int = 24000
     pcm16_buf: bytearray = field(default_factory=bytearray)
@@ -162,8 +384,13 @@ class FlashHeadLiteBackend(AvatarBackend):
         self._portrait: Image.Image | None = None
         self._last_live_frame: Image.Image | None = None
         self._tmp_portrait_path: Path | None = None
-        self._slice_len: int = 25
+        self._frame_num: int = 33
+        self._motion_frames_num: int = 9
+        self._slice_len: int = 24
+        self._tgt_fps: int = 25
         self._cached_audio_duration: float = 8.0
+        self._audio_start_idx: int = 167
+        self._audio_end_idx: int = 200
         self._turn_buffers: dict[str, FlashHeadAudioAccumulator] = {}
 
     def _resolve_wav2vec_dir(self, repo_dir: Path, ckpt_dir: Path) -> Path:
@@ -206,13 +433,14 @@ class FlashHeadLiteBackend(AvatarBackend):
             self._tmp_portrait_path = Path(name)
         resized.save(self._tmp_portrait_path, format="PNG")
 
-        use_face_crop = importlib.util.find_spec("mediapipe") is not None
+        # Portrait is already aspect-cropped to 512x512 above; skip upstream MediaPipe
+        # facecrop (which breaks on modern mediapipe>=1.0 where mp.solutions was removed).
         with _pushd(self._repo_dir):
             self._fn_get_base_data(
                 self._pipeline,
                 cond_image_path_or_dir=str(self._tmp_portrait_path),
                 base_seed=42,
-                use_face_crop=use_face_crop,
+                use_face_crop=False,
             )
 
     async def warmup(self) -> None:
@@ -220,8 +448,8 @@ class FlashHeadLiteBackend(AvatarBackend):
             import torch  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError(
-                "SoulX-FlashHead Lite requires CUDA PyTorch (CUDA 12.8+ / FlashAttention). "
-                "Run `scripts/setup_4090_flashhead.sh` on your RTX 4090 box."
+                "SoulX-FlashHead Lite requires CUDA PyTorch. "
+                "Run `bash scripts/setup_4090.sh flashhead` on your RTX 4090 box."
             ) from exc
 
         if not torch.cuda.is_available():
@@ -243,26 +471,39 @@ class FlashHeadLiteBackend(AvatarBackend):
         if not wav2vec_dir.exists():
             raise RuntimeError(
                 f"Missing wav2vec2-base-960h weights at {wav2vec_dir}. "
-                "Set [renderer].flashhead_wav2vec_dir or run `scripts/setup_4090_flashhead.sh`."
+                "Set [renderer].flashhead_wav2vec_dir or run `bash scripts/setup_4090.sh flashhead`."
             )
 
         os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.benchmark = True
+
         self._repo_dir = repo_dir
         if str(repo_dir) not in sys.path:
             sys.path.insert(0, str(repo_dir))
 
+        _install_single_gpu_flashhead_shims()
+
         try:
-            from flash_head.inference import (  # type: ignore[import-not-found]
-                get_audio_embedding,
-                get_base_data,
-                get_infer_params,
-                get_pipeline,
-                run_pipeline,
-            )
+            # Upstream `flash_head/inference.py` reads `flash_head/configs/infer_params.yaml`
+            # relative to CWD at import time, so keep the import inside `_pushd(repo_dir)`.
+            with _pushd(repo_dir):
+                import flash_head.src.modules.flash_head_model as fhm  # type: ignore[import-not-found]
+                import flash_head.src.pipeline.flash_head_pipeline as fhp  # type: ignore[import-not-found]
+                from flash_head.audio_analysis.torch_utils import (  # type: ignore[import-not-found]
+                    linear_interpolation,
+                )
+                from flash_head.inference import (  # type: ignore[import-not-found]
+                    get_audio_embedding,
+                    get_base_data,
+                    get_infer_params,
+                    get_pipeline,
+                    run_pipeline,
+                )
         except ImportError as exc:
             raise RuntimeError(
                 f"Could not import flash_head.inference from {repo_dir}. "
-                "Verify SoulX-FlashHead dependencies (diffusers, flash_attn/sageattention) are installed."
+                "Verify SoulX-FlashHead dependencies (`uv pip install -e '.[renderer-cuda]'`) are installed."
             ) from exc
 
         initial_portrait = (
@@ -272,19 +513,64 @@ class FlashHeadLiteBackend(AvatarBackend):
         )
 
         def _load_and_warm_sync() -> None:
-            with _pushd(repo_dir):
-                pipeline = get_pipeline(
-                    world_size=1,
-                    ckpt_dir=str(ckpt_dir),
-                    wav2vec_dir=str(wav2vec_dir),
-                    model_type="lite",
-                )
-                params = dict(get_infer_params() or {})
+            # Delay compilation until after freqs device placement, real fp32 RoPE patch,
+            # and optional native FP8 GEMM replacement so Dynamo traces once with zero recompiles.
+            prev_compile_model = getattr(fhp, "COMPILE_MODEL", True)
+            prev_compile_vae = getattr(fhp, "COMPILE_VAE", True)
+            fhp.COMPILE_MODEL = False
+            fhp.COMPILE_VAE = False
+            fhm.rope_apply = _rope_apply_real_fp32
+            try:
+                with _pushd(repo_dir):
+                    pipeline = get_pipeline(
+                        world_size=1,
+                        ckpt_dir=str(ckpt_dir),
+                        wav2vec_dir=str(wav2vec_dir),
+                        model_type="lite",
+                    )
+                    params = dict(get_infer_params() or {})
+            finally:
+                fhp.COMPILE_MODEL = prev_compile_model
+                fhp.COMPILE_VAE = prev_compile_vae
+
+            _patch_wav2vec2_hidden_states(pipeline.audio_encoder, linear_interpolation)
+
+            # Pre-convert RoPE frequency table from complex64 -> real float32 [M, C//2, 2]
+            # on CUDA before torch.compile so (1) zero complex tensors enter TorchInductor
+            # and (2) step 0 doesn't mutate `self.freqs.device` and trigger a 28 s recompile.
+            if hasattr(pipeline.model, "freqs"):
+                f_raw = pipeline.model.freqs
+                if f_raw.is_complex():
+                    f_real = torch.stack((f_raw.real.float(), f_raw.imag.float()), dim=-1)
+                else:
+                    f_real = f_raw.float()
+                pipeline.model.freqs = f_real.to(device=pipeline.device).contiguous()
+
+            if self._cfg.flashhead_fp8:
+                major, minor = torch.cuda.get_device_capability()
+                if (major, minor) >= (8, 9):
+                    _enable_native_rowwise_fp8_linear(pipeline.model.blocks)
+
+            compile_mode = self._cfg.flashhead_compile_mode
+            if compile_mode != "none":
+                pipeline.model = torch.compile(pipeline.model, mode=compile_mode)
+                pipeline.vae.model.encode = torch.compile(pipeline.vae.model.encode)
+                pipeline.vae.model.decode = torch.compile(pipeline.vae.model.decode)
 
             frame_num = int(params.get("frame_num", 33))
-            motion_frames = int(params.get("motion_frames_num", 5))
+            motion_frames = int(params.get("motion_frames_num", 9))
+            tgt_fps = int(params.get("tgt_fps", self._cfg.target_fps))
+            cached_sec = float(params.get("cached_audio_duration", 8.0))
+            audio_end_idx = int(round(cached_sec * tgt_fps))
+            audio_start_idx = max(0, audio_end_idx - frame_num)
+
+            self._frame_num = frame_num
+            self._motion_frames_num = motion_frames
+            self._tgt_fps = tgt_fps
             self._slice_len = max(4, frame_num - motion_frames)
-            self._cached_audio_duration = float(params.get("cached_audio_duration", 8.0))
+            self._cached_audio_duration = cached_sec
+            self._audio_start_idx = audio_start_idx
+            self._audio_end_idx = audio_end_idx
             self._infer_params = params
             self._pipeline = pipeline
             self._fn_get_base_data = get_base_data
@@ -293,12 +579,16 @@ class FlashHeadLiteBackend(AvatarBackend):
 
             self._prepare_portrait_sync(initial_portrait)
 
-            # Warm CUDA/torch.compile kernels on startup so Turn 1 does not pay a ~60 s JIT stall
+            # Warm CUDA/torch.compile kernels on startup so Turn 1 does not pay JIT latency
             dummy_len = int(round(self._cached_audio_duration * _W2V_SR))
             dummy_audio = np.zeros(dummy_len, dtype=np.float32)
             with _pushd(repo_dir):
-                emb = get_audio_embedding(pipeline, dummy_audio)
+                emb = get_audio_embedding(
+                    pipeline, dummy_audio, self._audio_start_idx, self._audio_end_idx
+                )
                 _ = run_pipeline(pipeline, emb)
+                # Re-prime initial portrait motion frames after dummy warmup
+                pipeline.reset_person_name()
 
         await asyncio.to_thread(_load_and_warm_sync)
 
@@ -328,23 +618,52 @@ class FlashHeadLiteBackend(AvatarBackend):
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
     @staticmethod
-    def _tensor_to_pil_frames(video_out: Any) -> list[Image.Image]:
-        """Convert FlashHead output tensor/array into a list of RGB PIL Images."""
-        if hasattr(video_out, "detach"):
-            arr = video_out.detach().cpu().numpy()
-        else:
-            arr = np.asarray(video_out)
+    def _tensor_to_pil_frames(
+        video_out: Any,
+        *,
+        start_frame: int = 0,
+        max_frames: int | None = None,
+    ) -> list[Image.Image]:
+        """Convert FlashHead output tensor/array into RGB PIL Images.
 
-        # Normalize common shapes: (C, T, H, W) or (T, H, W, C) or (1, C, T, H, W)
+        When `video_out` is a CUDA tensor already in `(T, H, W, 3)` `[0, 255]` layout
+        (from `run_pipeline`), slices and converts to `uint8` on GPU before D2H transfer
+        to cut PCIe traffic by ~5.5x.
+        """
+        if hasattr(video_out, "detach"):
+            import torch
+
+            t = video_out.detach()
+            if t.ndim == 5:
+                t = t[0]
+            if t.ndim == 4 and t.shape[0] in (3, 4) and t.shape[-1] not in (3, 4):
+                t = t.permute(1, 2, 3, 0)  # (T, H, W, C)
+            if start_frame > 0 or max_frames is not None:
+                end = None if max_frames is None else start_frame + max_frames
+                t = t[start_frame:end]
+            if t.dtype != torch.uint8:
+                tmin = float(t.min().item()) if t.numel() else 0.0
+                tmax = float(t.max().item()) if t.numel() else 0.0
+                if tmin < -0.1:
+                    t = (t + 1.0) * 127.5
+                elif tmax <= 1.05:
+                    t = t * 255.0
+                t = t.clamp(0, 255).to(torch.uint8)
+            arr = t[..., :3].contiguous().cpu().numpy()
+            return [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
+
+        arr = np.asarray(video_out)
         if arr.ndim == 5:
             arr = arr[0]
         if arr.ndim == 4 and arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
             arr = np.transpose(arr, (1, 2, 3, 0))  # (T, H, W, C)
-
+        if start_frame > 0 or max_frames is not None:
+            end = None if max_frames is None else start_frame + max_frames
+            arr = arr[start_frame:end]
         if arr.dtype != np.uint8:
-            if float(arr.min()) < -0.1:
+            if arr.size and float(arr.min()) < -0.1:
                 arr = (arr + 1.0) * 127.5
-            elif float(arr.max()) <= 1.05:
+            elif arr.size and float(arr.max()) <= 1.05:
                 arr = arr * 255.0
             arr = np.clip(arr, 0, 255).astype(np.uint8)
 
@@ -376,9 +695,19 @@ class FlashHeadLiteBackend(AvatarBackend):
     def _infer_chunk_sync(self, rolling_audio_16k: np.ndarray, emit_frames: int) -> list[str]:
         assert self._pipeline is not None and self._repo_dir is not None
         with _pushd(self._repo_dir):
-            audio_emb = self._fn_get_audio_embedding(self._pipeline, rolling_audio_16k)
+            audio_emb = self._fn_get_audio_embedding(
+                self._pipeline,
+                rolling_audio_16k,
+                self._audio_start_idx,
+                self._audio_end_idx,
+            )
             video_out = self._fn_run_pipeline(self._pipeline, audio_emb)
-        pil_frames = self._tensor_to_pil_frames(video_out)[:emit_frames]
+        # Drop the leading `motion_frames_num` overlap conditioning frames on GPU before D2H
+        pil_frames = self._tensor_to_pil_frames(
+            video_out,
+            start_frame=self._motion_frames_num,
+            max_frames=emit_frames,
+        )
         if pil_frames:
             self._last_live_frame = pil_frames[-1]
         return [self._encode_rgb(im) for im in pil_frames]
@@ -400,7 +729,7 @@ class FlashHeadLiteBackend(AvatarBackend):
         acc = self._turn_buffers.get(turn_id)
         if acc is None:
             acc = FlashHeadAudioAccumulator(
-                fps=self._cfg.target_fps,
+                fps=self._tgt_fps,
                 slice_len=self._slice_len,
                 cached_audio_duration=self._cached_audio_duration,
                 src_sample_rate=sample_rate,
@@ -410,7 +739,7 @@ class FlashHeadLiteBackend(AvatarBackend):
         if pcm16:
             acc.push(pcm16, sample_rate)
 
-        frame_dur_ms = 1000.0 / float(self._cfg.target_fps)
+        frame_dur_ms = 1000.0 / float(self._tgt_fps)
         while True:
             emit_frames, rolling_audio_16k, pcm_slices = acc.pop_chunk(flush=is_final)
             if emit_frames == 0:

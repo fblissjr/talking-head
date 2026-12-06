@@ -20,8 +20,13 @@ from urllib.parse import urlparse
 
 import httpx
 
-from talking_head.clients.heylook import HeylookMessagesClient, resolve_heylook_api_key
+from talking_head.clients.heylook import (
+    HeylookMessagesClient,
+    resolve_heylook_api_key,
+    select_best_voice_model,
+)
 from talking_head.config import AppConfig, load_config
+from talking_head.tuner import resolve_runtime_profile
 
 
 @dataclass
@@ -96,8 +101,12 @@ async def check_heylook(cfg: AppConfig) -> CheckResult:
                 f"v{server_ver} reachable at {base}, but 0 chat-capable models found in /v1/models",
             )
 
-        target = h.model or chat_models[0].id
-        match = next((m for m in chat_models if m.id == target), None)
+        if h.model:
+            target = h.model
+            match = next((m for m in chat_models if m.id == target), None)
+        else:
+            match = select_best_voice_model(infos, resident=resident)
+            target = match.id if match is not None else chat_models[0].id
         if match is None:
             ids = ", ".join(m.id for m in chat_models[:5])
             return CheckResult(
@@ -108,10 +117,11 @@ async def check_heylook(cfg: AppConfig) -> CheckResult:
 
         caps_str = ",".join(sorted(match.capabilities)) or "unreported"
         res_str = f"resident={resident}" if resident else "cold (will load on first turn)"
+        spec_str = f" | spec={match.speculative_drafter}" if match.speculative_drafter else ""
         return CheckResult(
             "LLM (heylook)",
             "OK",
-            f"v{server_ver} @ {base} | model={match.id} [{caps_str}] | {res_str}",
+            f"v{server_ver} @ {base} | model={match.id} [{caps_str}]{spec_str} | {res_str}",
         )
     except Exception as exc:
         return CheckResult("LLM (heylook)", "FAIL", f"{base}: {exc}")
@@ -226,6 +236,40 @@ async def check_renderer(cfg: AppConfig) -> CheckResult:
         return CheckResult("Renderer (4090)", "FAIL", f"{health_url}: {exc}")
 
 
+async def check_tune_profile(cfg: AppConfig) -> CheckResult:
+    """Verify whether a tuned overlay exists and still matches live capabilities."""
+    if cfg.heylook.backend == "mock":
+        return CheckResult("Tune profile", "MOCK", "mock mode (auto-tune skipped)")
+    try:
+        profile = await resolve_runtime_profile(cfg)
+    except Exception as exc:
+        return CheckResult("Tune profile", "WARN", f"unable to inspect live profile: {exc}")
+
+    if not cfg.tune_meta:
+        hint = f"model={profile.selected_model or '?'}"
+        if profile.audio_on_heylook:
+            hint += " | native heylook /v1/audio/* detected"
+        return CheckResult(
+            "Tune profile",
+            "WARN",
+            f"no talking-head.tuned.toml found ({hint}); run `talking-head-tune` to auto-tune",
+        )
+    if profile.drift_reasons:
+        return CheckResult(
+            "Tune profile",
+            "WARN",
+            "capabilities drifted: "
+            + "; ".join(profile.drift_reasons)
+            + " — re-run `talking-head-tune`",
+        )
+    tuned_at = cfg.tune_meta.get("tuned_at", "?")
+    return CheckResult(
+        "Tune profile",
+        "OK",
+        f"in sync (fp={profile.fingerprint}, tuned_at={tuned_at}, model={profile.selected_model})",
+    )
+
+
 async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckResult]:
     return list(
         await asyncio.gather(
@@ -247,6 +291,7 @@ async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckRe
                 tts_voice=cfg.tts.voice,
             ),
             check_renderer(cfg),
+            check_tune_profile(cfg),
         )
     )
 

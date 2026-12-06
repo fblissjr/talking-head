@@ -29,12 +29,23 @@ webrtc = [
     "av>=13.0.0",
 ]
 renderer-cuda = [
-    # Install PyTorch CUDA wheel separately for your CUDA toolkit version, e.g.:
-    # uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu134
-    "opencv-python-headless>=4.10.0",
-    "einops>=0.8.0",
-    "diffusers>=0.32.0",
+    # Install latest PyTorch CUDA wheel separately matching your CUDA toolkit (see scripts/setup_4090.sh), e.g.:
+    # uv pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu135
+    # Unified runtime for both SoulX-FlashHead-1.3B Lite and MuseTalk 1.5 — zero flash-attn/xformers/xfuser/mediapipe.
+    "diffusers>=0.34.0",
     "transformers>=4.48.0",
+    "accelerate>=1.0.0",
+    "safetensors>=0.4.5",
+    "huggingface-hub>=0.26.0",
+    "einops>=0.8.0",
+    "opencv-python-headless>=4.10.0",
+    "soundfile>=0.13.0",
+    "librosa>=0.11.0",
+    "scipy>=1.14.0",
+    "omegaconf>=2.3.0",
+    "pyyaml>=6.0",
+    "loguru>=0.7.0",
+    "easydict>=1.13",
 ]
 
 [dependency-groups]
@@ -48,6 +59,7 @@ talking-head = "talking_head.orchestrator.app:main"
 talking-head-renderer = "talking_head.renderer.server:main"
 talking-head-prep-avatar = "talking_head.renderer.prep_avatar:main"
 talking-head-check = "talking_head.doctor:main"
+talking-head-tune = "talking_head.tuner:main"
 
 [tool.setuptools.package-dir]
 "" = "src"

@@ -14,22 +14,38 @@ chunking_enabled = true
 # Automatically use WebRTC H.264/Opus when `aiortc` is installed (`uv sync --extra webrtc`)
 # so open-speaker demos without headphones get full browser Acoustic Echo Cancellation.
 prefer_webrtc = true
+# Run zero-cost runtime capability discovery & model-aware adaptation on startup / model switch.
+auto_tune_runtime = true
+# SpeechChunker clause sizing (run `talking-head-tune` to adapt to your active model's tok/s).
+first_chunk_min_chars = 24
+chunk_min_chars = 40
+chunk_max_chars = 160
+# Longest edge (px) for browser webcam frames (auto-sized via /v1/models/{id}/image-plan).
+vision_max_edge = 512
 
 [heylook]
-# Your local heylookitsanllm server on the Mac (default port 8000).
+# Your local heylookitsanllm server on the Mac (or leave unset and export HEYLOOK_URL).
 base_url = "http://127.0.0.1:8000"
-# Optional access key; leave empty to auto-read HEYLOOK_API_KEY or ~/.heylook/api_key if enabled.
+# Optional access key; leave empty to auto-read HEYLOOK_API_KEY, HEYLOOK_API_KEY_FILE,
+# ~/.heylook/api_key, or /etc/heylook/api_key when enabled.
 api_key = ""
-# Model ID configured in heylookitsanllm (leave empty to auto-pick first chat-capable model from /v1/models).
+# Model ID configured in heylookitsanllm (leave empty to auto-rank best vision+speculative voice model).
 model = ""
 # API dialect: "heylook_messages" (native /v1/messages + DELETE /v1/requests/{id}) or "mock"
 backend = "heylook_messages"
 # For low-latency voice, disable thinking by default; flip on in X-Ray HUD to expose <think> stalls.
 thinking_enabled = false
 thinking_budget_tokens = 128
+# Optional reasoning effort (validated per model against engine.thinking.depth.values; omit for auto-low).
+# reasoning_effort = "low"
+# Optional dead-air ceiling (s) when thinking is ON: triggers POST /v1/requests/{id}/reasoning-end.
+# thinking_max_wait_seconds = 3.0
 # Omit temperature to defer to heylook's 4-layer sampler cascade (vendor -> model config).
 max_tokens = 180
+# Tight per-turn /v1/messages streaming read timeout (cold loads run on /v1/models/{id}/load?warm=true).
 timeout_seconds = 30.0
+load_timeout_seconds = 180.0
+preload_on_start = true
 
 [stt]
 # "heylook_audio" -> POST {base_url}/v1/audio/transcriptions
@@ -95,3 +111,7 @@ flashhead_ckpt_dir = ""
 flashhead_wav2vec_dir = ""
 flashhead_portrait = ""
 flashhead_use_idle_diffusion = false
+# Optional native PyTorch torch._scaled_mm rowwise W8A8 FP8 GEMMs for DiT blocks (SM89+)
+flashhead_fp8 = false
+# torch.compile mode for FlashHead DiT: "default", "reduce-overhead", "max-autotune-no-cudagraphs", "none"
+flashhead_compile_mode = "default"

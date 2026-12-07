@@ -108,9 +108,9 @@ class TurnManager:
             bridge.push_frame(self._last_idle_frame)
 
     def is_speaking_playback(self, *, grace_ms: int = 350) -> bool:
-        """True while avatar speech audio is actively playing or within `grace_ms` echo tail."""
+        """True while a turn is active or speaker audio is playing / within `grace_ms` echo tail."""
         if self._media_bridge is not None:
-            return bool(self._media_bridge.is_playing(grace_ms=grace_ms))
+            return self.is_busy or bool(self._media_bridge.is_playing(grace_ms=grace_ms))
         now = time.monotonic()
         if self._ws_playback_end_s > 0.0:
             return self.is_busy or (now < self._ws_playback_end_s + (grace_ms / 1000.0))

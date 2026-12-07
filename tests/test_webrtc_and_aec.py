@@ -112,6 +112,7 @@ def test_vad_open_speaker_echo_guard_blocks_faint_echo_but_allows_barge_in() -> 
         backend="energy",
         rms_threshold=0.02,
         barge_in_rms_multiplier=2.5,  # 0.05 during active speaker playback
+        barge_in_min_speech_ms=180,
         silence_ms=100,
         min_speech_ms=100,
     )
@@ -123,9 +124,18 @@ def test_vad_open_speaker_echo_guard_blocks_faint_echo_but_allows_barge_in() -> 
     assert not any(e.kind == "speech_start" for e in evs_echo)
     assert vad.is_speaking is False
 
-    # RMS ~0.12: real human interrupting loudly MUST still trigger speech_start
-    loud_human = (np.ones(1600, dtype="<i2") * 4000).tobytes()
-    evs_barge = vad.push_pcm16(loud_human, speaking_playback=True)
+    # Short 60ms loud pop (e.g. AEC convergence transient): MUST NOT abort active turn
+    short_pop = (np.ones(960, dtype="<i2") * 4000).tobytes()
+    evs_pop = vad.push_pcm16(short_pop, speaking_playback=True)
+    assert not any(e.kind == "speech_start" for e in evs_pop)
+    assert vad.is_speaking is False
+    # Silence resets transient accumulator
+    vad.push_pcm16(np.zeros(320, dtype="<i2").tobytes(), speaking_playback=True)
+
+    # Sustained 200ms loud human interruption MUST trigger speech_start
+    loud_chunk = (np.ones(1600, dtype="<i2") * 4000).tobytes()  # 100ms
+    assert not any(e.kind == "speech_start" for e in vad.push_pcm16(loud_chunk, speaking_playback=True))
+    evs_barge = vad.push_pcm16(loud_chunk, speaking_playback=True)
     assert any(e.kind == "speech_start" for e in evs_barge)
     assert vad.is_speaking is True
 

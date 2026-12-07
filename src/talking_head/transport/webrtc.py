@@ -302,6 +302,7 @@ class WebRTCManager:
         import av  # type: ignore[import-not-found]
         from aiortc import (  # type: ignore[import-not-found]
             MediaStreamTrack,
+            RTCConfiguration,
             RTCPeerConnection,
             RTCSessionDescription,
         )
@@ -365,7 +366,8 @@ class WebRTCManager:
         # Replace any existing connection for this session
         await self.close_session(session_id)
 
-        pc = RTCPeerConnection()
+        # LAN host candidates only (avoids 3-5s external STUN stall on every SDP offer)
+        pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=[]))
         self._pcs[session_id] = pc
         self._mic_tasks[session_id] = []
 

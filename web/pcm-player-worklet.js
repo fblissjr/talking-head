@@ -16,6 +16,7 @@ class PcmStreamPlayerProcessor extends AudioWorkletProcessor {
     this._hasS1 = false;
     this._phase = 0.0;
     this._lastOut = 0.0;
+    this._playing = false;
 
     this.port.onmessage = (ev) => {
       const msg = ev.data;
@@ -25,6 +26,10 @@ class PcmStreamPlayerProcessor extends AudioWorkletProcessor {
         this._headOffset = 0;
         this._hasS1 = false;
         this._phase = 0.0;
+        if (this._playing) {
+          this._playing = false;
+          this.port.postMessage({ type: "state", playing: false });
+        }
         return;
       }
       if (msg.type === "push" && msg.samples && msg.samples.length > 0) {
@@ -32,6 +37,10 @@ class PcmStreamPlayerProcessor extends AudioWorkletProcessor {
           this._srcRate = msg.sampleRate;
         }
         this._chunks.push(msg.samples);
+        if (!this._playing) {
+          this._playing = true;
+          this.port.postMessage({ type: "state", playing: true });
+        }
       }
     };
   }
@@ -98,6 +107,12 @@ class PcmStreamPlayerProcessor extends AudioWorkletProcessor {
     // Mirror mono into any additional output channels
     for (let ch = 1; ch < outBus.length; ch++) {
       outBus[ch].set(out);
+    }
+
+    const nowPlaying = this._hasS1 || this._chunks.length > 0;
+    if (nowPlaying !== this._playing) {
+      this._playing = nowPlaying;
+      this.port.postMessage({ type: "state", playing: nowPlaying });
     }
     return true;
   }

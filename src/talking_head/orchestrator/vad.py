@@ -237,6 +237,8 @@ class TurnEndpointDetector:
         self._speaking = False
         self._speech_ms = 0.0
         self._silence_ms = 0.0
+        self._barge_in_ms = 0.0
+        self._barge_in_chunks: list[bytes] = []
         self._last_smart_turn_eval_ms = 0.0
         self._buffer = bytearray()
         self._pre_roll: deque[bytes] = deque()
@@ -278,6 +280,8 @@ class TurnEndpointDetector:
         self._speaking = False
         self._speech_ms = 0.0
         self._silence_ms = 0.0
+        self._barge_in_ms = 0.0
+        self._barge_in_chunks.clear()
         self._last_smart_turn_eval_ms = 0.0
         self._buffer.clear()
         self._pre_roll.clear()
@@ -338,6 +342,12 @@ class TurnEndpointDetector:
 
         if is_speech_frame:
             if not self._speaking:
+                min_barge_ms = float(max(0, self._cfg.barge_in_min_speech_ms))
+                if speaking_playback and min_barge_ms > 0.0:
+                    self._barge_in_ms += chunk_ms
+                    self._barge_in_chunks.append(pcm16)
+                    if self._barge_in_ms < min_barge_ms:
+                        return events
                 self._speaking = True
                 self._speech_ms = 0.0
                 self._silence_ms = 0.0
@@ -348,6 +358,15 @@ class TurnEndpointDetector:
                     self._buffer.extend(pre)
                 self._pre_roll.clear()
                 self._pre_roll_bytes = 0
+                if self._barge_in_chunks:
+                    for bchunk in self._barge_in_chunks:
+                        self._buffer.extend(bchunk)
+                    self._speech_ms = self._barge_in_ms
+                    self._barge_in_ms = 0.0
+                    self._barge_in_chunks.clear()
+                else:
+                    self._buffer.extend(pcm16)
+                    self._speech_ms += chunk_ms
                 events.append(
                     VADEvent(
                         kind="speech_start",
@@ -355,8 +374,9 @@ class TurnEndpointDetector:
                         vad_prob=round(vad_prob, 3) if vad_prob is not None else None,
                     )
                 )
-            self._buffer.extend(pcm16)
-            self._speech_ms += chunk_ms
+            else:
+                self._buffer.extend(pcm16)
+                self._speech_ms += chunk_ms
             self._silence_ms = 0.0
             self._last_smart_turn_eval_ms = 0.0
         elif self._speaking:
@@ -414,5 +434,10 @@ class TurnEndpointDetector:
                             )
                         )
         else:
+            if self._barge_in_chunks:
+                for bchunk in self._barge_in_chunks:
+                    self._append_pre_roll(bchunk)
+                self._barge_in_chunks.clear()
+                self._barge_in_ms = 0.0
             self._append_pre_roll(pcm16)
         return events

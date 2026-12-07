@@ -101,11 +101,13 @@ class TTSConfig(BaseModel):
 class VADConfig(BaseModel):
     backend: Literal["energy", "silero_smart_turn"] = "energy"
     silence_ms: int = 650
-    min_speech_ms: int = 220
+    min_speech_ms: int = 260
     pre_roll_ms: int = 250
-    rms_threshold: float = 0.015
+    rms_threshold: float = 0.028
     # Stricter speech thresholds while avatar speakers are playing (open-speaker AEC safety net)
-    barge_in_rms_multiplier: float = 2.2
+    barge_in_rms_multiplier: float = 2.4
+    # Require sustained loud speech (ms) before aborting an active turn (ignores clicks/AEC onset pops)
+    barge_in_min_speech_ms: int = 220
     silero_onnx_path: str = ""
     silero_threshold: float = 0.5
     silero_barge_in_threshold: float = 0.78

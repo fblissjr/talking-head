@@ -85,8 +85,12 @@
   let webrtcAudioTransceiver = null;
   let webrtcActive = false;
   let webrtcSupportedOnServer = false;
+  let webrtcFailedOnce = false;
   let userInteracted = false;
   let micWorkletLoaded = false;
+  let wsTurnInFlight = false;
+  let wsWorkletPlaying = false;
+  let wsPlaybackCooldownUntil = 0;
   let latestBackends = {};
   let audioCtx = null;
   let pcmPlayerNode = null;
@@ -143,6 +147,16 @@
           numberOfOutputs: 1,
           outputChannelCount: [1],
         });
+        node.port.onmessage = (ev) => {
+          if (ev.data && ev.data.type === "state") {
+            const wasPlaying = wsWorkletPlaying;
+            wsWorkletPlaying = !!ev.data.playing;
+            if (wasPlaying && !wsWorkletPlaying) {
+              // Hold mic echo-gate through CoreAudio speaker buffer + room decay (~700 ms)
+              wsPlaybackCooldownUntil = Math.max(wsPlaybackCooldownUntil, performance.now() + 700);
+            }
+          }
+        };
         node.connect(audioCtx.destination);
         pcmPlayerNode = node;
         while (pcmPlayerPending.length > 0) {
@@ -189,6 +203,8 @@
     }
     activeAudioSources.clear();
     pcmPlayerPending.length = 0;
+    wsWorkletPlaying = false;
+    wsPlaybackCooldownUntil = 0;
     if (pcmPlayerNode) {
       pcmPlayerNode.port.postMessage({ type: "clear" });
     }
@@ -198,8 +214,12 @@
   }
 
   function isAvatarPlayingWsAudio() {
+    if (wsTurnInFlight) return true;
+    if (wsWorkletPlaying) return true;
+    if (pcmPlayerPending.length > 0) return true;
     if (activeAudioSources.size > 0) return true;
-    if (audioCtx && nextAudioTime > audioCtx.currentTime - 0.35) return true;
+    if (performance.now() < wsPlaybackCooldownUntil) return true;
+    if (audioCtx && nextAudioTime > audioCtx.currentTime - 0.5) return true;
     return false;
   }
 
@@ -420,7 +440,7 @@
 
       await new Promise((resolve) => {
         if (peer.iceGatheringState === "complete") return resolve();
-        const timer = setTimeout(resolve, 2000);
+        const timer = setTimeout(resolve, 800);
         peer.onicegatheringstatechange = () => {
           if (peer.iceGatheringState === "complete") {
             clearTimeout(timer);
@@ -450,7 +470,7 @@
       const connected = await new Promise((resolve) => {
         if (isPeerConnected(peer)) return resolve(true);
         if (isPeerFailed(peer)) return resolve(false);
-        const timer = setTimeout(() => resolve(false), 4500);
+        const timer = setTimeout(() => resolve(false), 2500);
         const onState = () => {
           if (pc !== peer) {
             clearTimeout(timer);
@@ -476,6 +496,7 @@
       }
 
       webrtcActive = true;
+      webrtcFailedOnce = false;
       // Suspend idle WebAudio so it does not compete with iOS AVAudioSession during WebRTC
       if (audioCtx && !micNode && audioCtx.state === "running") {
         audioCtx.suspend().catch(() => {});
@@ -522,6 +543,7 @@
       logEvent("WebRTC media connected (browser <video> AEC enabled for open speakers)");
       return true;
     } catch (err) {
+      webrtcFailedOnce = true;
       logEvent(`WebRTC unavailable (${err.message}); using continuous AudioWorklet WS-PTS`);
       await stopWebRTC({ notifyServer: true });
       return false;
@@ -794,6 +816,7 @@
 
     ws.onclose = () => {
       els.connDot.classList.remove("ok");
+      wsTurnInFlight = false;
       stopWebRTC({ notifyServer: false });
       logEvent("WebSocket closed; reconnecting in 1.5s...");
       setTimeout(connect, 1500);
@@ -925,6 +948,7 @@
 
         case "turn_start":
           resetAudioQueue();
+          wsTurnInFlight = true;
           activeTurnId = msg.turn_id;
           clauseCount = 0;
           els.turnIdLabel.textContent = `turn: ${msg.turn_id}`;
@@ -981,6 +1005,8 @@
         }
 
         case "turn_complete":
+          wsTurnInFlight = false;
+          wsPlaybackCooldownUntil = Math.max(wsPlaybackCooldownUntil, performance.now() + 700);
           updateMetrics(msg.metrics);
           logEvent(
             `turn_complete ${msg.turn_id} (e2e_1st_frame=${msg.metrics?.e2e_first_frame_ms ?? "--"} ms)`
@@ -988,6 +1014,7 @@
           break;
 
         case "turn_aborted":
+          wsTurnInFlight = false;
           resetAudioQueue();
           logEvent(`ABORTED turn ${msg.turn_id} (${msg.reason}) heylook_req=${msg.heylook_request_id || "none"}`);
           break;
@@ -997,6 +1024,7 @@
           break;
 
         case "error":
+          wsTurnInFlight = false;
           logEvent(`ERROR: ${msg.message}`);
           break;
       }
@@ -1056,7 +1084,9 @@
 
       // After getUserMedia grants mic permission (unlocking LAN ICE candidates on iOS Safari),
       // start/renegotiate WebRTC with the real audio track directly in the offer.
-      if (webrtcSupportedOnServer && sessionId) {
+      // Skip retrying on desktop if LAN UDP already failed on page load (instant mic activation).
+      const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+      if (webrtcSupportedOnServer && sessionId && (!webrtcFailedOnce || isIos)) {
         const [audioTrack] = micStream.getAudioTracks();
         const ok = await startWebRTC(sessionId, {
           micTrack: audioTrack,

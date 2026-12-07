@@ -69,6 +69,7 @@ class TurnManager:
         layer_contrast: float | None = UNSET,
         on_turn_finished: TurnFinishedCallback | None = None,
         memories_provider: Callable[[], list[str]] | None = None,
+        on_before_turn_start: Callable[[], Awaitable[Any]] | None = None,
     ) -> None:
         self._llm = llm
         self._stt = stt
@@ -105,6 +106,7 @@ class TurnManager:
         self.layer_contrast = layer_contrast
         self._on_turn_finished = on_turn_finished
         self._memories_provider = memories_provider
+        self._on_before_turn_start = on_before_turn_start
 
         self.history: list[dict[str, Any]] = []
         self.last_assistant_reply: str = ""
@@ -274,8 +276,17 @@ class TurnManager:
         self._active_turn_id = None
         self._active_heylook_req_id = None
 
+    async def _notify_before_turn_start(self) -> None:
+        if self._on_before_turn_start is None:
+            return
+        try:
+            await self._on_before_turn_start()
+        except Exception as exc:
+            logger.debug("on_before_turn_start hook failed: %s", exc)
+
     async def start_audio_turn(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
         """Kick off a full STT -> LLM -> TTS -> Renderer turn from captured speech."""
+        await self._notify_before_turn_start()
         if self.is_busy:
             await self.abort_active_turn(reason="new_utterance")
 
@@ -288,6 +299,7 @@ class TurnManager:
 
     async def start_text_turn(self, text: str) -> str:
         """Kick off a turn directly from typed text (skips STT; ideal for testing/demos)."""
+        await self._notify_before_turn_start()
         if self.is_busy:
             await self.abort_active_turn(reason="new_text_turn")
 
@@ -305,6 +317,7 @@ class TurnManager:
         assistant_history_prefix: str = "",
     ) -> str:
         """Run a conversational banter turn tagged with trigger_kind='banter'."""
+        await self._notify_before_turn_start()
         if self.is_busy:
             await self.abort_active_turn(reason="banter_next_beat")
 

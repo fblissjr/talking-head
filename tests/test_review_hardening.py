@@ -1,0 +1,392 @@
+"""Regression tests for post-review security, reliability, and compatibility hardening."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import fractions
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, AsyncIterator
+
+import av
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from talking_head.clients.heylook import (
+    HeylookModelInfo,
+    LLMStreamEvent,
+    select_best_stt_model,
+)
+from talking_head.clients.renderer_client import InProcessRendererClient
+from talking_head.clients.stt import MockSTTClient
+from talking_head.clients.tts import MockTTSClient
+from talking_head.config import AppConfig, AuthConfig, OrchestratorConfig, RendererConfig
+from talking_head.db import BlobStore, Database, Repository
+from talking_head.orchestrator.app import create_orchestrator_app
+from talking_head.orchestrator.dreamer import MemoryDreamer
+from talking_head.orchestrator.turn_manager import TurnManager
+from talking_head.protocol import TurnMetrics
+from talking_head.renderer.flashhead_backend import FlashHeadLiteBackend
+from talking_head.renderer.mock_backend import MockAvatarBackend
+from talking_head.transport import webrtc as webrtc_mod
+
+
+def _make_trusted_app(tmp_path: Path):
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(auto_dream_on_close=False),
+        auth=AuthConfig(
+            mode="trusted_proxy",
+            trusted_proxy_ips=["testclient"],
+            proxy_secret="rev-sec",
+            admin_group="admins",
+        ),
+    ).with_mock_mode()
+    return create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+
+
+def _hdrs(user: str, groups: str = "members", email: str = "") -> dict[str, str]:
+    return {
+        "X-Proxy-Secret": "rev-sec",
+        "Remote-User": user,
+        "Remote-Name": user.title(),
+        "Remote-Groups": groups,
+        "Remote-Email": email or f"{user}@example.com",
+    }
+
+
+def test_create_and_patch_character_scope_cloned_voice_id_in_trusted_proxy(tmp_path: Path) -> None:
+    app = _make_trusted_app(tmp_path)
+    with TestClient(app) as client:
+        alice_hdrs = _hdrs("alice", "members")
+        bob_hdrs = _hdrs("bob", "members")
+
+        # Non-admin creates character directly with cloned_voice -> voice_id must be scoped
+        r = client.post(
+            "/api/characters",
+            headers=alice_hdrs,
+            json={
+                "name": "Voice Bot",
+                "system_prompt": "Be concise.",
+                "voice_mode": "cloned_voice",
+                "voice_id": "shared_voice",
+            },
+        )
+        assert r.status_code == 200, r.text
+        alice_char = r.json()
+        alice_voice = alice_char["active_version"]["voice_id"]
+        assert alice_voice.startswith(f"voice-bot_{alice_char['id'][:6]}_")
+        assert alice_voice.endswith("shared_voice")
+
+        # Partial PATCH updating only voice_id on an existing cloned_voice character still scopes it
+        r2 = client.patch(
+            f"/api/characters/{alice_char['id']}",
+            headers=alice_hdrs,
+            json={"row_version": alice_char["row_version"], "voice_id": "renamed_voice"},
+        )
+        assert r2.status_code == 200, r2.text
+        updated = r2.json()
+        assert updated["active_version"]["voice_id"].startswith(
+            f"voice-bot_{alice_char['id'][:6]}_"
+        )
+        assert updated["active_version"]["voice_id"].endswith("renamed_voice")
+
+        # Collision with another character's exact scoped voice_id fails 409 without creating an orphan
+        admin_hdrs = _hdrs("boss", "admins")
+        before_count = len(client.get("/api/characters", headers=admin_hdrs).json()["characters"])
+        r3 = client.post(
+            "/api/characters",
+            headers=admin_hdrs,
+            json={
+                "name": "Voice Thief",
+                "system_prompt": "Hi.",
+                "voice_mode": "cloned_voice",
+                "voice_id": updated["active_version"]["voice_id"],
+            },
+        )
+        assert r3.status_code == 409
+        after_count = len(client.get("/api/characters", headers=admin_hdrs).json()["characters"])
+        assert after_count == before_count
+
+        # Non-admin list_profiles hides other users' email/external_sub while preserving caller + admin view
+        client.get("/api/me", headers=bob_hdrs)
+        alice_profs = client.get("/api/profiles", headers=alice_hdrs).json()["profiles"]
+        by_name = {p["display_name"]: p for p in alice_profs}
+        assert "email" in by_name["Alice"]
+        assert "email" not in by_name["Bob"]
+        assert "external_sub" not in by_name["Bob"]
+
+        admin_profs = client.get("/api/profiles", headers=admin_hdrs).json()["profiles"]
+        admin_by_name = {p["display_name"]: p for p in admin_profs}
+        assert "email" in admin_by_name["Bob"]
+        assert "external_sub" in admin_by_name["Bob"]
+
+
+def test_blob_hash_validation_content_disposition_and_ws_pcm_guard(tmp_path: Path) -> None:
+    app = _make_trusted_app(tmp_path)
+    blobs: BlobStore | None = None
+    for r in app.routes:
+        if getattr(r, "path", None) == "/api/blobs/{sha256}":
+            for cell in r.endpoint.__closure__ or ():
+                if isinstance(cell.cell_contents, BlobStore):
+                    blobs = cell.cell_contents
+                    break
+    with TestClient(app) as client:
+        assert blobs is not None
+        sha_bin = blobs.put_bytes(b"\x01\x02\x03\x04", kind="audio_raw", mime_type="application/octet-stream", ext="bin")
+        hdrs = _hdrs("alice", "admins")
+        bad = client.get("/api/blobs/not-a-sha256", headers=hdrs)
+        assert bad.status_code == 400
+
+        ok = client.get(f"/api/blobs/{sha_bin}", headers=hdrs)
+        assert ok.status_code == 200
+        assert f'attachment; filename="{sha_bin}"' in ok.headers.get("content-disposition", "")
+
+        with client.websocket_connect("/ws/session", headers=hdrs) as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+
+            # Malformed base64 on all 3 WS PCM handlers should emit error without dropping WS
+            for mtype in ("audio_pcm", "ptt_audio", "calibrate_room"):
+                ws.send_json({"type": mtype, "pcm16_b64": "!!!not-valid-b64!!!"})
+                err = None
+                for _ in range(40):
+                    ev = ws.receive_json()
+                    if ev.get("type") == "error":
+                        err = ev
+                        break
+                assert err is not None, f"Did not receive error for {mtype}"
+                assert mtype in err["message"]
+
+            # Socket remains alive and responsive after malformed frames
+            ws.send_json({"type": "text_turn", "text": "Still connected?"})
+            seen_complete = False
+            for _ in range(250):
+                ev = ws.receive_json()
+                if ev.get("type") == "turn_complete":
+                    seen_complete = True
+                    break
+            assert seen_complete
+
+
+@pytest.mark.asyncio
+async def test_flashhead_gpu_lock_serializes_concurrent_calls_and_warmup_resets_default_key(
+    tmp_path: Path,
+) -> None:
+    backend = FlashHeadLiteBackend(RendererConfig(backend="flashhead_lite"))
+    backend._repo_dir = tmp_path
+    backend._base_initialized = True
+    backend._motion_frames_num = 0
+
+    active = 0
+    max_active = 0
+    state_lock = threading.Lock()
+    reset_calls: list[Any] = []
+
+    class _FakeTensor:
+        pass
+
+    class _FakeVAE:
+        def encode(self, _frames: Any) -> Any:
+            return np.zeros((1, 4), dtype=np.float32)
+
+    class _FakePipeline:
+        target_h = 64
+        target_w = 64
+        device = "cpu"
+        param_dtype = "float32"
+        frame_num = 1
+        vae = _FakeVAE()
+        cond_image_dict: dict[str, Any] = {}
+        cond_image_tensor_dict: dict[str, Any] = {}
+        ref_img_latent_dict: dict[str, Any] = {"init_k": "lat"}
+
+        def reset_person_name(self, name: Any = None) -> None:
+            reset_calls.append(name)
+
+    backend._pipeline = _FakePipeline()
+    backend._default_pose_key = "init_k"
+
+    def _slow_emb(_pipe: Any, _audio: Any, _s: int, _e: int) -> Any:
+        nonlocal active, max_active
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.03)
+        with state_lock:
+            active -= 1
+        return np.zeros((1, 4), dtype=np.float32)
+
+    backend._fn_get_audio_embedding = _slow_emb
+    backend._fn_run_pipeline = lambda _pipe, _emb: np.zeros((2, 64, 64, 3), dtype=np.uint8)
+    backend._fn_get_base_data = lambda *_a, **_kw: None
+
+    # Concurrent _infer_chunk_sync and _switch_pose_key_sync must never overlap on CUDA
+    await asyncio.gather(
+        asyncio.to_thread(backend._infer_chunk_sync, np.zeros(1600, dtype=np.float32), 2),
+        asyncio.to_thread(backend._infer_chunk_sync, np.zeros(1600, dtype=np.float32), 2),
+        asyncio.to_thread(backend._switch_pose_key_sync, "init_k"),
+    )
+    assert max_active == 1
+    assert reset_calls == ["init_k"]
+
+
+@pytest.mark.asyncio
+async def test_dreamer_abort_active_preempts_before_turn_start(tmp_path: Path) -> None:
+    db = Database(tmp_path / "dream_abort.db")
+    db.migrate()
+    blobs = BlobStore(tmp_path, db)
+    repo = Repository(db, blobs)
+    prof = repo.ensure_default_profile()
+    char = repo.create_character(name="Dirk", system_prompt="Be funny.", slug="dirk")
+    repo.create_session(
+        session_id="s-dream-preempt",
+        profile_id=prof["id"],
+        character_id=char["id"],
+        character_version_id=char["active_version_id"],
+    )
+    repo.record_turn(
+        turn_id="t-dream-preempt",
+        session_id="s-dream-preempt",
+        seq_num=1,
+        character_version_id=char["active_version_id"],
+        trigger_kind="text",
+        user_text="I adopted a golden retriever named Sunny.",
+        assistant_text="Adorable!",
+        thinking_text="",
+        status="completed",
+        abort_reason=None,
+        metrics=TurnMetrics(turn_id="t-dream-preempt", started_at_ms=0.0),
+    )
+
+    aborted_ids: list[str] = []
+    dream_started = asyncio.Event()
+    release_dream = asyncio.Event()
+
+    class _SlowDreamLLM:
+        async def stream_turn(self, **kwargs: Any) -> AsyncIterator[LLMStreamEvent]:
+            rid = str(kwargs.get("request_id") or "")
+            if rid.startswith("th-dream-"):
+                dream_started.set()
+                try:
+                    await asyncio.wait_for(release_dream.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+                yield LLMStreamEvent(kind="text", text="<none/>")
+                yield LLMStreamEvent(kind="done", stop_reason="end_turn")
+            else:
+                yield LLMStreamEvent(kind="text", text="Hello there!")
+                yield LLMStreamEvent(kind="done", stop_reason="end_turn")
+
+        async def abort_request(self, request_id: str) -> None:
+            aborted_ids.append(request_id)
+            release_dream.set()
+
+    llm = _SlowDreamLLM()
+    dreamer = MemoryDreamer(
+        repo=repo,
+        llm=llm,
+        model_getter=lambda: "mock-llm",
+        is_busy_fn=lambda: False,
+    )
+    renderer = InProcessRendererClient(MockAvatarBackend())
+    await renderer.connect(lambda _ev: asyncio.sleep(0))
+    events: list[dict[str, Any]] = []
+
+    async def _emit(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    tm = TurnManager(
+        llm=llm,
+        stt=MockSTTClient(),
+        tts=MockTTSClient(),
+        renderer=renderer,
+        emit=_emit,
+        on_before_turn_start=dreamer.abort_active,
+    )
+
+    dream_task = asyncio.create_task(dreamer.dream(char["id"], profile_id=prof["id"]))
+    await asyncio.wait_for(dream_started.wait(), timeout=2.0)
+
+    await tm.start_text_turn("Hi Dirk!")
+    await tm.wait_active_turn()
+    await dream_task
+    await renderer.aclose()
+    db.close()
+
+    assert len(aborted_ids) == 1
+    assert aborted_ids[0].startswith("th-dream-")
+    assert any(ev.get("type") == "turn_complete" for ev in events)
+
+
+def test_webrtc_nvenc_reformats_non_yuv420p_and_probe_is_clean(monkeypatch: pytest.MonkeyPatch) -> None:
+    webrtc_mod._NVENC_PROBED = None
+    webrtc_mod._NVENC_PATCHED = False
+
+    class _FakeCodec:
+        width = 64
+        height = 64
+        bit_rate = 500_000
+        pix_fmt = "yuv420p"
+        framerate = None
+        time_base = None
+        max_b_frames = 0
+        options: dict[str, str] = {}
+
+        def open(self) -> None:
+            pass
+
+        def encode(self, frame: Any) -> list[bytes]:
+            assert frame.format.name == "yuv420p"
+            return [b"\x00\x00\x00\x01\x65ok"]
+
+    monkeypatch.setattr(av, "codecs_available", {"h264_nvenc", "libx264"}, raising=False)
+    monkeypatch.setattr(av.CodecContext, "create", staticmethod(lambda *_a, **_kw: _FakeCodec()))
+    assert webrtc_mod.probe_nvenc_h264() is True
+
+    import aiortc.codecs.h264 as h264_mod
+
+    enc_mode = webrtc_mod.install_nvenc_h264_encoder()
+    assert enc_mode == "h264_nvenc"
+
+    enc = h264_mod.H264Encoder()
+    rgb_frame = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24")
+    rgb_frame.pts = 10
+    rgb_frame.time_base = fractions.Fraction(1, 25)
+    pkts = list(enc._encode_frame(rgb_frame, True))
+    assert not getattr(enc, "_nvenc_disabled", False)
+    assert len(pkts) >= 1
+
+    # Restore module state for downstream tests
+    webrtc_mod._NVENC_PROBED = None
+    webrtc_mod._NVENC_PATCHED = False
+
+
+def test_select_best_stt_model_prefers_ane_parakeet_regardless_of_order() -> None:
+    mlx_parakeet = HeylookModelInfo.from_api_dict(
+        {
+            "id": "parakeet-tdt-0.6b-v3",
+            "capabilities": ["stt"],
+            "engine": {"runtime": "mlx", "audio": {"compute": "gpu"}},
+        }
+    )
+    ane_parakeet = HeylookModelInfo.from_api_dict(
+        {
+            "id": "parakeet-tdt-0.6b-v3_float16_static",
+            "capabilities": ["stt"],
+            "engine": {"runtime": "coreai-ane", "audio": {"compute": "ane"}},
+        }
+    )
+    nemotron = HeylookModelInfo.from_api_dict(
+        {
+            "id": "nemotron-3.5-asr-streaming-0.6b-bf16",
+            "capabilities": ["stt"],
+        }
+    )
+
+    assert select_best_stt_model([mlx_parakeet, ane_parakeet, nemotron]).id == ane_parakeet.id  # type: ignore[union-attr]
+    assert select_best_stt_model([ane_parakeet, mlx_parakeet, nemotron]).id == ane_parakeet.id  # type: ignore[union-attr]

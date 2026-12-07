@@ -27,21 +27,57 @@ else
 fi
 
 SILERO_URL="https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
+SILERO_SHA256="f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
 SMART_TURN_URL="https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx"
+SMART_TURN_SHA256="2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"
 
-if [ ! -f "${VAD_DIR}/silero_vad.onnx" ]; then
-  echo "==> Downloading silero_vad.onnx..."
-  curl -fsSL "${SILERO_URL}" -o "${VAD_DIR}/silero_vad.onnx"
-else
-  echo "    (silero_vad.onnx already exists; skipping)"
-fi
+verify_sha256() {
+  local file="$1"
+  local expected="$2"
+  local actual=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "${file}" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "${file}" | awk '{print $1}')"
+  else
+    echo "ERROR: neither sha256sum nor shasum found to verify ${file}" >&2
+    return 1
+  fi
+  [ "${actual}" = "${expected}" ]
+}
 
-if [ ! -f "${VAD_DIR}/smart-turn-v3.2-cpu.onnx" ]; then
-  echo "==> Downloading smart-turn-v3.2-cpu.onnx..."
-  curl -fsSL "${SMART_TURN_URL}" -o "${VAD_DIR}/smart-turn-v3.2-cpu.onnx"
-else
-  echo "    (smart-turn-v3.2-cpu.onnx already exists; skipping)"
-fi
+download_verified() {
+  local name="$1"
+  local url="$2"
+  local dest="$3"
+  local expected_sha="$4"
+
+  if [ -f "${dest}" ]; then
+    if verify_sha256 "${dest}" "${expected_sha}"; then
+      echo "    (${name} already exists with matching sha256; skipping)"
+      return 0
+    fi
+    echo "==> Existing ${name} failed sha256 verification; re-downloading..." >&2
+    rm -f "${dest}"
+  fi
+
+  local tmp="${dest}.tmp.$$"
+  echo "==> Downloading ${name}..."
+  if ! curl -fsSL "${url}" -o "${tmp}"; then
+    rm -f "${tmp}"
+    echo "ERROR: failed to download ${name}" >&2
+    return 1
+  fi
+  if ! verify_sha256 "${tmp}" "${expected_sha}"; then
+    rm -f "${tmp}"
+    echo "ERROR: ${name} sha256 mismatch (expected ${expected_sha})" >&2
+    return 1
+  fi
+  mv "${tmp}" "${dest}"
+}
+
+download_verified "silero_vad.onnx" "${SILERO_URL}" "${VAD_DIR}/silero_vad.onnx" "${SILERO_SHA256}"
+download_verified "smart-turn-v3.2-cpu.onnx" "${SMART_TURN_URL}" "${VAD_DIR}/smart-turn-v3.2-cpu.onnx" "${SMART_TURN_SHA256}"
 
 cat <<EOF
 

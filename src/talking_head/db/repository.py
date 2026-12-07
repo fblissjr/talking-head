@@ -329,8 +329,9 @@ class Repository:
         input_kind: str = "manual",
         raw_idea_text: str = "",
         change_note: str = "Initial version",
+        character_id: str | None = None,
     ) -> dict[str, Any]:
-        char_id = uuid.uuid4().hex[:12]
+        char_id = character_id or uuid.uuid4().hex[:12]
         chosen_slug = _slugify(slug or name)
         input_id = f"in-{uuid.uuid4().hex[:10]}"
         ver_id = f"ver-{uuid.uuid4().hex[:10]}"

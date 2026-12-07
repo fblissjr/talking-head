@@ -428,6 +428,21 @@ def create_orchestrator_app(
             )
         return safe_name
 
+    def _decode_ws_pcm(raw_b64: Any, *, max_bytes: int) -> bytes | None:
+        if not raw_b64:
+            return b""
+        if not isinstance(raw_b64, str):
+            return None
+        if len(raw_b64) > ((max_bytes * 4) // 3) + 8:
+            return None
+        try:
+            decoded = base64.b64decode(raw_b64, validate=True)
+        except (binascii.Error, ValueError):
+            return None
+        if len(decoded) > max_bytes:
+            return None
+        return decoded
+
     def _match_tts_model_from_cache(voice_mode: str) -> str | None:
         if not isinstance(llm, HeylookMessagesClient):
             return config.tts.model or None
@@ -930,8 +945,19 @@ def create_orchestrator_app(
         return {"profile": profile, "auth_mode": config.auth.mode}
 
     @app.get("/api/profiles")
-    async def list_profiles() -> dict[str, Any]:
-        return {"profiles": repo.list_profiles(), "auth_mode": config.auth.mode}
+    async def list_profiles(request: Request) -> dict[str, Any]:
+        rows = repo.list_profiles()
+        if config.auth.mode == "trusted_proxy":
+            caller = _request_profile(request)
+            if not _is_admin_profile(caller):
+                caller_id = str(caller["id"])
+                rows = [
+                    row
+                    if str(row["id"]) == caller_id
+                    else {k: v for k, v in row.items() if k not in ("email", "external_sub")}
+                    for row in rows
+                ]
+        return {"profiles": rows, "auth_mode": config.auth.mode}
 
     @app.post("/api/profiles")
     async def create_profile(request: Request, req: ProfileCreateRequest) -> dict[str, Any]:
@@ -944,7 +970,20 @@ def create_orchestrator_app(
         return {"characters": repo.list_characters(include_archived=include_archived)}
 
     @app.post("/api/characters")
-    async def create_character(req: CharacterCreateRequest) -> dict[str, Any]:
+    async def create_character(request: Request, req: CharacterCreateRequest) -> dict[str, Any]:
+        caller = _request_profile(request)
+        char_id = uuid.uuid4().hex[:12]
+        provisional_slug = re.sub(r"[^a-z0-9]+", "-", (req.slug or req.name).lower()).strip("-") or "character"
+        voice_id = req.voice_id
+        if req.voice_mode == "cloned_voice" or req.voice_ref_sha256:
+            fallback_sha = req.voice_ref_sha256 or char_id
+            raw_voice = (req.voice_id or "").strip()
+            voice_id = _scope_voice_name(
+                {"id": char_id, "slug": provisional_slug},
+                raw_voice if (raw_voice and raw_voice != "default") else f"{provisional_slug}_{fallback_sha[:6]}",
+                fallback_sha,
+                caller,
+            )
         portrait_sha: str | None = req.primary_portrait_sha256
         if req.portrait_b64:
             try:
@@ -964,7 +1003,7 @@ def create_orchestrator_app(
             slug=req.slug,
             tags=req.tags,
             voice_mode=req.voice_mode,
-            voice_id=req.voice_id,
+            voice_id=voice_id,
             tts_instruct=req.tts_instruct,
             voice_ref_sha256=req.voice_ref_sha256,
             voice_ref_text=req.voice_ref_text,
@@ -975,6 +1014,7 @@ def create_orchestrator_app(
             starter_hooks=req.starter_hooks,
             raw_idea_text=req.raw_idea_text,
             change_note=req.change_note,
+            character_id=char_id,
         )
         ver_id = created.get("active_version_id")
         if ver_id:
@@ -982,7 +1022,7 @@ def create_orchestrator_app(
                 repo.upsert_character_pose(ver_id, "default", portrait_sha, crop=req.portrait_crop, sort_order=0)
             if req.full_frame_sha256:
                 repo.upsert_character_pose(ver_id, "full_frame", req.full_frame_sha256, sort_order=1)
-        return repo.get_character(created["id"]) or created
+        return repo.get_character(created["id"], profile_id=str(caller["id"])) or created
 
     @app.get("/api/characters/{character_id}")
     async def get_character(character_id: str, request: Request) -> dict[str, Any]:
@@ -1001,10 +1041,31 @@ def create_orchestrator_app(
             raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
         if existing.get("is_builtin"):
             _require_admin(request, "Built-in characters can only be edited by admins")
+        caller = _request_profile(request)
         updates = req.model_dump(
             exclude_none=True,
             exclude={"row_version", "change_note", "portrait_b64", "full_frame_sha256", "portrait_crop"},
         )
+        existing_ver = existing.get("active_version") or {}
+        effective_voice_mode = str(updates.get("voice_mode") or existing_ver.get("voice_mode") or "custom_voice")
+        if effective_voice_mode == "cloned_voice" or "voice_ref_sha256" in updates:
+            raw_voice = str(updates.get("voice_id") or existing_ver.get("voice_id") or "").strip()
+            fallback_sha = str(
+                updates.get("voice_ref_sha256")
+                or existing_ver.get("voice_ref_sha256")
+                or existing["id"]
+            )
+            if (
+                "voice_id" in updates
+                or "voice_ref_sha256" in updates
+                or (raw_voice and raw_voice != "default")
+            ):
+                updates["voice_id"] = _scope_voice_name(
+                    existing,
+                    raw_voice if (raw_voice and raw_voice != "default") else f"{existing['slug']}_{fallback_sha[:6]}",
+                    fallback_sha,
+                    caller,
+                )
         if req.portrait_b64:
             try:
                 raw, mime = _decode_data_url(req.portrait_b64)
@@ -1028,7 +1089,7 @@ def create_orchestrator_app(
                     repo.upsert_character_pose(ver_id, "default", p_sha, crop=req.portrait_crop, sort_order=0)
                 if req.full_frame_sha256:
                     repo.upsert_character_pose(ver_id, "full_frame", req.full_frame_sha256, sort_order=1)
-            return repo.get_character(updated["id"]) or updated
+            return repo.get_character(updated["id"], profile_id=str(caller["id"])) or updated
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
@@ -1580,11 +1641,19 @@ def create_orchestrator_app(
 
     @app.get("/api/blobs/{sha256}")
     async def get_blob(sha256: str) -> Response:
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise HTTPException(status_code=400, detail="Invalid blob hash")
         meta = blobs.get_metadata(sha256)
         path = blobs.get_path(sha256)
         if meta is None or path is None:
             raise HTTPException(status_code=404, detail="Blob not found")
-        return FileResponse(path, media_type=str(meta["mime_type"]))
+        mime_type = str(meta["mime_type"])
+        headers = (
+            {"Content-Disposition": f'attachment; filename="{sha256}"'}
+            if mime_type == "application/octet-stream"
+            else None
+        )
+        return FileResponse(path, media_type=mime_type, headers=headers)
 
     @app.get("/")
     async def index() -> FileResponse:
@@ -1763,6 +1832,7 @@ def create_orchestrator_app(
             layer_contrast=config.heylook.layer_contrast,
             on_turn_finished=_persist_turn,
             memories_provider=_memories_for_turn,
+            on_before_turn_start=dreamer.abort_active,
         )
         session_vision_max_edge = config.orchestrator.vision_max_edge
 
@@ -2097,11 +2167,17 @@ def create_orchestrator_app(
                             )
 
                 elif mtype == "audio_pcm":
-                    pcm = base64.b64decode(msg.get("pcm16_b64") or "")
+                    pcm = _decode_ws_pcm(msg.get("pcm16_b64"), max_bytes=256 * 1024)
+                    if pcm is None:
+                        await emit({"type": "error", "message": "Invalid or oversized audio_pcm frame"})
+                        continue
                     await process_mic_pcm16(pcm)
 
                 elif mtype == "ptt_audio":
-                    pcm = base64.b64decode(msg.get("pcm16_b64") or "")
+                    pcm = _decode_ws_pcm(msg.get("pcm16_b64"), max_bytes=max_ptt_bytes)
+                    if pcm is None:
+                        await emit({"type": "error", "message": "Invalid or oversized ptt_audio payload"})
+                        continue
                     sr = int(msg.get("sample_rate") or 16000)
                     if pcm:
                         if sr != 16000:
@@ -2132,7 +2208,10 @@ def create_orchestrator_app(
                     await emit({"type": "calibration_started", "duration_ms": dur_ms})
 
                 elif mtype == "calibrate_room":
-                    pcm = base64.b64decode(msg.get("pcm16_b64") or "")
+                    pcm = _decode_ws_pcm(msg.get("pcm16_b64"), max_bytes=512 * 1024)
+                    if pcm is None:
+                        await emit({"type": "error", "message": "Invalid or oversized calibrate_room payload"})
+                        continue
                     sr = int(msg.get("sample_rate") or 16000)
                     if pcm and sr != 16000:
                         pcm = resample_pcm16_bytes(pcm, sr, 16000)

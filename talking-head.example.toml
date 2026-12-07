@@ -65,9 +65,9 @@ preload_on_start = true
 # "mock"          -> instant deterministic echo/transcript for zero-dep pipeline testing
 backend = "heylook_audio"
 # base_url = "http://127.0.0.1:8081"             # only needed for openai_compat
-# Prefers Parakeet batch TDT (`parakeet-tdt-0.6b-v3`, ~158 ms w/ punctuation) over
-# `nemotron-3.5-asr-streaming-0.6b-bf16` when auto-discovered from heylook /v1/models.
-# model = "parakeet-tdt-0.6b-v3"
+# Auto-discovery from heylook `/v1/models` prefers ANE Parakeet (`coreai-ane` / `compute=ane`, ~95 ms, 0% GPU)
+# when present, then batch Parakeet MLX over `nemotron-3.5-asr-streaming-0.6b-bf16`.
+# model = "parakeet-tdt-0.6b-v3_float16_static"
 language = "en"
 timeout_seconds = 15.0
 

@@ -98,6 +98,19 @@ class MemoryDreamer:
         self._model_getter = model_getter
         self._is_busy_fn = is_busy_fn
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._active_req_ids: set[str] = set()
+
+    async def abort_active(self) -> list[str]:
+        """Cancel any in-flight background dream requests so live turns never hit B=1 503."""
+        req_ids = list(self._active_req_ids)
+        aborted: list[str] = []
+        for req_id in req_ids:
+            try:
+                await self._llm.abort_request(req_id)
+                aborted.append(req_id)
+            except Exception as exc:
+                logger.debug("Dream abort failed for %s: %s", req_id, exc)
+        return aborted
 
     def _lock_for(self, character_id: str, profile_id: str) -> asyncio.Lock:
         key = (character_id, profile_id)
@@ -202,6 +215,8 @@ class MemoryDreamer:
             ]
 
             chunks: list[str] = []
+            req_id = f"th-dream-{job['id'][:8]}"
+            self._active_req_ids.add(req_id)
             try:
                 # Free-form generation (never send response_format) with thinking disabled
                 async for ev in self._llm.stream_turn(
@@ -214,7 +229,7 @@ class MemoryDreamer:
                     reasoning_effort=None,
                     max_tokens=256,
                     temperature=0.2,
-                    request_id=f"th-dream-{job['id'][:8]}",
+                    request_id=req_id,
                 ):
                     if ev.kind == "text" and ev.text:
                         chunks.append(ev.text)
@@ -234,6 +249,8 @@ class MemoryDreamer:
                     "skipped_duplicates": 0,
                     "turns_scanned": len(turns),
                 }
+            finally:
+                self._active_req_ids.discard(req_id)
 
             parsed = parse_dream_memories("".join(chunks))
             last_turn = turns[-1]

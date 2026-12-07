@@ -56,6 +56,7 @@ def probe_nvenc_h264() -> bool:
     global _NVENC_PROBED
     if _NVENC_PROBED is not None:
         return _NVENC_PROBED
+    ctx = None
     try:
         import fractions
         import av  # type: ignore[import-not-found]
@@ -83,6 +84,9 @@ def probe_nvenc_h264() -> bool:
     except Exception as exc:
         logger.debug("h264_nvenc probe unavailable; falling back to libx264: %s", exc)
         _NVENC_PROBED = False
+    finally:
+        # PyAV VideoCodecContext frees its underlying AVCodecContext on refcount-0 (no .close()).
+        ctx = None
     return _NVENC_PROBED
 
 
@@ -137,6 +141,14 @@ def install_nvenc_h264_encoder() -> str:
                 return orig_encode_frame(self, frame, force_keyframe)
 
         try:
+            if getattr(getattr(frame, "format", None), "name", None) != "yuv420p":
+                orig_pts = frame.pts
+                orig_tb = frame.time_base
+                orig_pict = frame.pict_type
+                frame = frame.reformat(format="yuv420p")
+                frame.pts = orig_pts
+                frame.time_base = orig_tb
+                frame.pict_type = orig_pict
             data_to_send = b""
             for package in self.codec.encode(frame):
                 data_to_send += bytes(package)

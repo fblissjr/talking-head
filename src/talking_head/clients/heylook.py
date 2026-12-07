@@ -73,6 +73,7 @@ class HeylookModelInfo:
     thinking_depth_changes_prefix: bool = False
     thinking_depth_off_rejects_depth: bool = False
     audio_engine: dict[str, Any] | None = None
+    engine_runtime: str = ""
 
     @classmethod
     def from_api_dict(cls, m: dict[str, Any]) -> HeylookModelInfo:
@@ -113,6 +114,7 @@ class HeylookModelInfo:
         audio_engine = (
             dict(engine["audio"]) if isinstance(engine.get("audio"), dict) else None
         )
+        engine_runtime = str(_fact_value(engine.get("runtime")) or "").strip().lower()
 
         return cls(
             id=str(m["id"]),
@@ -134,6 +136,7 @@ class HeylookModelInfo:
             thinking_depth_changes_prefix=bool(depth.get("changes_prefix", False)),
             thinking_depth_off_rejects_depth=bool(depth.get("off_rejects_depth", False)),
             audio_engine=audio_engine,
+            engine_runtime=engine_runtime,
         )
 
     @property
@@ -200,6 +203,10 @@ class HeylookModelInfo:
     @property
     def tts_model_type(self) -> str:
         return str((self.audio_engine or {}).get("tts_model_type") or "").lower()
+
+    @property
+    def audio_compute(self) -> str:
+        return str(_fact_value((self.audio_engine or {}).get("compute")) or "").strip().lower()
 
     @property
     def is_diffusion(self) -> bool:
@@ -352,6 +359,8 @@ def select_best_stt_model(
         score = 0.0
         if "parakeet" in low:
             score += 25.0
+        if m.engine_runtime == "coreai-ane" or m.audio_compute == "ane":
+            score += 5.0
         if "nemotron" in low or "streaming" in low:
             score -= 10.0
         if m.id in resident_set:

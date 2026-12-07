@@ -156,6 +156,10 @@ class StorageConfig(BaseModel):
 
 class AuthConfig(BaseModel):
     mode: Literal["none", "trusted_proxy"] = "none"
+    trusted_proxy_ips: list[str] = Field(default_factory=list)
+    proxy_secret_header: str = "X-Proxy-Secret"
+    proxy_secret: str = ""
+    proxy_secret_file: str = ""
     user_header: str = "Remote-User"
     email_header: str = "Remote-Email"
     name_header: str = "Remote-Name"

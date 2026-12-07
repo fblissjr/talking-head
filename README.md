@@ -95,7 +95,7 @@ Copy [`talking-head.example.toml`](talking-head.example.toml) to `talking-head.t
   5. `/etc/heylook/api_key`
 - **`[stt]` & `[tts]`**: default to `backend = "heylook_audio"`. Leave `base_url` and `model` unset — they automatically inherit `[heylook].base_url` and discover your server's install-local Parakeet STT and `CustomVoice` streaming TTS models from `/v1/models` (or set `voice = "ryan"` / `"aiden"` / `"uncle_fu"` / `"serena"` / `"default"`). For standalone `mlx_audio.server`, switch to `backend = "openai_compat"` with `base_url = "http://<mac-ip>:8081"`.
 - **`[renderer]`**: set `backend = "flashhead_lite"`, `host = "127.0.0.1"` (loopback only so raw video frames stay off LAN), checkpoint paths under `vendor/`, and `flashhead_portrait = "assets/uploads/<your_portrait>.jpg"`.
-- **`[storage]`, `[auth]`, `[logging]`**: SQLite3 WAL + blob store root (`data_dir = "data"`), profile auth (`mode = "none"` locally or `"trusted_proxy"` behind Caddy `forward_auth` + Pocket ID/Tinyauth), and unified console + rotating file log defaults (`level = "INFO"`, `file = ""`).
+- **`[storage]`, `[auth]`, `[logging]`**: SQLite3 WAL + blob store root (`data_dir = "data"`), profile auth (`mode = "none"` locally or fail-closed `"trusted_proxy"` with `trusted_proxy_ips` + `X-Proxy-Secret` behind Caddy + Authelia `forward_auth`), and unified console + rotating file log defaults (`level = "INFO"`, `log_file = ""`).
 
 ### 4. Tune & Verify
 

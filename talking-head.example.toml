@@ -135,8 +135,15 @@ data_dir = "data"
 store_vision_snapshots = false
 
 [auth]
-# "none" = local family profile switcher; "trusted_proxy" = read identity from Caddy forward_auth headers.
+# "none" = local family profile switcher; "trusted_proxy" = read identity from Caddy + Authelia forward_auth headers.
 mode = "none"
+# When mode = "trusted_proxy", startup refuses empty trusted_proxy_ips or empty proxy secret:
+# set trusted_proxy_ips = ["<caddy-proxy-ip>/32"] and either proxy_secret_file,
+# proxy_secret, TALKING_HEAD_PROXY_SECRET, or TALKING_HEAD_PROXY_SECRET_FILE.
+trusted_proxy_ips = []
+proxy_secret_header = "X-Proxy-Secret"
+proxy_secret = ""
+proxy_secret_file = ""
 user_header = "Remote-User"
 email_header = "Remote-Email"
 name_header = "Remote-Name"

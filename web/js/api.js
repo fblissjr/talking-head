@@ -5,6 +5,19 @@ function profileHeaders() {
   return pid ? { "X-Profile-Id": pid } : {};
 }
 
+function triggerAuthReload() {
+  try {
+    const last = Number(sessionStorage.getItem("th_auth_reload_ts") || "0");
+    const now = Date.now();
+    if (now - last > 5000) {
+      sessionStorage.setItem("th_auth_reload_ts", String(now));
+      window.location.reload();
+    }
+  } catch {
+    window.location.reload();
+  }
+}
+
 async function reqJson(url, opts = {}) {
   const resp = await fetch(url, {
     ...opts,
@@ -13,6 +26,11 @@ async function reqJson(url, opts = {}) {
       ...(opts.headers || {}),
     },
   });
+  const ctype = resp.headers.get("content-type") || "";
+  if (resp.status === 401 || (resp.redirected && !ctype.includes("application/json"))) {
+    triggerAuthReload();
+    throw new Error("Session expired; reloading...");
+  }
   if (!resp.ok) {
     const txt = await resp.text().catch(() => "");
     throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`);

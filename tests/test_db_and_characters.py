@@ -9,8 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
-from talking_head.auth import RequestAuthResolver
+from talking_head.auth import AuthError, RequestAuthResolver
 from talking_head.config import AppConfig, AuthConfig
 from talking_head.db import BlobStore, ConflictError, Database, Repository
 from talking_head.orchestrator.app import create_orchestrator_app
@@ -154,10 +155,10 @@ def test_request_auth_resolver_trusted_proxy_headers(tmp_path: Path) -> None:
     db = Database(tmp_path / "auth.db")
     db.migrate()
     repo = Repository(db, BlobStore(tmp_path, db))
-    resolver = RequestAuthResolver(AuthConfig(mode="trusted_proxy", admin_group="homelab-admins"), repo)
-
     conn_admin = SimpleNamespace(
+        client=SimpleNamespace(host="192.168.1.10"),
         headers={
+            "X-Proxy-Secret": "proxy-secret-xyz",
             "Remote-User": "admin-sub-123",
             "Remote-Email": "admin@example.com",
             "Remote-Name": "Admin",
@@ -165,6 +166,16 @@ def test_request_auth_resolver_trusted_proxy_headers(tmp_path: Path) -> None:
         },
         query_params={},
     )
+    resolver = RequestAuthResolver(
+        AuthConfig(
+            mode="trusted_proxy",
+            trusted_proxy_ips=["192.168.1.10/32"],
+            proxy_secret="proxy-secret-xyz",
+            admin_group="homelab-admins",
+        ),
+        repo,
+    )
+    resolver.validate_startup()
     prof = resolver.resolve_profile(conn_admin)  # type: ignore[arg-type]
     assert prof["external_sub"] == "admin-sub-123"
     assert prof["display_name"] == "Admin"
@@ -172,12 +183,158 @@ def test_request_auth_resolver_trusted_proxy_headers(tmp_path: Path) -> None:
     assert prof["role"] == "admin"
 
     conn_member = SimpleNamespace(
-        headers={"Remote-User": "kid-sub-9", "Remote-Name": "Kiddo", "Remote-Groups": "family"},
+        client=SimpleNamespace(host="192.168.1.10"),
+        headers={
+            "X-Proxy-Secret": "proxy-secret-xyz",
+            "Remote-User": "kid-sub-9",
+            "Remote-Name": "Kiddo",
+            "Remote-Groups": "family",
+        },
         query_params={},
     )
     prof2 = resolver.resolve_profile(conn_member)  # type: ignore[arg-type]
     assert prof2["role"] == "member"
     db.close()
+
+
+def test_trusted_proxy_refuses_empty_secret_and_empty_ips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(tmp_path / "auth_val.db")
+    db.migrate()
+    repo = Repository(db, BlobStore(tmp_path, db))
+
+    monkeypatch.delenv("TALKING_HEAD_PROXY_SECRET", raising=False)
+    monkeypatch.delenv("TALKING_HEAD_PROXY_SECRET_FILE", raising=False)
+
+    # Empty secret -> ValueError
+    with pytest.raises(ValueError, match="proxy secret"):
+        create_orchestrator_app(
+            AppConfig(auth=AuthConfig(mode="trusted_proxy", trusted_proxy_ips=["127.0.0.1/32"])).with_mock_mode(),
+            in_process_renderer=True,
+            data_dir=tmp_path / "d1",
+        )
+
+    # Empty trusted_proxy_ips -> ValueError
+    with pytest.raises(ValueError, match="trusted_proxy_ips"):
+        RequestAuthResolver(
+            AuthConfig(mode="trusted_proxy", proxy_secret="secret-abc", trusted_proxy_ips=[]),
+            repo,
+        ).validate_startup()
+
+    # Secret resolved from proxy_secret_file -> succeeds
+    sec_file = tmp_path / "proxy_secret"
+    sec_file.write_text("file-secret-789\n", encoding="utf-8")
+    resolver_file = RequestAuthResolver(
+        AuthConfig(
+            mode="trusted_proxy",
+            trusted_proxy_ips=["10.0.0.0/8"],
+            proxy_secret_file=str(sec_file),
+        ),
+        repo,
+    )
+    resolver_file.validate_startup()
+
+    # IPv4-mapped IPv6 proxy client matches IPv4 CIDR
+    mapped_conn = SimpleNamespace(
+        client=SimpleNamespace(host="::ffff:10.1.2.3"),
+        headers={"X-Proxy-Secret": "file-secret-789", "Remote-User": "alice"},
+        query_params={},
+    )
+    assert resolver_file.resolve_profile(mapped_conn)["external_sub"] == "alice"  # type: ignore[arg-type]
+
+    # Env secret override works
+    monkeypatch.setenv("TALKING_HEAD_PROXY_SECRET", "env-secret-456")
+    resolver_env = RequestAuthResolver(
+        AuthConfig(mode="trusted_proxy", trusted_proxy_ips=["127.0.0.1/32"]),
+        repo,
+    )
+    resolver_env.validate_startup()
+    db.close()
+
+
+def test_trusted_proxy_fail_closed_http_and_ws(tmp_path: Path) -> None:
+    cfg = AppConfig(
+        auth=AuthConfig(
+            mode="trusted_proxy",
+            trusted_proxy_ips=["testclient"],
+            proxy_secret="caddy-shared-secret",
+            admin_group="admins",
+        )
+    ).with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+
+    with TestClient(app) as client:
+        # Unauthenticated or missing secret -> 401 across API routes & static/root, never falls back to family
+        for path in ("/api/me", "/api/characters", "/api/telemetry/turns"):
+            r = client.get(path)
+            assert r.status_code == 401
+            assert r.headers.get("x-content-type-options") == "nosniff"
+            assert r.headers.get("referrer-policy") == "same-origin"
+            assert r.headers.get("x-frame-options") == "SAMEORIGIN"
+
+        # Wrong secret -> 401
+        assert (
+            client.get(
+                "/api/me",
+                headers={"X-Proxy-Secret": "wrong", "Remote-User": "alice"},
+            ).status_code
+            == 401
+        )
+
+        # Missing Remote-User even with right secret -> 401
+        assert (
+            client.get(
+                "/api/me",
+                headers={"X-Proxy-Secret": "caddy-shared-secret"},
+            ).status_code
+            == 401
+        )
+
+        # Unauthenticated WS /ws/session rejected before accept()
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws/session"):
+                pass
+
+        # Valid proxy secret + identity headers -> 200 & WS connects under SSO profile
+        ok_headers = {
+            "X-Proxy-Secret": "caddy-shared-secret",
+            "Remote-User": "kiddo-1",
+            "Remote-Email": "kiddo@example.com",
+            "Remote-Name": "Kiddo",
+            "Remote-Groups": "family",
+        }
+        me = client.get("/api/me", headers=ok_headers)
+        assert me.status_code == 200
+        assert me.json()["profile"]["external_sub"] == "kiddo-1"
+        assert me.json()["profile"]["role"] == "member"
+        assert client.get("/api/characters", headers=ok_headers).status_code == 200
+
+        with client.websocket_connect("/ws/session", headers=ok_headers) as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+
+    # Untrusted source IP -> 401 even when secret + user headers match
+    cfg_bad_ip = AppConfig(
+        auth=AuthConfig(
+            mode="trusted_proxy",
+            trusted_proxy_ips=["10.99.99.99/32"],
+            proxy_secret="caddy-shared-secret",
+        )
+    ).with_mock_mode()
+    app_bad_ip = create_orchestrator_app(cfg_bad_ip, in_process_renderer=True, data_dir=tmp_path / "data2")
+    with TestClient(app_bad_ip) as client_bad_ip:
+        r = client_bad_ip.get(
+            "/api/me",
+            headers={"X-Proxy-Secret": "caddy-shared-secret", "Remote-User": "alice"},
+        )
+        assert r.status_code == 401
+        with pytest.raises(WebSocketDisconnect):
+            with client_bad_ip.websocket_connect(
+                "/ws/session",
+                headers={"X-Proxy-Secret": "caddy-shared-secret", "Remote-User": "alice"},
+            ):
+                pass
 
 
 def test_orchestrator_rest_and_ws_persistence_end_to_end(tmp_path: Path) -> None:

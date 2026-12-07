@@ -24,12 +24,12 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from talking_head.audio_utils import resample_pcm16_bytes
-from talking_head.auth import RequestAuthResolver
+from talking_head.auth import AuthError, RequestAuthResolver
 from talking_head.clients.heylook import UNSET, HeylookMessagesClient, create_llm_client
 from talking_head.clients.renderer_client import (
     InProcessRendererClient,
@@ -246,6 +246,7 @@ def create_orchestrator_app(
     blobs = BlobStore(resolved_data_dir, db)
     repo = Repository(db, blobs)
     auth_resolver = RequestAuthResolver(config.auth, repo)
+    auth_resolver.validate_startup()
 
     llm = create_llm_client(config.heylook)
     clients: dict[str, Any] = {
@@ -383,12 +384,26 @@ def create_orchestrator_app(
 
     app = FastAPI(title="talking-head", lifespan=lifespan)
 
-    @app.middleware("http")
-    async def _no_stale_ui_cache(request, call_next):
-        response = await call_next(request)
-        if request.url.path == "/" or request.url.path.startswith("/static/"):
+    def _apply_security_headers(response: Response, path: str) -> Response:
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        if path == "/" or path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache"
         return response
+
+    @app.middleware("http")
+    async def _security_and_auth_middleware(request: Request, call_next):
+        if config.auth.mode == "trusted_proxy":
+            try:
+                request.state.profile = auth_resolver.resolve_profile(request)
+            except AuthError as exc:
+                return _apply_security_headers(
+                    JSONResponse({"detail": str(exc)}, status_code=401),
+                    request.url.path,
+                )
+        response = await call_next(request)
+        return _apply_security_headers(response, request.url.path)
 
     @app.get("/api/status")
     async def status() -> dict[str, Any]:
@@ -634,7 +649,7 @@ def create_orchestrator_app(
 
     @app.get("/api/me")
     async def get_me(request: Request) -> dict[str, Any]:
-        profile = auth_resolver.resolve_profile(request)
+        profile = getattr(request.state, "profile", None) or auth_resolver.resolve_profile(request)
         return {"profile": profile, "auth_mode": config.auth.mode}
 
     @app.get("/api/profiles")
@@ -802,6 +817,13 @@ def create_orchestrator_app(
 
     @app.websocket("/ws/session")
     async def ws_session(ws: WebSocket) -> None:
+        try:
+            profile = auth_resolver.resolve_profile(ws)
+        except AuthError as exc:
+            logger.warning("Rejected unauthenticated WebSocket session: %s", exc)
+            await ws.close(code=4401)
+            return
+
         await ws.accept()
         session_id = uuid.uuid4().hex[:12]
         send_lock = asyncio.Lock()
@@ -825,7 +847,6 @@ def create_orchestrator_app(
         else:
             renderer = WebSocketRendererClient(config.renderer.ws_url)
 
-        profile = auth_resolver.resolve_profile(ws)
         initial_char = repo.get_character(config.orchestrator.default_persona)
         default_persona = (
             repo.to_persona(config.orchestrator.default_persona)

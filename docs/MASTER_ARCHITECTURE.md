@@ -106,14 +106,18 @@ Every `heylook` `/v1/messages` call (live turns, Workshop character drafting, me
 
 ---
 
-## 6. Homelab SSO Deployment (Caddy Reverse Proxy)
+## 6. Homelab SSO Deployment (Caddy + Authelia)
 
-`talking-head` separates local zero-auth convenience (`[auth].mode = "none"`, profile pill in top bar) from LAN/WAN reverse-proxy SSO (`[auth].mode = "trusted_proxy"`, mapped automatically via `RequestAuthResolver` in `src/talking_head/auth.py`):
+`talking-head` separates local zero-auth convenience (`[auth].mode = "none"`, profile pill in top bar) from LAN/WAN reverse-proxy SSO (`[auth].mode = "trusted_proxy"`, enforced fail-closed across all HTTP routes and the `/ws/session` handshake by `RequestAuthResolver` in `src/talking_head/auth.py`):
 
-- **#1 Recommended Stack: `Pocket ID v2` + `Tinyauth v5` behind `Caddy v2.11.4+`**
-  - Passkey-first OIDC login with minimal ops overhead; `Tinyauth` handles Caddy `forward_auth` and populates `Remote-User`, `Remote-Email`, `Remote-Name`, and `Remote-Groups` headers consumed by `talking-head`.
-  - **Required Caddy hardening:**
-    1. Run `Caddy v2.11.4+` and explicitly strip client-supplied `Remote-*` headers inside a `route` block before `forward_auth` executes (prevents CVE-2026-30851 header spoofing).
-    2. Strip `-Connection` and `-Upgrade` headers inside the `forward_auth` subrequest so `/ws/session` WebSocket upgrades succeed cleanly.
-    3. Keep LAN server-to-server `heylook` `/v1/*` requests bypassing browser SSO via `x-api-key`.
-- **#2 Alternative:** `Authelia v4.39+` if you prefer YAML per-domain RBAC rules with password + TOTP/WebAuthn instead of a standalone passkey OIDC provider.
+- **Recommended Stack: `Authelia` (`v4.39+`, WebAuthn passkeys via signed APT repo + `unattended-upgrades`) behind `Caddy` (`v2.11.9+`)**
+  - Single-binary identity provider on the proxy host (`auth.<your-domain>`) with passkeys for family members, Caddy `forward_auth`, and zero application-side login code in `talking-head`.
+  - **Fail-closed `talking-head` contract (`trusted_proxy` mode):**
+    1. Startup refuses an empty `auth.trusted_proxy_ips` list or empty shared secret (`auth.proxy_secret`, `auth.proxy_secret_file`, `TALKING_HEAD_PROXY_SECRET`, or `TALKING_HEAD_PROXY_SECRET_FILE`).
+    2. Every HTTP request and `/ws/session` upgrade must come from an allowed proxy IP, pass constant-time verification on `X-Proxy-Secret`, and carry a non-empty `Remote-User` header (else `401` / WS `4401`, with no fallback to default admin).
+    3. `Remote-User`, `Remote-Email`, `Remote-Name`, and `Remote-Groups` map automatically to SQLite caller profiles (`role="admin"` when `admin_group` matches).
+    4. Browser clients (`web/js/api.js`, `web/js/ws.js`) detect `401`, WS `4401`, or login redirects on session expiry and trigger a debounced page reload back into Authelia.
+  - **Required Caddy proxy hardening:**
+    1. Run `Caddy v2.11.9+` inside the wildcard site `handle` block, strip any client-supplied `Remote-*` and `X-Proxy-Secret` headers before `forward_auth`, inject the configured `X-Proxy-Secret` header upstream, and blank/strip the Authelia session cookie before proxying to apps.
+    2. Gate `talking-head` behind Authelia first; leave `heylook` on the existing LAN device allowlist + its own `x-api-key` auth.
+    3. **WebRTC media plane:** WebRTC UDP media (`32768–60999`, DTLS-SRTP encrypted) travels peer-to-peer between the client browser and the `talking-head` GPU host rather than through Caddy; if UDP is blocked on a subnet, the UI automatically falls back to `/ws/session` over HTTPS.

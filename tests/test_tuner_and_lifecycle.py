@@ -765,9 +765,11 @@ def test_orchestrator_models_and_ws_live_set_config() -> None:
         with client.websocket_connect("/ws/session") as ws:
             ready = ws.receive_json()
             assert ready["type"] == "session_ready"
+            from talking_head.protocol import DEFAULT_PERSONAS
+
             assert ready["persona"]["id"] == "dirk"
             assert ready["tts_voice"] == "ryan"
-            assert "deadpan bureaucratic" in ready["tts_instruct"]
+            assert ready["tts_instruct"] == DEFAULT_PERSONAS["dirk"].tts_instruct
             assert ready["temperature"] == 0.90
             assert ready["layer_contrast"] == 0.65
             assert ready["max_tokens"] == 512

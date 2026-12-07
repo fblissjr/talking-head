@@ -210,7 +210,7 @@ async def test_turn_manager_forwards_samplers_tts_voice_and_tts_model() -> None:
         # Regression: Persona.voice="default" must NOT shadow session/config tts_voice="ryan"
         assert tts.last_call["voice"] == "ryan"
         assert tts.last_call["model"] == "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
-        assert "deadpan bureaucratic" in tts.last_call["instruct"]
+        assert tts.last_call["instruct"] == DEFAULT_PERSONAS["dirk"].tts_instruct
         assert llm.last_call["max_tokens"] == 512
         assert llm.last_call["temperature"] == 0.90
         assert llm.last_call["top_p"] == 0.92

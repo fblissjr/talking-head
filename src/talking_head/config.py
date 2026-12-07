@@ -272,6 +272,16 @@ def load_config(
     cfg._explicit_fields = explicit
     cfg._config_path = chosen
     cfg._tuned_path = loaded_tuned_path
+
+    # When stt/tts use `heylook_audio` without an explicit base_url, inherit heylook.base_url
+    # rather than falling back to the standalone mlx-audio default port (8081).
+    for audio_sec in ("stt", "tts"):
+        sub = getattr(cfg, audio_sec)
+        sec_raw = merged.get(audio_sec)
+        has_merged_url = isinstance(sec_raw, dict) and bool(str(sec_raw.get("base_url") or "").strip())
+        if sub.backend == "heylook_audio" and not cfg.is_explicit(audio_sec, "base_url") and not has_merged_url:
+            sub.base_url = cfg.heylook.base_url
+
     if mock:
         cfg = cfg.with_mock_mode()
     return cfg

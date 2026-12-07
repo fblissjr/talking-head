@@ -985,9 +985,38 @@ class Repository:
                 ),
             )
 
-    def list_recent_turns(self, *, limit: int = 50, session_id: str | None = None) -> list[dict[str, Any]]:
-        where = "WHERE t.session_id = ?" if session_id else ""
-        params: tuple[Any, ...] = (session_id, limit) if session_id else (limit,)
+    def list_recent_turns(
+        self,
+        *,
+        limit: int = 50,
+        session_id: str | None = None,
+        query: str | None = None,
+        trigger_kind: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_id:
+            clauses.append("t.session_id = ?")
+            params.append(session_id)
+        if trigger_kind and trigger_kind in ("voice", "text", "ptt", "proactive_vision", "banter"):
+            clauses.append("t.trigger_kind = ?")
+            params.append(trigger_kind)
+
+        clean_q = (query or "").strip()
+        if clean_q:
+            tokens = re.findall(r"[0-9A-Za-z_]+", clean_q)
+            if tokens:
+                fts_expr = " ".join(f'"{tok}"' for tok in tokens[:8])
+                clauses.append(
+                    "t.rowid IN (SELECT rowid FROM turns_fts WHERE turns_fts MATCH ?)"
+                )
+                params.append(fts_expr)
+            else:
+                like_pat = f"%{clean_q}%"
+                clauses.append("(t.user_text LIKE ? OR t.assistant_text LIKE ?)")
+                params.extend([like_pat, like_pat])
+
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"""
             SELECT t.id, t.session_id, t.seq_num, t.trigger_kind, t.user_text,
                    t.assistant_text, t.status, t.abort_reason, t.created_at,
@@ -1004,8 +1033,27 @@ class Repository:
             LIMIT ?
         """
         with self._db.read_conn() as conn:
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(sql, (*params, limit)).fetchall()
         return [dict(r) for r in rows]
+
+    @staticmethod
+    def summarize_turns(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Compute aggregate latency & KV cache summary over a list of turn rows."""
+        def _avg(key: str) -> float | None:
+            vals = [float(r[key]) for r in rows if r.get(key) is not None]
+            return round(sum(vals) / len(vals), 1) if vals else None
+
+        cache_outcomes = [str(r["llm_cache_outcome"]).lower() for r in rows if r.get("llm_cache_outcome")]
+        hits = sum(1 for o in cache_outcomes if o in ("hit", "reused"))
+        return {
+            "count": len(rows),
+            "avg_ttft_ms": _avg("llm_ttft_ms"),
+            "avg_tts_ms": _avg("tts_first_audio_ms"),
+            "avg_e2e_first_frame_ms": _avg("e2e_first_frame_ms"),
+            "cache_hit_rate": round(hits / len(cache_outcomes), 3) if cache_outcomes else None,
+            "passed_count": sum(1 for r in rows if r.get("status") == "passed"),
+            "banter_count": sum(1 for r in rows if r.get("trigger_kind") == "banter"),
+        }
 
     # ── Portable character.toml Bundle Export / Import ────────────────────
 

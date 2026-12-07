@@ -1,6 +1,7 @@
 import { createProfile, fetchMe, fetchPersonas, fetchProfiles, triggerAuthReload } from "./api.js";
 import { createAudioController } from "./audio.js";
 import { createCallController } from "./call.js";
+import { createClipRecorder } from "./recorder.js";
 import { getStored, setStored } from "./storage.js";
 import { createWebRTCController } from "./webrtc.js";
 import { createWorkshopController } from "./workshop.js";
@@ -35,6 +36,11 @@ const els = {
   calibrateBtn: $("calibrate-btn"),
   muteBtn: $("mute-btn"),
   clearBtn: $("clear-btn"),
+  recordClipBtn: $("record-clip-btn"),
+  banterPartnerSelect: $("banter-partner-select"),
+  banterBtn: $("banter-btn"),
+  soundboardBar: $("soundboard-bar"),
+  soundboardReactToggle: $("soundboard-react-toggle"),
   textForm: $("text-form"),
   textInput: $("text-input"),
   turnIdLabel: $("turn-id-label"),
@@ -97,6 +103,9 @@ const els = {
   clauseList: $("clause-list"),
   eventLog: $("event-log"),
   downloadTraceBtn: $("download-trace-btn"),
+  telemetrySearch: $("telemetry-search"),
+  telemetryTriggerFilter: $("telemetry-trigger-filter"),
+  telemetrySummary: $("telemetry-summary"),
   telemetryHistoryBody: $("telemetry-history-body"),
   // Workshop
   wsGrid: $("ws-grid"),
@@ -116,6 +125,7 @@ const els = {
   wsIdeaInput: $("ws-idea-input"),
   wsDraftBtn: $("ws-draft-btn"),
   wsAuditionBtn: $("ws-audition-btn"),
+  wsVoiceDesignBtn: $("ws-voice-design-btn"),
   wsAuditionAudio: $("ws-audition-audio"),
   wsName: $("ws-name"),
   wsTagline: $("ws-tagline"),
@@ -375,6 +385,23 @@ const wsClient = createWsClient({
         xrayCtrl.logEvent("Conversation memory cleared");
         break;
 
+      case "banter_speaker":
+        activeCharacterSlug = msg.slug || msg.character_id || activeCharacterSlug;
+        callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
+        els.frameBadge.textContent = `${msg.name} · BANTER ${msg.round}/${msg.rounds}`;
+        xrayCtrl.logEvent(`Banter speaker ${msg.round}/${msg.rounds}: ${msg.name} (${msg.role})`);
+        break;
+
+      case "banter_complete":
+        activeCharacterSlug = msg.restored_persona || activeCharacterSlug;
+        callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
+        xrayCtrl.logEvent("2-character banter complete; host restored");
+        break;
+
+      case "soundboard_played":
+        xrayCtrl.logEvent(`Stage SFX broadcast: ${msg.sfx}`);
+        break;
+
       case "error":
         audioCtrl.setTurnInFlight(false);
         xrayCtrl.logEvent(`ERROR: ${msg.message}`);
@@ -397,6 +424,13 @@ xrayCtrl = createXrayController({
   onSetVisionMode: (mode) => callCtrl.setVisionMode(mode),
 });
 
+const clipRecorder = createClipRecorder({
+  els,
+  audioCtrl,
+  webrtcCtrl,
+  logEvent: (m) => xrayCtrl.logEvent(m),
+});
+
 callCtrl = createCallController({
   els,
   audioCtrl,
@@ -406,6 +440,7 @@ callCtrl = createCallController({
   getSessionId: () => sessionId,
   getWebrtcSupported: () => webrtcSupportedOnServer,
   getVisionMaxEdge: () => xrayCtrl.getVisionMaxEdge(),
+  clipRecorder,
   onUserInteracted: () => {
     userInteracted = true;
     if (webrtcCtrl.isActive() && els.avatarVideo.srcObject) {

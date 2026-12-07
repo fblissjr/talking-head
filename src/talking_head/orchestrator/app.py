@@ -164,6 +164,14 @@ class CharacterVoiceRequest(BaseModel):
     register_on_heylook: bool = True
 
 
+class VoiceDesignRequest(BaseModel):
+    instruct: str
+    sample_text: str = ""
+    lock_to_base: bool = False
+    row_version: int = 1
+    voice_name: str = ""
+
+
 class WorkshopDraftRequest(BaseModel):
     idea: str
     transcript: str = ""
@@ -338,13 +346,18 @@ def create_orchestrator_app(
         if not isinstance(llm, HeylookMessagesClient):
             return config.tts.model or None
         infos = [info for info in llm._model_meta.values() if info.supports_tts]
-        want_base = voice_mode == "cloned_voice"
         for info in infos:
-            mt = info.tts_model_type or ""
+            mt = (info.tts_model_type or "").lower()
             low = info.id.lower()
-            if want_base and (mt == "base" or "-base" in low or "base-" in low):
+            if voice_mode == "cloned_voice" and (mt == "base" or "-base" in low or "base-" in low):
                 return info.id
-            if not want_base and (mt in ("custom_voice", "customvoice") or "customvoice" in low):
+            if voice_mode == "voice_design" and (
+                mt in ("voice_design", "voicedesign") or "voicedesign" in low
+            ):
+                return info.id
+            if voice_mode == "custom_voice" and (
+                mt in ("custom_voice", "customvoice") or "customvoice" in low
+            ):
                 return info.id
         return config.tts.model or (infos[0].id if infos else None)
 
@@ -1111,6 +1124,88 @@ def create_orchestrator_app(
         updated["registered_model"] = reg_model
         return updated
 
+    @app.post("/api/characters/{character_id}/voice-design")
+    async def design_character_voice(
+        character_id: str, request: Request, req: VoiceDesignRequest
+    ) -> Any:
+        char = repo.get_character(character_id)
+        if char is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        clean_instruct = req.instruct.strip()
+        if not clean_instruct:
+            raise HTTPException(status_code=400, detail="Voice design instruct must not be empty")
+        if len(clean_instruct) > 512:
+            clean_instruct = clean_instruct[:512]
+        if req.lock_to_base and char.get("is_builtin"):
+            _require_admin(request, "Built-in character voices require admin role")
+
+        v = char.get("active_version") or {}
+        sample_text = (
+            req.sample_text.strip()
+            or str(v.get("greeting") or "").strip()
+            or f"Hello there! It's {v.get('name') or char['display_name']}, nice and clear over the call."
+        )
+        design_model = _pick_tts_model_for_mode("voice_design")
+        wav_bytes = await clients["tts"].synthesize_wav(
+            sample_text,
+            voice="default",
+            model=design_model,
+            instruct=clean_instruct,
+            request_id=f"th-vd-{uuid.uuid4().hex[:8]}",
+            include_ref_audio=False,
+        )
+        if not req.lock_to_base:
+            return Response(content=wav_bytes, media_type="audio/wav")
+
+        voice_sha = blobs.put_bytes(
+            wav_bytes, kind="audio_isolated", mime_type="audio/wav", ext="wav"
+        )
+        raw_name = req.voice_name.strip() or f"{char['slug']}_vd_{voice_sha[:6]}"
+        safe_name = (
+            re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_name)[:60].strip("._-")
+            or f"vd_{voice_sha[:8]}"
+        )
+        if not VOICE_NAME_RE.match(safe_name):
+            safe_name = f"vd_{voice_sha[:8]}"
+
+        reg_model = _pick_tts_model_for_mode("cloned_voice")
+        if isinstance(llm, HeylookMessagesClient) and reg_model:
+            await llm.register_voice(
+                reg_model,
+                safe_name,
+                wav_bytes,
+                ref_text=sample_text,
+                overwrite=True,
+            )
+            repo.upsert_derived_cache(
+                f"voice:{reg_model}:{safe_name}",
+                source_blob_sha256=voice_sha,
+                backend_id="heylook_audio",
+                backend_version=reg_model,
+                external_ref=safe_name,
+                meta={"voice_name": safe_name, "ref_text": sample_text, "source": "voice_design"},
+            )
+
+        try:
+            updated = repo.patch_character(
+                char["id"],
+                row_version=req.row_version,
+                updates={
+                    "voice_mode": "cloned_voice",
+                    "voice_id": safe_name,
+                    "voice_ref_sha256": voice_sha,
+                    "voice_ref_text": sample_text,
+                    "tts_instruct": clean_instruct,
+                },
+                change_note=f"VoiceDesign locked to Base voice {safe_name}",
+            )
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        updated["wav_url"] = f"/api/blobs/{voice_sha}"
+        updated["design_model"] = design_model
+        updated["registered_model"] = reg_model
+        return updated
+
     @app.post("/api/workshop/draft")
     async def draft_character(req: WorkshopDraftRequest) -> dict[str, Any]:
         idea = req.idea.strip()
@@ -1237,9 +1332,20 @@ def create_orchestrator_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/telemetry/turns")
-    async def list_telemetry_turns(limit: int = 50, session_id: str | None = None) -> dict[str, Any]:
+    async def list_telemetry_turns(
+        limit: int = 50,
+        session_id: str | None = None,
+        q: str | None = None,
+        trigger_kind: str | None = None,
+    ) -> dict[str, Any]:
         capped = max(1, min(200, limit))
-        return {"turns": repo.list_recent_turns(limit=capped, session_id=session_id)}
+        rows = repo.list_recent_turns(
+            limit=capped,
+            session_id=session_id,
+            query=q,
+            trigger_kind=trigger_kind,
+        )
+        return {"turns": rows, "summary": repo.summarize_turns(rows)}
 
     @app.get("/api/blobs/{sha256}")
     async def get_blob(sha256: str) -> Response:
@@ -1450,6 +1556,17 @@ def create_orchestrator_app(
         cal_active = False
         cal_target_bytes = 48000
         cal_buf = bytearray()
+        banter_task: asyncio.Task[None] | None = None
+
+        async def _cancel_banter() -> None:
+            nonlocal banter_task
+            if banter_task is not None and not banter_task.done():
+                banter_task.cancel()
+                try:
+                    await banter_task
+                except asyncio.CancelledError:
+                    pass
+            banter_task = None
 
         async def process_mic_pcm16(pcm: bytes) -> None:
             nonlocal cal_active, ptt_active
@@ -1558,7 +1675,123 @@ def create_orchestrator_app(
                 if mtype == "text_turn":
                     text = (msg.get("text") or "").strip()
                     if text:
+                        await _cancel_banter()
                         await manager.start_text_turn(text)
+
+                elif mtype == "banter_turn":
+                    partner_id = str(msg.get("partner_character_id") or "").strip()
+                    topic = str(msg.get("topic") or "").strip()
+                    rounds = max(1, min(4, int(msg.get("rounds") or 2)))
+                    partner_char = repo.get_character(partner_id) if partner_id else None
+                    partner_persona = repo.to_persona(partner_char["id"]) if partner_char else None
+                    host_id = session_state.get("character_id") or manager.persona.id
+                    if partner_char is None or partner_persona is None:
+                        await emit({"type": "error", "message": f"Banter partner not found: {partner_id}"})
+                        continue
+                    if partner_char["id"] == host_id or partner_char["slug"] == manager.persona.id:
+                        await emit({"type": "error", "message": "Pick a different co-host character for banter"})
+                        continue
+
+                    await _cancel_banter()
+                    host_char = repo.get_character(str(host_id)) if host_id else None
+                    host_ver_id = session_state.get("character_version_id")
+                    host_persona = manager.persona.model_copy(deep=True)
+                    host_tts_model = manager.tts_model
+                    host_tts_voice = manager.tts_voice
+                    host_portrait_b64: str | None = None
+                    if host_char:
+                        hp_sha = (host_char.get("active_version") or {}).get("primary_portrait_sha256")
+                        if hp_sha:
+                            raw_hp = blobs.read_bytes(hp_sha)
+                            if raw_hp is not None:
+                                host_portrait_b64 = base64.b64encode(raw_hp).decode("ascii")
+
+                    async def _activate_banter_speaker(
+                        char_row: dict[str, Any] | None,
+                        persona_obj: Any,
+                        role_label: str,
+                        round_idx: int,
+                    ) -> None:
+                        target_tts, target_voice = await _sync_persona_voice(persona_obj)
+                        if target_tts:
+                            manager.tts_model = target_tts
+                        manager.tts_voice = target_voice
+                        manager.set_persona(persona_obj.model_copy(update={"voice": target_voice}))
+                        session_state["character_id"] = char_row["id"] if char_row else None
+                        session_state["character_version_id"] = (
+                            char_row["active_version_id"] if char_row else None
+                        )
+                        portrait_b64 = None
+                        if char_row:
+                            p_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
+                            if p_sha:
+                                raw_p = blobs.read_bytes(p_sha)
+                                if raw_p is not None:
+                                    portrait_b64 = base64.b64encode(raw_p).decode("ascii")
+                        await renderer.configure(persona_id=persona_obj.id, portrait_b64=portrait_b64)
+                        await emit(
+                            {
+                                "type": "banter_speaker",
+                                "character_id": char_row["id"] if char_row else persona_obj.id,
+                                "slug": char_row["slug"] if char_row else persona_obj.id,
+                                "name": persona_obj.name,
+                                "role": role_label,
+                                "round": round_idx + 1,
+                                "rounds": rounds,
+                            }
+                        )
+
+                    async def _run_banter_relay() -> None:
+                        try:
+                            for idx in range(rounds):
+                                if idx % 2 == 0:
+                                    await _activate_banter_speaker(partner_char, partner_persona, "partner", idx)
+                                    prev = manager.last_assistant_reply.strip()
+                                    if idx == 0 and topic:
+                                        cue = f"[Banter on stage with {host_persona.name}. Jump in briefly and playfully about: {topic}]"
+                                    elif prev:
+                                        cue = f"[Banter on stage with {host_persona.name}. They just said: \"{prev}\". Give a quick playful 1-2 sentence reply!]"
+                                    else:
+                                        cue = f"[Banter on stage with {host_persona.name}. Say a brief witty opening line in 1-2 sentences!]"
+                                else:
+                                    await _activate_banter_speaker(host_char, host_persona, "host", idx)
+                                    prev = manager.last_assistant_reply.strip()
+                                    cue = (
+                                        f"[Banter on stage with {partner_persona.name}. They just said: \"{prev}\". React briefly in character in 1-2 sentences!]"
+                                        if prev
+                                        else f"[Banter on stage with {partner_persona.name}. Riff back in 1-2 short sentences!]"
+                                    )
+                                await manager.start_banter_turn(cue)
+                                await manager.wait_active_turn()
+                        finally:
+                            session_state["character_id"] = host_id
+                            session_state["character_version_id"] = host_ver_id
+                            manager.tts_model = host_tts_model
+                            manager.tts_voice = host_tts_voice
+                            manager.set_persona(host_persona)
+                            await renderer.configure(
+                                persona_id=host_persona.id,
+                                portrait_b64=host_portrait_b64,
+                            )
+                            await emit(
+                                {
+                                    "type": "banter_complete",
+                                    "restored_character_id": host_id,
+                                    "restored_persona": host_persona.id,
+                                }
+                            )
+                            await _emit_config_updated()
+
+                    banter_task = asyncio.create_task(_run_banter_relay())
+
+                elif mtype == "soundboard_sfx":
+                    clean_sfx = str(msg.get("sfx") or "").strip().lower()[:32]
+                    if clean_sfx:
+                        await emit({"type": "soundboard_played", "sfx": clean_sfx})
+                        if bool(msg.get("react")) and not manager.is_busy:
+                            await manager.start_text_turn(
+                                f"[Stage sound effect played: {clean_sfx}. React naturally in 1 short sentence if appropriate.]"
+                            )
 
                 elif mtype == "audio_pcm":
                     pcm = base64.b64decode(msg.get("pcm16_b64") or "")
@@ -1574,6 +1807,7 @@ def create_orchestrator_app(
                         await manager.start_audio_turn(pcm, sample_rate=sr)
 
                 elif mtype == "ptt_start":
+                    await _cancel_banter()
                     ptt_active = True
                     ptt_buf.clear()
                     vad.reset()
@@ -1621,9 +1855,11 @@ def create_orchestrator_app(
                         await manager.start_proactive_vision_turn(reason=v_reason)
 
                 elif mtype == "abort":
+                    await _cancel_banter()
                     await manager.abort_active_turn(reason="manual_interrupt")
 
                 elif mtype == "reset_history":
+                    await _cancel_banter()
                     await manager.abort_active_turn(reason="reset")
                     manager.clear_history()
                     await emit({"type": "history_cleared"})
@@ -1920,6 +2156,7 @@ def create_orchestrator_app(
             disconnected = True
             active_sessions.pop(session_id, None)
             manager.set_media_bridge(None)
+            await _cancel_banter()
             await webrtc.close_session(session_id)
             await manager.abort_active_turn(reason="disconnect", notify=False)
             await renderer.aclose()

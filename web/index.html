@@ -76,6 +76,21 @@
           <button class="btn btn-ghost" id="clear-btn" type="button">
             Clear Memory
           </button>
+          <button class="btn btn-ghost" id="record-clip-btn" type="button" title="Record up to 30s highlight clip (video + audio)">
+            Record Clip
+          </button>
+        </div>
+
+        <div class="stage-extras">
+          <div class="stage-banter-group">
+            <select id="banter-partner-select" class="env-select" aria-label="Co-host character for banter"></select>
+            <button class="btn btn-ghost btn-sm" id="banter-btn" type="button">Banter</button>
+          </div>
+          <div class="soundboard-bar" id="soundboard-bar"></div>
+          <label class="toggle stage-react-toggle" title="Let character react out loud to sound effects">
+            <input type="checkbox" id="soundboard-react-toggle" />
+            <span>React to SFX</span>
+          </label>
         </div>
 
         <form class="text-bar" id="text-form">
@@ -209,6 +224,7 @@
             <div class="drawer-actions">
               <button class="btn btn-primary" id="ws-save-btn" type="button">Save New Version</button>
               <button class="btn btn-ghost" id="ws-audition-btn" type="button">Audition Voice</button>
+              <button class="btn btn-ghost" id="ws-voice-design-btn" type="button" title="Synthesize via VoiceDesign instruct and lock speaker onto Base">Design &amp; Lock Voice</button>
             </div>
             <audio id="ws-audition-audio" controls playsinline class="audition-audio hidden"></audio>
 
@@ -410,6 +426,18 @@
               <span class="mono muted drawer-summary">persisted</span>
             </summary>
             <div class="drawer-body">
+              <div class="telemetry-toolbar">
+                <input type="text" id="telemetry-search" placeholder="Search turns (FTS5)..." autocomplete="off" />
+                <select id="telemetry-trigger-filter" aria-label="Filter by trigger kind">
+                  <option value="">All Triggers</option>
+                  <option value="voice">voice</option>
+                  <option value="text">text</option>
+                  <option value="ptt">ptt</option>
+                  <option value="proactive_vision">proactive_vision</option>
+                  <option value="banter">banter</option>
+                </select>
+                <span class="mono muted" id="telemetry-summary">--</span>
+              </div>
               <div class="telemetry-table-wrap">
                 <table class="telemetry-table">
                   <thead>

@@ -889,7 +889,11 @@ class HeylookMessagesClient:
 
         # Ensure cold models load under `load_timeout_seconds` instead of tripping short read timeout.
         if self._cfg.preload_on_start and self._warmed_model != resolved_model:
-            await self.ensure_model_loaded(resolved_model, warm=True)
+            await self.ensure_model_loaded(
+                resolved_model,
+                warm=True,
+                warm_vision=bool(image_b64 or (meta is not None and meta.supports_vision)),
+            )
             meta = self._model_meta.get(resolved_model, meta)
 
         want_thinking = (

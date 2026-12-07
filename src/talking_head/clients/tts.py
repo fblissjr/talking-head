@@ -25,6 +25,7 @@ from typing import Any, AsyncIterator, Protocol
 import httpx
 import numpy as np
 
+from talking_head.audio_utils import pcm16_to_wav_bytes
 from talking_head.clients.heylook import build_heylook_headers
 from talking_head.config import TTSConfig
 
@@ -55,6 +56,17 @@ class TTSClient(Protocol):
     ) -> AsyncIterator[TTSAudioChunk]: ...
 
     async def abort_active(self) -> list[str]: ...
+
+    async def synthesize_wav(
+        self,
+        text: str,
+        *,
+        voice: str | None = "default",
+        model: str | None = None,
+        instruct: str | None = None,
+        request_id: str | None = None,
+        include_ref_audio: bool = False,
+    ) -> bytes: ...
 
     async def aclose(self) -> None: ...
 
@@ -257,6 +269,52 @@ class HTTPTTSClient:
                 cancelled.append(req_id)
         return cancelled
 
+    async def synthesize_wav(
+        self,
+        text: str,
+        *,
+        voice: str | None = "default",
+        model: str | None = None,
+        instruct: str | None = None,
+        request_id: str | None = None,
+        include_ref_audio: bool = False,
+    ) -> bytes:
+        """Synthesize non-streaming WAV audio (ideal for VoiceDesign previews and Base locking)."""
+        payload: dict[str, Any] = {
+            "model": model or self._cfg.model,
+            "input": text,
+            "voice": voice or "default",
+            "response_format": "wav",
+            "stream": False,
+        }
+        clean_instruct = (self._cfg.instruct if instruct is None else instruct).strip()
+        if self._cfg.backend == "heylook_audio" and clean_instruct:
+            payload["instruct"] = clean_instruct[:512]
+        if include_ref_audio:
+            ref_audio = self._get_ref_audio()
+            if ref_audio is not None:
+                payload["ref_audio"] = ref_audio
+            if self._cfg.ref_text:
+                payload["ref_text"] = self._cfg.ref_text
+
+        req_id = request_id or f"th-tts-wav-{uuid.uuid4().hex[:8]}"
+        resp = await self._client.post(
+            "/v1/audio/speech",
+            json=payload,
+            headers={"X-Request-ID": req_id},
+        )
+        if resp.status_code >= 400:
+            err_text = resp.text[:400]
+            logger.error("TTS WAV failed req=%s status=%d body=%s", req_id, resp.status_code, err_text)
+            raise RuntimeError(
+                f"TTS {self._cfg.base_url}/v1/audio/speech failed ({resp.status_code}): {err_text}"
+            )
+        raw = resp.content
+        if raw[:4] == b"RIFF":
+            return raw
+        sr = int(resp.headers.get("x-audio-sample-rate", self._cfg.sample_rate))
+        return pcm16_to_wav_bytes(raw, sample_rate=sr)
+
     async def aclose(self) -> None:
         await self._client.aclose()
 
@@ -333,6 +391,36 @@ class MockTTSClient:
         active = list(self._inflight_ids)
         self.aborted_ids.extend(active)
         return active
+
+    async def synthesize_wav(
+        self,
+        text: str,
+        *,
+        voice: str | None = "default",
+        model: str | None = None,
+        instruct: str | None = None,
+        request_id: str | None = None,
+        include_ref_audio: bool = False,
+    ) -> bytes:
+        self.last_wav_call = {
+            "text": text,
+            "voice": voice,
+            "model": model,
+            "instruct": instruct,
+            "request_id": request_id,
+            "include_ref_audio": include_ref_audio,
+        }
+        parts: list[bytes] = []
+        async for ch in self.synthesize_stream(
+            text,
+            voice=voice,
+            model=model,
+            instruct=instruct,
+            request_id=request_id,
+        ):
+            if ch.pcm16:
+                parts.append(ch.pcm16)
+        return pcm16_to_wav_bytes(b"".join(parts), sample_rate=self._sr)
 
     async def aclose(self) -> None:
         return None

@@ -273,21 +273,35 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
   async function refreshTelemetryHistory() {
     if (!els.telemetryHistoryBody) return;
     try {
-      const data = await fetchTelemetryTurns(25);
+      const q = els.telemetrySearch?.value || "";
+      const triggerKind = els.telemetryTriggerFilter?.value || "";
+      const data = await fetchTelemetryTurns(35, { q, triggerKind });
       const rows = Array.isArray(data.turns) ? data.turns : [];
+      if (els.telemetrySummary && data.summary) {
+        const s = data.summary;
+        const kvPct = s.cache_hit_rate != null ? `${Math.round(s.cache_hit_rate * 100)}% KV` : "-- KV";
+        const ttft = s.avg_ttft_ms != null ? `${s.avg_ttft_ms}ms TTFT` : "-- TTFT";
+        els.telemetrySummary.textContent = `${s.count || 0} turns · ${ttft} · ${kvPct}`;
+      }
       els.telemetryHistoryBody.innerHTML = "";
       rows.forEach((r) => {
         const tr = document.createElement("tr");
-        tr.innerHTML = `
-          <td class="mono">${r.id}</td>
-          <td>${r.trigger_kind}</td>
-          <td class="mono">${r.stt_ms ?? "--"}</td>
-          <td class="mono">${r.llm_ttft_ms ?? "--"}</td>
-          <td class="mono">${r.tts_first_audio_ms ?? "--"}</td>
-          <td class="mono">${r.e2e_first_frame_ms ?? "--"}</td>
-          <td class="mono">${r.llm_cache_outcome || "--"}</td>
-          <td>${r.status}</td>
-        `;
+        const cells = [
+          [r.id, true],
+          [r.trigger_kind, false],
+          [r.stt_ms ?? "--", true],
+          [r.llm_ttft_ms ?? "--", true],
+          [r.tts_first_audio_ms ?? "--", true],
+          [r.e2e_first_frame_ms ?? "--", true],
+          [r.llm_cache_outcome || "--", true],
+          [r.status, false],
+        ];
+        cells.forEach(([val, isMono]) => {
+          const td = document.createElement("td");
+          if (isMono) td.className = "mono";
+          td.textContent = val == null ? "--" : String(val);
+          tr.appendChild(td);
+        });
         els.telemetryHistoryBody.appendChild(tr);
       });
     } catch (_) {}
@@ -457,6 +471,19 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
       clearTimeout(instructDebounce);
       pushInstruct();
     });
+
+    if (els.telemetrySearch) {
+      let telTimer = null;
+      els.telemetrySearch.addEventListener("input", () => {
+        clearTimeout(telTimer);
+        telTimer = setTimeout(() => refreshTelemetryHistory(), 220);
+      });
+    }
+    if (els.telemetryTriggerFilter) {
+      els.telemetryTriggerFilter.addEventListener("change", () => {
+        refreshTelemetryHistory();
+      });
+    }
 
     if (els.downloadTraceBtn) {
       els.downloadTraceBtn.addEventListener("click", async () => {

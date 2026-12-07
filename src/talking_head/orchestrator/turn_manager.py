@@ -107,6 +107,7 @@ class TurnManager:
         self._memories_provider = memories_provider
 
         self.history: list[dict[str, Any]] = []
+        self.last_assistant_reply: str = ""
         self._active_task: asyncio.Task[None] | None = None
         self._active_turn_id: str | None = None
         self._active_heylook_req_id: str | None = None
@@ -289,6 +290,24 @@ class TurnManager:
         )
         return turn_id
 
+    async def start_banter_turn(self, prompt_text: str) -> str:
+        """Run a conversational banter turn tagged with trigger_kind='banter'."""
+        if self.is_busy:
+            await self.abort_active_turn(reason="banter_next_beat")
+
+        turn_id = uuid.uuid4().hex[:10]
+        self._active_turn_id = turn_id
+        self._active_task = asyncio.create_task(
+            self._run_turn(
+                turn_id=turn_id,
+                pcm16=None,
+                sample_rate=16000,
+                user_text=prompt_text.strip(),
+                trigger_kind_override="banter",
+            )
+        )
+        return turn_id
+
     async def start_proactive_vision_turn(self, *, reason: str = "scene_change") -> str | None:
         """Optionally speak on a visual scene change; drops silently if busy or [PASS]."""
         if (
@@ -329,6 +348,7 @@ class TurnManager:
         sample_rate: int,
         user_text: str | None,
         proactive_reason: str | None = None,
+        trigger_kind_override: str | None = None,
     ) -> None:
         self._turn_t0 = time.perf_counter()
         self._frame_times_ms = []
@@ -337,7 +357,7 @@ class TurnManager:
         self._turn_seq += 1
         seq_num = self._turn_seq
         is_proactive = proactive_reason is not None
-        trigger_kind = (
+        trigger_kind = trigger_kind_override or (
             "proactive_vision"
             if is_proactive
             else ("text" if user_text is not None else "voice")
@@ -735,6 +755,11 @@ class TurnManager:
 
             if proactive_passed:
                 final_status = "passed"
+                if self._active_heylook_req_id:
+                    try:
+                        await self._llm.abort_request(self._active_heylook_req_id)
+                    except Exception as exc:
+                        logger.debug("proactive [PASS] abort_request failed: %s", exc)
                 metrics.llm_total_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
                 await tts_queue.put(None)
                 await tts_worker_task
@@ -765,6 +790,7 @@ class TurnManager:
             full_thinking = "".join(assistant_thinking_chunks).strip()
             full_reply = "".join(assistant_chunks).strip()
             if full_reply:
+                self.last_assistant_reply = full_reply
                 if is_proactive:
                     self.history.append(
                         {"role": "user", "content": f"[Proactive visual observation: {proactive_reason}]"}

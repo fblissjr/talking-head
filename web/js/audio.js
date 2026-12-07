@@ -1,6 +1,7 @@
 export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl }) {
   let audioCtx = null;
   let masterGainNode = null;
+  let recordDestNode = null;
   let pcmPlayerNode = null;
   let pcmPlayerLoading = false;
   let pcmPlayerAvailable = true;
@@ -228,6 +229,18 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
 
   return {
     getAudioContext: () => audioCtx,
+    getMasterGainNode: () => masterGainNode,
+    getRecordingAudioStream: () => {
+      ensureAudioContext();
+      if (!audioCtx || !masterGainNode || typeof audioCtx.createMediaStreamDestination !== "function") {
+        return null;
+      }
+      if (!recordDestNode) {
+        recordDestNode = audioCtx.createMediaStreamDestination();
+        masterGainNode.connect(recordDestNode);
+      }
+      return recordDestNode.stream;
+    },
     ensureAudioContext,
     resetAudioQueue,
     setDuckGain,

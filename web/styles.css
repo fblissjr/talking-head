@@ -1072,6 +1072,57 @@ select:disabled {
   height: 34px;
 }
 
+.stage-extras {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 6px 2px 2px;
+}
+
+.stage-banter-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.soundboard-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.sfx-pill {
+  border: 1px solid var(--border);
+  background: rgba(23, 28, 43, 0.72);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.sfx-pill:hover {
+  border-color: var(--blue);
+}
+
+.stage-react-toggle {
+  font-size: 11px;
+}
+
+.telemetry-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.telemetry-toolbar input {
+  flex: 1;
+  min-width: 150px;
+}
+
 @media (max-width: 1120px) {
   .workshop-pane {
     grid-template-columns: 1fr;

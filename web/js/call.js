@@ -1,4 +1,5 @@
 import { getStored, setStored } from "./storage.js";
+import { SOUNDBOARD_ITEMS, playSfx } from "./soundboard.js";
 
 function int16BufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -28,6 +29,7 @@ export function createCallController({
   getSessionId,
   getWebrtcSupported,
   getVisionMaxEdge,
+  clipRecorder,
   onUserInteracted,
   onOpenWorkshop,
 }) {
@@ -299,27 +301,46 @@ export function createCallController({
   }
 
   function renderCastStrip(characters, activeSlug) {
-    if (!els.castStrip) return;
-    els.castStrip.innerHTML = "";
-    characters.forEach((c) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "cast-pill" + (c.slug === activeSlug || c.id === activeSlug ? " active" : "");
-      const v = c.active_version || {};
-      btn.textContent = v.name || c.display_name;
-      btn.title = v.tagline || "";
-      btn.addEventListener("click", () => {
-        sendJson({ type: "set_config", character_id: c.id });
+    if (els.castStrip) {
+      els.castStrip.innerHTML = "";
+      characters.forEach((c) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cast-pill" + (c.slug === activeSlug || c.id === activeSlug ? " active" : "");
+        const v = c.active_version || {};
+        btn.textContent = v.name || c.display_name;
+        btn.title = v.tagline || "";
+        btn.addEventListener("click", () => {
+          sendJson({ type: "set_config", character_id: c.id });
+        });
+        els.castStrip.appendChild(btn);
       });
-      els.castStrip.appendChild(btn);
-    });
-    if (onOpenWorkshop) {
-      const addBtn = document.createElement("button");
-      addBtn.type = "button";
-      addBtn.className = "cast-pill cast-pill-add";
-      addBtn.textContent = "+ Workshop";
-      addBtn.addEventListener("click", onOpenWorkshop);
-      els.castStrip.appendChild(addBtn);
+      if (onOpenWorkshop) {
+        const addBtn = document.createElement("button");
+        addBtn.type = "button";
+        addBtn.className = "cast-pill cast-pill-add";
+        addBtn.textContent = "+ Workshop";
+        addBtn.addEventListener("click", onOpenWorkshop);
+        els.castStrip.appendChild(addBtn);
+      }
+    }
+    if (els.banterPartnerSelect) {
+      const prev = els.banterPartnerSelect.value;
+      els.banterPartnerSelect.innerHTML = "";
+      const partners = characters.filter((c) => c.slug !== activeSlug && c.id !== activeSlug);
+      partners.forEach((c) => {
+        const v = c.active_version || {};
+        const opt = document.createElement("option");
+        opt.value = c.id;
+        opt.textContent = `Co-host: ${v.name || c.display_name}`;
+        els.banterPartnerSelect.appendChild(opt);
+      });
+      if (prev && partners.some((c) => c.id === prev)) {
+        els.banterPartnerSelect.value = prev;
+      }
+      if (els.banterBtn) {
+        els.banterBtn.disabled = partners.length === 0;
+      }
     }
   }
 
@@ -334,6 +355,51 @@ export function createCallController({
       els.muteBtn.textContent = `Audio: ${muted ? "MUTED" : "ON"}`;
     });
     els.clearBtn.addEventListener("click", () => sendJson({ type: "reset_history" }));
+
+    if (els.recordClipBtn && clipRecorder) {
+      els.recordClipBtn.addEventListener("click", () => {
+        onUserInteracted();
+        clipRecorder.toggle();
+      });
+    }
+
+    if (els.banterBtn && els.banterPartnerSelect) {
+      els.banterBtn.addEventListener("click", () => {
+        const partnerId = els.banterPartnerSelect.value;
+        if (!partnerId) return;
+        onUserInteracted();
+        const topic = (els.textInput?.value || "").trim();
+        if (topic && els.textInput) els.textInput.value = "";
+        sendJson({
+          type: "banter_turn",
+          partner_character_id: partnerId,
+          topic,
+          rounds: 2,
+        });
+        logEvent(`Started 2-character banter (partner=${partnerId})`);
+      });
+    }
+
+    if (els.soundboardBar) {
+      els.soundboardBar.innerHTML = "";
+      SOUNDBOARD_ITEMS.forEach((item) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sfx-pill";
+        btn.textContent = item.label;
+        btn.addEventListener("click", () => {
+          onUserInteracted();
+          playSfx(item.key, audioCtrl);
+          sendJson({
+            type: "soundboard_sfx",
+            sfx: item.key,
+            react: !!els.soundboardReactToggle?.checked,
+          });
+          logEvent(`Soundboard: ${item.label}`);
+        });
+        els.soundboardBar.appendChild(btn);
+      });
+    }
 
     if (els.audioEnvSelect) {
       els.audioEnvSelect.addEventListener("change", () => {

@@ -1,0 +1,306 @@
+"""Tests for Wave 2 Track P3 (CPU half) + P4/heylook tightenings."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from talking_head.clients.heylook import HeylookMessagesClient, LLMStreamEvent
+from talking_head.clients.renderer_client import InProcessRendererClient
+from talking_head.clients.stt import MockSTTClient
+from talking_head.clients.tts import HTTPTTSClient, MockTTSClient
+from talking_head.config import AppConfig, AuthConfig, HeylookConfig, TTSConfig
+from talking_head.orchestrator.app import create_orchestrator_app
+from talking_head.orchestrator.turn_manager import TurnManager
+from talking_head.renderer.mock_backend import MockAvatarBackend
+
+
+class _RecordingAbortLLM:
+    """Fake streaming LLM that tracks abort_request calls during [PASS] testing."""
+
+    def __init__(self, deltas: list[str]) -> None:
+        self._deltas = deltas
+        self.aborted_ids: list[str] = []
+
+    async def stream_turn(self, **kwargs) -> AsyncIterator[LLMStreamEvent]:
+        req_id = kwargs.get("request_id") or "req-pass"
+        yield LLMStreamEvent(kind="request_id", request_id=req_id)
+        for d in self._deltas:
+            yield LLMStreamEvent(kind="text", text=d)
+
+    async def abort_request(self, request_id: str) -> None:
+        self.aborted_ids.append(request_id)
+
+
+@pytest.mark.asyncio
+async def test_heylook_cold_reload_sets_warm_vision_and_pass_calls_abort(monkeypatch) -> None:
+    # 1. Verify stream_turn cold-reload passes warm_vision=True on vision-capable model
+    captured_loads: list[tuple[str, bool, bool]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "Qwen4-VL-Test",
+                            "capabilities": ["chat", "vision"],
+                            "limits": {"max_tokens": 4096},
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1/messages":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text='event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            )
+        return httpx.Response(404)
+
+    cfg = HeylookConfig(
+        backend="heylook_messages",
+        base_url="http://heylook.test",
+        model="Qwen4-VL-Test",
+        preload_on_start=True,
+    )
+    client = HeylookMessagesClient(cfg)
+    await client._client.aclose()
+    client._client = httpx.AsyncClient(
+        base_url="http://heylook.test",
+        transport=httpx.MockTransport(handler),
+    )
+
+    async def fake_ensure(model: str | None = None, *, warm: bool = True, warm_vision: bool = False):
+        captured_loads.append((str(model), warm, warm_vision))
+        return (str(model), True, 12.0)
+
+    monkeypatch.setattr(client, "ensure_model_loaded", fake_ensure)
+
+    async for _ in client.stream_turn(
+        system_prompt="hi",
+        messages=[{"role": "user", "content": "look"}],
+        image_b64="ZmFrZWpwZWc=",
+        request_id="th-warm-1",
+    ):
+        pass
+    await client.aclose()
+    assert captured_loads == [("Qwen4-VL-Test", True, True)]
+
+    # 2. Verify TurnManager explicitly invokes llm.abort_request on early [PASS] break
+    events: list[dict[str, Any]] = []
+
+    async def emit(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    llm = _RecordingAbortLLM(["[PA", "SS]", " extra trailing commentary"])
+    renderer = InProcessRendererClient(MockAvatarBackend(target_fps=15))
+    manager = TurnManager(
+        llm=llm,
+        stt=MockSTTClient(),
+        tts=MockTTSClient(),
+        renderer=renderer,
+        emit=emit,
+        vision_enabled=True,
+        vision_mode="proactive",
+    )
+    manager.update_webcam_frame("ZmFrZWpwZWc=")
+    await renderer.connect(manager.on_renderer_frame)
+    try:
+        tid = await manager.start_proactive_vision_turn(reason="scene_change:0.250")
+        assert tid is not None
+        await manager.wait_active_turn()
+        assert llm.aborted_ids == [f"th-{tid}-llm"]
+        assert any(e["type"] == "vision_passed" for e in events)
+    finally:
+        await renderer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_http_tts_synthesize_wav_omits_ref_audio_by_default(tmp_path: Path) -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+    ref_wav = tmp_path / "ref.wav"
+    ref_wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+    cfg = TTSConfig(
+        backend="heylook_audio",
+        base_url="http://heylook.test",
+        model="Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16",
+        ref_audio_path=str(ref_wav),
+        ref_text="should stay omitted",
+    )
+    tts = HTTPTTSClient(cfg)
+    await tts._client.aclose()
+    tts._client = httpx.AsyncClient(
+        base_url="http://heylook.test",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        wav = await tts.synthesize_wav(
+            "Hello from voice design.",
+            voice="default",
+            model="Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16",
+            instruct="Warm brisk narrator",
+            include_ref_audio=False,
+        )
+        assert wav.startswith(b"RIFF")
+        assert len(seen_payloads) == 1
+        body = seen_payloads[0]
+        assert body["response_format"] == "wav"
+        assert body["stream"] is False
+        assert body["voice"] == "default"
+        assert body["instruct"] == "Warm brisk narrator"
+        assert "ref_audio" not in body
+        assert "ref_text" not in body
+    finally:
+        await tts.aclose()
+
+
+def test_voice_design_preview_lock_and_rbac(tmp_path: Path) -> None:
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=tmp_path / "data",
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/characters",
+            json={
+                "name": "Storyteller Nova",
+                "system_prompt": "Keep answers concise.",
+                "greeting": "Gather round for a story!",
+            },
+        )
+        assert created.status_code == 200
+        char = created.json()
+
+        # Blank instruct -> 400
+        bad = client.post(
+            f"/api/characters/{char['id']}/voice-design",
+            json={"instruct": "   ", "lock_to_base": False},
+        )
+        assert bad.status_code == 400
+
+        # Preview WAV only -> audio/wav without mutating character
+        preview = client.post(
+            f"/api/characters/{char['id']}/voice-design",
+            json={"instruct": "Crisp upbeat radio host", "lock_to_base": False},
+        )
+        assert preview.status_code == 200
+        assert preview.headers["content-type"].startswith("audio/wav")
+        assert preview.content.startswith(b"RIFF")
+
+        # Lock to Base -> stores audio blob + switches character to cloned_voice
+        locked = client.post(
+            f"/api/characters/{char['id']}/voice-design",
+            json={
+                "instruct": "Crisp upbeat radio host",
+                "sample_text": "Gather round for a story!",
+                "lock_to_base": True,
+                "row_version": char["row_version"],
+            },
+        )
+        assert locked.status_code == 200
+        body = locked.json()
+        assert body["wav_url"].startswith("/api/blobs/")
+        v = body["active_version"]
+        assert v["voice_mode"] == "cloned_voice"
+        assert v["voice_ref_sha256"]
+        assert v["voice_id"].startswith(f"{char['slug']}_vd_")
+        assert client.get(body["wav_url"]).status_code == 200
+
+    # Non-admin member cannot lock VoiceDesign onto built-in character
+    rbac_cfg = AppConfig(
+        auth=AuthConfig(
+            mode="trusted_proxy",
+            trusted_proxy_ips=["testclient"],
+            proxy_secret="secret-p3",
+            admin_group="admins",
+        )
+    ).with_mock_mode()
+    app_rbac = create_orchestrator_app(
+        rbac_cfg, in_process_renderer=True, data_dir=tmp_path / "rbac"
+    )
+    with TestClient(app_rbac) as c_rbac:
+        denied = c_rbac.post(
+            "/api/characters/teacher/voice-design",
+            headers={"X-Proxy-Secret": "secret-p3", "Remote-User": "kid", "Remote-Groups": "family"},
+            json={"instruct": "Pirate accent", "lock_to_base": True, "row_version": 1},
+        )
+        assert denied.status_code == 403
+
+
+def test_ws_banter_soundboard_and_fts5_telemetry(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=data_dir,
+    )
+    with TestClient(app) as client:
+        chars = client.get("/api/characters").json()["characters"]
+        assert len(chars) >= 2
+        partner = next(c for c in chars if c["slug"] != "teacher")
+
+        with client.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+            host_slug = ready["persona"]["id"]
+
+            # Soundboard event broadcast
+            ws.send_json({"type": "soundboard_sfx", "sfx": "rimshot", "react": False})
+            ev = ws.receive_json()
+            while ev["type"] != "soundboard_played":
+                ev = ws.receive_json()
+            assert ev["sfx"] == "rimshot"
+
+            # 2-round banter between Host A and Partner B
+            ws.send_json(
+                {
+                    "type": "banter_turn",
+                    "partner_character_id": partner["id"],
+                    "topic": "space pancakes",
+                    "rounds": 2,
+                }
+            )
+            seen_events: list[dict[str, Any]] = []
+            while True:
+                msg = ws.receive_json()
+                seen_events.append(msg)
+                if msg["type"] == "banter_complete":
+                    break
+
+            speakers = [e for e in seen_events if e["type"] == "banter_speaker"]
+            assert [s["role"] for s in speakers] == ["partner", "host"]
+            turn_starts = [e for e in seen_events if e["type"] == "turn_start"]
+            assert len(turn_starts) == 2
+            assert all(t["trigger_kind"] == "banter" for t in turn_starts)
+            assert seen_events[-1]["restored_persona"] == host_slug
+
+        # Verify SQLite turns persisted with trigger_kind='banter' and FTS5 telemetry filters
+        with sqlite3.connect(str(data_dir / "talking_head.db")) as conn:
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM turns WHERE trigger_kind = 'banter'"
+            ).fetchone()[0]
+        assert cnt == 2
+
+        tel_banter = client.get("/api/telemetry/turns?trigger_kind=banter&q=pancakes").json()
+        assert tel_banter["summary"]["banter_count"] >= 2
+        assert tel_banter["summary"]["count"] >= 2
+        assert all(r["trigger_kind"] == "banter" for r in tel_banter["turns"])
+
+        # Punctuation / FTS5 operators in q must not raise SQLite syntax errors
+        tel_weird = client.get("/api/telemetry/turns", params={"q": '":*(OR)---!'}).json()
+        assert "turns" in tel_weird and "summary" in tel_weird

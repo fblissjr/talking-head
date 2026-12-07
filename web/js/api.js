@@ -147,8 +147,11 @@ export function fetchModelsCatalog() {
   return reqJson("/api/models");
 }
 
-export function fetchTelemetryTurns(limit = 30) {
-  return reqJson(`/api/telemetry/turns?limit=${encodeURIComponent(limit)}`);
+export function fetchTelemetryTurns(limit = 30, { q = "", triggerKind = "" } = {}) {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (q && q.trim()) qs.set("q", q.trim());
+  if (triggerKind && triggerKind.trim()) qs.set("trigger_kind", triggerKind.trim());
+  return reqJson(`/api/telemetry/turns?${qs.toString()}`);
 }
 
 export function triggerTune(payload) {
@@ -192,6 +195,34 @@ export function registerCharacterVoice(characterId, payload) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+}
+
+export async function designCharacterVoice(characterId, payload) {
+  if (payload && payload.lock_to_base) {
+    return reqJson(`/api/characters/${encodeURIComponent(characterId)}/voice-design`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+  const resp = await fetch(`/api/characters/${encodeURIComponent(characterId)}/voice-design`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      ...profileHeaders(),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload || {}),
+  });
+  if (resp.type === "opaqueredirect" || resp.status === 401) {
+    triggerAuthReload();
+    throw new Error("Session expired; reloading...");
+  }
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => "");
+    throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`);
+  }
+  return resp.blob();
 }
 
 export function draftCharacterIdea(payload) {

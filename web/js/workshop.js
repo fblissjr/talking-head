@@ -3,6 +3,7 @@ import {
   auditionCharacterVoice,
   createCharacter,
   createCharacterMemory,
+  designCharacterVoice,
   draftCharacterIdea,
   exportCharacterBundle,
   fetchCharacter,
@@ -335,6 +336,40 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           setStatus(`audition failed: ${err.message}`);
         } finally {
           els.wsAuditionBtn.disabled = false;
+        }
+      });
+    }
+
+    if (els.wsVoiceDesignBtn && els.wsAuditionAudio) {
+      els.wsVoiceDesignBtn.addEventListener("click", async () => {
+        if (!selectedChar) return;
+        const instruct = (els.wsTtsInstruct?.value || "").trim();
+        if (!instruct) {
+          setStatus("enter a TTS Voice Style / Emotion (instruct) first");
+          return;
+        }
+        els.wsVoiceDesignBtn.disabled = true;
+        setStatus("designing & locking Base voice...");
+        try {
+          const updated = await designCharacterVoice(selectedChar.id, {
+            instruct,
+            sample_text: (els.wsGreeting?.value || "").trim(),
+            lock_to_base: true,
+            row_version: selectedChar.row_version,
+          });
+          if (updated.wav_url) {
+            els.wsAuditionAudio.src = updated.wav_url;
+            els.wsAuditionAudio.classList.remove("hidden");
+            await els.wsAuditionAudio.play().catch(() => {});
+          }
+          logEvent(
+            `Locked VoiceDesign -> ${updated.active_version?.voice_id} (${updated.registered_model || "Base"})`
+          );
+          await refreshCatalog(updated.id);
+        } catch (err) {
+          setStatus(`voice-design failed: ${err.message}`);
+        } finally {
+          els.wsVoiceDesignBtn.disabled = false;
         }
       });
     }

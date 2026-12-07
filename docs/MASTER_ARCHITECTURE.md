@@ -1,0 +1,119 @@
+# `talking-head` Master Architecture, Data Model & Parallel Track Plan
+
+> **Hardware Baseline (Locked)**
+> - **Mac Studio M2 Ultra (192 GB unified memory):** Runs [`heylookitsanllm`](https://github.com/fblissjr/heylookitsanllm) — `Qwen4-35B-A3B-MLX-8bit-e4bit` (~32 GB), `Parakeet-TDT-0.6B-v3` (~1.25 GB BF16), `Qwen3-TTS-1.7B` `Base` + `CustomVoice` (~4–6 GB), plus optional 2026 parallel sidecars (`LiquidAI/d1-Omni-2B-MLX-8bit` ~2.7 GB, `LiquidAI/LFM3-VL-2B-MLX-8bit`, `nemotron-3.5-asr-streaming-0.6b`). Active footprint: **~42 GB / 192 GB**.
+> - **Ubuntu Linux + NVIDIA RTX 4090 (24 GiB VRAM, SM89):** Runs `talking-head` orchestrator + UI (`:8765`), `talking-head-renderer` (`127.0.0.1:8766`), local SQLite3 (WAL, `STRICT`) + SHA-256 blob store, WebRTC (`h264_nvenc` + 48 kHz Opus), Silero VAD v6.3 + Smart Turn v3.2, PyAV pre-renderer Audio DSP, MP4 Ingest worker, and DiT/Avatar R&D (`FlashHead Lite`, accelerated `FlashHead Pro`, `kyutai/AURA-1.3B`).
+
+---
+
+## 1. End-to-End System Topology & Data Flow
+
+```text
+Browser (Zero-Build ES Modules: Call | Workshop | X-Ray Lab)
+  ├── AudioWorklet / WebRTC Mic + Webcam JPEG + WebRTC / WS-PTS Playback
+  └── WS /ws/session + REST /api/*
+         │
+         ▼
+Ubuntu Linux + RTX 4090 (24 GiB SM89) — talking-head
+  ├── Orchestrator FastAPI (:8765)
+  │     ├── TurnDetector: Silero VAD v6.3 + Smart Turn v3.2 + 2-Stage Soft-Duck
+  │     ├── VisionObserver: cv2 Motion/Settle + Smart KV Reuse + [PASS] Watch
+  │     ├── Pre-Renderer Audio DSP: PyAV atempo / Pitch / FX (before renderer!)
+  │     ├── MP4 Ingest Worker: ffmpeg + pluggable voice isolator + face/pose picker
+  │     ├── RequestAuthResolver: none (profile switcher) | trusted_proxy (Caddy forward_auth)
+  │     └── SQLite3 WAL (STRICT, 14 tables + 2 FTS5) + data/blobs/ (SHA-256)
+  ├── WebRTC Bridge: h264_nvenc + 48 kHz Opus
+  └── Renderer Worker (127.0.0.1:8766) — AvatarBackend (FlashHead Lite / Pro / AURA / MuseTalk)
+         │
+         │ HTTPS / LAN (X-Request-ID: th-<turn_id>-{stt,llm,tts-c<idx>})
+         ▼
+Mac Studio M2 Ultra (192 GB) — heylookitsanllm
+  ├── POST /v1/audio/transcriptions (Parakeet-TDT-0.6B BF16, ~65–95 ms)
+  ├── POST /v1/messages (Qwen4-35B-A3B, free-form / no JSON grammar, MTP + CoW KV)
+  ├── POST /v1/audio/speech + /v1/audio/voices (Qwen3-TTS Base + CustomVoice, ~65–95 ms TTFA)
+  └── Optional 2026 Parallel Sidecars (R&D): d1-Omni-2B / LFM3-VL-2B / PersonaPlex
+```
+
+### Hard LLM Constraint (Zero Constrained JSON)
+Every `heylook` `/v1/messages` call (live turns, Workshop character drafting, memory summarization, proactive vision checks) uses **free-form text** (or lightly tagged sections like `<name>`, `<system_prompt>`, `<tts_instruct>` parsed leniently). Never send `response_format` — it degrades creative diversity *and* forces `heylook` to drop MLX MTP speculative drafting.
+
+---
+
+## 2. Four Locked Plugin Boundaries
+
+| Boundary | Wave 1/2 Default (Core Product) | Parallel 2026 R&D Swaps |
+|---|---|---|
+| **`ConversationEngine`** | `CascadeEngine` (`heylook` STT → `Qwen4-35B` → `SpeechChunker` → `Qwen3-TTS`) | `FullDuplexEngine` (`kyutai/personaplex-rl-seamless` 8B Mimi audio-to-audio) |
+| **`TurnDetector`** | `Silero VAD v6.3` + `Smart Turn v3.2` + **2-Stage Soft-Duck** + 4 Audio Env Presets + PTT | `nemotron-3.5-asr-streaming-0.6b` (Jun 2026 streaming STT + early semantic endpointing) |
+| **`VisionObserver`** | `cv2` motion/settle + 4 modes (`Off`, `Show & Tell`, `Smart KV Reuse`, `[PASS]` Watch) | `LiquidAI/d1-Omni-2B-MLX-8bit` (~15–30 ms non-autoregressive audio+video classifier) + `LiquidAI/LFM3-VL-2B` / `LFM3-Omni-2B` |
+| **`AvatarBackend`** | `FlashHead Lite` (2-chunk warmup, VRAM multi-pose `ref_img_latent_dict`) | `FlashHead Pro` (SM89: `SageAttention2++` + `INT8 ConvRot` + `LightVAE` / `lighttaew2_1` / `TAEHV` + `frame_num=13/17`), `kyutai/AURA-1.3B`, optional `MuseTalk 1.5` / `IMTalker` / `LiveTalk-1.3B` |
+
+---
+
+## 3. SQLite3 + Blob Storage Architecture
+
+- **Ubuntu owns `data/talking_head.db`; Mac owns `heylook`'s DB.** Sync strictly over HTTP APIs, never via shared filesystem mounts.
+- **SQLite PRAGMAs:** `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=10000`, `cache_size=-64000`, `mmap_size=268435456`, `journal_size_limit=67108864`, `temp_store=MEMORY`.
+- **Concurrency:** Single serialized writer using explicit `BEGIN IMMEDIATE` + `PRAGMA query_only=ON` reader connection; clean shutdown executes `PRAGMA optimize;` followed by `PRAGMA wal_checkpoint(TRUNCATE);` after background tasks drain.
+- **14 `STRICT` tables** with `CHECK(json_valid(...))` and enum `CHECK` constraints, optimistic `row_version` locking (`WHERE id = ? AND row_version = ? RETURNING *`), `DEFERRABLE INITIALLY DEFERRED` FK on `characters.active_version_id`, and external-content `FTS5` indexes (`turns_fts`, `memories_fts`):
+  1. `profiles`
+  2. `media_blobs` (content-addressed SHA-256 under `data/blobs/<aa>/<sha256>.<ext>`)
+  3. `characters`
+  4. `character_inputs` (immutable raw inputs for full regeneration)
+  5. `character_versions` (immutable versioned snapshots with engine-agnostic primitives + typed JSON extensions)
+  6. `character_poses`
+  7. `character_memories` (profile-scoped, Dreaming-ready with `source_session_id`, `source_turn_id`, `superseded_by_id`)
+  8. `dream_jobs`
+  9. `ingest_jobs`
+  10. `ingest_artifacts`
+  11. `derived_caches`
+  12. `sessions`
+  13. `turns` (nullable `character_version_id` for multi-character banter attribution)
+  14. `turn_metrics` (wide analytical table including `e2e_turn_ms`, `vision_attached`, correlated `heylook_*_req_id`)
+
+---
+
+## 4. Locked Wave 1 Cross-Repo Wire Contract (`talking-head` ↔ `heylook`)
+
+- **Turn Correlation:** Every HTTP call sends `X-Request-ID`:
+  - `POST /v1/audio/transcriptions` → `th-<turn_id>-stt`
+  - `POST /v1/messages` → `th-<turn_id>-llm`
+  - `POST /v1/audio/speech` → `th-<turn_id>-tts-c<clause_idx>`
+- **STT:** Always upload **16 kHz mono PCM16 WAV** (including `ptt_audio`).
+- **Named Voice Registry:**
+  - `POST /v1/audio/voices` (`multipart/form-data`: `model`, `name` matching `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`, `file` WAV, optional `ref_text`, `overwrite=true`)
+  - `DELETE /v1/audio/voices/{model}/{name}`
+  - Discovered via `GET /v1/models` (`engine.audio.voices`).
+- **Streaming TTS (`POST /v1/audio/speech`):** Supports `voice="<name>"`, `response_format="pcm"`, `stream=true`, optional capability-gated `instruct`, and optional bounded `language`, `temperature`, `top_p`, `repetition_penalty`, `streaming_interval`. `HTTPTTSClient` yields chunk 1 eagerly (`>=80 ms`) and steady chunks at `160 ms`.
+- **Warmups (`POST /v1/models/{id}/load?warm=true&warm_vision=true`):** Explicitly awaited on startup/switch.
+
+---
+
+## 5. Parallel Execution Roadmap
+
+- **Wave 1 (Foundation & Contracts):**
+  - `U1` (**Completed**): Unified console + rotating file logging (`logging_setup.py`), `th-<turn_id>-*` correlation, `audio_utils.py` deduplication, `BoundedIdSet`, `MockHeylookClient` fix, 2-chunk FlashHead warmup + `TORCHINDUCTOR_FX_GRAPH_CACHE=1`, eager 80 ms TTS flush, 16 kHz `ptt_audio` resample, headphone WS barge-in fix.
+  - `U2` (**Completed**): SQLite3 WAL/`STRICT`/`FTS5` data layer + SHA-256 blob store + `character.toml` import/export, 4 plugin protocol interfaces, `RequestAuthResolver` (`none` / `trusted_proxy`), zero-build ES-module UI (`Call | Workshop | X-Ray Lab`).
+  - `H1–H4` (`heylook` Mac): Unified audio/LLM debug logging, `audio_runtime.py` Day-1 MLX overlays, Named Voice Registry, warmups + TTS knobs, `db.py` WAL hardening.
+- **Wave 2 (Parallel Product Tracks):**
+  - `P1`: Silero VAD v6.3 + Smart Turn v3.2 + 2-stage Soft-Duck + Audio Env Presets/PTT + Room Calibrate + PyAV pre-renderer Audio DSP (`atempo`/pitch/FX).
+  - `P2`: Character Workshop + MP4 Ingest (`ffmpeg` + pluggable `inworld_voice-isolator` + 3.5–4.5s VAD clip picker + frame scorer + free-form `heylook` Co-Creator + 300 ms Audition).
+  - `P3`: Polished Call Stage (family + guests, 2-character banter, Soundboard, highlight clips) + X-Ray SQLite telemetry + `h264_nvenc` WebRTC.
+  - `P4`: 4 Vision modes (`Off`, `Show & Tell`, `Smart KV Reuse`, `[PASS]` Proactive Watch) + FlashHead VRAM multi-pose bank (`ref_img_latent_dict`).
+- **Wave 2/3 R&D Tracks:**
+  - `R1`: FlashHead Pro SM89 (`SageAttention2++`, INT8 ConvRot, `LightVAE` / `lighttaew2_1` / `TAEHV`, `frame_num=13/17`) + `kyutai/AURA-1.3B`.
+  - `R2`: `LiquidAI/d1-Omni-2B-MLX-8bit`, `nemotron-3.5-asr-streaming-0.6b`, `kyutai/personaplex-rl-seamless` + `LiquidAI/LFM3-VL-2B`.
+
+---
+
+## 6. Homelab SSO Deployment (Caddy Reverse Proxy)
+
+`talking-head` separates local zero-auth convenience (`[auth].mode = "none"`, profile pill in top bar) from LAN/WAN reverse-proxy SSO (`[auth].mode = "trusted_proxy"`, mapped automatically via `RequestAuthResolver` in `src/talking_head/auth.py`):
+
+- **#1 Recommended Stack: `Pocket ID v2` + `Tinyauth v5` behind `Caddy v2.11.4+`**
+  - Passkey-first OIDC login with minimal ops overhead; `Tinyauth` handles Caddy `forward_auth` and populates `Remote-User`, `Remote-Email`, `Remote-Name`, and `Remote-Groups` headers consumed by `talking-head`.
+  - **Required Caddy hardening:**
+    1. Run `Caddy v2.11.4+` and explicitly strip client-supplied `Remote-*` headers inside a `route` block before `forward_auth` executes (prevents CVE-2026-30851 header spoofing).
+    2. Strip `-Connection` and `-Upgrade` headers inside the `forward_auth` subrequest so `/ws/session` WebSocket upgrades succeed cleanly.
+    3. Keep LAN server-to-server `heylook` `/v1/*` requests bypassing browser SSO via `x-api-key`.
+- **#2 Alternative:** `Authelia v4.39+` if you prefer YAML per-domain RBAC rules with password + TOTP/WebAuthn instead of a standalone passkey OIDC provider.

@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>talking-head · Behind the Curtain</title>
+    <title>talking-head · Call &amp; Workshop</title>
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
@@ -11,19 +11,28 @@
       <div class="brand">
         <span class="dot" id="conn-dot"></span>
         <span class="brand-title">talking-head</span>
-        <span class="brand-sub">VAD → STT → heylook MLX → TTS → 4090 Renderer</span>
+        <nav class="nav-tabs" aria-label="Primary views">
+          <button class="nav-tab active" id="tab-call-btn" type="button">Call</button>
+          <button class="nav-tab" id="tab-workshop-btn" type="button">Workshop</button>
+        </nav>
       </div>
       <div class="topbar-actions">
         <div class="backend-pills" id="backend-pills"></div>
+        <div class="profile-pill" title="Active caller profile (scopes memories &amp; preferences)">
+          <select id="profile-select" aria-label="Caller profile"></select>
+          <button class="btn btn-ghost btn-sm" id="add-profile-btn" type="button" title="Add family profile">+</button>
+        </div>
         <button class="btn btn-ghost" id="toggle-xray-btn" type="button">
-          X-Ray HUD: ON
+          X-Ray Lab: ON
         </button>
       </div>
     </header>
 
     <main class="workspace" id="workspace">
-      <!-- Left: Husk-style 9:16 video call frame -->
-      <section class="call-pane">
+      <!-- View 1: Live Call Stage -->
+      <section class="call-pane" id="call-view">
+        <div class="cast-strip" id="cast-strip"></div>
+
         <div class="video-shell">
           <div class="video-badge">
             <span class="badge-dot"></span>
@@ -35,8 +44,6 @@
           <video id="avatar-video" autoplay playsinline webkit-playsinline muted></video>
 
           <div class="caption-overlay" id="caption-overlay"></div>
-
-          <!-- Optional PiP webcam preview when vision is enabled -->
           <video id="webcam-video" autoplay playsinline muted class="webcam-pip hidden"></video>
         </div>
 
@@ -44,11 +51,20 @@
           <button class="btn btn-primary" id="mic-btn" type="button">
             Start Mic (VAD)
           </button>
+          <button class="btn btn-primary hidden" id="ptt-btn" type="button">
+            Hold to Talk
+          </button>
           <button class="btn btn-danger" id="interrupt-btn" type="button" title="Simulate barge-in abort">
             Interrupt
           </button>
+          <select id="audio-env-select" class="env-select" title="Adjust interrupt &amp; echo behavior for your room">
+            <option value="speakers">Speakers (AEC)</option>
+            <option value="headphones">Headphones (Fast Interrupt)</option>
+            <option value="noisy">Noisy Room</option>
+            <option value="ptt">Walkie-Talkie (PTT)</option>
+          </select>
           <label class="btn btn-ghost file-btn">
-            Upload Portrait
+            Quick Portrait
             <input type="file" id="portrait-input" accept="image/*" hidden />
           </label>
           <button class="btn btn-ghost" id="mute-btn" type="button">
@@ -70,7 +86,96 @@
         </form>
       </section>
 
-      <!-- Right: Toggleable "Behind the Curtain" X-Ray HUD -->
+      <!-- View 2: Character Workshop -->
+      <section class="workshop-pane hidden" id="workshop-view">
+        <div class="workshop-grid-col">
+          <div class="card">
+            <div class="card-head">
+              <h2>Cast Library</h2>
+              <button class="btn btn-primary btn-sm" id="ws-new-btn" type="button">+ New Character</button>
+            </div>
+            <div class="char-grid" id="ws-grid"></div>
+          </div>
+        </div>
+
+        <div class="workshop-editor-col">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 id="ws-char-title">Character Workshop</h2>
+                <div class="mono muted" id="ws-char-meta">Select a character</div>
+              </div>
+              <div class="drawer-actions">
+                <button class="btn btn-ghost btn-sm" id="ws-export-btn" type="button">Export TOML</button>
+                <button class="btn btn-primary btn-sm" id="ws-call-now-btn" type="button">Call Now</button>
+              </div>
+            </div>
+
+            <div class="ws-portrait-row">
+              <img id="ws-portrait-preview" class="ws-portrait-preview hidden" alt="Character portrait preview" />
+              <div class="ws-portrait-actions">
+                <label class="btn btn-ghost btn-sm file-btn">
+                  Upload Portrait
+                  <input type="file" id="ws-portrait-input" accept="image/*" hidden />
+                </label>
+                <span class="mono muted" id="ws-status">ready</span>
+              </div>
+            </div>
+
+            <div class="control-primary-grid">
+              <label class="field">
+                <span>Name</span>
+                <input type="text" id="ws-name" />
+              </label>
+              <label class="field">
+                <span>Badge</span>
+                <input type="text" id="ws-badge" />
+              </label>
+              <label class="field">
+                <span>Voice ID</span>
+                <input type="text" id="ws-voice-id" placeholder="default / ryan / serena..." />
+              </label>
+            </div>
+
+            <div class="control-primary-grid" style="grid-template-columns: 2fr 1fr;">
+              <label class="field">
+                <span>Tagline</span>
+                <input type="text" id="ws-tagline" />
+              </label>
+              <label class="field">
+                <span>Speech Speed (0.75–1.35x)</span>
+                <input type="number" id="ws-speed" min="0.75" max="1.35" step="0.05" value="1.0" />
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Call Greeting</span>
+              <input type="text" id="ws-greeting" placeholder="What they say when picking up..." />
+            </label>
+
+            <label class="field">
+              <span>TTS Voice Style / Emotion (instruct)</span>
+              <input type="text" id="ws-tts-instruct" maxlength="512" />
+            </label>
+
+            <label class="field">
+              <span>System Prompt</span>
+              <textarea id="ws-system-prompt" rows="5"></textarea>
+            </label>
+
+            <div class="drawer-actions">
+              <button class="btn btn-primary" id="ws-save-btn" type="button">Save New Version</button>
+            </div>
+
+            <div class="wire-block">
+              <div class="wire-title">Version Lineage (Immutable Snapshots)</div>
+              <div class="versions-list" id="ws-versions-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Drawer: X-Ray Lab ("Behind the Curtain") -->
       <aside class="xray-pane" id="xray-pane">
         <section class="card">
           <div class="card-head">
@@ -146,18 +251,12 @@
             </label>
           </div>
           <label class="field">
-            <span>System Prompt (edit live to steer or break character)</span>
+            <span>System Prompt (session override)</span>
             <textarea id="system-prompt" rows="3"></textarea>
           </label>
-          <label class="field" id="tts-instruct-field" title="Vocal tone & emotion cue sent to CustomVoice / VoiceDesign TTS (blank = neutral speaker default).">
+          <label class="field" id="tts-instruct-field">
             <span>TTS Voice Style / Emotion (instruct) <small class="field-hint" id="tts-instruct-hint"></small></span>
-            <input
-              type="text"
-              id="tts-instruct"
-              maxlength="512"
-              placeholder="Optional delivery cue (e.g., Speak in a dry, deadpan bureaucratic tone.)"
-              autocomplete="off"
-            />
+            <input type="text" id="tts-instruct" maxlength="512" autocomplete="off" />
           </label>
 
           <details class="tune-drawer" id="drawer-samplers" open>
@@ -167,59 +266,23 @@
             </summary>
             <div class="drawer-body">
               <div class="param-grid">
-                <label class="field" title="Sampling temperature (0.0–2.0). Blank = heylook cascade default.">
-                  <span>Temp</span>
-                  <input type="number" id="sampler-temperature" min="0" max="2" step="0.05" placeholder="auto" />
-                </label>
-                <label class="field" title="Nucleus sampling top_p (0.0–1.0). Blank = heylook cascade default.">
-                  <span>Top-P</span>
-                  <input type="number" id="sampler-top-p" min="0" max="1" step="0.01" placeholder="auto" />
-                </label>
-                <label class="field" title="Top-K candidate cap (>=0). Blank = heylook cascade default.">
-                  <span>Top-K</span>
-                  <input type="number" id="sampler-top-k" min="0" max="1000" step="1" placeholder="auto" />
-                </label>
-                <label class="field" title="Min-P probability floor (0.0–1.0). Blank = heylook cascade default.">
-                  <span>Min-P</span>
-                  <input type="number" id="sampler-min-p" min="0" max="1" step="0.01" placeholder="auto" />
-                </label>
-                <label class="field" title="Presence penalty (0.0–2.0, MTP-safe). Blank = heylook cascade default.">
-                  <span>Presence</span>
-                  <input type="number" id="sampler-presence-penalty" min="0" max="2" step="0.05" placeholder="auto" />
-                </label>
-                <label class="field" id="layer-contrast-field" title="DoLa layer contrast (0 = off; 0.65 = sharper voice adherence on Qwen4).">
-                  <span>Layer Contrast</span>
-                  <input type="number" id="sampler-layer-contrast" min="0" max="2" step="0.05" placeholder="off" />
-                </label>
-                <label class="field" title="Hard token ceiling (keep >=512 so spoken replies never clip mid-sentence).">
-                  <span>Max Tokens</span>
-                  <input type="number" id="sampler-max-tokens" min="16" max="8192" step="32" placeholder="512" />
-                </label>
+                <label class="field"><span>Temp</span><input type="number" id="sampler-temperature" min="0" max="2" step="0.05" placeholder="auto" /></label>
+                <label class="field"><span>Top-P</span><input type="number" id="sampler-top-p" min="0" max="1" step="0.01" placeholder="auto" /></label>
+                <label class="field"><span>Top-K</span><input type="number" id="sampler-top-k" min="0" max="1000" step="1" placeholder="auto" /></label>
+                <label class="field"><span>Min-P</span><input type="number" id="sampler-min-p" min="0" max="1" step="0.01" placeholder="auto" /></label>
+                <label class="field"><span>Presence</span><input type="number" id="sampler-presence-penalty" min="0" max="2" step="0.05" placeholder="auto" /></label>
+                <label class="field" id="layer-contrast-field"><span>Layer Contrast</span><input type="number" id="sampler-layer-contrast" min="0" max="2" step="0.05" placeholder="off" /></label>
+                <label class="field"><span>Max Tokens</span><input type="number" id="sampler-max-tokens" min="16" max="8192" step="32" placeholder="512" /></label>
               </div>
               <div class="param-grid param-grid-3" id="thinking-params-row">
-                <label class="field" title="Per-model reasoning depth (only sent when Expose <think> is ON).">
-                  <span>Reasoning Effort</span>
-                  <select id="reasoning-effort-select"></select>
-                </label>
-                <label class="field" title="Max thinking tokens when Expose <think> is ON.">
-                  <span>Think Budget</span>
-                  <input type="number" id="thinking-budget" min="0" max="8192" step="32" />
-                </label>
-                <label class="field" title="Auto-close <think> after N seconds via /reasoning-end. Blank = disabled.">
-                  <span>Think Max Wait (s)</span>
-                  <input type="number" id="thinking-max-wait" min="0.1" max="120" step="0.5" placeholder="off" />
-                </label>
+                <label class="field"><span>Reasoning Effort</span><select id="reasoning-effort-select"></select></label>
+                <label class="field"><span>Think Budget</span><input type="number" id="thinking-budget" min="0" max="8192" step="32" /></label>
+                <label class="field"><span>Think Max Wait (s)</span><input type="number" id="thinking-max-wait" min="0.1" max="120" step="0.5" placeholder="off" /></label>
               </div>
               <div class="drawer-actions">
-                <button class="btn btn-ghost btn-sm" id="reset-heylook-btn" type="button" title="Clear sampler overrides so heylook's 4-layer model cascade applies">
-                  Use heylook Defaults
-                </button>
-                <button class="btn btn-ghost btn-sm" id="reset-config-btn" type="button" title="Restore talking-head.toml server defaults">
-                  Reset to Config
-                </button>
-                <button class="btn btn-ghost btn-sm" id="retune-btn" type="button" title="Run empirical probe (POST /api/tune) against live heylook">
-                  Re-tune
-                </button>
+                <button class="btn btn-ghost btn-sm" id="reset-heylook-btn" type="button">Use heylook Defaults</button>
+                <button class="btn btn-ghost btn-sm" id="reset-config-btn" type="button">Reset to Config</button>
+                <button class="btn btn-ghost btn-sm" id="retune-btn" type="button">Re-tune</button>
               </div>
             </div>
           </details>
@@ -235,22 +298,10 @@
                 <select id="tts-model-select"></select>
               </label>
               <div class="param-grid param-grid-4">
-                <label class="field" title="Minimum chars before dispatching the very first spoken clause to TTS.">
-                  <span>1st Clause Min</span>
-                  <input type="number" id="chunk-first-min" min="4" max="400" step="4" />
-                </label>
-                <label class="field" title="Minimum chars for subsequent TTS clauses.">
-                  <span>Clause Min</span>
-                  <input type="number" id="chunk-min" min="4" max="600" step="4" />
-                </label>
-                <label class="field" title="Maximum chars before forcing a clause flush to TTS.">
-                  <span>Clause Max</span>
-                  <input type="number" id="chunk-max" min="16" max="1000" step="10" />
-                </label>
-                <label class="field" title="Longest pixel edge for webcam frames sent to VLM.">
-                  <span>Vision Edge (px)</span>
-                  <input type="number" id="vision-max-edge" min="128" max="2048" step="64" />
-                </label>
+                <label class="field"><span>1st Clause Min</span><input type="number" id="chunk-first-min" min="4" max="400" step="4" /></label>
+                <label class="field"><span>Clause Min</span><input type="number" id="chunk-min" min="4" max="600" step="4" /></label>
+                <label class="field"><span>Clause Max</span><input type="number" id="chunk-max" min="16" max="1000" step="10" /></label>
+                <label class="field"><span>Vision Edge (px)</span><input type="number" id="vision-max-edge" min="128" max="2048" step="64" /></label>
               </div>
             </div>
           </details>
@@ -262,6 +313,7 @@
             <div class="rms-wrap">
               <span class="mono muted">mic RMS</span>
               <div class="rms-track"><div class="rms-fill" id="rms-fill"></div></div>
+              <button class="btn btn-ghost btn-sm" id="download-trace-btn" type="button">Export Trace</button>
             </div>
           </div>
 
@@ -274,7 +326,7 @@
           </div>
 
           <div class="wire-block">
-            <div class="wire-title">2. Hidden &lt;think&gt; Trace (heylook thinking_delta)</div>
+            <div class="wire-title">2. Hidden &lt;think&gt; Trace</div>
             <div class="wire-body mono wire-thinking" id="wire-thinking">(disabled)</div>
           </div>
 
@@ -288,10 +340,36 @@
             <div class="wire-title">4. Protocol Event Stream</div>
             <div class="event-log mono" id="event-log"></div>
           </div>
+
+          <details class="tune-drawer" id="drawer-telemetry">
+            <summary>
+              <span>SQLite Turn History</span>
+              <span class="mono muted drawer-summary">persisted</span>
+            </summary>
+            <div class="drawer-body">
+              <div class="telemetry-table-wrap">
+                <table class="telemetry-table">
+                  <thead>
+                    <tr>
+                      <th>Turn</th>
+                      <th>Trigger</th>
+                      <th>STT</th>
+                      <th>TTFT</th>
+                      <th>TTS</th>
+                      <th>1st Frame</th>
+                      <th>KV</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="telemetry-history-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </details>
         </section>
       </aside>
     </main>
 
-    <script src="/static/app.js"></script>
+    <script type="module" src="/static/js/main.js"></script>
   </body>
 </html>

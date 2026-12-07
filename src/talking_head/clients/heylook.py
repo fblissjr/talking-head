@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -31,6 +32,10 @@ from urllib.parse import quote
 import httpx
 
 from talking_head.config import HeylookConfig
+
+logger = logging.getLogger(__name__)
+
+VOICE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 _VOICE_EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
 _PARAM_B_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*[bB](?!\w)")
@@ -361,6 +366,7 @@ class LLMClient(Protocol):
         layer_contrast: float | None = UNSET,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
+        request_id: str | None = None,
     ) -> AsyncIterator[LLMStreamEvent]: ...
 
     async def abort_request(self, request_id: str) -> bool: ...
@@ -402,6 +408,22 @@ def resolve_heylook_api_key(explicit_key: str = "") -> str | None:
         except OSError:
             continue
     return None
+
+
+def build_heylook_headers(
+    explicit_key: str = "",
+    *,
+    backend: str = "heylook_audio",
+    fallback_api_key: str = "",
+) -> dict[str, str]:
+    """Resolve auth headers consistently for heylook LLM, STT, TTS, doctor, and tuner."""
+    if explicit_key.strip():
+        return {"x-api-key": explicit_key.strip()}
+    if backend == "heylook_audio":
+        key = resolve_heylook_api_key(fallback_api_key)
+        if key:
+            return {"x-api-key": key}
+    return {}
 
 
 def build_messages_payload(
@@ -597,8 +619,8 @@ class HeylookMessagesClient:
             models_map = met.get("models")
             if isinstance(models_map, dict):
                 return [str(k) for k in models_map.keys()]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("get_resident_models failed: %s", exc)
         return []
 
     async def get_performance_profile(self, time_range: str = "1h") -> dict[str, Any] | None:
@@ -639,6 +661,7 @@ class HeylookMessagesClient:
         model_id: str,
         *,
         warm: bool = True,
+        warm_vision: bool = False,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Explicitly load a model via POST /v1/models/{id}/load?warm=true.
@@ -653,9 +676,13 @@ class HeylookMessagesClient:
         )
         t0 = time.perf_counter()
         encoded = quote(model_id, safe="")
+        params: dict[str, str] = {"warm": "true" if warm else "false"}
+        if warm_vision:
+            params["warm_vision"] = "true"
+        logger.info("Loading heylook model=%s warm=%s warm_vision=%s", model_id, warm, warm_vision)
         resp = await self._client.post(
             f"/v1/models/{encoded}/load",
-            params={"warm": "true" if warm else "false"},
+            params=params,
             timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=10.0, pool=5.0),
         )
         if resp.status_code >= 400:
@@ -665,13 +692,20 @@ class HeylookMessagesClient:
         # Refresh model metadata so observed `decoding.mode` / `speculative.in_force` populate
         try:
             await self.list_model_info()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Post-load list_model_info failed for %s: %s", model_id, exc)
         payload = resp.json() if resp.content else {}
         if not isinstance(payload, dict):
             payload = {"result": payload}
         payload.setdefault("model_id", model_id)
         payload["elapsed_ms"] = round(elapsed_ms, 1)
+        logger.info(
+            "Model load complete model=%s elapsed_ms=%.1f warm_ms=%s warm_vision_ms=%s",
+            model_id,
+            elapsed_ms,
+            payload.get("warm_ms"),
+            payload.get("warm_vision_ms"),
+        )
         return payload
 
     async def ensure_model_loaded(
@@ -679,6 +713,7 @@ class HeylookMessagesClient:
         model_id: str | None = None,
         *,
         warm: bool = True,
+        warm_vision: bool = False,
     ) -> tuple[str, bool, float]:
         """Ensure `model_id` is resident on heylook, returning `(id, loaded_now, elapsed_ms)`."""
         resolved, _ = await self._resolve_model(model_id)
@@ -686,8 +721,68 @@ class HeylookMessagesClient:
         if resolved in resident:
             self._warmed_model = resolved
             return resolved, False, 0.0
-        res = await self.load_model(resolved, warm=warm)
+        res = await self.load_model(resolved, warm=warm, warm_vision=warm_vision)
         return resolved, True, float(res.get("elapsed_ms") or 0.0)
+
+    async def register_voice(
+        self,
+        model_id: str,
+        name: str,
+        wav_bytes: bytes,
+        *,
+        ref_text: str = "",
+        overwrite: bool = True,
+    ) -> dict[str, Any]:
+        """Register a named voice clip via POST /v1/audio/voices (multipart/form-data)."""
+        clean_name = name.strip()
+        if not VOICE_NAME_RE.match(clean_name):
+            raise ValueError(
+                f"Invalid voice name {name!r}: must match {VOICE_NAME_RE.pattern}"
+            )
+        if not wav_bytes:
+            raise ValueError("Voice registration requires non-empty WAV bytes")
+        data: dict[str, str] = {
+            "model": model_id,
+            "name": clean_name,
+            "overwrite": "true" if overwrite else "false",
+        }
+        if ref_text.strip():
+            data["ref_text"] = ref_text.strip()
+        files = {"file": (f"{clean_name}.wav", wav_bytes, "audio/wav")}
+        logger.info("Registering heylook voice name=%s model=%s bytes=%d", clean_name, model_id, len(wav_bytes))
+        resp = await self._client.post(
+            "/v1/audio/voices",
+            data=data,
+            files=files,
+            timeout=httpx.Timeout(connect=5.0, read=30.0, write=30.0, pool=5.0),
+        )
+        if resp.status_code >= 400:
+            raise self._format_http_error("/v1/audio/voices", resp.status_code, resp.text)
+        body = resp.json() if resp.content else {}
+        try:
+            await self.list_model_info()
+        except Exception as exc:
+            logger.debug("Post-register list_model_info failed: %s", exc)
+        return body if isinstance(body, dict) else {"result": body}
+
+    async def delete_voice(self, model_id: str, name: str) -> dict[str, Any]:
+        """Delete a named voice via DELETE /v1/audio/voices/{model}/{name}."""
+        clean_name = name.strip()
+        if not VOICE_NAME_RE.match(clean_name):
+            raise ValueError(
+                f"Invalid voice name {name!r}: must match {VOICE_NAME_RE.pattern}"
+            )
+        path = f"/v1/audio/voices/{quote(model_id, safe='')}/{quote(clean_name, safe='')}"
+        logger.info("Deleting heylook voice name=%s model=%s", clean_name, model_id)
+        resp = await self._client.delete(path, timeout=10.0)
+        if resp.status_code >= 400:
+            raise self._format_http_error(path, resp.status_code, resp.text)
+        body = resp.json() if resp.content else {"deleted": True}
+        try:
+            await self.list_model_info()
+        except Exception as exc:
+            logger.debug("Post-delete list_model_info failed: %s", exc)
+        return body if isinstance(body, dict) else {"deleted": True}
 
     async def plan_image_sizes(
         self,
@@ -783,6 +878,7 @@ class HeylookMessagesClient:
         layer_contrast: float | None = UNSET,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
+        request_id: str | None = None,
     ) -> AsyncIterator[LLMStreamEvent]:
         resolved_model, meta = await self._resolve_model(model)
         if image_b64 and meta is not None and not meta.supports_vision:
@@ -837,9 +933,17 @@ class HeylookMessagesClient:
         )
 
         # Fresh per-request X-Request-ID enables DELETE /v1/requests/{id} and /reasoning-end.
-        client_req_id = f"th-{uuid.uuid4().hex}"
+        client_req_id = request_id or f"th-{uuid.uuid4().hex}"
         yield LLMStreamEvent(kind="request_id", request_id=client_req_id)
 
+        logger.debug(
+            "heylook stream_turn req=%s model=%s messages=%d has_image=%s think=%s",
+            client_req_id,
+            resolved_model,
+            len(messages),
+            bool(image_b64),
+            want_thinking,
+        )
         max_attempts = 3
         for attempt in range(max_attempts):
             async with self._client.stream(
@@ -860,11 +964,24 @@ class HeylookMessagesClient:
                         delay = max(1.0, min(5.0, float(retry_after_raw)))
                     except ValueError:
                         delay = 1.0 * (attempt + 1)
+                    logger.warning(
+                        "heylook 503 model_overloaded req=%s attempt=%d/%d retrying_in=%.2fs",
+                        client_req_id,
+                        attempt + 1,
+                        max_attempts,
+                        delay,
+                    )
                     await asyncio.sleep(delay)
                     continue
 
                 if resp.status_code >= 400:
                     body = (await resp.aread()).decode("utf-8", errors="replace")
+                    logger.error(
+                        "heylook /v1/messages error req=%s status=%d body=%s",
+                        client_req_id,
+                        resp.status_code,
+                        body[:300],
+                    )
                     raise self._format_http_error("/v1/messages", resp.status_code, body)
 
                 self._warmed_model = resolved_model
@@ -890,8 +1007,10 @@ class HeylookMessagesClient:
         """Send server-side abort to heylookitsanllm (DELETE /v1/requests/{id})."""
         try:
             resp = await self._client.delete(f"/v1/requests/{request_id}", timeout=2.0)
+            logger.info("heylook abort req=%s status=%d", request_id, resp.status_code)
             return resp.status_code < 400
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            logger.warning("heylook abort failed req=%s err=%s", request_id, exc)
             return False
 
     async def end_reasoning(self, request_id: str) -> bool:
@@ -915,20 +1034,22 @@ class MockHeylookClient:
         self._delay = token_delay_s
         self.aborted_ids: list[str] = []
         self.reasoning_ended_ids: list[str] = []
+        self.registered_voices: dict[str, dict[str, Any]] = {}
         self.last_call: dict[str, Any] = {}
+        self._model_meta: dict[str, HeylookModelInfo] = {}
 
     async def list_models(self) -> list[str]:
         return ["mock-mlx-qwen3-vl-8b"]
 
     async def list_model_info(self) -> list[HeylookModelInfo]:
-        return [
-            HeylookModelInfo(
-                id="mock-mlx-qwen3-vl-8b",
-                capabilities={"chat", "vision", "thinking", "thinking_budget"},
-                provider="mlx",
-                decoding_mode="autoregressive",
-            )
-        ]
+        info = HeylookModelInfo(
+            id="mock-mlx-qwen3-vl-8b",
+            capabilities={"chat", "vision", "thinking", "thinking_budget"},
+            provider="mlx",
+            decoding_mode="autoregressive",
+        )
+        self._model_meta[info.id] = info
+        return [info]
 
     def get_cached_model_info(self, model_id: str | None) -> HeylookModelInfo | None:
         return self._model_meta.get(model_id) if model_id else None
@@ -944,17 +1065,44 @@ class MockHeylookClient:
         model_id: str,
         *,
         warm: bool = True,
+        warm_vision: bool = False,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
-        return {"model_id": model_id, "elapsed_ms": 0.0, "warm": warm}
+        return {"model_id": model_id, "elapsed_ms": 0.0, "warm": warm, "warm_vision": warm_vision}
 
     async def ensure_model_loaded(
         self,
         model_id: str | None = None,
         *,
         warm: bool = True,
+        warm_vision: bool = False,
     ) -> tuple[str, bool, float]:
         return (model_id or "mock-mlx-qwen3-vl-8b"), False, 0.0
+
+    async def register_voice(
+        self,
+        model_id: str,
+        name: str,
+        wav_bytes: bytes,
+        *,
+        ref_text: str = "",
+        overwrite: bool = True,
+    ) -> dict[str, Any]:
+        clean_name = name.strip()
+        if not VOICE_NAME_RE.match(clean_name):
+            raise ValueError(f"Invalid voice name {name!r}")
+        rec = {
+            "model": model_id,
+            "name": clean_name,
+            "bytes": len(wav_bytes),
+            "has_ref_text": bool(ref_text.strip()),
+        }
+        self.registered_voices[clean_name] = rec
+        return rec
+
+    async def delete_voice(self, model_id: str, name: str) -> dict[str, Any]:
+        self.registered_voices.pop(name.strip(), None)
+        return {"deleted": True, "model": model_id, "name": name.strip()}
 
     async def plan_image_sizes(
         self,
@@ -981,6 +1129,7 @@ class MockHeylookClient:
         layer_contrast: float | None = UNSET,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
+        request_id: str | None = None,
     ) -> AsyncIterator[LLMStreamEvent]:
         self.last_call = {
             "system_prompt": system_prompt,
@@ -996,8 +1145,9 @@ class MockHeylookClient:
             "presence_penalty": None if presence_penalty is UNSET else presence_penalty,
             "layer_contrast": None if layer_contrast is UNSET else layer_contrast,
             "has_image": bool(image_b64),
+            "request_id": request_id,
         }
-        req_id = f"mock-req-{abs(hash((len(messages), system_prompt[:16]))) % 100000:05d}"
+        req_id = request_id or f"mock-req-{abs(hash((len(messages), system_prompt[:16]))) % 100000:05d}"
         yield LLMStreamEvent(kind="request_id", request_id=req_id)
 
         last_user = messages[-1]["content"] if messages else "hello"

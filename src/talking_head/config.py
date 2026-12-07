@@ -149,6 +149,25 @@ class RendererConfig(BaseModel):
     ] = "default"
 
 
+class StorageConfig(BaseModel):
+    data_dir: str = "data"
+    store_vision_snapshots: bool = False
+
+
+class AuthConfig(BaseModel):
+    mode: Literal["none", "trusted_proxy"] = "none"
+    user_header: str = "Remote-User"
+    email_header: str = "Remote-Email"
+    name_header: str = "Remote-Name"
+    groups_header: str = "Remote-Groups"
+    admin_group: str = "admins"
+
+
+class LoggingConfig(BaseModel):
+    level: str = "INFO"
+    log_file: str = ""
+
+
 class AppConfig(BaseModel):
     orchestrator: OrchestratorConfig = Field(default_factory=OrchestratorConfig)
     heylook: HeylookConfig = Field(default_factory=HeylookConfig)
@@ -156,6 +175,9 @@ class AppConfig(BaseModel):
     tts: TTSConfig = Field(default_factory=TTSConfig)
     vad: VADConfig = Field(default_factory=VADConfig)
     renderer: RendererConfig = Field(default_factory=RendererConfig)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
+    auth: AuthConfig = Field(default_factory=AuthConfig)
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
     # Provenance & empirical telemetry written by `talking-head-tune` into talking-head.tuned.toml.
     tune_meta: dict[str, Any] = Field(default_factory=dict)
 

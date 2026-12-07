@@ -1,0 +1,324 @@
+import { getStored, setStored } from "./storage.js";
+
+function int16BufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function downsampleTo16kPcm16(float32, inputRate) {
+  const ratio = inputRate / 16000;
+  const outLen = Math.floor(float32.length / ratio);
+  const pcm = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const idx = Math.min(float32.length - 1, Math.floor(i * ratio));
+    const s = Math.max(-1, Math.min(1, float32[idx]));
+    pcm[i] = s < 0 ? s * 32768 : s * 32767;
+  }
+  return int16BufferToBase64(pcm.buffer);
+}
+
+export function createCallController({
+  els,
+  audioCtrl,
+  webrtcCtrl,
+  sendJson,
+  logEvent,
+  getSessionId,
+  getWebrtcSupported,
+  getVisionMaxEdge,
+  onUserInteracted,
+  onOpenWorkshop,
+}) {
+  let micWorkletLoaded = false;
+  let micActive = false;
+  let micStream = null;
+  let micNode = null;
+  let micSink = null;
+  let webcamStream = null;
+  let webcamTimer = null;
+  let pushWebcamFrameFn = null;
+  let pttRecording = false;
+  let pttChunks = [];
+  let audioEnv = getStored("audio_env", "speakers") || "speakers";
+
+  function applyAudioEnvUi(env) {
+    audioEnv = env || "speakers";
+    setStored("audio_env", audioEnv);
+    if (els.audioEnvSelect) {
+      els.audioEnvSelect.value = audioEnv;
+    }
+    if (els.pttBtn) {
+      els.pttBtn.classList.toggle("hidden", audioEnv !== "ptt");
+    }
+  }
+  applyAudioEnvUi(audioEnv);
+
+  async function toggleMic() {
+    if (micActive) {
+      micActive = false;
+      els.micBtn.textContent = "Start Mic (VAD)";
+      els.micBtn.classList.remove("active");
+      const wasWebrtc = webrtcCtrl.isActive();
+      if (micNode) micNode.disconnect();
+      if (micSink) micSink.disconnect();
+      if (micStream) micStream.getTracks().forEach((t) => t.stop());
+      micNode = null;
+      micSink = null;
+      micStream = null;
+      els.rmsFill.style.width = "0%";
+      const sid = getSessionId();
+      if (wasWebrtc && sid) {
+        webrtcCtrl.startWebRTC(sid, { userInteracted: true });
+      }
+      logEvent("Mic stopped");
+      return;
+    }
+
+    try {
+      onUserInteracted();
+      const useAgc = audioEnv !== "headphones";
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: useAgc,
+          channelCount: 1,
+        },
+      });
+
+      const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+      const sid = getSessionId();
+      if (getWebrtcSupported() && sid && (!webrtcCtrl.hasFailedOnce() || isIos)) {
+        const [audioTrack] = micStream.getAudioTracks();
+        const ok = await webrtcCtrl.startWebRTC(sid, {
+          micTrack: audioTrack,
+          micMediaStream: micStream,
+          userInteracted: true,
+          micNodeActive: false,
+        });
+        if (ok) {
+          els.avatarVideo.muted = audioCtrl.isMuted();
+          await els.avatarVideo.play().catch(() => {});
+          micActive = true;
+          els.micBtn.textContent = "Mic Live (WebRTC AEC)";
+          els.micBtn.classList.add("active");
+          logEvent("Mic started over WebRTC Opus (browser AEC active)");
+          return;
+        }
+      }
+
+      const audioCtx = audioCtrl.ensureAudioContext();
+      if (audioCtx.state === "suspended") await audioCtx.resume();
+      const src = audioCtx.createMediaStreamSource(micStream);
+      const zeroGain = audioCtx.createGain();
+      zeroGain.gain.value = 0.0;
+      zeroGain.connect(audioCtx.destination);
+      micSink = zeroGain;
+
+      const handlePcmBuffer = (buf) => {
+        if (!micActive) return;
+        if (pttRecording) {
+          pttChunks.push(new Int16Array(buf.slice(0)));
+          return;
+        }
+        if (audioEnv === "ptt") return;
+        // Fix WS headphone barge-in: only half-duplex gate when NOT wearing headphones
+        if (audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
+          return;
+        }
+        sendJson({ type: "audio_pcm", pcm16_b64: int16BufferToBase64(buf) });
+      };
+
+      if (audioCtx.audioWorklet) {
+        if (!micWorkletLoaded) {
+          await audioCtx.audioWorklet.addModule("/static/pcm-worklet.js");
+          micWorkletLoaded = true;
+        }
+        const worklet = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
+        worklet.port.onmessage = (ev) => handlePcmBuffer(ev.data);
+        src.connect(worklet);
+        worklet.connect(zeroGain);
+        micNode = worklet;
+        logEvent(`Mic started via AudioWorklet (env=${audioEnv})`);
+      } else {
+        const proc = audioCtx.createScriptProcessor(4096, 1, 1);
+        proc.onaudioprocess = (e) => {
+          if (!micActive) return;
+          if (audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
+            return;
+          }
+          const input = e.inputBuffer.getChannelData(0);
+          const pcm16_b64 = downsampleTo16kPcm16(input, audioCtx.sampleRate);
+          sendJson({ type: "audio_pcm", pcm16_b64 });
+        };
+        src.connect(proc);
+        proc.connect(zeroGain);
+        micNode = proc;
+        logEvent(`Mic started via ScriptProcessor (env=${audioEnv})`);
+      }
+      micActive = true;
+      els.micBtn.textContent = "Mic Live (VAD)";
+      els.micBtn.classList.add("active");
+    } catch (err) {
+      logEvent(`Mic permission failed: ${err.message}`);
+    }
+  }
+
+  async function toggleWebcam(enabled) {
+    if (!enabled) {
+      if (webcamTimer) clearInterval(webcamTimer);
+      if (webcamStream) webcamStream.getTracks().forEach((t) => t.stop());
+      webcamTimer = null;
+      webcamStream = null;
+      pushWebcamFrameFn = null;
+      els.webcamVideo.classList.add("hidden");
+      els.wireVisionImg.classList.add("hidden");
+      sendJson({ type: "set_config", vision_enabled: false });
+      return;
+    }
+
+    try {
+      webcamStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 } },
+      });
+      els.webcamVideo.srcObject = webcamStream;
+      els.webcamVideo.classList.remove("hidden");
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+
+      const pushFrame = () => {
+        if (!webcamStream || els.webcamVideo.readyState < 2) return;
+        const vw = els.webcamVideo.videoWidth || 640;
+        const vh = els.webcamVideo.videoHeight || 480;
+        const maxEdge = getVisionMaxEdge();
+        const scale = Math.min(1.0, maxEdge / Math.max(vw, vh));
+        const cw = Math.max(2, Math.round(vw * scale));
+        const ch = Math.max(2, Math.round(vh * scale));
+        if (canvas.width !== cw || canvas.height !== ch) {
+          canvas.width = cw;
+          canvas.height = ch;
+        }
+        ctx.drawImage(els.webcamVideo, 0, 0, cw, ch);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+        sendJson({ type: "webcam_frame", jpeg_b64: dataUrl });
+      };
+      pushWebcamFrameFn = pushFrame;
+      pushFrame();
+      webcamTimer = setInterval(pushFrame, 1000);
+      sendJson({ type: "set_config", vision_enabled: true });
+      logEvent("Webcam vision enabled");
+    } catch (err) {
+      els.visionToggle.checked = false;
+      logEvent(`Webcam failed: ${err.message}`);
+    }
+  }
+
+  function renderCastStrip(characters, activeSlug) {
+    if (!els.castStrip) return;
+    els.castStrip.innerHTML = "";
+    characters.forEach((c) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cast-pill" + (c.slug === activeSlug || c.id === activeSlug ? " active" : "");
+      const v = c.active_version || {};
+      btn.textContent = v.name || c.display_name;
+      btn.title = v.tagline || "";
+      btn.addEventListener("click", () => {
+        sendJson({ type: "set_config", character_id: c.id });
+      });
+      els.castStrip.appendChild(btn);
+    });
+    if (onOpenWorkshop) {
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "cast-pill cast-pill-add";
+      addBtn.textContent = "+ Workshop";
+      addBtn.addEventListener("click", onOpenWorkshop);
+      els.castStrip.appendChild(addBtn);
+    }
+  }
+
+  function bindEvents() {
+    els.micBtn.addEventListener("click", toggleMic);
+    els.interruptBtn.addEventListener("click", () => {
+      audioCtrl.resetAudioQueue();
+      sendJson({ type: "abort" });
+    });
+    els.muteBtn.addEventListener("click", () => {
+      const muted = audioCtrl.setMuted(!audioCtrl.isMuted());
+      els.muteBtn.textContent = `Audio: ${muted ? "MUTED" : "ON"}`;
+    });
+    els.clearBtn.addEventListener("click", () => sendJson({ type: "reset_history" }));
+
+    if (els.audioEnvSelect) {
+      els.audioEnvSelect.addEventListener("change", () => {
+        const nextEnv = els.audioEnvSelect.value;
+        applyAudioEnvUi(nextEnv);
+        sendJson({ type: "set_config", audio_env: nextEnv });
+        logEvent(`Audio environment set to ${nextEnv}`);
+      });
+    }
+
+    if (els.pttBtn) {
+      const startPtt = async () => {
+        if (!micActive) await toggleMic();
+        pttChunks = [];
+        pttRecording = true;
+        els.pttBtn.classList.add("active");
+        els.pttBtn.textContent = "Listening... Release to Send";
+      };
+      const stopPtt = () => {
+        if (!pttRecording) return;
+        pttRecording = false;
+        els.pttBtn.classList.remove("active");
+        els.pttBtn.textContent = "Hold to Talk";
+        const total = pttChunks.reduce((acc, a) => acc + a.length, 0);
+        if (total > 1600) {
+          const merged = new Int16Array(total);
+          let off = 0;
+          for (const c of pttChunks) {
+            merged.set(c, off);
+            off += c.length;
+          }
+          sendJson({ type: "ptt_audio", pcm16_b64: int16BufferToBase64(merged.buffer), sample_rate: 16000 });
+        }
+        pttChunks = [];
+      };
+      els.pttBtn.addEventListener("pointerdown", startPtt);
+      els.pttBtn.addEventListener("pointerup", stopPtt);
+      els.pttBtn.addEventListener("pointercancel", stopPtt);
+    }
+
+    els.textForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      onUserInteracted();
+      const text = els.textInput.value.trim();
+      if (!text) return;
+      if (pushWebcamFrameFn) pushWebcamFrameFn();
+      els.textInput.value = "";
+      sendJson({ type: "text_turn", text });
+    });
+
+    els.portraitInput.addEventListener("change", () => {
+      const file = els.portraitInput.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        sendJson({ type: "set_config", portrait_b64: reader.result });
+        logEvent(`Uploaded custom portrait (${file.name})`);
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  return {
+    bindEvents,
+    toggleWebcam,
+    renderCastStrip,
+    applyAudioEnvUi,
+    hasMicNode: () => !!micNode,
+    getAudioEnv: () => audioEnv,
+  };
+}

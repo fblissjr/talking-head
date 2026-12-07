@@ -1,0 +1,211 @@
+import {
+  activateCharacterVersion,
+  createCharacter,
+  exportCharacterBundle,
+  fetchCharacter,
+  fetchCharacters,
+  fetchCharacterVersions,
+  patchCharacter,
+} from "./api.js";
+
+export function createWorkshopController({ els, sendJson, logEvent, onCastUpdated, onCallCharacter }) {
+  let catalog = [];
+  let selectedChar = null;
+  let pendingPortraitB64 = null;
+
+  function setStatus(msg) {
+    if (els.wsStatus) els.wsStatus.textContent = msg;
+  }
+
+  function renderGrid() {
+    if (!els.wsGrid) return;
+    els.wsGrid.innerHTML = "";
+    catalog.forEach((c) => {
+      const v = c.active_version || {};
+      const card = document.createElement("div");
+      card.className = "char-card" + (selectedChar && selectedChar.id === c.id ? " active" : "");
+
+      const thumb = document.createElement("div");
+      thumb.className = "char-thumb";
+      if (c.portrait_url) {
+        const img = document.createElement("img");
+        img.src = c.portrait_url;
+        img.alt = v.name || c.display_name;
+        thumb.appendChild(img);
+      } else {
+        thumb.textContent = (v.name || c.display_name || "?").slice(0, 2).toUpperCase();
+      }
+
+      const info = document.createElement("div");
+      info.className = "char-card-info";
+      const title = document.createElement("div");
+      title.className = "char-card-name";
+      title.textContent = v.name || c.display_name;
+      const sub = document.createElement("div");
+      sub.className = "char-card-tag";
+      sub.textContent = v.tagline || c.slug;
+      const meta = document.createElement("div");
+      meta.className = "char-card-meta mono";
+      meta.textContent = `v${v.version_num || 1} · ${v.voice_id || "default"}${c.is_builtin ? " · built-in" : ""}`;
+      info.append(title, sub, meta);
+
+      card.append(thumb, info);
+      card.addEventListener("click", () => selectCharacter(c.id));
+      els.wsGrid.appendChild(card);
+    });
+  }
+
+  async function refreshCatalog(selectId = null) {
+    const data = await fetchCharacters();
+    catalog = Array.isArray(data.characters) ? data.characters : [];
+    renderGrid();
+    onCastUpdated?.(catalog);
+    const targetId = selectId || (selectedChar && selectedChar.id) || (catalog[0] && catalog[0].id);
+    if (targetId) {
+      await selectCharacter(targetId);
+    }
+  }
+
+  async function selectCharacter(charId) {
+    const char = await fetchCharacter(charId);
+    selectedChar = char;
+    pendingPortraitB64 = null;
+    const v = char.active_version || {};
+
+    els.wsCharTitle.textContent = v.name || char.display_name;
+    els.wsCharMeta.textContent = `id=${char.id} · slug=${char.slug} · v${v.version_num || 1} · rev=${char.row_version} · memories=${char.memory_count || 0}`;
+    els.wsName.value = v.name || "";
+    els.wsTagline.value = v.tagline || "";
+    els.wsGreeting.value = v.greeting || "";
+    els.wsBadge.value = v.badge || "CUSTOM · LIVE";
+    els.wsSystemPrompt.value = v.system_prompt || "";
+    els.wsVoiceId.value = v.voice_id || "default";
+    els.wsTtsInstruct.value = v.tts_instruct || "";
+    els.wsSpeed.value = v.speech_speed ?? 1.0;
+
+    if (char.portrait_url) {
+      els.wsPortraitPreview.src = char.portrait_url;
+      els.wsPortraitPreview.classList.remove("hidden");
+    } else {
+      els.wsPortraitPreview.classList.add("hidden");
+    }
+
+    renderGrid();
+    await loadVersions(char.id);
+    setStatus("loaded");
+  }
+
+  async function loadVersions(charId) {
+    const data = await fetchCharacterVersions(charId);
+    const versions = Array.isArray(data.versions) ? data.versions : [];
+    els.wsVersionsList.innerHTML = "";
+    versions.forEach((v) => {
+      const row = document.createElement("div");
+      row.className = "version-row" + (v.is_active ? " active" : "");
+      const lbl = document.createElement("span");
+      lbl.className = "mono";
+      lbl.textContent = `v${v.version_num} · ${v.change_note || "edit"} (${v.created_at.slice(0, 16)})`;
+      row.appendChild(lbl);
+      if (!v.is_active) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-ghost btn-sm";
+        btn.textContent = "Activate";
+        btn.addEventListener("click", async () => {
+          try {
+            const updated = await activateCharacterVersion(selectedChar.id, v.id, selectedChar.row_version);
+            selectedChar = updated;
+            await refreshCatalog(updated.id);
+            logEvent(`Activated v${v.version_num} for ${updated.display_name}`);
+          } catch (err) {
+            setStatus(`error: ${err.message}`);
+          }
+        });
+        row.appendChild(btn);
+      } else {
+        const tag = document.createElement("span");
+        tag.className = "pill";
+        tag.textContent = "active";
+        row.appendChild(tag);
+      }
+      els.wsVersionsList.appendChild(row);
+    });
+  }
+
+  function bindEvents() {
+    els.wsPortraitInput.addEventListener("change", () => {
+      const file = els.wsPortraitInput.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        pendingPortraitB64 = reader.result;
+        els.wsPortraitPreview.src = pendingPortraitB64;
+        els.wsPortraitPreview.classList.remove("hidden");
+        setStatus("portrait staged (click Save New Version)");
+      };
+      reader.readAsDataURL(file);
+    });
+
+    els.wsNewBtn.addEventListener("click", async () => {
+      const name = prompt("New character name:", "Captain Ember");
+      if (!name || !name.trim()) return;
+      try {
+        const created = await createCharacter({
+          name: name.trim(),
+          tagline: "Freshly forged in Workshop",
+          system_prompt: `You are ${name.trim()} on a live video call. Keep replies to 1-3 short spoken sentences with zero markdown or asterisks.`,
+          badge: `${name.trim().toUpperCase().slice(0, 14)} · LIVE`,
+        });
+        logEvent(`Created character ${created.display_name}`);
+        await refreshCatalog(created.id);
+      } catch (err) {
+        setStatus(`create failed: ${err.message}`);
+      }
+    });
+
+    els.wsSaveBtn.addEventListener("click", async () => {
+      if (!selectedChar) return;
+      setStatus("saving...");
+      try {
+        const payload = {
+          row_version: selectedChar.row_version,
+          name: els.wsName.value.trim(),
+          tagline: els.wsTagline.value.trim(),
+          greeting: els.wsGreeting.value.trim(),
+          badge: els.wsBadge.value.trim(),
+          system_prompt: els.wsSystemPrompt.value,
+          voice_id: els.wsVoiceId.value.trim() || "default",
+          tts_instruct: els.wsTtsInstruct.value.trim(),
+          speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
+          change_note: "Workshop save",
+        };
+        if (pendingPortraitB64) payload.portrait_b64 = pendingPortraitB64;
+        const updated = await patchCharacter(selectedChar.id, payload);
+        pendingPortraitB64 = null;
+        logEvent(`Saved ${updated.display_name} v${updated.active_version?.version_num}`);
+        await refreshCatalog(updated.id);
+      } catch (err) {
+        setStatus(`save failed: ${err.message}`);
+      }
+    });
+
+    els.wsExportBtn.addEventListener("click", async () => {
+      if (!selectedChar) return;
+      try {
+        const res = await exportCharacterBundle(selectedChar.id);
+        setStatus(`exported -> ${res.exported_dir}`);
+        logEvent(`Exported ${selectedChar.display_name} bundle to ${res.exported_dir}`);
+      } catch (err) {
+        setStatus(`export failed: ${err.message}`);
+      }
+    });
+
+    els.wsCallNowBtn.addEventListener("click", () => {
+      if (!selectedChar) return;
+      sendJson({ type: "set_config", character_id: selectedChar.id });
+      onCallCharacter?.(selectedChar);
+    });
+  }
+
+  return { bindEvents, refreshCatalog };
+}

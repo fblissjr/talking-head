@@ -15,6 +15,8 @@ import argparse
 import asyncio
 import base64
 import json
+import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -22,12 +24,16 @@ import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from talking_head.config import RendererConfig, load_config
+from talking_head.logging_setup import configure_logging, normalize_log_level, uvicorn_log_level
 from talking_head.protocol import (
+    BoundedIdSet,
     RenderAbortRequest,
     RenderChunkRequest,
     RenderConfigureRequest,
 )
 from talking_head.renderer.base import AvatarBackend, create_renderer_backend, query_cuda_vram_mb
+
+logger = logging.getLogger(__name__)
 
 
 def create_renderer_app(config: RendererConfig) -> FastAPI:
@@ -55,7 +61,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
         await ws.accept()
         send_lock = asyncio.Lock()
         chunk_queue: asyncio.Queue[RenderChunkRequest | None] = asyncio.Queue()
-        aborted_turns: set[str] = set()
+        aborted_turns = BoundedIdSet(256)
         speaking_turns: set[str] = set()
         current_turn_id: str | None = None
         current_render_task: asyncio.Task[None] | None = None
@@ -158,6 +164,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                         await chunk_queue.put(chunk_req)
                 elif msg_type == "abort":
                     abort_req = RenderAbortRequest.model_validate(data)
+                    logger.info("Renderer WS abort turn=%s", abort_req.turn_id)
                     aborted_turns.add(abort_req.turn_id)
                     speaking_turns.discard(abort_req.turn_id)
                     await backend.abort(abort_req.turn_id)
@@ -188,9 +195,17 @@ def main() -> None:
     parser.add_argument("--backend", type=str, default=None, choices=["mock", "musetalk", "flashhead_lite"])
     parser.add_argument("--host", type=str, default=None)
     parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--log-level", type=str, default=None, help="DEBUG, INFO, WARNING, ERROR")
+    parser.add_argument("--log-file", type=str, default=None, help="Optional rotating log file path")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    lvl = normalize_log_level(args.log_level or getattr(cfg.logging, "level", None))
+    log_file = args.log_file or getattr(cfg.logging, "log_file", None)
+    if lvl == "DEBUG":
+        os.environ.setdefault("TORCH_LOGS", "recompiles")
+    configure_logging(level=lvl, log_file=log_file or None, component="renderer")
+
     rcfg = cfg.renderer
     if args.backend:
         rcfg.backend = args.backend  # type: ignore[assignment]
@@ -200,7 +215,7 @@ def main() -> None:
         rcfg.port = args.port
 
     app = create_renderer_app(rcfg)
-    uvicorn.run(app, host=rcfg.host, port=rcfg.port)
+    uvicorn.run(app, host=rcfg.host, port=rcfg.port, log_level=uvicorn_log_level(lvl))
 
 
 if __name__ == "__main__":

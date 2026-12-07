@@ -1,5 +1,7 @@
 # Architecture: Two-Machine Real-Time Talking Head
 
+> **Current Wave 1+ Spec:** See [`docs/MASTER_ARCHITECTURE.md`](MASTER_ARCHITECTURE.md) for the current Ubuntu-hosted architecture (where the Ubuntu RTX 4090 box runs the orchestrator, SQLite3 WAL + blob store, and GPU renderer while the Mac runs `heylookitsanllm`), along with the 4 plugin interfaces and Homelab SSO guide. This document covers the original two-machine pipeline split, latency budget, and 4090 renderer backend wiring.
+
 `talking-head` splits the pipeline cleanly across an **Apple Silicon Mac** (running `heylookitsanllm` + orchestrator + X-Ray UI) and a **CUDA / RTX 4090 box** (running only the neural face renderer).
 
 ```

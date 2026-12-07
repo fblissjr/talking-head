@@ -1,0 +1,1098 @@
+"""Relational repository for profiles, versioned characters, memories, bundles, and turn telemetry."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import sqlite3
+import uuid
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+
+from talking_head.db.blobs import BlobStore
+from talking_head.db.database import Database, utc_now_iso
+from talking_head.protocol import DEFAULT_PERSONAS, Persona, TurnMetrics
+
+_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+class ConflictError(RuntimeError):
+    """Raised on optimistic-concurrency row_version mismatch (HTTP 409)."""
+
+
+class NotFoundError(KeyError):
+    """Raised when a requested entity does not exist (HTTP 404)."""
+
+
+def _slugify(raw: str) -> str:
+    slug = _SLUG_RE.sub("-", raw.strip().lower()).strip("-_")
+    return slug or f"char-{uuid.uuid4().hex[:6]}"
+
+
+def _json_loads_safe(raw: str | None, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return default
+
+
+def _toml_escape(text: str) -> str:
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return f'"{escaped}"'
+
+
+def _toml_multiline(text: str) -> str:
+    if "\n" not in text:
+        return _toml_escape(text)
+    safe = text.replace('"""', '\\"\\"\\"')
+    return f'"""\n{safe}\n"""'
+
+
+class Repository:
+    def __init__(self, db: Database, blobs: BlobStore) -> None:
+        self._db = db
+        self._blobs = blobs
+
+    # ── Profiles ──────────────────────────────────────────────────────────
+
+    def ensure_default_profile(self) -> dict[str, Any]:
+        existing = self.get_profile("family")
+        if existing is not None:
+            return existing
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO profiles(id, display_name, role, prefs_json, created_at, updated_at)
+                VALUES ('family', 'Family', 'admin', '{}', ?, ?)
+                ON CONFLICT(id) DO NOTHING
+                """,
+                (now, now),
+            )
+        return self.get_profile("family") or {"id": "family", "display_name": "Family", "role": "admin", "prefs": {}}
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        with self._db.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, display_name, role, external_sub, email, prefs_json, created_at, updated_at "
+                "FROM profiles ORDER BY CASE WHEN id='family' THEN 0 ELSE 1 END, created_at ASC"
+            ).fetchall()
+        return [self._hydrate_profile(r) for r in rows]
+
+    def get_profile(self, profile_id: str) -> dict[str, Any] | None:
+        with self._db.read_conn() as conn:
+            row = conn.execute(
+                "SELECT id, display_name, role, external_sub, email, prefs_json, created_at, updated_at "
+                "FROM profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+        return self._hydrate_profile(row) if row is not None else None
+
+    def create_profile(
+        self,
+        *,
+        display_name: str,
+        role: str = "member",
+        profile_id: str | None = None,
+        prefs: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        pid = _slugify(profile_id or display_name)
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            # Disambiguate slug if needed when profile_id wasn't pinned
+            if profile_id is None and conn.execute("SELECT 1 FROM profiles WHERE id = ?", (pid,)).fetchone():
+                pid = f"{pid}-{uuid.uuid4().hex[:4]}"
+            conn.execute(
+                """
+                INSERT INTO profiles(id, display_name, role, prefs_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (pid, display_name.strip() or pid, role, json.dumps(prefs or {}), now, now),
+            )
+        return self.get_profile(pid)  # type: ignore[return-value]
+
+    def resolve_or_create_sso_profile(
+        self,
+        *,
+        external_sub: str,
+        display_name: str,
+        email: str | None = None,
+        role: str = "member",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            existing = conn.execute(
+                "SELECT id FROM profiles WHERE external_sub = ?", (external_sub,)
+            ).fetchone()
+            if existing is not None:
+                pid = str(existing["id"])
+                conn.execute(
+                    "UPDATE profiles SET display_name = ?, email = ?, role = ?, updated_at = ? WHERE id = ?",
+                    (display_name, email, role, now, pid),
+                )
+            else:
+                pid = _slugify(external_sub)
+                if conn.execute("SELECT 1 FROM profiles WHERE id = ?", (pid,)).fetchone():
+                    pid = f"{pid}-{uuid.uuid4().hex[:4]}"
+                conn.execute(
+                    """
+                    INSERT INTO profiles(id, display_name, role, external_sub, email, prefs_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, '{}', ?, ?)
+                    """,
+                    (pid, display_name, role, external_sub, email, now, now),
+                )
+        return self.get_profile(pid)  # type: ignore[return-value]
+
+    @staticmethod
+    def _hydrate_profile(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "display_name": row["display_name"],
+            "role": row["role"],
+            "external_sub": row["external_sub"],
+            "email": row["email"],
+            "prefs": _json_loads_safe(row["prefs_json"], {}),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    # ── Built-in Seeding ──────────────────────────────────────────────────
+
+    def seed_defaults(self) -> None:
+        self.ensure_default_profile()
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            for slug, p in DEFAULT_PERSONAS.items():
+                exists = conn.execute(
+                    "SELECT id FROM characters WHERE id = ? OR slug = ?", (slug, slug)
+                ).fetchone()
+                if exists is not None:
+                    continue
+                input_id = f"in-{slug}-builtin"
+                ver_id = f"ver-{slug}-1"
+                overrides = {"qwen3_tts": {"instruct": p.tts_instruct}} if p.tts_instruct else {}
+                conn.execute(
+                    """
+                    INSERT INTO characters(
+                        id, slug, display_name, active_version_id,
+                        is_builtin, tags_json, memory_enabled, row_version,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 1, '["builtin"]', 1, 1, ?, ?)
+                    """,
+                    (slug, slug, p.name, ver_id, now, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO character_inputs(
+                        id, character_id, input_kind, raw_idea_text, created_at
+                    ) VALUES (?, ?, 'builtin', ?, ?)
+                    """,
+                    (input_id, slug, p.tagline, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO character_versions(
+                        id, character_id, version_num, source_input_id, change_note,
+                        name, tagline, badge, system_prompt,
+                        voice_mode, voice_id, engine_overrides_json, created_at
+                    ) VALUES (?, ?, 1, ?, 'Seeded built-in persona', ?, ?, ?, ?, 'custom_voice', ?, ?, ?)
+                    """,
+                    (
+                        ver_id,
+                        slug,
+                        input_id,
+                        p.name,
+                        p.tagline,
+                        p.badge,
+                        p.system_prompt,
+                        p.voice or "default",
+                        json.dumps(overrides),
+                        now,
+                    ),
+                )
+
+    # ── Characters & Versioning ───────────────────────────────────────────
+
+    def list_characters(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
+        where = "" if include_archived else "WHERE c.archived_at IS NULL"
+        sql = f"""
+            SELECT c.*,
+                   v.version_num, v.name AS v_name, v.tagline AS v_tagline, v.badge AS v_badge,
+                   v.greeting AS v_greeting, v.system_prompt AS v_system_prompt,
+                   v.primary_portrait_sha256, v.voice_mode, v.voice_id, v.voice_ref_sha256,
+                   v.voice_ref_text, v.speech_speed, v.speech_pitch_semitones, v.voice_fx_preset,
+                   v.engine_overrides_json, v.vision_policy_json, v.starter_hooks_json, v.extras_json
+            FROM characters c
+            LEFT JOIN character_versions v ON v.id = c.active_version_id
+            {where}
+            ORDER BY c.is_builtin DESC, c.updated_at DESC
+        """
+        with self._db.read_conn() as conn:
+            rows = conn.execute(sql).fetchall()
+        return [self._hydrate_character_summary(r) for r in rows]
+
+    def get_character(self, character_id: str) -> dict[str, Any] | None:
+        sql = """
+            SELECT c.*,
+                   v.version_num, v.parent_version_id, v.source_input_id, v.change_note,
+                   v.generator_model, v.name AS v_name, v.tagline AS v_tagline, v.badge AS v_badge,
+                   v.greeting AS v_greeting, v.system_prompt AS v_system_prompt,
+                   v.primary_portrait_sha256, v.voice_mode, v.voice_id, v.voice_ref_sha256,
+                   v.voice_ref_text, v.speech_speed, v.speech_pitch_semitones, v.voice_fx_preset,
+                   v.engine_overrides_json, v.vision_policy_json, v.starter_hooks_json,
+                   v.extras_json, v.created_at AS v_created_at
+            FROM characters c
+            LEFT JOIN character_versions v ON v.id = c.active_version_id
+            WHERE c.id = ? OR c.slug = ?
+        """
+        with self._db.read_conn() as conn:
+            row = conn.execute(sql, (character_id, character_id)).fetchone()
+            if row is None:
+                return None
+            poses = []
+            if row["active_version_id"]:
+                poses = [
+                    {
+                        "pose_key": pr["pose_key"],
+                        "blob_sha256": pr["blob_sha256"],
+                        "crop": _json_loads_safe(pr["crop_json"], {}),
+                        "sort_order": pr["sort_order"],
+                        "url": f"/api/blobs/{pr['blob_sha256']}",
+                    }
+                    for pr in conn.execute(
+                        "SELECT * FROM character_poses WHERE version_id = ? ORDER BY sort_order ASC, pose_key ASC",
+                        (row["active_version_id"],),
+                    ).fetchall()
+                ]
+            mem_cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM character_memories WHERE character_id = ? AND active = 1",
+                (row["id"],),
+            ).fetchone()
+            ver_cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM character_versions WHERE character_id = ?",
+                (row["id"],),
+            ).fetchone()
+
+        out = self._hydrate_character_summary(row)
+        out["poses"] = poses
+        out["memory_count"] = int(mem_cnt_row["cnt"]) if mem_cnt_row else 0
+        out["version_count"] = int(ver_cnt_row["cnt"]) if ver_cnt_row else 1
+        return out
+
+    def create_character(
+        self,
+        *,
+        name: str,
+        system_prompt: str,
+        tagline: str = "",
+        badge: str = "CUSTOM · LIVE",
+        greeting: str = "",
+        slug: str | None = None,
+        tags: list[str] | None = None,
+        voice_mode: str = "custom_voice",
+        voice_id: str = "default",
+        tts_instruct: str = "",
+        voice_ref_sha256: str | None = None,
+        voice_ref_text: str = "",
+        primary_portrait_sha256: str | None = None,
+        speech_speed: float = 1.0,
+        speech_pitch_semitones: float = 0.0,
+        voice_fx_preset: str = "none",
+        engine_overrides: dict[str, Any] | None = None,
+        vision_policy: dict[str, Any] | None = None,
+        starter_hooks: list[str] | None = None,
+        input_kind: str = "manual",
+        raw_idea_text: str = "",
+        change_note: str = "Initial version",
+    ) -> dict[str, Any]:
+        char_id = uuid.uuid4().hex[:12]
+        chosen_slug = _slugify(slug or name)
+        input_id = f"in-{uuid.uuid4().hex[:10]}"
+        ver_id = f"ver-{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+
+        overrides = dict(engine_overrides or {})
+        if tts_instruct.strip():
+            overrides.setdefault("qwen3_tts", {})["instruct"] = tts_instruct.strip()
+
+        with self._db.write_tx() as conn:
+            if conn.execute("SELECT 1 FROM characters WHERE slug = ?", (chosen_slug,)).fetchone():
+                chosen_slug = f"{chosen_slug}-{char_id[:4]}"
+            conn.execute(
+                """
+                INSERT INTO characters(
+                    id, slug, display_name, active_version_id, is_builtin,
+                    tags_json, memory_enabled, row_version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 0, ?, 1, 1, ?, ?)
+                """,
+                (char_id, chosen_slug, name.strip(), ver_id, json.dumps(tags or []), now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO character_inputs(
+                    id, character_id, input_kind, source_blob_sha256, voice_blob_sha256,
+                    raw_idea_text, voice_transcript, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    input_id,
+                    char_id,
+                    input_kind,
+                    primary_portrait_sha256,
+                    voice_ref_sha256,
+                    raw_idea_text,
+                    voice_ref_text,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO character_versions(
+                    id, character_id, version_num, parent_version_id, source_input_id, change_note,
+                    name, tagline, badge, greeting, system_prompt, primary_portrait_sha256,
+                    voice_mode, voice_id, voice_ref_sha256, voice_ref_text,
+                    speech_speed, speech_pitch_semitones, voice_fx_preset,
+                    engine_overrides_json, vision_policy_json, starter_hooks_json, created_at
+                ) VALUES (?, ?, 1, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ver_id,
+                    char_id,
+                    input_id,
+                    change_note,
+                    name.strip(),
+                    tagline.strip(),
+                    badge.strip() or "CUSTOM · LIVE",
+                    greeting.strip(),
+                    system_prompt,
+                    primary_portrait_sha256,
+                    voice_mode,
+                    voice_id or "default",
+                    voice_ref_sha256,
+                    voice_ref_text,
+                    float(speech_speed),
+                    float(speech_pitch_semitones),
+                    voice_fx_preset,
+                    json.dumps(overrides),
+                    json.dumps(vision_policy or {}),
+                    json.dumps(starter_hooks or []),
+                    now,
+                ),
+            )
+            if primary_portrait_sha256:
+                conn.execute(
+                    "INSERT INTO character_poses(version_id, pose_key, blob_sha256, sort_order) "
+                    "VALUES (?, 'default', ?, 0)",
+                    (ver_id, primary_portrait_sha256),
+                )
+        return self.get_character(char_id)  # type: ignore[return-value]
+
+    def patch_character(
+        self,
+        character_id: str,
+        *,
+        row_version: int,
+        updates: dict[str, Any],
+        change_note: str = "Updated in Workshop",
+    ) -> dict[str, Any]:
+        """Field-scoped character update producing a new immutable character_version."""
+        current = self.get_character(character_id)
+        if current is None:
+            raise NotFoundError(f"Character not found: {character_id}")
+
+        char_pk = current["id"]
+        now = utc_now_iso()
+        cur_ver = current["active_version"] or {}
+
+        next_name = str(updates.get("name", cur_ver.get("name", current["display_name"]))).strip()
+        next_tagline = str(updates.get("tagline", cur_ver.get("tagline", ""))).strip()
+        next_badge = str(updates.get("badge", cur_ver.get("badge", "LIVE"))).strip()
+        next_greeting = str(updates.get("greeting", cur_ver.get("greeting", ""))).strip()
+        next_prompt = str(updates.get("system_prompt", cur_ver.get("system_prompt", "")))
+        next_voice_mode = str(updates.get("voice_mode", cur_ver.get("voice_mode", "custom_voice")))
+        next_voice_id = str(updates.get("voice_id", cur_ver.get("voice_id", "default"))).strip() or "default"
+        next_portrait = updates.get("primary_portrait_sha256", cur_ver.get("primary_portrait_sha256"))
+        next_voice_ref = updates.get("voice_ref_sha256", cur_ver.get("voice_ref_sha256"))
+        next_voice_ref_text = str(updates.get("voice_ref_text", cur_ver.get("voice_ref_text", "")))
+        next_speed = float(updates.get("speech_speed", cur_ver.get("speech_speed", 1.0)))
+        next_pitch = float(updates.get("speech_pitch_semitones", cur_ver.get("speech_pitch_semitones", 0.0)))
+        next_fx = str(updates.get("voice_fx_preset", cur_ver.get("voice_fx_preset", "none")))
+        next_tags = updates.get("tags", current.get("tags", []))
+        next_memory_enabled = int(bool(updates.get("memory_enabled", current.get("memory_enabled", True))))
+
+        overrides = dict(cur_ver.get("engine_overrides") or {})
+        if isinstance(updates.get("engine_overrides"), dict):
+            overrides.update(updates["engine_overrides"])
+        if "tts_instruct" in updates:
+            qtts = dict(overrides.get("qwen3_tts") or {})
+            qtts["instruct"] = str(updates["tts_instruct"] or "").strip()
+            overrides["qwen3_tts"] = qtts
+
+        vision_policy = dict(cur_ver.get("vision_policy") or {})
+        if isinstance(updates.get("vision_policy"), dict):
+            vision_policy.update(updates["vision_policy"])
+
+        starter_hooks = updates.get("starter_hooks", cur_ver.get("starter_hooks", []))
+
+        with self._db.write_tx() as conn:
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(version_num), 0) AS max_v FROM character_versions WHERE character_id = ?",
+                (char_pk,),
+            ).fetchone()
+            next_vnum = int(max_row["max_v"]) + 1
+            new_ver_id = f"ver-{uuid.uuid4().hex[:10]}"
+
+            conn.execute(
+                """
+                INSERT INTO character_versions(
+                    id, character_id, version_num, parent_version_id, source_input_id, change_note,
+                    name, tagline, badge, greeting, system_prompt, primary_portrait_sha256,
+                    voice_mode, voice_id, voice_ref_sha256, voice_ref_text,
+                    speech_speed, speech_pitch_semitones, voice_fx_preset,
+                    engine_overrides_json, vision_policy_json, starter_hooks_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_ver_id,
+                    char_pk,
+                    next_vnum,
+                    cur_ver.get("id"),
+                    cur_ver.get("source_input_id"),
+                    change_note,
+                    next_name,
+                    next_tagline,
+                    next_badge,
+                    next_greeting,
+                    next_prompt,
+                    next_portrait,
+                    next_voice_mode,
+                    next_voice_id,
+                    next_voice_ref,
+                    next_voice_ref_text,
+                    next_speed,
+                    next_pitch,
+                    next_fx,
+                    json.dumps(overrides),
+                    json.dumps(vision_policy),
+                    json.dumps(starter_hooks),
+                    now,
+                ),
+            )
+
+            # Copy prior poses forward, then update default if primary_portrait changed
+            if cur_ver.get("id"):
+                prior_poses = conn.execute(
+                    "SELECT pose_key, blob_sha256, crop_json, sort_order FROM character_poses WHERE version_id = ?",
+                    (cur_ver["id"],),
+                ).fetchall()
+                for pr in prior_poses:
+                    conn.execute(
+                        "INSERT INTO character_poses(version_id, pose_key, blob_sha256, crop_json, sort_order) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (new_ver_id, pr["pose_key"], pr["blob_sha256"], pr["crop_json"], pr["sort_order"]),
+                    )
+            if next_portrait:
+                conn.execute(
+                    """
+                    INSERT INTO character_poses(version_id, pose_key, blob_sha256, sort_order)
+                    VALUES (?, 'default', ?, 0)
+                    ON CONFLICT(version_id, pose_key) DO UPDATE SET blob_sha256 = excluded.blob_sha256
+                    """,
+                    (new_ver_id, next_portrait),
+                )
+
+            updated = conn.execute(
+                """
+                UPDATE characters
+                SET display_name = ?,
+                    active_version_id = ?,
+                    tags_json = ?,
+                    memory_enabled = ?,
+                    row_version = row_version + 1,
+                    updated_at = ?
+                WHERE id = ? AND row_version = ?
+                RETURNING *
+                """,
+                (
+                    next_name,
+                    new_ver_id,
+                    json.dumps(next_tags),
+                    next_memory_enabled,
+                    now,
+                    char_pk,
+                    row_version,
+                ),
+            ).fetchone()
+            if updated is None:
+                raise ConflictError(
+                    f"Character {char_pk} modified concurrently (expected row_version={row_version})"
+                )
+
+        return self.get_character(char_pk)  # type: ignore[return-value]
+
+    def list_versions(self, character_id: str) -> list[dict[str, Any]]:
+        char = self.get_character(character_id)
+        if char is None:
+            raise NotFoundError(f"Character not found: {character_id}")
+        with self._db.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM character_versions WHERE character_id = ? ORDER BY version_num DESC",
+                (char["id"],),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "character_id": r["character_id"],
+                "version_num": r["version_num"],
+                "parent_version_id": r["parent_version_id"],
+                "change_note": r["change_note"],
+                "name": r["name"],
+                "tagline": r["tagline"],
+                "badge": r["badge"],
+                "greeting": r["greeting"],
+                "system_prompt": r["system_prompt"],
+                "primary_portrait_sha256": r["primary_portrait_sha256"],
+                "voice_mode": r["voice_mode"],
+                "voice_id": r["voice_id"],
+                "speech_speed": r["speech_speed"],
+                "speech_pitch_semitones": r["speech_pitch_semitones"],
+                "voice_fx_preset": r["voice_fx_preset"],
+                "engine_overrides": _json_loads_safe(r["engine_overrides_json"], {}),
+                "is_active": r["id"] == char["active_version_id"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def activate_version(self, character_id: str, version_id: str, *, row_version: int) -> dict[str, Any]:
+        char = self.get_character(character_id)
+        if char is None:
+            raise NotFoundError(f"Character not found: {character_id}")
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            vrow = conn.execute(
+                "SELECT id, name FROM character_versions WHERE id = ? AND character_id = ?",
+                (version_id, char["id"]),
+            ).fetchone()
+            if vrow is None:
+                raise NotFoundError(f"Version {version_id} not found for {character_id}")
+            updated = conn.execute(
+                """
+                UPDATE characters
+                SET active_version_id = ?, display_name = ?, row_version = row_version + 1, updated_at = ?
+                WHERE id = ? AND row_version = ?
+                RETURNING id
+                """,
+                (version_id, vrow["name"], now, char["id"], row_version),
+            ).fetchone()
+            if updated is None:
+                raise ConflictError(f"Conflict activating version for {character_id}")
+        return self.get_character(char["id"])  # type: ignore[return-value]
+
+    def archive_character(self, character_id: str, *, row_version: int) -> None:
+        char = self.get_character(character_id)
+        if char is None:
+            raise NotFoundError(f"Character not found: {character_id}")
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            updated = conn.execute(
+                """
+                UPDATE characters
+                SET archived_at = ?, row_version = row_version + 1, updated_at = ?
+                WHERE id = ? AND row_version = ?
+                RETURNING id
+                """,
+                (now, now, char["id"], row_version),
+            ).fetchone()
+            if updated is None:
+                raise ConflictError(f"Conflict archiving {character_id}")
+
+    def to_persona(self, character_id: str) -> Persona | None:
+        char = self.get_character(character_id)
+        if char is None or not char.get("active_version"):
+            return None
+        v = char["active_version"]
+        qtts = (v.get("engine_overrides") or {}).get("qwen3_tts") or {}
+        return Persona(
+            id=char["slug"],
+            name=v["name"],
+            tagline=v["tagline"],
+            system_prompt=v["system_prompt"],
+            voice=v["voice_id"] or "default",
+            tts_instruct=str(qtts.get("instruct") or ""),
+            badge=v["badge"] or "LIVE",
+        )
+
+    @staticmethod
+    def _hydrate_character_summary(row: sqlite3.Row) -> dict[str, Any]:
+        overrides = _json_loads_safe(row["engine_overrides_json"], {})
+        qtts = overrides.get("qwen3_tts") if isinstance(overrides, dict) else {}
+        tts_instruct = str((qtts or {}).get("instruct") or "")
+        portrait_sha = row["primary_portrait_sha256"]
+        return {
+            "id": row["id"],
+            "slug": row["slug"],
+            "display_name": row["display_name"],
+            "active_version_id": row["active_version_id"],
+            "is_builtin": bool(row["is_builtin"]),
+            "tags": _json_loads_safe(row["tags_json"], []),
+            "memory_enabled": bool(row["memory_enabled"]),
+            "row_version": int(row["row_version"]),
+            "archived_at": row["archived_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "portrait_url": f"/api/blobs/{portrait_sha}" if portrait_sha else None,
+            "active_version": {
+                "id": row["active_version_id"],
+                "version_num": row["version_num"],
+                "name": row["v_name"],
+                "tagline": row["v_tagline"],
+                "badge": row["v_badge"],
+                "greeting": row["v_greeting"],
+                "system_prompt": row["v_system_prompt"],
+                "primary_portrait_sha256": portrait_sha,
+                "voice_mode": row["voice_mode"],
+                "voice_id": row["voice_id"],
+                "tts_instruct": tts_instruct,
+                "voice_ref_sha256": row["voice_ref_sha256"],
+                "voice_ref_text": row["voice_ref_text"],
+                "speech_speed": row["speech_speed"],
+                "speech_pitch_semitones": row["speech_pitch_semitones"],
+                "voice_fx_preset": row["voice_fx_preset"],
+                "engine_overrides": overrides,
+                "vision_policy": _json_loads_safe(row["vision_policy_json"], {}),
+                "starter_hooks": _json_loads_safe(row["starter_hooks_json"], []),
+                "extras": _json_loads_safe(row["extras_json"], {}),
+            }
+            if row["active_version_id"]
+            else None,
+        }
+
+    # ── Memories & FTS5 Search ────────────────────────────────────────────
+
+    def list_memories(
+        self, character_id: str, *, profile_id: str = "family", active_only: bool = True
+    ) -> list[dict[str, Any]]:
+        char = self.get_character(character_id)
+        if char is None:
+            return []
+        where_active = "AND active = 1" if active_only else ""
+        with self._db.read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM character_memories
+                WHERE character_id = ? AND profile_id = ? {where_active}
+                ORDER BY pinned DESC, updated_at DESC
+                """,
+                (char["id"], profile_id),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_memory(
+        self,
+        character_id: str,
+        *,
+        fact_text: str,
+        profile_id: str = "family",
+        category: str = "fact",
+        pinned: bool = False,
+        source_session_id: str | None = None,
+        source_turn_id: str | None = None,
+    ) -> dict[str, Any]:
+        char = self.get_character(character_id)
+        if char is None:
+            raise NotFoundError(f"Character not found: {character_id}")
+        mem_id = f"mem-{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO character_memories(
+                    id, character_id, profile_id, category, fact_text,
+                    pinned, active, source_session_id, source_turn_id,
+                    row_version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?, ?)
+                RETURNING *
+                """,
+                (
+                    mem_id,
+                    char["id"],
+                    profile_id,
+                    category,
+                    fact_text.strip(),
+                    1 if pinned else 0,
+                    source_session_id,
+                    source_turn_id,
+                    now,
+                    now,
+                ),
+            ).fetchone()
+        return dict(row)
+
+    def update_memory(
+        self,
+        memory_id: str,
+        *,
+        row_version: int,
+        fact_text: str | None = None,
+        pinned: bool | None = None,
+        active: bool | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            cur = conn.execute("SELECT * FROM character_memories WHERE id = ?", (memory_id,)).fetchone()
+            if cur is None:
+                raise NotFoundError(f"Memory not found: {memory_id}")
+            row = conn.execute(
+                """
+                UPDATE character_memories
+                SET fact_text = ?, pinned = ?, active = ?,
+                    row_version = row_version + 1, updated_at = ?
+                WHERE id = ? AND row_version = ?
+                RETURNING *
+                """,
+                (
+                    fact_text.strip() if fact_text is not None else cur["fact_text"],
+                    (1 if pinned else 0) if pinned is not None else cur["pinned"],
+                    (1 if active else 0) if active is not None else cur["active"],
+                    now,
+                    memory_id,
+                    row_version,
+                ),
+            ).fetchone()
+            if row is None:
+                raise ConflictError(f"Memory {memory_id} conflict (expected row_version={row_version})")
+        return dict(row)
+
+    def search_memories(self, query: str, *, character_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        clean = query.strip()
+        if not clean:
+            return []
+        with self._db.read_conn() as conn:
+            if character_id:
+                rows = conn.execute(
+                    """
+                    SELECT m.* FROM memories_fts f
+                    JOIN character_memories m ON m.rowid = f.rowid
+                    WHERE memories_fts MATCH ? AND m.character_id = ? AND m.active = 1
+                    ORDER BY rank LIMIT ?
+                    """,
+                    (clean, character_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT m.* FROM memories_fts f
+                    JOIN character_memories m ON m.rowid = f.rowid
+                    WHERE memories_fts MATCH ? AND m.active = 1
+                    ORDER BY rank LIMIT ?
+                    """,
+                    (clean, limit),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def search_turns(self, query: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        clean = query.strip()
+        if not clean:
+            return []
+        with self._db.read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.* FROM turns_fts f
+                JOIN turns t ON t.rowid = f.rowid
+                WHERE turns_fts MATCH ?
+                ORDER BY rank LIMIT ?
+                """,
+                (clean, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ── Sessions & Turn Telemetry ─────────────────────────────────────────
+
+    def create_session(
+        self,
+        *,
+        session_id: str,
+        profile_id: str = "family",
+        character_id: str | None = None,
+        character_version_id: str | None = None,
+        conversation_engine: str = "cascade",
+        audio_env_preset: str = "speakers",
+        vision_mode: str = "off",
+        transport_mode: str = "ws_pts",
+        active_llm_model: str = "",
+        active_tts_model: str = "",
+        active_renderer: str = "",
+    ) -> None:
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO sessions(
+                    id, profile_id, character_id, character_version_id,
+                    conversation_engine, audio_env_preset, vision_mode, transport_mode,
+                    active_llm_model, active_tts_model, active_renderer, started_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO NOTHING
+                """,
+                (
+                    session_id,
+                    profile_id,
+                    character_id,
+                    character_version_id,
+                    conversation_engine,
+                    audio_env_preset,
+                    vision_mode,
+                    transport_mode,
+                    active_llm_model,
+                    active_tts_model,
+                    active_renderer,
+                    now,
+                ),
+            )
+
+    def end_session(self, session_id: str) -> None:
+        with self._db.write_tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
+                (utc_now_iso(), session_id),
+            )
+
+    def record_turn(
+        self,
+        *,
+        turn_id: str,
+        session_id: str,
+        seq_num: int,
+        character_version_id: str | None,
+        trigger_kind: str,
+        user_text: str,
+        assistant_text: str,
+        thinking_text: str,
+        status: str,
+        abort_reason: str | None,
+        metrics: TurnMetrics,
+    ) -> None:
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO turns(
+                    id, session_id, seq_num, character_version_id, trigger_kind,
+                    user_text, assistant_text, thinking_text, status, abort_reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    assistant_text = excluded.assistant_text,
+                    thinking_text = excluded.thinking_text,
+                    status = excluded.status,
+                    abort_reason = excluded.abort_reason
+                """,
+                (
+                    turn_id,
+                    session_id,
+                    seq_num,
+                    character_version_id,
+                    trigger_kind,
+                    user_text,
+                    assistant_text,
+                    thinking_text,
+                    status,
+                    abort_reason,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO turn_metrics(
+                    turn_id, stt_ms, llm_ttft_ms, llm_total_ms, tts_first_audio_ms,
+                    tts_chunks, renderer_first_frame_ms, renderer_avg_frame_ms,
+                    renderer_fps, renderer_vram_mb, e2e_first_frame_ms, e2e_turn_ms,
+                    vision_attached, llm_tok_per_sec, llm_prompt_tokens, llm_output_tokens,
+                    llm_cache_read_tokens, llm_cache_outcome, llm_cache_cause,
+                    heylook_stt_req_id, heylook_llm_req_id, heylook_tts_req_ids_json,
+                    extra_perf_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(turn_id) DO UPDATE SET
+                    llm_total_ms = excluded.llm_total_ms,
+                    e2e_turn_ms = excluded.e2e_turn_ms,
+                    extra_perf_json = excluded.extra_perf_json
+                """,
+                (
+                    turn_id,
+                    metrics.stt_ms,
+                    metrics.llm_ttft_ms,
+                    metrics.llm_total_ms,
+                    metrics.tts_first_audio_ms,
+                    metrics.tts_chunks,
+                    metrics.renderer_first_frame_ms,
+                    metrics.renderer_avg_frame_ms,
+                    metrics.renderer_fps,
+                    metrics.renderer_vram_mb,
+                    metrics.e2e_first_frame_ms,
+                    metrics.e2e_turn_ms,
+                    1 if metrics.vision_attached else 0,
+                    metrics.llm_tok_per_sec,
+                    metrics.llm_prompt_tokens,
+                    metrics.llm_output_tokens,
+                    metrics.llm_cache_read_tokens,
+                    metrics.llm_cache_outcome,
+                    metrics.llm_cache_cause,
+                    metrics.heylook_stt_req_id,
+                    metrics.heylook_request_id,
+                    json.dumps(metrics.heylook_tts_req_ids),
+                    json.dumps(metrics.heylook_perf or {}),
+                ),
+            )
+
+    def list_recent_turns(self, *, limit: int = 50, session_id: str | None = None) -> list[dict[str, Any]]:
+        where = "WHERE t.session_id = ?" if session_id else ""
+        params: tuple[Any, ...] = (session_id, limit) if session_id else (limit,)
+        sql = f"""
+            SELECT t.id, t.session_id, t.seq_num, t.trigger_kind, t.user_text,
+                   t.assistant_text, t.status, t.abort_reason, t.created_at,
+                   m.stt_ms, m.llm_ttft_ms, m.llm_total_ms, m.tts_first_audio_ms,
+                   m.tts_chunks, m.renderer_first_frame_ms, m.renderer_avg_frame_ms,
+                   m.renderer_fps, m.e2e_first_frame_ms, m.e2e_turn_ms,
+                   m.vision_attached, m.llm_tok_per_sec, m.llm_cache_outcome,
+                   m.llm_cache_cause, m.llm_cache_read_tokens,
+                   m.heylook_stt_req_id, m.heylook_llm_req_id
+            FROM turns t
+            LEFT JOIN turn_metrics m ON m.turn_id = t.id
+            {where}
+            ORDER BY t.created_at DESC
+            LIMIT ?
+        """
+        with self._db.read_conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    # ── Portable character.toml Bundle Export / Import ────────────────────
+
+    def export_character_bundle(self, character_id: str, dest_dir: str | Path) -> Path:
+        char = self.get_character(character_id)
+        if char is None or not char.get("active_version"):
+            raise NotFoundError(f"Character not found: {character_id}")
+        v = char["active_version"]
+        out_dir = Path(dest_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        portrait_rel = ""
+        if v.get("primary_portrait_sha256"):
+            meta = self._blobs.get_metadata(v["primary_portrait_sha256"])
+            raw = self._blobs.read_bytes(v["primary_portrait_sha256"])
+            if meta and raw is not None:
+                portrait_rel = f"portrait.{meta['ext']}"
+                (out_dir / portrait_rel).write_bytes(raw)
+
+        voice_rel = ""
+        if v.get("voice_ref_sha256"):
+            raw = self._blobs.read_bytes(v["voice_ref_sha256"])
+            if raw is not None:
+                voice_rel = "voice_ref.wav"
+                (out_dir / voice_rel).write_bytes(raw)
+
+        poses_dir = out_dir / "poses"
+        for pose in char.get("poses") or []:
+            if pose["pose_key"] == "default":
+                continue
+            meta = self._blobs.get_metadata(pose["blob_sha256"])
+            raw = self._blobs.read_bytes(pose["blob_sha256"])
+            if meta and raw is not None:
+                poses_dir.mkdir(parents=True, exist_ok=True)
+                (poses_dir / f"{pose['pose_key']}.{meta['ext']}").write_bytes(raw)
+
+        memories = self.list_memories(char["id"], active_only=True)
+        if memories:
+            lines = [f"- [{m['category']}] {m['fact_text']}" for m in memories]
+            (out_dir / "memory.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        toml_lines = [
+            f"slug = {_toml_escape(char['slug'])}",
+            f"name = {_toml_escape(v['name'])}",
+            f"tagline = {_toml_escape(v.get('tagline', ''))}",
+            f"badge = {_toml_escape(v.get('badge', 'LIVE'))}",
+            f"greeting = {_toml_escape(v.get('greeting', ''))}",
+            f"system_prompt = {_toml_multiline(v.get('system_prompt', ''))}",
+            f"portrait = {_toml_escape(portrait_rel)}",
+            "",
+            "[voice]",
+            f"mode = {_toml_escape(v.get('voice_mode', 'custom_voice'))}",
+            f"voice_id = {_toml_escape(v.get('voice_id', 'default'))}",
+            f"tts_instruct = {_toml_escape(v.get('tts_instruct', ''))}",
+            f"ref_audio = {_toml_escape(voice_rel)}",
+            f"ref_text = {_toml_escape(v.get('voice_ref_text', ''))}",
+            f"speed = {float(v.get('speech_speed', 1.0))}",
+            f"pitch_semitones = {float(v.get('speech_pitch_semitones', 0.0))}",
+            f"fx_preset = {_toml_escape(v.get('voice_fx_preset', 'none'))}",
+        ]
+        (out_dir / "character.toml").write_text("\n".join(toml_lines) + "\n", encoding="utf-8")
+        return out_dir
+
+    def import_character_bundle(self, src_dir: str | Path) -> dict[str, Any]:
+        root = Path(src_dir)
+        manifest_path = root / "character.toml"
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Missing character.toml in {root}")
+        raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        voice_sec = raw.get("voice") if isinstance(raw.get("voice"), dict) else {}
+
+        portrait_sha: str | None = None
+        portrait_rel = str(raw.get("portrait") or "").strip()
+        if portrait_rel and (root / portrait_rel).is_file():
+            pfile = root / portrait_rel
+            ext = pfile.suffix.lstrip(".").lower() or "png"
+            mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+            portrait_sha = self._blobs.put_bytes(pfile.read_bytes(), kind="portrait", mime_type=mime, ext=ext)
+
+        voice_sha: str | None = None
+        voice_rel = str(voice_sec.get("ref_audio") or "").strip()
+        if voice_rel and (root / voice_rel).is_file():
+            vfile = root / voice_rel
+            voice_sha = self._blobs.put_bytes(
+                vfile.read_bytes(), kind="audio_isolated", mime_type="audio/wav", ext="wav"
+            )
+
+        char = self.create_character(
+            name=str(raw.get("name") or root.name),
+            slug=str(raw.get("slug") or root.name),
+            tagline=str(raw.get("tagline") or ""),
+            badge=str(raw.get("badge") or "CUSTOM · LIVE"),
+            greeting=str(raw.get("greeting") or ""),
+            system_prompt=str(raw.get("system_prompt") or ""),
+            primary_portrait_sha256=portrait_sha,
+            voice_mode=str(voice_sec.get("mode") or "custom_voice"),
+            voice_id=str(voice_sec.get("voice_id") or "default"),
+            tts_instruct=str(voice_sec.get("tts_instruct") or ""),
+            voice_ref_sha256=voice_sha,
+            voice_ref_text=str(voice_sec.get("ref_text") or ""),
+            speech_speed=float(voice_sec.get("speed") or 1.0),
+            speech_pitch_semitones=float(voice_sec.get("pitch_semitones") or 0.0),
+            voice_fx_preset=str(voice_sec.get("fx_preset") or "none"),
+            input_kind="toml_import",
+            change_note=f"Imported from {root.name}",
+        )
+
+        mem_file = root / "memory.md"
+        if mem_file.is_file():
+            for line in mem_file.read_text(encoding="utf-8").splitlines():
+                txt = line.strip().lstrip("-").strip()
+                if not txt:
+                    continue
+                cat = "fact"
+                if txt.startswith("[") and "]" in txt:
+                    tag, rest = txt[1:].split("]", 1)
+                    if tag.strip() in ("fact", "preference", "event", "inside_joke", "relationship"):
+                        cat = tag.strip()
+                        txt = rest.strip()
+                if txt:
+                    self.add_memory(char["id"], fact_text=txt, category=cat)
+        return self.get_character(char["id"])  # type: ignore[return-value]

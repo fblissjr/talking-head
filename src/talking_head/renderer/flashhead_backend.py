@@ -26,6 +26,7 @@ import asyncio
 import base64
 import importlib.util
 import io
+import logging
 import math
 import os
 import sys
@@ -40,11 +41,13 @@ from typing import Any, AsyncIterator
 import numpy as np
 from PIL import Image
 
+from talking_head.audio_utils import resample_pcm16_to_16k_float32
 from talking_head.config import RendererConfig
-from talking_head.protocol import RenderedFrameEvent
+from talking_head.protocol import BoundedIdSet, RenderedFrameEvent
 from talking_head.renderer.base import AvatarBackend, query_cuda_vram_mb
-from talking_head.renderer.musetalk_backend import _pushd, resample_pcm16_to_16k_float32
+from talking_head.renderer.musetalk_backend import _pushd
 
+logger = logging.getLogger(__name__)
 _W2V_SR = 16000
 
 
@@ -374,7 +377,7 @@ class FlashHeadLiteBackend(AvatarBackend):
 
     def __init__(self, config: RendererConfig) -> None:
         self._cfg = config
-        self._aborted: set[str] = set()
+        self._aborted = BoundedIdSet(256)
         self._repo_dir: Path | None = None
         self._pipeline: Any = None
         self._infer_params: dict[str, Any] = {}
@@ -579,18 +582,29 @@ class FlashHeadLiteBackend(AvatarBackend):
 
             self._prepare_portrait_sync(initial_portrait)
 
-            # Warm CUDA/torch.compile kernels on startup so Turn 1 does not pay JIT latency
+            # Warm CUDA/torch.compile kernels on startup (2 consecutive chunks warm both
+            # initial latent_motion_frames len=1 and steady-state vae.encode(9 frames) len=2)
+            # so Turn 1 & Chunk 2+ do not pay JIT latency.
             dummy_len = int(round(self._cached_audio_duration * _W2V_SR))
             dummy_audio = np.zeros(dummy_len, dtype=np.float32)
             with _pushd(repo_dir):
                 emb = get_audio_embedding(
                     pipeline, dummy_audio, self._audio_start_idx, self._audio_end_idx
                 )
-                _ = run_pipeline(pipeline, emb)
+                for step_idx in range(2):
+                    wt0 = time.perf_counter()
+                    _ = run_pipeline(pipeline, emb)
+                    logger.info(
+                        "FlashHead warmup pass %d/2 finished in %.1f ms",
+                        step_idx + 1,
+                        (time.perf_counter() - wt0) * 1000.0,
+                    )
                 # Re-prime initial portrait motion frames after dummy warmup
                 pipeline.reset_person_name()
 
+        t_warm0 = time.perf_counter()
         await asyncio.to_thread(_load_and_warm_sync)
+        logger.info("FlashHeadLiteBackend warmup complete in %.1f ms", (time.perf_counter() - t_warm0) * 1000.0)
 
     async def configure(
         self,
@@ -609,6 +623,7 @@ class FlashHeadLiteBackend(AvatarBackend):
                 self._last_live_frame = self._portrait
 
     async def abort(self, turn_id: str) -> None:
+        logger.info("FlashHead abort turn=%s", turn_id)
         self._aborted.add(turn_id)
         self._turn_buffers.pop(turn_id, None)
 
@@ -753,6 +768,15 @@ class FlashHeadLiteBackend(AvatarBackend):
             per_frame_ms = total_ms / max(1, len(jpegs))
             eff_fps = min(240.0, 1000.0 / max(per_frame_ms, 0.5))
             vram_mb = query_cuda_vram_mb()
+            logger.debug(
+                "FlashHead chunk turn=%s chunk=%d frames=%d total_ms=%.1f fps=%.1f vram_mb=%s",
+                turn_id,
+                chunk_index,
+                len(jpegs),
+                total_ms,
+                eff_fps,
+                vram_mb,
+            )
 
             has_more = (not is_final and len(acc.f16k_buf) >= acc.slice_samples_16k) or (
                 is_final and len(acc.f16k_buf) > 0

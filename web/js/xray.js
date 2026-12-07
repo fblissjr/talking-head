@@ -1,0 +1,477 @@
+import { fetchModelsCatalog, fetchTelemetryTurns, triggerTune } from "./api.js";
+
+export function createXrayController({ els, sendJson, onToggleWebcam }) {
+  let llmModelsCatalog = [];
+  let ttsModelsCatalog = [];
+  let currentConfig = {};
+  let forceNextConfigSync = false;
+  let visionMaxEdge = 512;
+  const traceBuffer = [];
+
+  function logEvent(msg) {
+    const ts = new Date().toISOString().slice(11, 23);
+    const formatted = `[${ts}] ${msg}`;
+    traceBuffer.push(formatted);
+    if (traceBuffer.length > 500) traceBuffer.shift();
+    const line = document.createElement("div");
+    line.textContent = formatted;
+    els.eventLog.prepend(line);
+    while (els.eventLog.children.length > 80) {
+      els.eventLog.removeChild(els.eventLog.lastChild);
+    }
+  }
+
+  function setBar(barEl, valEl, ms, scaleMax = 1500) {
+    if (ms == null) {
+      barEl.style.width = "0%";
+      valEl.textContent = "--";
+      return;
+    }
+    const pct = Math.min(100, Math.max(3, (ms / scaleMax) * 100));
+    barEl.style.width = `${pct.toFixed(1)}%`;
+    valEl.textContent = `${Math.round(ms)} ms`;
+  }
+
+  function updateMetrics(m) {
+    if (!m) return;
+    const scale = Math.max(1200, m.e2e_first_frame_ms || 0, m.llm_total_ms || 0);
+    setBar(els.barStt, els.valStt, m.stt_ms, scale);
+    setBar(els.barTtft, els.valTtft, m.llm_ttft_ms, scale);
+    setBar(els.barTts, els.valTts, m.tts_first_audio_ms, scale);
+    setBar(els.barE2e, els.valE2e, m.e2e_first_frame_ms, scale);
+    els.chipTps.textContent = m.llm_tok_per_sec != null ? `${m.llm_tok_per_sec}` : "--";
+    if (m.llm_cache_outcome) {
+      const tok = m.llm_cache_read_tokens != null ? ` (${m.llm_cache_read_tokens} tok)` : "";
+      const cause = m.llm_cache_cause ? ` · ${m.llm_cache_cause}` : "";
+      els.chipCache.textContent = `${m.llm_cache_outcome}${tok}${cause}`;
+    } else if (m.llm_cache_read_tokens != null) {
+      els.chipCache.textContent = `${m.llm_cache_read_tokens} tok`;
+    } else {
+      els.chipCache.textContent = "--";
+    }
+    els.chipRenderMs.textContent = m.renderer_avg_frame_ms != null ? `${m.renderer_avg_frame_ms} ms` : "--";
+    els.chipVram.textContent = m.renderer_vram_mb != null ? `${Math.round(m.renderer_vram_mb)} MiB` : "CPU/mock";
+  }
+
+  function findActiveLlmInfo() {
+    const id = currentConfig.model || els.llmModelSelect.value;
+    return llmModelsCatalog.find((m) => m.id === id) || null;
+  }
+
+  function findActiveTtsInfo() {
+    const id = currentConfig.tts_model || els.ttsModelSelect.value;
+    return ttsModelsCatalog.find((m) => m.id === id) || null;
+  }
+
+  function renderModelSelectors() {
+    const activeLlm = currentConfig.model || "";
+    els.llmModelSelect.innerHTML = "";
+    const llmSeen = new Set();
+    llmModelsCatalog.forEach((m) => {
+      llmSeen.add(m.id);
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      const tags = [];
+      if (m.supports_vision) tags.push("VLM");
+      if (m.supports_layer_contrast) tags.push("DoLa");
+      if (m.speculative_drafter) tags.push("MTP");
+      const dot = m.resident ? "● " : "○ ";
+      opt.textContent = `${dot}${m.id}${tags.length ? ` [${tags.join("·")}]` : ""}`;
+      els.llmModelSelect.appendChild(opt);
+    });
+    if (activeLlm && !llmSeen.has(activeLlm)) {
+      const opt = document.createElement("option");
+      opt.value = activeLlm;
+      opt.textContent = activeLlm;
+      els.llmModelSelect.appendChild(opt);
+    }
+    if (activeLlm) els.llmModelSelect.value = activeLlm;
+
+    const llmInfo = findActiveLlmInfo();
+    if (llmInfo) {
+      els.llmModelHint.textContent = llmInfo.resident ? "resident" : "cold";
+      const dolaSupported = !!llmInfo.supports_layer_contrast;
+      els.samplerLayerContrast.disabled = !dolaSupported;
+      els.layerContrastField.classList.toggle("is-disabled", !dolaSupported);
+      const sd = llmInfo.sampler_defaults || {};
+      els.samplerTemperature.placeholder = sd.temperature != null ? `auto (${sd.temperature})` : "auto";
+      els.samplerTopP.placeholder = sd.top_p != null ? `auto (${sd.top_p})` : "auto";
+      els.samplerTopK.placeholder = sd.top_k != null ? `auto (${sd.top_k})` : "auto";
+      els.samplerMinP.placeholder = sd.min_p != null ? `auto (${sd.min_p})` : "auto";
+      els.samplerPresencePenalty.placeholder =
+        sd.presence_penalty != null ? `auto (${sd.presence_penalty})` : "auto";
+    } else {
+      els.llmModelHint.textContent = "";
+      els.samplerLayerContrast.disabled = false;
+      els.layerContrastField.classList.remove("is-disabled");
+    }
+
+    const activeEffort = currentConfig.reasoning_effort || "";
+    els.reasoningEffortSelect.innerHTML = "";
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "";
+    autoOpt.textContent = "auto";
+    els.reasoningEffortSelect.appendChild(autoOpt);
+    const depthVals = llmInfo && Array.isArray(llmInfo.thinking_depth_values) ? llmInfo.thinking_depth_values : [];
+    const effortSeen = new Set([""]);
+    depthVals.forEach((v) => {
+      effortSeen.add(v);
+      const opt = document.createElement("option");
+      opt.value = v;
+      opt.textContent = v;
+      els.reasoningEffortSelect.appendChild(opt);
+    });
+    if (activeEffort && !effortSeen.has(activeEffort)) {
+      const opt = document.createElement("option");
+      opt.value = activeEffort;
+      opt.textContent = activeEffort;
+      els.reasoningEffortSelect.appendChild(opt);
+    }
+    els.reasoningEffortSelect.value = activeEffort;
+    els.reasoningEffortSelect.disabled = !!(llmInfo && !llmInfo.supports_reasoning_effort);
+
+    const activeTtsModel = currentConfig.tts_model || "";
+    els.ttsModelSelect.innerHTML = "";
+    const ttsSeen = new Set();
+    ttsModelsCatalog.forEach((m) => {
+      ttsSeen.add(m.id);
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      const dot = m.resident ? "● " : "○ ";
+      const kind = m.tts_model_type ? ` [${m.tts_model_type}]` : "";
+      opt.textContent = `${dot}${m.id}${kind}`;
+      els.ttsModelSelect.appendChild(opt);
+    });
+    if (activeTtsModel && !ttsSeen.has(activeTtsModel)) {
+      const opt = document.createElement("option");
+      opt.value = activeTtsModel;
+      opt.textContent = activeTtsModel;
+      els.ttsModelSelect.appendChild(opt);
+    }
+    if (activeTtsModel) els.ttsModelSelect.value = activeTtsModel;
+
+    const ttsInfo = findActiveTtsInfo();
+    const voices = ttsInfo && Array.isArray(ttsInfo.voices) ? ttsInfo.voices : [];
+    els.ttsModelHint.textContent = ttsInfo
+      ? `${ttsInfo.resident ? "resident" : "cold"}${ttsInfo.sample_rate ? ` · ${Math.round(ttsInfo.sample_rate / 1000)}kHz` : ""}`
+      : "";
+    els.ttsVoiceHint.textContent = voices.length > 0 ? `${voices.length} speakers` : "";
+
+    const instructSupported = ttsInfo ? !!ttsInfo.supports_instruct : true;
+    const maxInstruct = (ttsInfo && ttsInfo.max_instruct_chars) || 512;
+    els.ttsInstructInput.maxLength = maxInstruct;
+    els.ttsInstructInput.disabled = !instructSupported;
+    els.ttsInstructField.classList.toggle("is-disabled", !instructSupported);
+    if (!instructSupported && ttsInfo) {
+      els.ttsInstructHint.textContent = `unsupported (${ttsInfo.tts_model_type || "model"})`;
+    } else {
+      const curLen = (els.ttsInstructInput.value || "").trim().length;
+      els.ttsInstructHint.textContent = curLen > 0 ? `${curLen}/${maxInstruct}` : "off (blank)";
+    }
+
+    const activeVoice = currentConfig.tts_voice || "default";
+    els.ttsVoiceSelect.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "default";
+    defOpt.textContent = voices.length > 0 ? `default (${voices[0]})` : "default";
+    els.ttsVoiceSelect.appendChild(defOpt);
+    const voiceSeen = new Set(["default"]);
+    voices.forEach((v) => {
+      voiceSeen.add(v);
+      const opt = document.createElement("option");
+      opt.value = v;
+      opt.textContent = v;
+      els.ttsVoiceSelect.appendChild(opt);
+    });
+    if (activeVoice && !voiceSeen.has(activeVoice)) {
+      const opt = document.createElement("option");
+      opt.value = activeVoice;
+      opt.textContent = activeVoice;
+      els.ttsVoiceSelect.appendChild(opt);
+    }
+    els.ttsVoiceSelect.value = activeVoice;
+  }
+
+  function updateControlSummaries() {
+    const parts = [];
+    if (currentConfig.temperature != null) parts.push(`T ${currentConfig.temperature}`);
+    if (currentConfig.top_p != null) parts.push(`p ${currentConfig.top_p}`);
+    if (currentConfig.layer_contrast != null && currentConfig.layer_contrast > 0) {
+      parts.push(`DoLa ${currentConfig.layer_contrast}`);
+    }
+    if (parts.length === 0) parts.push("heylook defaults");
+    if (currentConfig.max_tokens != null) parts.push(`max ${currentConfig.max_tokens}`);
+    els.samplerSummary.textContent = parts.join(" · ");
+
+    const voice = currentConfig.tts_voice || "default";
+    const c1 = currentConfig.first_chunk_min_chars ?? 24;
+    const c2 = currentConfig.chunk_min_chars ?? 40;
+    const c3 = currentConfig.chunk_max_chars ?? 160;
+    els.ttsChunkSummary.textContent = `${voice} · ${c1}/${c2}/${c3} ch`;
+  }
+
+  function setInputValueSafe(el, val, force) {
+    if (!force && document.activeElement === el) return;
+    el.value = val == null ? "" : String(val);
+  }
+
+  function applyConfigToControls(msg, { forceInputs = false } = {}) {
+    const useForce = forceInputs || forceNextConfigSync;
+    forceNextConfigSync = false;
+    currentConfig = { ...currentConfig, ...msg };
+    if (msg.persona) {
+      els.personaSelect.value = msg.persona.id;
+      setInputValueSafe(els.systemPrompt, msg.persona.system_prompt, useForce);
+      els.frameBadge.textContent = msg.persona.badge || "WIDE · 1.00x";
+    }
+    if (msg.tts_instruct !== undefined) {
+      setInputValueSafe(els.ttsInstructInput, msg.tts_instruct, useForce);
+    } else if (msg.persona && msg.persona.tts_instruct !== undefined) {
+      setInputValueSafe(els.ttsInstructInput, msg.persona.tts_instruct, useForce);
+    }
+    if (msg.thinking_enabled != null) {
+      els.thinkingToggle.checked = !!msg.thinking_enabled;
+      els.thinkingParamsRow.style.opacity = msg.thinking_enabled ? "1" : "0.65";
+    }
+    if (msg.vision_enabled != null) els.visionToggle.checked = !!msg.vision_enabled;
+    if (msg.chunking_enabled != null) els.chunkingToggle.checked = !!msg.chunking_enabled;
+    if (msg.show_inpaint_box != null) els.inpaintBoxToggle.checked = !!msg.show_inpaint_box;
+    if (msg.vision_max_edge != null) {
+      visionMaxEdge = Number(msg.vision_max_edge) || 512;
+      setInputValueSafe(els.visionMaxEdgeInput, visionMaxEdge, useForce);
+    }
+
+    setInputValueSafe(els.samplerTemperature, currentConfig.temperature, useForce);
+    setInputValueSafe(els.samplerTopP, currentConfig.top_p, useForce);
+    setInputValueSafe(els.samplerTopK, currentConfig.top_k, useForce);
+    setInputValueSafe(els.samplerMinP, currentConfig.min_p, useForce);
+    setInputValueSafe(els.samplerPresencePenalty, currentConfig.presence_penalty, useForce);
+    setInputValueSafe(els.samplerLayerContrast, currentConfig.layer_contrast, useForce);
+    setInputValueSafe(els.samplerMaxTokens, currentConfig.max_tokens, useForce);
+    setInputValueSafe(els.thinkingBudget, currentConfig.thinking_budget_tokens, useForce);
+    setInputValueSafe(els.thinkingMaxWait, currentConfig.thinking_max_wait_seconds, useForce);
+    setInputValueSafe(els.chunkFirstMin, currentConfig.first_chunk_min_chars, useForce);
+    setInputValueSafe(els.chunkMin, currentConfig.chunk_min_chars, useForce);
+    setInputValueSafe(els.chunkMax, currentConfig.chunk_max_chars, useForce);
+
+    renderModelSelectors();
+    updateControlSummaries();
+  }
+
+  async function refreshModelsCatalog() {
+    try {
+      const data = await fetchModelsCatalog();
+      llmModelsCatalog = Array.isArray(data.models) ? data.models : [];
+      ttsModelsCatalog = Array.isArray(data.tts_models) ? data.tts_models : [];
+      renderModelSelectors();
+    } catch (_) {}
+  }
+
+  async function refreshTelemetryHistory() {
+    if (!els.telemetryHistoryBody) return;
+    try {
+      const data = await fetchTelemetryTurns(25);
+      const rows = Array.isArray(data.turns) ? data.turns : [];
+      els.telemetryHistoryBody.innerHTML = "";
+      rows.forEach((r) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td class="mono">${r.id}</td>
+          <td>${r.trigger_kind}</td>
+          <td class="mono">${r.stt_ms ?? "--"}</td>
+          <td class="mono">${r.llm_ttft_ms ?? "--"}</td>
+          <td class="mono">${r.tts_first_audio_ms ?? "--"}</td>
+          <td class="mono">${r.e2e_first_frame_ms ?? "--"}</td>
+          <td class="mono">${r.llm_cache_outcome || "--"}</td>
+          <td>${r.status}</td>
+        `;
+        els.telemetryHistoryBody.appendChild(tr);
+      });
+    } catch (_) {}
+  }
+
+  function bindNumericInput(el, key, { isInt = false, allowNull = true } = {}) {
+    let timer = null;
+    const push = () => {
+      const raw = el.value.trim();
+      if (raw === "") {
+        if (!allowNull) return;
+        sendJson({ type: "set_config", [key]: null });
+        return;
+      }
+      const num = isInt ? parseInt(raw, 10) : parseFloat(raw);
+      if (!Number.isFinite(num)) return;
+      sendJson({ type: "set_config", [key]: num });
+    };
+    el.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(push, 260);
+    });
+    el.addEventListener("change", () => {
+      clearTimeout(timer);
+      push();
+    });
+  }
+
+  function bindEvents() {
+    els.personaSelect.addEventListener("change", () => {
+      forceNextConfigSync = true;
+      sendJson({ type: "set_config", persona_id: els.personaSelect.value });
+    });
+
+    els.llmModelSelect.addEventListener("change", () => {
+      const model = els.llmModelSelect.value;
+      if (!model) return;
+      currentConfig.model = model;
+      renderModelSelectors();
+      sendJson({ type: "set_config", model });
+    });
+
+    els.ttsModelSelect.addEventListener("change", () => {
+      const ttsModel = els.ttsModelSelect.value;
+      if (!ttsModel) return;
+      currentConfig.tts_model = ttsModel;
+      const nextInfo = ttsModelsCatalog.find((m) => m.id === ttsModel);
+      const nextVoices = nextInfo && Array.isArray(nextInfo.voices) ? nextInfo.voices : [];
+      const payload = { type: "set_config", tts_model: ttsModel };
+      if (
+        nextInfo &&
+        currentConfig.tts_voice &&
+        currentConfig.tts_voice !== "default" &&
+        !nextVoices.includes(currentConfig.tts_voice)
+      ) {
+        currentConfig.tts_voice = "default";
+        payload.tts_voice = "default";
+      }
+      renderModelSelectors();
+      updateControlSummaries();
+      sendJson(payload);
+    });
+
+    els.ttsVoiceSelect.addEventListener("change", () => {
+      const voice = els.ttsVoiceSelect.value || "default";
+      currentConfig.tts_voice = voice;
+      updateControlSummaries();
+      sendJson({ type: "set_config", tts_voice: voice });
+    });
+
+    els.reasoningEffortSelect.addEventListener("change", () => {
+      sendJson({ type: "set_config", reasoning_effort: els.reasoningEffortSelect.value || null });
+    });
+
+    bindNumericInput(els.samplerTemperature, "temperature");
+    bindNumericInput(els.samplerTopP, "top_p");
+    bindNumericInput(els.samplerTopK, "top_k", { isInt: true });
+    bindNumericInput(els.samplerMinP, "min_p");
+    bindNumericInput(els.samplerPresencePenalty, "presence_penalty");
+    bindNumericInput(els.samplerLayerContrast, "layer_contrast");
+    bindNumericInput(els.samplerMaxTokens, "max_tokens", { isInt: true });
+    bindNumericInput(els.thinkingBudget, "thinking_budget_tokens", { isInt: true, allowNull: false });
+    bindNumericInput(els.thinkingMaxWait, "thinking_max_wait_seconds");
+    bindNumericInput(els.chunkFirstMin, "first_chunk_min_chars", { isInt: true, allowNull: false });
+    bindNumericInput(els.chunkMin, "chunk_min_chars", { isInt: true, allowNull: false });
+    bindNumericInput(els.chunkMax, "chunk_max_chars", { isInt: true, allowNull: false });
+    bindNumericInput(els.visionMaxEdgeInput, "vision_max_edge", { isInt: true, allowNull: false });
+
+    els.resetHeylookBtn.addEventListener("click", () => {
+      forceNextConfigSync = true;
+      sendJson({ type: "set_config", reset_samplers: "heylook_defaults" });
+    });
+
+    els.resetConfigBtn.addEventListener("click", () => {
+      forceNextConfigSync = true;
+      sendJson({ type: "set_config", reset_samplers: "config" });
+    });
+
+    els.retuneBtn.addEventListener("click", async () => {
+      els.retuneBtn.disabled = true;
+      els.controlsStatus.textContent = "running /api/tune...";
+      logEvent("Running empirical /api/tune probe against heylook...");
+      try {
+        const report = await triggerTune({
+          model: currentConfig.model || null,
+          probe_vision: false,
+          probe_tts: true,
+          dry_run: false,
+        });
+        const m = report.metrics || {};
+        logEvent(`Re-tune complete: warm_ttft=${m.warm_ttft_ms ?? "--"} ms, gen=${m.warm_generation_tps ?? "--"} tok/s`);
+        await refreshModelsCatalog();
+      } catch (err) {
+        logEvent(`Re-tune failed: ${err.message}`);
+      } finally {
+        els.retuneBtn.disabled = false;
+        els.controlsStatus.textContent = "changes apply next turn";
+      }
+    });
+
+    els.thinkingToggle.addEventListener("change", () => {
+      sendJson({ type: "set_config", thinking_enabled: els.thinkingToggle.checked });
+    });
+    els.chunkingToggle.addEventListener("change", () => {
+      sendJson({ type: "set_config", chunking_enabled: els.chunkingToggle.checked });
+    });
+    els.visionToggle.addEventListener("change", () => {
+      onToggleWebcam(els.visionToggle.checked);
+    });
+    els.inpaintBoxToggle.addEventListener("change", () => {
+      sendJson({ type: "set_config", show_inpaint_box: els.inpaintBoxToggle.checked });
+    });
+
+    let promptDebounce = null;
+    els.systemPrompt.addEventListener("input", () => {
+      clearTimeout(promptDebounce);
+      promptDebounce = setTimeout(() => {
+        sendJson({ type: "set_config", system_prompt: els.systemPrompt.value });
+      }, 350);
+    });
+
+    let instructDebounce = null;
+    const pushInstruct = () => {
+      const val = els.ttsInstructInput.value.trim();
+      const ttsInfo = findActiveTtsInfo();
+      const maxInstruct = (ttsInfo && ttsInfo.max_instruct_chars) || 512;
+      if (!els.ttsInstructInput.disabled) {
+        els.ttsInstructHint.textContent = val.length > 0 ? `${val.length}/${maxInstruct}` : "off (blank)";
+      }
+      sendJson({ type: "set_config", tts_instruct: val });
+    };
+    els.ttsInstructInput.addEventListener("input", () => {
+      clearTimeout(instructDebounce);
+      instructDebounce = setTimeout(pushInstruct, 280);
+    });
+    els.ttsInstructInput.addEventListener("change", () => {
+      clearTimeout(instructDebounce);
+      pushInstruct();
+    });
+
+    if (els.downloadTraceBtn) {
+      els.downloadTraceBtn.addEventListener("click", async () => {
+        const turns = await fetchTelemetryTurns(50).catch(() => ({ turns: [] }));
+        const blob = new Blob(
+          [JSON.stringify({ config: currentConfig, events: traceBuffer, turns: turns.turns }, null, 2)],
+          { type: "application/json" }
+        );
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `talking-head-trace-${Date.now()}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+      });
+    }
+  }
+
+  return {
+    logEvent,
+    updateMetrics,
+    applyConfigToControls,
+    refreshModelsCatalog,
+    refreshTelemetryHistory,
+    bindEvents,
+    getVisionMaxEdge: () => visionMaxEdge,
+    setVisionMaxEdge: (v) => {
+      visionMaxEdge = Number(v) || 512;
+    },
+  };
+}

@@ -1,0 +1,102 @@
+import { getStored } from "./storage.js";
+
+function profileHeaders() {
+  const pid = getStored("profile_id", "family");
+  return pid ? { "X-Profile-Id": pid } : {};
+}
+
+async function reqJson(url, opts = {}) {
+  const resp = await fetch(url, {
+    ...opts,
+    headers: {
+      ...profileHeaders(),
+      ...(opts.headers || {}),
+    },
+  });
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => "");
+    throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`);
+  }
+  return resp.json();
+}
+
+export function fetchMe() {
+  return reqJson("/api/me");
+}
+
+export function fetchProfiles() {
+  return reqJson("/api/profiles");
+}
+
+export function createProfile(displayName, role = "member") {
+  return reqJson("/api/profiles", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ display_name: displayName, role }),
+  });
+}
+
+export function fetchPersonas() {
+  return reqJson("/api/personas");
+}
+
+export function fetchCharacters() {
+  return reqJson("/api/characters");
+}
+
+export function fetchCharacter(characterId) {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}`);
+}
+
+export function createCharacter(payload) {
+  return reqJson("/api/characters", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function patchCharacter(characterId, payload) {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchCharacterVersions(characterId) {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}/versions`);
+}
+
+export function activateCharacterVersion(characterId, versionId, rowVersion) {
+  return reqJson(
+    `/api/characters/${encodeURIComponent(characterId)}/versions/${encodeURIComponent(versionId)}/activate`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ row_version: rowVersion }),
+    }
+  );
+}
+
+export function exportCharacterBundle(characterId) {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}/export`, {
+    method: "POST",
+  });
+}
+
+export function fetchModelsCatalog() {
+  return reqJson("/api/models");
+}
+
+export function fetchTelemetryTurns(limit = 30) {
+  return reqJson(`/api/telemetry/turns?limit=${encodeURIComponent(limit)}`);
+}
+
+export function triggerTune(payload) {
+  return reqJson("/api/tune", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}

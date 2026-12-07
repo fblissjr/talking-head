@@ -22,15 +22,19 @@ Make sure `heylookitsanllm` is running on your Mac and the 4090 has ~5 GiB free 
 
 ```bash
 # Terminal 1 — 4090 renderer (loads & warms FlashHead Lite once on 127.0.0.1:8766; ~11s cached)
-.venv/bin/talking-head-renderer --config talking-head.toml
+TORCHINDUCTOR_FX_GRAPH_CACHE=1 .venv/bin/talking-head-renderer --config talking-head.toml
 
-# Terminal 2 — orchestrator + X-Ray UI (:8765, 0 MiB VRAM)
+# Terminal 2 — orchestrator + Call/Workshop/X-Ray UI (:8765, 0 MiB VRAM)
 .venv/bin/talking-head --config talking-head.toml
+
+# Optional: add rotating debug logs (logs/renderer.log + logs/orchestrator.log, TORCH_LOGS=recompiles)
+# --log-level DEBUG --log-file logs/orchestrator.log   (or TALKING_HEAD_LOG_LEVEL / TALKING_HEAD_LOG_FILE)
 ```
 
 Open the UI (`http://127.0.0.1:8765` locally, or `https://<your-subdomain>` over LAN):
-- Click **Start Mic (VAD)** to speak hands-free (requires `localhost` or HTTPS for browser mic/webcam) or type directly in the box
-- Pick a persona (`dirk`, `teacher`, `babushka`, `therapist`, `skeptic`) or click **Upload Portrait** to swap any photo live
+- Use the **Call** view to switch characters via the Cast Strip, choose an audio environment preset (`Speakers (AEC)`, `Headphones (Fast Interrupt)`, `Noisy Room`, or `Walkie-Talkie (PTT)`), click **Start Mic (VAD)** (requires `localhost` or HTTPS), or click **Quick Portrait** to swap a photo live
+- Open **Workshop** to create/edit SQLite-persisted versioned characters, upload portraits, roll back snapshots, and export `character.toml` bundles
+- Toggle **X-Ray Lab** to inspect live latency waterfalls, correlated `th-<turn_id>-*` traces, KV cache telemetry, and SQLite Turn History
 - Click **Interrupt** (or speak over the avatar) to test instant full-pipeline barge-in abort
 
 ### When You Switch Models or Upgrade `heylook`
@@ -91,6 +95,7 @@ Copy [`talking-head.example.toml`](talking-head.example.toml) to `talking-head.t
   5. `/etc/heylook/api_key`
 - **`[stt]` & `[tts]`**: default to `backend = "heylook_audio"`. Leave `base_url` and `model` unset — they automatically inherit `[heylook].base_url` and discover your server's install-local Parakeet STT and `CustomVoice` streaming TTS models from `/v1/models` (or set `voice = "ryan"` / `"aiden"` / `"uncle_fu"` / `"serena"` / `"default"`). For standalone `mlx_audio.server`, switch to `backend = "openai_compat"` with `base_url = "http://<mac-ip>:8081"`.
 - **`[renderer]`**: set `backend = "flashhead_lite"`, `host = "127.0.0.1"` (loopback only so raw video frames stay off LAN), checkpoint paths under `vendor/`, and `flashhead_portrait = "assets/uploads/<your_portrait>.jpg"`.
+- **`[storage]`, `[auth]`, `[logging]`**: SQLite3 WAL + blob store root (`data_dir = "data"`), profile auth (`mode = "none"` locally or `"trusted_proxy"` behind Caddy `forward_auth` + Pocket ID/Tinyauth), and unified console + rotating file log defaults (`level = "INFO"`, `file = ""`).
 
 ### 4. Tune & Verify
 
@@ -188,13 +193,13 @@ Measures live cold load, warm LLM TTFT/`tok/s`/cache reuse, `/image-plan` (+ opt
 
 | CLI Entrypoint | Purpose |
 |---|---|
-| `talking-head` | Run orchestrator + X-Ray UI (`--config`, `--mock`, `--in-process-renderer`, `--host`, `--port`) |
-| `talking-head-renderer` | Run standalone CUDA/mock renderer microservice (`--config`, `--backend`, `--host`, `--port`) |
+| `talking-head` | Run orchestrator + Call/Workshop/X-Ray UI (`--config`, `--mock`, `--in-process-renderer`, `--host`, `--port`, `--log-level`, `--log-file`) |
+| `talking-head-renderer` | Run standalone CUDA/mock renderer microservice (`--config`, `--backend`, `--host`, `--port`, `--log-level`, `--log-file`) |
 | `talking-head-tune` | Empirical auto-tuner writing `talking-head.tuned.toml` (`--config`, `--model`, `--probe-vision`, `--dry-run`, `--json`) |
 | `talking-head-check` | Live stack doctor verifying LLM, STT, TTS (`--probe-tts`), renderer, and tune-profile drift |
 | `talking-head-prep-avatar` | Build reusable MuseTalk 1.5 avatar kits from an idle portrait video using OpenCV YuNet |
 
-**Orchestrator routes (`:8765`):** `GET /`, `WS /ws/session`, `GET /api/status`, `GET /api/models`, `GET /api/profile`, `POST /api/tune`, `GET /api/personas`, `POST /api/webrtc/offer`, `DELETE /api/webrtc/{session_id}`.
+**Orchestrator routes (`:8765`):** `GET /`, `WS /ws/session`, `GET /api/status`, `GET /api/models`, `GET /api/profile`, `POST /api/tune`, `GET /api/me`, `GET/POST /api/profiles`, `GET/POST /api/characters`, `GET/PATCH/DELETE /api/characters/{id}`, `GET /api/characters/{id}/versions`, `POST /api/characters/{id}/versions/{vid}/activate`, `POST /api/characters/{id}/export`, `GET/POST /api/characters/{id}/memories`, `PATCH /api/memories/{id}`, `GET /api/telemetry/turns`, `GET /api/blobs/{sha256}`, `GET /api/personas`, `POST /api/webrtc/offer`, `DELETE /api/webrtc/{session_id}`.
 **Renderer routes (`:8766`):** `GET /health`, `WS /ws/render`.
 
 ---
@@ -205,7 +210,8 @@ Measures live cold load, warm LLM TTFT/`tok/s`/cache reuse, `/image-plan` (+ opt
 .venv/bin/pytest -q
 ```
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Two-machine design, wire protocol, latency budget, and 4090 renderer details.
+- [`docs/MASTER_ARCHITECTURE.md`](docs/MASTER_ARCHITECTURE.md) — Current Wave 1+ master architecture, SQLite3 WAL + blob schema, 4 plugin interfaces, `heylook` wire contract, Homelab SSO guidance, and Wave 2 roadmap.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Original two-machine latency budget, wire protocol overview, and 4090 renderer setup.
 - [`docs/NEXT_STEPS.md`](docs/NEXT_STEPS.md) — Status matrix and phased bring-up checklist.
 - [`docs/HEYLOOK_AUDIO_SPEC.md`](docs/HEYLOOK_AUDIO_SPEC.md) — Wire contract & subprocess isolation spec for native `/v1/audio/*` in `heylookitsanllm`.
 - [`docs/HEYLOOK_SESSION_HANDOFF.md`](docs/HEYLOOK_SESSION_HANDOFF.md) — Handoff brief for `heylookitsanllm` audio integration & standalone `mlx-audio` fallback.

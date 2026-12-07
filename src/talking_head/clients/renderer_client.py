@@ -12,18 +12,22 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 from typing import Awaitable, Callable, Protocol
 
 import websockets
 from websockets.asyncio.client import ClientConnection
 
 from talking_head.protocol import (
+    BoundedIdSet,
     RenderAbortRequest,
     RenderChunkRequest,
     RenderConfigureRequest,
     RenderedFrameEvent,
 )
 from talking_head.renderer.base import AvatarBackend
+
+logger = logging.getLogger(__name__)
 
 FrameCallback = Callable[[RenderedFrameEvent], Awaitable[None]]
 
@@ -148,7 +152,7 @@ class InProcessRendererClient:
     def __init__(self, backend: AvatarBackend) -> None:
         self._backend = backend
         self._on_frame: FrameCallback | None = None
-        self._aborted_turns: set[str] = set()
+        self._aborted_turns = BoundedIdSet(256)
         self._idle_task: asyncio.Task[None] | None = None
         self._speaking_turns: set[str] = set()
         self._render_lock = asyncio.Lock()

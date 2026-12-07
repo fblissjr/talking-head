@@ -22,9 +22,11 @@ import httpx
 
 from talking_head.clients.heylook import (
     HeylookMessagesClient,
+    build_heylook_headers,
     resolve_heylook_api_key,
     select_best_voice_model,
 )
+from talking_head.clients.tts import probe_tts_stream
 from talking_head.config import AppConfig, load_config
 from talking_head.tuner import resolve_runtime_profile
 
@@ -140,13 +142,7 @@ async def check_audio_endpoint(
     if backend == "mock":
         return CheckResult(name, "MOCK", "mock backend configured (offline)")
 
-    headers: dict[str, str] = {}
-    if api_key:
-        headers["x-api-key"] = api_key
-    elif backend == "heylook_audio":
-        key = resolve_heylook_api_key()
-        if key:
-            headers["x-api-key"] = key
+    headers = build_heylook_headers(api_key, backend=backend)
 
     base = base_url.rstrip("/")
     try:
@@ -169,45 +165,35 @@ async def check_audio_endpoint(
             if not probe_tts:
                 return CheckResult(name, "OK", f"{backend} @ {base} | model={model}")
 
-            t0 = time.perf_counter()
-            ttfa_ms: float | None = None
-            total_bytes = 0
-            first_bytes = b""
-            sr_hdr = ""
-            async with client.stream(
-                "POST",
-                "/v1/audio/speech",
-                json={
-                    "model": model,
-                    "input": "Hello there.",
-                    "voice": tts_voice,
-                    "response_format": "pcm",
-                    "stream": True,
-                },
-            ) as resp:
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
-                    return CheckResult(
-                        name, "FAIL", f"POST /v1/audio/speech -> {resp.status_code}: {body}"
-                    )
-                sr_hdr = resp.headers.get("x-audio-sample-rate", "(unspecified)")
-                async for chunk in resp.aiter_bytes():
-                    if not chunk:
-                        continue
-                    if ttfa_ms is None:
-                        ttfa_ms = (time.perf_counter() - t0) * 1000.0
-                    if len(first_bytes) < 16:
-                        first_bytes += chunk[: 16 - len(first_bytes)]
-                    total_bytes += len(chunk)
-
-            is_wav = first_bytes[:4] == b"RIFF" and first_bytes[8:12] == b"WAVE"
-            fmt_note = "WARN: RIFF/WAV header returned (strip-handled; prefer raw pcm)" if is_wav else "raw PCM16"
-            status = "WARN" if is_wav else "OK"
+        probe = await probe_tts_stream(
+            base_url=base,
+            model=model,
+            voice=tts_voice,
+            headers=headers,
+            timeout_seconds=15.0,
+            read_full_stream=True,
+        )
+        if not probe.get("ok"):
             return CheckResult(
                 name,
-                status,
-                f"{base} | TTFA={ttfa_ms or 0:.0f} ms | {total_bytes} B | sr={sr_hdr} | {fmt_note}",
+                "FAIL",
+                f"POST /v1/audio/speech -> {probe.get('status_code')}: {probe.get('error', '')}",
             )
+        ttfa_ms = probe.get("ttfa_ms")
+        total_bytes = probe.get("total_bytes", 0)
+        sr_hdr = probe.get("sample_rate_header", "(unspecified)")
+        is_wav = bool(probe.get("is_wav"))
+        fmt_note = (
+            "WARN: RIFF/WAV header returned (strip-handled; prefer raw pcm)"
+            if is_wav
+            else "raw PCM16"
+        )
+        status = "WARN" if is_wav else "OK"
+        return CheckResult(
+            name,
+            status,
+            f"{base} | TTFA={ttfa_ms or 0:.0f} ms | {total_bytes} B | sr={sr_hdr} | {fmt_note}",
+        )
     except Exception as exc:
         return CheckResult(name, "FAIL", f"{base}: {exc}")
 

@@ -11,3 +11,6 @@ run.sh
 assets/uploads/
 vendor/
 .DS_Store
+internal/
+data/
+logs/

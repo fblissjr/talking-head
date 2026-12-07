@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import logging
 import time
 from collections import deque
 from fractions import Fraction
@@ -23,7 +24,10 @@ from typing import Any, Awaitable, Callable
 import numpy as np
 from PIL import Image
 
-from talking_head.protocol import RenderedFrameEvent
+from talking_head.audio_utils import resample_pcm16_mono  # noqa: F401
+from talking_head.protocol import BoundedIdSet, RenderedFrameEvent
+
+logger = logging.getLogger(__name__)
 
 _WEBRTC_AUDIO_SR = 48000
 _WEBRTC_FRAME_MS = 20
@@ -44,20 +48,6 @@ def is_webrtc_available() -> bool:
         return False
 
 
-def resample_pcm16_mono(pcm16: bytes, src_rate: int, dst_rate: int) -> np.ndarray:
-    """Resample raw little-endian mono PCM16 bytes from `src_rate` to `dst_rate` int16."""
-    if not pcm16:
-        return np.zeros(0, dtype=np.int16)
-    samples = np.frombuffer(pcm16, dtype="<i2")
-    if len(samples) == 0 or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
-        return samples.astype(np.int16, copy=True)
-    out_len = max(1, int(round(len(samples) * (dst_rate / float(src_rate)))))
-    src_x = np.linspace(0.0, 1.0, num=len(samples), endpoint=False, dtype=np.float64)
-    dst_x = np.linspace(0.0, 1.0, num=out_len, endpoint=False, dtype=np.float64)
-    interp = np.interp(dst_x, src_x, samples.astype(np.float64))
-    return np.clip(np.round(interp), -32768, 32767).astype(np.int16)
-
-
 class MediaSyncBridge:
     """Session-scoped A/V ring locking WebRTC video frames to the 48 kHz Opus audio clock.
 
@@ -71,7 +61,7 @@ class MediaSyncBridge:
         self._audio_remainder = np.zeros(0, dtype=np.int16)
         self._video_queue: deque[tuple[float, np.ndarray]] = deque()
         self._active_turn_id: str | None = None
-        self._aborted_turns: set[str] = set()
+        self._aborted_turns = BoundedIdSet(256)
         self._audio_clock_ms: float = 0.0
         self._last_playback_end_s: float = 0.0
         self._audio_resampler: Any = None
@@ -81,6 +71,7 @@ class MediaSyncBridge:
         w, h = default_size
         self._fallback_rgb = np.full((h, w, 3), 18, dtype=np.uint8)
         self._last_idle_rgb: np.ndarray | None = None
+        self._last_idle_b64: str | None = None
         self._last_spoken_rgb: np.ndarray | None = None
 
     @property
@@ -181,15 +172,18 @@ class MediaSyncBridge:
 
     def push_frame(self, frame: RenderedFrameEvent) -> None:
         """Ingest one `RenderedFrameEvent` from the 4090 renderer into the A/V sync queues."""
-        rgb = self._decode_jpeg_rgb(frame.jpeg_b64)
-
         if frame.is_idle:
-            if rgb is not None:
-                self._last_idle_rgb = rgb
+            if frame.jpeg_b64 and frame.jpeg_b64 != self._last_idle_b64:
+                rgb = self._decode_jpeg_rgb(frame.jpeg_b64)
+                if rgb is not None:
+                    self._last_idle_rgb = rgb
+                    self._last_idle_b64 = frame.jpeg_b64
             return
 
         if frame.turn_id in self._aborted_turns:
             return
+
+        rgb = self._decode_jpeg_rgb(frame.jpeg_b64)
 
         if frame.turn_id != self._active_turn_id:
             self._active_turn_id = frame.turn_id
@@ -390,7 +384,8 @@ class WebRTCManager:
                                 await on_mic_pcm16(pcm16)
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as exc:
+                    logger.debug("WebRTC mic consumer ended session=%s: %s", session_id, exc)
                     return
 
             self._mic_tasks.setdefault(session_id, []).append(asyncio.create_task(_consume_mic()))
@@ -400,6 +395,7 @@ class WebRTCManager:
             if self._pcs.get(session_id) is not pc:
                 return
             state = pc.connectionState
+            logger.info("WebRTC connection state session=%s state=%s", session_id, state)
             if state == "connected":
                 if on_connected is not None:
                     on_connected()

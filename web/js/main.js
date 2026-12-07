@@ -1,0 +1,448 @@
+import { createProfile, fetchMe, fetchPersonas, fetchProfiles } from "./api.js";
+import { createAudioController } from "./audio.js";
+import { createCallController } from "./call.js";
+import { getStored, setStored } from "./storage.js";
+import { createWebRTCController } from "./webrtc.js";
+import { createWorkshopController } from "./workshop.js";
+import { createWsClient } from "./ws.js";
+import { createXrayController } from "./xray.js";
+
+const $ = (id) => document.getElementById(id);
+
+const els = {
+  connDot: $("conn-dot"),
+  backendPills: $("backend-pills"),
+  tabCallBtn: $("tab-call-btn"),
+  tabWorkshopBtn: $("tab-workshop-btn"),
+  profileSelect: $("profile-select"),
+  addProfileBtn: $("add-profile-btn"),
+  toggleXrayBtn: $("toggle-xray-btn"),
+  workspace: $("workspace"),
+  callView: $("call-view"),
+  workshopView: $("workshop-view"),
+  castStrip: $("cast-strip"),
+  avatarImg: $("avatar-img"),
+  avatarVideo: $("avatar-video"),
+  frameBadge: $("frame-badge"),
+  videoStats: $("video-stats"),
+  caption: $("caption-overlay"),
+  webcamVideo: $("webcam-video"),
+  micBtn: $("mic-btn"),
+  pttBtn: $("ptt-btn"),
+  interruptBtn: $("interrupt-btn"),
+  portraitInput: $("portrait-input"),
+  audioEnvSelect: $("audio-env-select"),
+  muteBtn: $("mute-btn"),
+  clearBtn: $("clear-btn"),
+  textForm: $("text-form"),
+  textInput: $("text-input"),
+  turnIdLabel: $("turn-id-label"),
+  barStt: $("bar-stt"),
+  barTtft: $("bar-ttft"),
+  barTts: $("bar-tts"),
+  barE2e: $("bar-e2e"),
+  valStt: $("val-stt"),
+  valTtft: $("val-ttft"),
+  valTts: $("val-tts"),
+  valE2e: $("val-e2e"),
+  chipTps: $("chip-tps"),
+  chipCache: $("chip-cache"),
+  chipRenderMs: $("chip-render-ms"),
+  chipVram: $("chip-vram"),
+  chipClauses: $("chip-clauses"),
+  personaSelect: $("persona-select"),
+  llmModelSelect: $("llm-model-select"),
+  llmModelHint: $("llm-model-hint"),
+  ttsVoiceSelect: $("tts-voice-select"),
+  ttsVoiceHint: $("tts-voice-hint"),
+  ttsModelSelect: $("tts-model-select"),
+  ttsModelHint: $("tts-model-hint"),
+  ttsInstructField: $("tts-instruct-field"),
+  ttsInstructInput: $("tts-instruct"),
+  ttsInstructHint: $("tts-instruct-hint"),
+  controlsStatus: $("controls-status"),
+  samplerSummary: $("sampler-summary"),
+  ttsChunkSummary: $("tts-chunk-summary"),
+  layerContrastField: $("layer-contrast-field"),
+  thinkingParamsRow: $("thinking-params-row"),
+  samplerTemperature: $("sampler-temperature"),
+  samplerTopP: $("sampler-top-p"),
+  samplerTopK: $("sampler-top-k"),
+  samplerMinP: $("sampler-min-p"),
+  samplerPresencePenalty: $("sampler-presence-penalty"),
+  samplerLayerContrast: $("sampler-layer-contrast"),
+  samplerMaxTokens: $("sampler-max-tokens"),
+  reasoningEffortSelect: $("reasoning-effort-select"),
+  thinkingBudget: $("thinking-budget"),
+  thinkingMaxWait: $("thinking-max-wait"),
+  chunkFirstMin: $("chunk-first-min"),
+  chunkMin: $("chunk-min"),
+  chunkMax: $("chunk-max"),
+  visionMaxEdgeInput: $("vision-max-edge"),
+  resetHeylookBtn: $("reset-heylook-btn"),
+  resetConfigBtn: $("reset-config-btn"),
+  retuneBtn: $("retune-btn"),
+  chunkingToggle: $("chunking-toggle"),
+  thinkingToggle: $("thinking-toggle"),
+  visionToggle: $("vision-toggle"),
+  inpaintBoxToggle: $("inpaint-box-toggle"),
+  systemPrompt: $("system-prompt"),
+  rmsFill: $("rms-fill"),
+  wireStt: $("wire-stt"),
+  wireVisionImg: $("wire-vision-img"),
+  wireThinking: $("wire-thinking"),
+  wireSpoken: $("wire-spoken"),
+  clauseList: $("clause-list"),
+  eventLog: $("event-log"),
+  downloadTraceBtn: $("download-trace-btn"),
+  telemetryHistoryBody: $("telemetry-history-body"),
+  // Workshop
+  wsGrid: $("ws-grid"),
+  wsNewBtn: $("ws-new-btn"),
+  wsCharTitle: $("ws-char-title"),
+  wsCharMeta: $("ws-char-meta"),
+  wsStatus: $("ws-status"),
+  wsPortraitPreview: $("ws-portrait-preview"),
+  wsPortraitInput: $("ws-portrait-input"),
+  wsName: $("ws-name"),
+  wsTagline: $("ws-tagline"),
+  wsGreeting: $("ws-greeting"),
+  wsBadge: $("ws-badge"),
+  wsVoiceId: $("ws-voice-id"),
+  wsSpeed: $("ws-speed"),
+  wsTtsInstruct: $("ws-tts-instruct"),
+  wsSystemPrompt: $("ws-system-prompt"),
+  wsSaveBtn: $("ws-save-btn"),
+  wsExportBtn: $("ws-export-btn"),
+  wsCallNowBtn: $("ws-call-now-btn"),
+  wsVersionsList: $("ws-versions-list"),
+};
+
+let sessionId = null;
+let webrtcSupportedOnServer = false;
+let userInteracted = false;
+let latestBackends = {};
+let activeTurnId = null;
+let clauseCount = 0;
+let xrayOn = getStored("xray_open", "true") !== "false";
+let activeView = getStored("active_view", "call") || "call";
+let latestCharacters = [];
+let activeCharacterSlug = "";
+
+function setView(view) {
+  activeView = view === "workshop" ? "workshop" : "call";
+  setStored("active_view", activeView);
+  els.callView.classList.toggle("hidden", activeView !== "call");
+  els.workshopView.classList.toggle("hidden", activeView !== "workshop");
+  els.tabCallBtn.classList.toggle("active", activeView === "call");
+  els.tabWorkshopBtn.classList.toggle("active", activeView === "workshop");
+  if (activeView === "workshop") {
+    workshopCtrl.refreshCatalog().catch(() => {});
+  }
+}
+
+function setXray(on) {
+  xrayOn = !!on;
+  setStored("xray_open", xrayOn ? "true" : "false");
+  els.workspace.classList.toggle("xray-hidden", !xrayOn);
+  els.toggleXrayBtn.textContent = `X-Ray Lab: ${xrayOn ? "ON" : "OFF"}`;
+}
+
+function renderBackendPills(backends) {
+  latestBackends = { ...(backends || {}) };
+  els.backendPills.innerHTML = "";
+  const entries = Object.entries(latestBackends);
+  entries.push(["media", webrtcCtrl.isActive() ? "WebRTC (AEC)" : "WS-PTS"]);
+  entries.forEach(([k, v]) => {
+    const span = document.createElement("span");
+    span.className = "pill";
+    span.innerHTML = `${k}: <strong>${v}</strong>`;
+    els.backendPills.appendChild(span);
+  });
+}
+
+const audioCtrl = createAudioController({
+  avatarImgEl: els.avatarImg,
+  videoStatsEl: els.videoStats,
+  avatarVideoEl: els.avatarVideo,
+});
+
+let callCtrl = null;
+let xrayCtrl = null;
+
+const wsClient = createWsClient({
+  onOpen: () => {
+    els.connDot.classList.add("ok");
+    xrayCtrl.logEvent("Connected to orchestrator /ws/session");
+  },
+  onClose: () => {
+    els.connDot.classList.remove("ok");
+    audioCtrl.setTurnInFlight(false);
+    webrtcCtrl.stopWebRTC({ notifyServer: false });
+    xrayCtrl.logEvent("WebSocket closed; reconnecting in 1.5s...");
+  },
+  onMessage: (msg) => {
+    switch (msg.type) {
+      case "session_ready":
+        sessionId = msg.session_id || null;
+        activeCharacterSlug = msg.persona?.id || "";
+        renderBackendPills(msg.backends);
+        xrayCtrl.applyConfigToControls(msg, { forceInputs: true });
+        callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
+        els.controlsStatus.textContent = msg.loading_model
+          ? `loading ${msg.loading_model}...`
+          : "changes apply next turn";
+        xrayCtrl.logEvent(
+          `Session ready (${msg.persona.name}${msg.model ? ` · ${msg.model}` : ""})`
+        );
+        webrtcSupportedOnServer = !!msg.webrtc_available;
+        if (webrtcSupportedOnServer && sessionId) {
+          webrtcCtrl.startWebRTC(sessionId, {
+            userInteracted,
+            micNodeActive: callCtrl.hasMicNode(),
+          });
+        }
+        // Sync local audio_env preset to server session
+        wsClient.sendJson({ type: "set_config", audio_env: callCtrl.getAudioEnv() });
+        break;
+
+      case "model_loading":
+        els.controlsStatus.textContent = `loading ${msg.model}...`;
+        xrayCtrl.logEvent(`Loading ${msg.kind || "model"} ${msg.model} on heylook...`);
+        break;
+
+      case "model_ready":
+        els.controlsStatus.textContent = "changes apply next turn";
+        if (msg.vision_max_edge) xrayCtrl.setVisionMaxEdge(msg.vision_max_edge);
+        xrayCtrl.logEvent(
+          `${msg.kind === "tts" ? "TTS" : "Model"} ready: ${msg.model} (${msg.loaded_now ? `${msg.elapsed_ms} ms` : "resident"})`
+        );
+        xrayCtrl.refreshModelsCatalog();
+        break;
+
+      case "config_updated":
+        activeCharacterSlug = msg.persona?.id || activeCharacterSlug;
+        xrayCtrl.applyConfigToControls(msg);
+        callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
+        xrayCtrl.logEvent(
+          `Config updated: persona=${msg.persona.id}, voice=${msg.tts_voice || "default"}, env=${msg.audio_env || "speakers"}`
+        );
+        break;
+
+      case "frame_stats":
+        els.videoStats.textContent = msg.is_idle
+          ? `idle · ${msg.backend} (WebRTC)`
+          : `${msg.backend} · ${msg.render_ms}ms (${msg.fps} fps · WebRTC)`;
+        break;
+
+      case "frame":
+        audioCtrl.handleWsFrame(msg, activeTurnId);
+        break;
+
+      case "vad_rms": {
+        const pct = Math.min(100, (msg.rms / 0.08) * 100);
+        els.rmsFill.style.width = `${pct.toFixed(1)}%`;
+        break;
+      }
+
+      case "vad_speech_start":
+        xrayCtrl.logEvent(`VAD speech_start (rms=${msg.rms})`);
+        break;
+
+      case "vad_turn_incomplete":
+        xrayCtrl.logEvent(`Smart Turn held pause (p=${msg.smart_turn_prob ?? "--"})`);
+        break;
+
+      case "vad_utterance_ready":
+        xrayCtrl.logEvent(`VAD utterance_ready (${msg.duration_ms} ms)`);
+        break;
+
+      case "turn_start":
+        audioCtrl.resetAudioQueue();
+        audioCtrl.setTurnInFlight(true);
+        activeTurnId = msg.turn_id;
+        clauseCount = 0;
+        els.turnIdLabel.textContent = `turn: ${msg.turn_id}`;
+        els.wireStt.textContent = "Transcribing...";
+        els.wireThinking.textContent = msg.thinking_enabled ? "" : "(disabled)";
+        els.wireSpoken.textContent = "";
+        els.clauseList.innerHTML = "";
+        els.chipClauses.textContent = "0";
+        els.caption.textContent = "";
+        els.caption.classList.remove("visible");
+        if (msg.vision_preview_b64) {
+          els.wireVisionImg.src = `data:image/jpeg;base64,${msg.vision_preview_b64}`;
+          els.wireVisionImg.classList.remove("hidden");
+        } else {
+          els.wireVisionImg.classList.add("hidden");
+        }
+        xrayCtrl.updateMetrics({});
+        xrayCtrl.logEvent(`turn_start ${msg.turn_id}`);
+        break;
+
+      case "stt_result":
+        els.wireStt.textContent = `${msg.text}  [${msg.backend}/${msg.model} · ${msg.latency_ms} ms]`;
+        xrayCtrl.logEvent(`STT (${msg.latency_ms} ms): "${msg.text}"`);
+        break;
+
+      case "llm_thinking":
+        els.wireThinking.textContent += msg.delta;
+        break;
+
+      case "llm_text":
+        els.wireSpoken.textContent += msg.delta;
+        els.caption.textContent = els.wireSpoken.textContent;
+        els.caption.classList.add("visible");
+        break;
+
+      case "tts_clause": {
+        clauseCount += 1;
+        els.chipClauses.textContent = `${clauseCount}`;
+        const pill = document.createElement("span");
+        pill.className = "clause-pill";
+        pill.textContent = `#${msg.clause_index + 1}: ${msg.text}`;
+        els.clauseList.appendChild(pill);
+        break;
+      }
+
+      case "turn_complete":
+        audioCtrl.setTurnInFlight(false);
+        xrayCtrl.updateMetrics(msg.metrics);
+        xrayCtrl.refreshTelemetryHistory();
+        xrayCtrl.logEvent(`turn_complete ${msg.turn_id} (e2e=${msg.metrics?.e2e_first_frame_ms ?? "--"} ms)`);
+        break;
+
+      case "turn_aborted":
+        audioCtrl.setTurnInFlight(false);
+        audioCtrl.resetAudioQueue();
+        xrayCtrl.refreshTelemetryHistory();
+        xrayCtrl.logEvent(`ABORTED ${msg.turn_id} (${msg.reason})`);
+        break;
+
+      case "history_cleared":
+        xrayCtrl.logEvent("Conversation memory cleared");
+        break;
+
+      case "error":
+        audioCtrl.setTurnInFlight(false);
+        xrayCtrl.logEvent(`ERROR: ${msg.message}`);
+        break;
+    }
+  },
+});
+
+const webrtcCtrl = createWebRTCController({
+  avatarVideoEl: els.avatarVideo,
+  audioCtrl,
+  logEvent: (m) => xrayCtrl.logEvent(m),
+  onStateChange: () => renderBackendPills(latestBackends),
+});
+
+xrayCtrl = createXrayController({
+  els,
+  sendJson: wsClient.sendJson,
+  onToggleWebcam: (en) => callCtrl.toggleWebcam(en),
+});
+
+callCtrl = createCallController({
+  els,
+  audioCtrl,
+  webrtcCtrl,
+  sendJson: wsClient.sendJson,
+  logEvent: (m) => xrayCtrl.logEvent(m),
+  getSessionId: () => sessionId,
+  getWebrtcSupported: () => webrtcSupportedOnServer,
+  getVisionMaxEdge: () => xrayCtrl.getVisionMaxEdge(),
+  onUserInteracted: () => {
+    userInteracted = true;
+    if (webrtcCtrl.isActive() && els.avatarVideo.srcObject) {
+      els.avatarVideo.muted = audioCtrl.isMuted();
+      if (els.avatarVideo.paused) els.avatarVideo.play().catch(() => {});
+    } else if (!webrtcCtrl.isActive()) {
+      audioCtrl.ensureAudioContext();
+    }
+  },
+  onOpenWorkshop: () => setView("workshop"),
+});
+
+const workshopCtrl = createWorkshopController({
+  els,
+  sendJson: wsClient.sendJson,
+  logEvent: (m) => xrayCtrl.logEvent(m),
+  onCastUpdated: (chars) => {
+    latestCharacters = chars;
+    callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
+    loadPersonasDropdown();
+  },
+  onCallCharacter: () => setView("call"),
+});
+
+async function loadPersonasDropdown() {
+  const list = await fetchPersonas().catch(() => []);
+  els.personaSelect.innerHTML = "";
+  list.forEach((p) => {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = `${p.name} — ${p.tagline}`;
+    els.personaSelect.appendChild(opt);
+  });
+  if (activeCharacterSlug) els.personaSelect.value = activeCharacterSlug;
+}
+
+async function loadProfilesPicker() {
+  try {
+    const [meRes, profRes] = await Promise.all([fetchMe(), fetchProfiles()]);
+    const profiles = profRes.profiles || [];
+    const active = meRes.profile || profiles[0];
+    els.profileSelect.innerHTML = "";
+    profiles.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.display_name;
+      els.profileSelect.appendChild(opt);
+    });
+    if (active) {
+      els.profileSelect.value = active.id;
+      setStored("profile_id", active.id);
+    }
+    if (profRes.auth_mode === "trusted_proxy") {
+      els.profileSelect.disabled = true;
+      els.addProfileBtn.classList.add("hidden");
+    }
+  } catch (_) {}
+}
+
+els.profileSelect.addEventListener("change", () => {
+  setStored("profile_id", els.profileSelect.value);
+  xrayCtrl.logEvent(`Switched profile -> ${els.profileSelect.value}`);
+});
+
+els.addProfileBtn.addEventListener("click", async () => {
+  const name = prompt("New family profile name:", "");
+  if (!name || !name.trim()) return;
+  const created = await createProfile(name.trim());
+  setStored("profile_id", created.id);
+  await loadProfilesPicker();
+});
+
+els.tabCallBtn.addEventListener("click", () => setView("call"));
+els.tabWorkshopBtn.addEventListener("click", () => setView("workshop"));
+els.toggleXrayBtn.addEventListener("click", () => setXray(!xrayOn));
+
+document.addEventListener("pointerdown", () => {
+  userInteracted = true;
+});
+
+callCtrl.bindEvents();
+workshopCtrl.bindEvents();
+xrayCtrl.bindEvents();
+setXray(xrayOn);
+setView(activeView);
+
+Promise.all([
+  loadProfilesPicker(),
+  loadPersonasDropdown(),
+  xrayCtrl.refreshModelsCatalog(),
+  xrayCtrl.refreshTelemetryHistory(),
+  workshopCtrl.refreshCatalog().catch(() => {}),
+]).then(() => wsClient.connect());

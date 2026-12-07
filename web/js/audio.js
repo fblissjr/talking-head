@@ -1,0 +1,234 @@
+export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl }) {
+  let audioCtx = null;
+  let pcmPlayerNode = null;
+  let pcmPlayerLoading = false;
+  let pcmPlayerAvailable = true;
+  const pcmPlayerPending = [];
+  let nextAudioTime = 0;
+  let turnClockOrigin = null;
+  const activeAudioSources = new Set();
+  const pendingFrames = [];
+  let audioMuted = false;
+  let wsTurnInFlight = false;
+  let wsWorkletPlaying = false;
+  let wsPlaybackCooldownUntil = 0;
+
+  function mediaClockSec() {
+    if (audioCtx) return audioCtx.currentTime;
+    return performance.now() / 1000.0;
+  }
+
+  function ensurePcmPlayer() {
+    if (!audioCtx || !audioCtx.audioWorklet || !pcmPlayerAvailable || pcmPlayerNode || pcmPlayerLoading) {
+      return;
+    }
+    pcmPlayerLoading = true;
+    audioCtx.audioWorklet
+      .addModule("/static/pcm-player-worklet.js")
+      .then(() => {
+        if (!audioCtx) return;
+        const node = new AudioWorkletNode(audioCtx, "pcm-stream-player", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        node.port.onmessage = (ev) => {
+          if (ev.data && ev.data.type === "state") {
+            const wasPlaying = wsWorkletPlaying;
+            wsWorkletPlaying = !!ev.data.playing;
+            if (wasPlaying && !wsWorkletPlaying) {
+              wsPlaybackCooldownUntil = Math.max(wsPlaybackCooldownUntil, performance.now() + 700);
+            }
+          }
+        };
+        node.connect(audioCtx.destination);
+        pcmPlayerNode = node;
+        while (pcmPlayerPending.length > 0) {
+          const item = pcmPlayerPending.shift();
+          node.port.postMessage(
+            { type: "push", samples: item.samples, sampleRate: item.sampleRate },
+            [item.samples.buffer]
+          );
+        }
+      })
+      .catch(() => {
+        pcmPlayerAvailable = false;
+        pcmPlayerPending.length = 0;
+      })
+      .finally(() => {
+        pcmPlayerLoading = false;
+      });
+  }
+
+  function ensureAudioContext() {
+    if (!audioCtx) {
+      const prevNow = performance.now() / 1000.0;
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const delta = audioCtx.currentTime - prevNow;
+      nextAudioTime = audioCtx.currentTime;
+      if (turnClockOrigin != null) turnClockOrigin += delta;
+      for (const f of pendingFrames) f.playAt += delta;
+      ensurePcmPlayer();
+    }
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume();
+    }
+    return audioCtx;
+  }
+
+  function resetAudioQueue() {
+    for (const src of activeAudioSources) {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch (_) {}
+    }
+    activeAudioSources.clear();
+    pcmPlayerPending.length = 0;
+    wsWorkletPlaying = false;
+    wsPlaybackCooldownUntil = 0;
+    if (pcmPlayerNode) {
+      pcmPlayerNode.port.postMessage({ type: "clear" });
+    }
+    pendingFrames.length = 0;
+    turnClockOrigin = null;
+    nextAudioTime = mediaClockSec() - 1.0;
+  }
+
+  function isAvatarPlayingWsAudio() {
+    if (wsTurnInFlight) return true;
+    if (wsWorkletPlaying) return true;
+    if (pcmPlayerPending.length > 0) return true;
+    if (activeAudioSources.size > 0) return true;
+    if (performance.now() < wsPlaybackCooldownUntil) return true;
+    if (audioCtx && nextAudioTime > audioCtx.currentTime - 0.5) return true;
+    return false;
+  }
+
+  function schedulePcm16Base64(b64, sampleRate) {
+    const now = mediaClockSec();
+    if (!b64) return { playAt: null, duration: 0 };
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const samples = bytes.length / 2;
+    if (samples === 0) return { playAt: null, duration: 0 };
+    const duration = samples / sampleRate;
+
+    if (audioMuted) {
+      if (nextAudioTime < now + 0.015) nextAudioTime = now + 0.03;
+      const playAt = nextAudioTime;
+      nextAudioTime += duration;
+      return { playAt, duration };
+    }
+
+    ensureAudioContext();
+    const ctxNow = audioCtx.currentTime;
+    const view = new DataView(bytes.buffer);
+    const pcmFloat = new Float32Array(samples);
+    for (let i = 0; i < samples; i++) {
+      pcmFloat[i] = view.getInt16(i * 2, true) / 32768.0;
+    }
+
+    if (nextAudioTime < ctxNow + 0.015) nextAudioTime = ctxNow + 0.03;
+    const playAt = nextAudioTime;
+
+    if (audioCtx.audioWorklet && pcmPlayerAvailable) {
+      ensurePcmPlayer();
+      if (pcmPlayerNode) {
+        pcmPlayerNode.port.postMessage(
+          { type: "push", samples: pcmFloat, sampleRate },
+          [pcmFloat.buffer]
+        );
+      } else {
+        pcmPlayerPending.push({ samples: pcmFloat, sampleRate });
+      }
+      nextAudioTime += duration;
+      return { playAt, duration };
+    }
+
+    const buffer = audioCtx.createBuffer(1, samples, sampleRate);
+    buffer.getChannelData(0).set(pcmFloat);
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(audioCtx.destination);
+    activeAudioSources.add(src);
+    src.onended = () => {
+      activeAudioSources.delete(src);
+      src.disconnect();
+    };
+    src.start(playAt);
+    nextAudioTime += buffer.duration;
+    return { playAt, duration: buffer.duration };
+  }
+
+  function handleWsFrame(msg, activeTurnId) {
+    const statsText = msg.is_idle
+      ? `idle · ${msg.backend}`
+      : `${msg.backend} · ${msg.render_ms}ms (${msg.fps} fps)`;
+    if (msg.is_idle) {
+      const now = mediaClockSec();
+      if (pendingFrames.length === 0 && now >= nextAudioTime - 0.02 && msg.jpeg_b64) {
+        avatarImgEl.src = `data:image/jpeg;base64,${msg.jpeg_b64}`;
+        videoStatsEl.textContent = statsText;
+      }
+      return;
+    }
+    if (msg.turn_id !== activeTurnId) return;
+    const { playAt } = schedulePcm16Base64(msg.pcm16_b64, msg.sample_rate || 24000);
+    let framePlayAt = playAt;
+    if (framePlayAt == null) {
+      if (turnClockOrigin == null) turnClockOrigin = mediaClockSec() + 0.03;
+      framePlayAt = turnClockOrigin + (msg.pts_ms || 0) / 1000.0;
+    } else if (turnClockOrigin == null) {
+      turnClockOrigin = framePlayAt - (msg.pts_ms || 0) / 1000.0;
+    }
+    if (msg.jpeg_b64) {
+      pendingFrames.push({
+        playAt: framePlayAt,
+        jpeg_b64: msg.jpeg_b64,
+        statsText,
+        turnId: msg.turn_id,
+      });
+    }
+  }
+
+  function pumpVideoQueue() {
+    const now = mediaClockSec();
+    let latestDue = null;
+    while (pendingFrames.length > 0 && pendingFrames[0].playAt <= now + 0.004) {
+      latestDue = pendingFrames.shift();
+    }
+    if (latestDue) {
+      avatarImgEl.src = `data:image/jpeg;base64,${latestDue.jpeg_b64}`;
+      videoStatsEl.textContent = latestDue.statsText;
+    }
+    requestAnimationFrame(pumpVideoQueue);
+  }
+  requestAnimationFrame(pumpVideoQueue);
+
+  return {
+    getAudioContext: () => audioCtx,
+    ensureAudioContext,
+    resetAudioQueue,
+    isAvatarPlayingWsAudio,
+    handleWsFrame,
+    setTurnInFlight: (val) => {
+      wsTurnInFlight = !!val;
+      if (!val) {
+        wsPlaybackCooldownUntil = Math.max(wsPlaybackCooldownUntil, performance.now() + 700);
+      }
+    },
+    isMuted: () => audioMuted,
+    setMuted: (muted) => {
+      audioMuted = !!muted;
+      avatarVideoEl.muted = audioMuted;
+      return audioMuted;
+    },
+    suspendIfIdle: (micNodeActive) => {
+      if (audioCtx && !micNodeActive && audioCtx.state === "running") {
+        audioCtx.suspend().catch(() => {});
+      }
+    },
+  };
+}

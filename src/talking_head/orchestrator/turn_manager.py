@@ -13,6 +13,7 @@ Key properties:
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from typing import Any, Awaitable, Callable
@@ -25,6 +26,9 @@ from talking_head.clients.tts import TTSClient
 from talking_head.protocol import DEFAULT_PERSONAS, Persona, RenderedFrameEvent, TurnMetrics
 
 EventSink = Callable[[dict[str, Any]], Awaitable[None]]
+TurnFinishedCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+logger = logging.getLogger(__name__)
 
 
 class TurnManager:
@@ -58,6 +62,7 @@ class TurnManager:
         min_p: float | None = UNSET,
         presence_penalty: float | None = UNSET,
         layer_contrast: float | None = UNSET,
+        on_turn_finished: TurnFinishedCallback | None = None,
     ) -> None:
         self._llm = llm
         self._stt = stt
@@ -87,12 +92,14 @@ class TurnManager:
         self.min_p = min_p
         self.presence_penalty = presence_penalty
         self.layer_contrast = layer_contrast
+        self._on_turn_finished = on_turn_finished
 
         self.history: list[dict[str, Any]] = []
         self._active_task: asyncio.Task[None] | None = None
         self._active_turn_id: str | None = None
         self._active_heylook_req_id: str | None = None
         self._active_metrics: TurnMetrics | None = None
+        self._turn_seq: int = 0
         self._turn_t0: float = 0.0
         self._frame_times_ms: list[float] = []
         self._last_webcam_b64: str | None = None
@@ -100,6 +107,7 @@ class TurnManager:
         self._last_idle_frame: RenderedFrameEvent | None = None
         self._last_spoken_frame_s: float = 0.0
         self._ws_playback_end_s: float = 0.0
+        self._abort_reason: str | None = None
 
     def set_media_bridge(self, bridge: Any | None) -> None:
         """Attach or detach a WebRTC MediaSyncBridge (suppresses redundant WS frame payloads)."""
@@ -196,6 +204,9 @@ class TurnManager:
         turn_id = self._active_turn_id
         req_id = self._active_heylook_req_id
         task = self._active_task
+        if turn_id:
+            logger.info("Aborting turn=%s reason=%s req=%s", turn_id, reason, req_id)
+            self._abort_reason = reason
 
         if self._media_bridge is not None:
             self._media_bridge.abort(turn_id)
@@ -210,7 +221,8 @@ class TurnManager:
         if hasattr(self._tts, "abort_active"):
             try:
                 tts_aborted_ids = await self._tts.abort_active()
-            except Exception:
+            except Exception as exc:
+                logger.warning("TTS abort_active failed turn=%s: %s", turn_id, exc)
                 tts_aborted_ids = []
 
         if task is not None and not task.done():
@@ -282,6 +294,13 @@ class TurnManager:
         self._turn_t0 = time.perf_counter()
         self._frame_times_ms = []
         self._active_heylook_req_id = None
+        self._abort_reason = None
+        self._turn_seq += 1
+        seq_num = self._turn_seq
+        trigger_kind = "text" if user_text is not None else "voice"
+        full_thinking = ""
+        full_reply = ""
+        final_status = "completed"
 
         image_b64 = self._last_webcam_b64 if self.vision_enabled else None
         use_chunking = self.chunking_enabled
@@ -292,6 +311,15 @@ class TurnManager:
             chunking_enabled=use_chunking,
         )
         self._active_metrics = metrics
+        logger.info(
+            "turn_start turn=%s persona=%s trigger=%s vision=%s chunking=%s think=%s",
+            turn_id,
+            self.persona.id,
+            trigger_kind,
+            metrics.vision_attached,
+            use_chunking,
+            self.thinking_enabled,
+        )
 
         await self._emit(
             {
@@ -312,8 +340,12 @@ class TurnManager:
             # ── Stage 1: STT ────────────────────────────────────────────────
             if user_text is None:
                 assert pcm16 is not None
+                stt_req_id = f"th-{turn_id}-stt"
+                metrics.heylook_stt_req_id = stt_req_id
                 await self._emit({"type": "stage", "turn_id": turn_id, "stage": "stt"})
-                stt_res = await self._stt.transcribe(pcm16, sample_rate=sample_rate)
+                stt_res = await self._stt.transcribe(
+                    pcm16, sample_rate=sample_rate, request_id=stt_req_id
+                )
                 metrics.stt_ms = round(stt_res.latency_ms, 1)
                 user_text = stt_res.text
                 await self._emit(
@@ -340,6 +372,7 @@ class TurnManager:
                 )
 
             if not user_text:
+                metrics.e2e_turn_ms = round((time.perf_counter() - self._turn_t0) * 1000.0, 1)
                 await self._emit(
                     {
                         "type": "turn_complete",
@@ -363,6 +396,8 @@ class TurnManager:
                     if item is None:
                         break
                     clause_idx, clause_text = item
+                    tts_req_id = f"th-{turn_id}-tts-c{clause_idx}"
+                    metrics.heylook_tts_req_ids.append(tts_req_id)
                     await self._emit(
                         {
                             "type": "tts_clause",
@@ -376,6 +411,7 @@ class TurnManager:
                         voice=self.effective_voice(),
                         model=self.tts_model,
                         instruct=self.effective_tts_instruct(),
+                        request_id=tts_req_id,
                     ):
                         last_sample_rate = audio.sample_rate
                         if metrics.tts_first_audio_ms is None:
@@ -437,6 +473,9 @@ class TurnManager:
                     }
                 )
 
+            llm_req_id = f"th-{turn_id}-llm"
+            self._active_heylook_req_id = llm_req_id
+            metrics.heylook_request_id = llm_req_id
             try:
                 async for ev in self._llm.stream_turn(
                     system_prompt=self.persona.system_prompt,
@@ -453,6 +492,7 @@ class TurnManager:
                     presence_penalty=self.presence_penalty,
                     layer_contrast=self.layer_contrast,
                     image_b64=image_b64,
+                    request_id=llm_req_id,
                 ):
                     if ev.kind == "request_id" and ev.request_id:
                         self._active_heylook_req_id = ev.request_id
@@ -565,6 +605,17 @@ class TurnManager:
             # Wait for all queued TTS clauses to finish pushing to the renderer
             await tts_queue.put(None)
             await tts_worker_task
+            metrics.e2e_turn_ms = round((time.perf_counter() - self._turn_t0) * 1000.0, 1)
+            logger.info(
+                "turn_complete turn=%s stt_ms=%s ttft_ms=%s tts_ms=%s e2e_1st_ms=%s e2e_turn_ms=%s cache=%s",
+                turn_id,
+                metrics.stt_ms,
+                metrics.llm_ttft_ms,
+                metrics.tts_first_audio_ms,
+                metrics.e2e_first_frame_ms,
+                metrics.e2e_turn_ms,
+                metrics.llm_cache_outcome,
+            )
 
             await self._emit(
                 {
@@ -575,6 +626,9 @@ class TurnManager:
                 }
             )
         except asyncio.CancelledError:
+            final_status = "aborted"
+            metrics.aborted = True
+            metrics.e2e_turn_ms = round((time.perf_counter() - self._turn_t0) * 1000.0, 1)
             if tts_worker_task is not None and not tts_worker_task.done():
                 tts_worker_task.cancel()
                 try:
@@ -583,6 +637,9 @@ class TurnManager:
                     pass
             raise
         except Exception as exc:
+            final_status = "error"
+            metrics.e2e_turn_ms = round((time.perf_counter() - self._turn_t0) * 1000.0, 1)
+            logger.exception("turn_error turn=%s: %s", turn_id, exc)
             if tts_worker_task is not None and not tts_worker_task.done():
                 tts_worker_task.cancel()
             await self._emit(
@@ -594,6 +651,23 @@ class TurnManager:
                 }
             )
         finally:
+            if self._on_turn_finished is not None and user_text:
+                try:
+                    await self._on_turn_finished(
+                        {
+                            "turn_id": turn_id,
+                            "seq_num": seq_num,
+                            "trigger_kind": trigger_kind,
+                            "user_text": user_text or "",
+                            "assistant_text": full_reply,
+                            "thinking_text": full_thinking,
+                            "status": final_status,
+                            "abort_reason": self._abort_reason,
+                            "metrics": metrics,
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning("on_turn_finished hook failed turn=%s: %s", turn_id, exc)
             if self._active_turn_id == turn_id:
                 self._active_turn_id = None
                 self._active_heylook_req_id = None

@@ -2,9 +2,41 @@
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+
+class BoundedIdSet:
+    """Fixed-capacity set-like ring for aborted turn IDs (prevents unbounded growth)."""
+
+    def __init__(self, maxlen: int = 256) -> None:
+        self._maxlen = max(1, maxlen)
+        self._order: deque[str] = deque()
+        self._items: set[str] = set()
+
+    def add(self, item: str) -> None:
+        if item in self._items:
+            return
+        if len(self._order) >= self._maxlen:
+            oldest = self._order.popleft()
+            self._items.discard(oldest)
+        self._order.append(item)
+        self._items.add(item)
+
+    def discard(self, item: str) -> None:
+        self._items.discard(item)
+
+    def clear(self) -> None:
+        self._order.clear()
+        self._items.clear()
+
+    def __contains__(self, item: object) -> bool:
+        return item in self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 class Persona(BaseModel):
@@ -122,10 +154,13 @@ class TurnMetrics(BaseModel):
     renderer_fps: float | None = None
     renderer_vram_mb: float | None = None
     e2e_first_frame_ms: float | None = None
+    e2e_turn_ms: float | None = None
     aborted: bool = False
     vision_attached: bool = False
     chunking_enabled: bool = True
     heylook_request_id: str | None = None
+    heylook_stt_req_id: str | None = None
+    heylook_tts_req_ids: list[str] = Field(default_factory=list)
     heylook_perf: dict[str, Any] = Field(default_factory=dict)
 
 

@@ -34,10 +34,12 @@ import httpx
 from talking_head.clients.heylook import (
     HeylookMessagesClient,
     HeylookModelInfo,
+    build_heylook_headers,
     resolve_heylook_api_key,
     select_best_tts_model,
     select_best_voice_model,
 )
+from talking_head.clients.tts import probe_tts_stream
 from talking_head.config import (
     AppConfig,
     load_config,
@@ -578,45 +580,25 @@ async def _probe_tts_ttfa(
     backend = backend_override or cfg.tts.backend
     if backend == "mock":
         return None, None
-    headers: dict[str, str] = {}
-    if cfg.tts.api_key:
-        headers["x-api-key"] = cfg.tts.api_key
-    elif backend == "heylook_audio":
-        key = resolve_heylook_api_key(cfg.heylook.api_key)
-        if key:
-            headers["x-api-key"] = key
-
+    headers = build_heylook_headers(
+        cfg.tts.api_key,
+        backend=backend,
+        fallback_api_key=cfg.heylook.api_key,
+    )
     base = (base_url_override or cfg.tts.base_url).rstrip("/")
     model = model_override or cfg.tts.model
     try:
-        async with httpx.AsyncClient(base_url=base, headers=headers, timeout=20.0) as hc:
-            t0 = time.perf_counter()
-            ttfa_ms: float | None = None
-            head = b""
-            async with hc.stream(
-                "POST",
-                "/v1/audio/speech",
-                json={
-                    "model": model,
-                    "input": "Hello there.",
-                    "voice": cfg.tts.voice,
-                    "response_format": "pcm",
-                    "stream": True,
-                },
-            ) as resp:
-                if resp.status_code >= 400:
-                    return None, None
-                async for chunk in resp.aiter_bytes():
-                    if not chunk:
-                        continue
-                    if ttfa_ms is None:
-                        ttfa_ms = (time.perf_counter() - t0) * 1000.0
-                    if len(head) < 16:
-                        head += chunk[: 16 - len(head)]
-                    if len(head) >= 16 and ttfa_ms is not None:
-                        break
-            is_wav = head[:4] == b"RIFF" and head[8:12] == b"WAVE"
-            return (round(ttfa_ms, 1) if ttfa_ms is not None else None), (not is_wav)
+        res = await probe_tts_stream(
+            base_url=base,
+            model=model,
+            voice=cfg.tts.voice,
+            headers=headers,
+            timeout_seconds=20.0,
+            read_full_stream=False,
+        )
+        if not res.get("ok"):
+            return None, None
+        return res.get("ttfa_ms"), res.get("raw_pcm")
     except Exception:
         return None, None
 

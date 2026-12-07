@@ -128,3 +128,22 @@ flashhead_use_idle_diffusion = false
 flashhead_fp8 = false
 # torch.compile mode for FlashHead DiT: "default", "reduce-overhead", "max-autotune-no-cudagraphs", "none"
 flashhead_compile_mode = "default"
+
+[storage]
+# Local SQLite DB + SHA-256 blob store + character bundle exports (gitignored).
+data_dir = "data"
+store_vision_snapshots = false
+
+[auth]
+# "none" = local family profile switcher; "trusted_proxy" = read identity from Caddy forward_auth headers.
+mode = "none"
+user_header = "Remote-User"
+email_header = "Remote-Email"
+name_header = "Remote-Name"
+groups_header = "Remote-Groups"
+admin_group = "admins"
+
+[logging]
+level = "INFO"
+# Optional rotating file path (e.g. "logs/talking-head.log"); also overridable via --log-file / TALKING_HEAD_LOG_FILE.
+log_file = ""

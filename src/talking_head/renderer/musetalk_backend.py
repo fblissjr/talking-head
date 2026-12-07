@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import logging
 import os
 import pickle
 import sys
@@ -36,10 +37,12 @@ from typing import Any, AsyncIterator, Iterator
 import numpy as np
 from PIL import Image, ImageDraw
 
+from talking_head.audio_utils import resample_pcm16_to_16k_float32  # noqa: F401
 from talking_head.config import RendererConfig
-from talking_head.protocol import RenderedFrameEvent
+from talking_head.protocol import BoundedIdSet, RenderedFrameEvent
 from talking_head.renderer.base import AvatarBackend, query_cuda_vram_mb
 
+logger = logging.getLogger(__name__)
 _WHISPER_SR = 16000
 
 
@@ -63,19 +66,6 @@ def _unpack_musetalk_models(loaded: Any) -> tuple[Any, Any, Any]:
         vae, unet, pe = loaded
         return vae, unet, pe
     raise RuntimeError(f"Unexpected load_all_model() return shape: {type(loaded)}")
-
-
-def resample_pcm16_to_16k_float32(pcm16: bytes, sample_rate: int) -> np.ndarray:
-    """Convert raw little-endian mono PCM16 bytes at `sample_rate` into 16 kHz float32 [-1, 1]."""
-    if not pcm16:
-        return np.zeros(0, dtype=np.float32)
-    samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
-    if len(samples) == 0 or sample_rate <= 0 or sample_rate == _WHISPER_SR:
-        return samples
-    out_len = max(1, int(round(len(samples) * (_WHISPER_SR / float(sample_rate)))))
-    src_x = np.linspace(0.0, 1.0, num=len(samples), endpoint=False, dtype=np.float64)
-    dst_x = np.linspace(0.0, 1.0, num=out_len, endpoint=False, dtype=np.float64)
-    return np.interp(dst_x, src_x, samples).astype(np.float32)
 
 
 @dataclass
@@ -348,7 +338,7 @@ class MuseTalkBackend(AvatarBackend):
 
     def __init__(self, config: RendererConfig) -> None:
         self._cfg = config
-        self._aborted: set[str] = set()
+        self._aborted = BoundedIdSet(256)
         self._show_inpaint_box: bool = config.show_inpaint_box
         self._persona_id: str = "teacher"
         self._cursor: int = 0

@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import math
 import mimetypes
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +25,10 @@ from typing import Any, AsyncIterator, Protocol
 import httpx
 import numpy as np
 
+from talking_head.clients.heylook import build_heylook_headers
 from talking_head.config import TTSConfig
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -41,6 +46,12 @@ class TTSClient(Protocol):
         voice: str | None = None,
         model: str | None = None,
         instruct: str | None = None,
+        request_id: str | None = None,
+        language: str | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        streaming_interval: float | None = None,
     ) -> AsyncIterator[TTSAudioChunk]: ...
 
     async def abort_active(self) -> list[str]: ...
@@ -86,15 +97,7 @@ class HTTPTTSClient:
 
     def __init__(self, config: TTSConfig) -> None:
         self._cfg = config
-        headers: dict[str, str] = {}
-        if config.api_key:
-            headers["x-api-key"] = config.api_key
-        elif config.backend == "heylook_audio":
-            from talking_head.clients.heylook import resolve_heylook_api_key
-
-            key = resolve_heylook_api_key()
-            if key:
-                headers["x-api-key"] = key
+        headers = build_heylook_headers(config.api_key, backend=config.backend)
         self._client = httpx.AsyncClient(
             base_url=config.base_url.rstrip("/"),
             headers=headers,
@@ -120,6 +123,12 @@ class HTTPTTSClient:
         voice: str | None = None,
         model: str | None = None,
         instruct: str | None = None,
+        request_id: str | None = None,
+        language: str | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        streaming_interval: float | None = None,
     ) -> AsyncIterator[TTSAudioChunk]:
         payload: dict[str, Any] = {
             "model": model or self._cfg.model,
@@ -130,33 +139,59 @@ class HTTPTTSClient:
         }
         raw_instruct = self._cfg.instruct if instruct is None else instruct
         clean_instruct = raw_instruct.strip()
-        # Only attach `instruct` for heylook_audio when non-blank (heylook rejects blank with 422).
-        if clean_instruct and self._cfg.backend == "heylook_audio":
-            payload["instruct"] = clean_instruct[:512]
+        # Only attach `instruct` and extended knobs for heylook_audio (strict extra="forbid").
+        if self._cfg.backend == "heylook_audio":
+            if clean_instruct:
+                payload["instruct"] = clean_instruct[:512]
+            if language:
+                payload["language"] = language
+            if temperature is not None:
+                payload["temperature"] = temperature
+            if top_p is not None:
+                payload["top_p"] = top_p
+            if repetition_penalty is not None:
+                payload["repetition_penalty"] = repetition_penalty
+            if streaming_interval is not None:
+                payload["streaming_interval"] = streaming_interval
         ref_audio = self._get_ref_audio()
         if ref_audio is not None:
             payload["ref_audio"] = ref_audio
         if self._cfg.ref_text:
             payload["ref_text"] = self._cfg.ref_text
 
-        # Emit ~160ms PCM16 slices (24kHz * 2 bytes * 0.16s = 7680 bytes) so the
-        # 4090 renderer can start animating immediately instead of waiting on a full clause.
-        target_bytes = int(self._cfg.sample_rate * 2 * 0.16)
+        # Eagerly flush chunk 1 at ~80 ms (aligned with heylook W1.4 adaptive chunk-1)
+        # then stream ~160 ms steady-state slices so lip-sync starts right away.
+        first_target_bytes = max(2, int(self._cfg.sample_rate * 2 * 0.08))
+        first_target_bytes -= first_target_bytes % 2
+        steady_target_bytes = max(2, int(self._cfg.sample_rate * 2 * 0.16))
+        steady_target_bytes -= steady_target_bytes % 2
         buf = bytearray()
         checked_wav_header = False
+        first_emitted = False
 
-        req_id = f"th-tts-{uuid.uuid4().hex}"
+        req_id = request_id or f"th-tts-{uuid.uuid4().hex}"
         req_headers = {"X-Request-ID": req_id}
         self._inflight_request_ids.add(req_id)
+        t0 = time.perf_counter()
+        chunks_emitted = 0
+        logger.debug(
+            "TTS stream start req=%s model=%s voice=%s chars=%d",
+            req_id,
+            payload["model"],
+            payload["voice"],
+            len(text),
+        )
         try:
             async with self._client.stream(
                 "POST", "/v1/audio/speech", json=payload, headers=req_headers
             ) as resp:
                 if resp.status_code >= 400:
                     body = await resp.aread()
+                    err_text = body.decode("utf-8", errors="replace")[:400]
+                    logger.error("TTS failed req=%s status=%d body=%s", req_id, resp.status_code, err_text)
                     raise RuntimeError(
                         f"TTS {self._cfg.base_url}/v1/audio/speech failed "
-                        f"({resp.status_code}): {body.decode('utf-8', errors='replace')[:400]}"
+                        f"({resp.status_code}): {err_text}"
                     )
                 sr = int(resp.headers.get("x-audio-sample-rate", self._cfg.sample_rate))
 
@@ -170,17 +205,34 @@ class HTTPTTSClient:
                         if buf[:4] == b"RIFF" and buf[8:12] == b"WAVE":
                             del buf[:44]
 
-                    while len(buf) >= target_bytes:
-                        # Keep 2-byte sample alignment
-                        take = target_bytes - (target_bytes % 2)
-                        chunk = bytes(buf[:take])
-                        del buf[:take]
+                    while True:
+                        target_bytes = steady_target_bytes if first_emitted else first_target_bytes
+                        if len(buf) < target_bytes:
+                            break
+                        chunk = bytes(buf[:target_bytes])
+                        del buf[:target_bytes]
+                        if not first_emitted:
+                            first_emitted = True
+                            logger.debug(
+                                "TTS first audio req=%s ttfa_ms=%.1f bytes=%d",
+                                req_id,
+                                (time.perf_counter() - t0) * 1000.0,
+                                len(chunk),
+                            )
+                        chunks_emitted += 1
                         yield TTSAudioChunk(pcm16=chunk, sample_rate=sr, text=text)
 
             if len(buf) >= 2:
                 if len(buf) % 2 == 1:
                     buf.pop()
+                chunks_emitted += 1
                 yield TTSAudioChunk(pcm16=bytes(buf), sample_rate=sr, text=text)
+            logger.debug(
+                "TTS stream done req=%s chunks=%d total_ms=%.1f",
+                req_id,
+                chunks_emitted,
+                (time.perf_counter() - t0) * 1000.0,
+            )
         finally:
             self._inflight_request_ids.discard(req_id)
 
@@ -188,8 +240,10 @@ class HTTPTTSClient:
         """Send server-side cancel via DELETE /v1/requests/{id} (supported by heylook)."""
         try:
             resp = await self._client.delete(f"/v1/requests/{request_id}", timeout=2.0)
+            logger.info("TTS abort req=%s status=%d", request_id, resp.status_code)
             return resp.status_code < 400
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            logger.warning("TTS abort failed req=%s err=%s", request_id, exc)
             return False
 
     async def abort_active(self) -> list[str]:
@@ -224,14 +278,26 @@ class MockTTSClient:
         voice: str | None = None,
         model: str | None = None,
         instruct: str | None = None,
+        request_id: str | None = None,
+        language: str | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        streaming_interval: float | None = None,
     ) -> AsyncIterator[TTSAudioChunk]:
         self.last_call = {
             "text": text,
             "voice": voice,
             "model": model,
             "instruct": instruct,
+            "request_id": request_id,
+            "language": language,
+            "temperature": temperature,
+            "top_p": top_p,
+            "repetition_penalty": repetition_penalty,
+            "streaming_interval": streaming_interval,
         }
-        req_id = f"mock-tts-{uuid.uuid4().hex[:8]}"
+        req_id = request_id or f"mock-tts-{uuid.uuid4().hex[:8]}"
         self._inflight_ids.add(req_id)
         try:
             words = max(1, len(text.split()))
@@ -270,6 +336,62 @@ class MockTTSClient:
 
     async def aclose(self) -> None:
         return None
+
+
+async def probe_tts_stream(
+    *,
+    base_url: str,
+    model: str,
+    voice: str = "default",
+    headers: dict[str, str] | None = None,
+    timeout_seconds: float = 20.0,
+    read_full_stream: bool = False,
+) -> dict[str, Any]:
+    """Shared streaming PCM16 TTS probe used by `doctor.py` and `tuner.py`."""
+    t0 = time.perf_counter()
+    ttfa_ms: float | None = None
+    total_bytes = 0
+    head = b""
+    sr_hdr = "(unspecified)"
+    async with httpx.AsyncClient(
+        base_url=base_url.rstrip("/"),
+        headers=headers or {},
+        timeout=timeout_seconds,
+    ) as hc:
+        async with hc.stream(
+            "POST",
+            "/v1/audio/speech",
+            json={
+                "model": model,
+                "input": "Hello there.",
+                "voice": voice,
+                "response_format": "pcm",
+                "stream": True,
+            },
+        ) as resp:
+            if resp.status_code >= 400:
+                body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                return {"ok": False, "status_code": resp.status_code, "error": body}
+            sr_hdr = resp.headers.get("x-audio-sample-rate", "(unspecified)")
+            async for chunk in resp.aiter_bytes():
+                if not chunk:
+                    continue
+                if ttfa_ms is None:
+                    ttfa_ms = (time.perf_counter() - t0) * 1000.0
+                if len(head) < 16:
+                    head += chunk[: 16 - len(head)]
+                total_bytes += len(chunk)
+                if not read_full_stream and len(head) >= 16 and ttfa_ms is not None:
+                    break
+    is_wav = len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    return {
+        "ok": True,
+        "ttfa_ms": round(ttfa_ms, 1) if ttfa_ms is not None else None,
+        "total_bytes": total_bytes,
+        "sample_rate_header": sr_hdr,
+        "is_wav": is_wav,
+        "raw_pcm": not is_wav,
+    }
 
 
 def create_tts_client(config: TTSConfig) -> TTSClient:

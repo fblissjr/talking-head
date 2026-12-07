@@ -151,3 +151,69 @@ def test_parse_sse_data_handles_ping_prefill_and_cache_telemetry() -> None:
 def test_parse_sse_data_raises_on_error_event() -> None:
     with pytest.raises(RuntimeError, match="heylook stream error"):
         parse_sse_data(json.dumps({"type": "error", "error": {"message": "model busy"}}))
+
+
+def test_build_messages_payload_sampler_passthrough_and_layer_contrast_gating() -> None:
+    from talking_head.protocol import DEFAULT_PERSONAS
+
+    assert "dirk" in DEFAULT_PERSONAS
+    assert DEFAULT_PERSONAS["dirk"].name == "Dirk"
+
+    # Unset optional samplers are omitted so heylook's 4-layer cascade applies
+    plain = build_messages_payload(
+        model="Qwen4-35B-A3B-MLX-8bit-e4bit",
+        system_prompt="Be deadpan.",
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking_enabled=False,
+        thinking_budget_tokens=64,
+        max_tokens=160,
+    )
+    for k in ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "layer_contrast"):
+        assert k not in plain
+
+    # Explicit samplers pass through cleanly; layer_contrast respects capability gate & >0 check
+    tuned = build_messages_payload(
+        model="Qwen4-35B-A3B-MLX-8bit-e4bit",
+        system_prompt="Be deadpan.",
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking_enabled=False,
+        thinking_budget_tokens=64,
+        max_tokens=160,
+        temperature=0.90,
+        top_p=0.92,
+        top_k=40,
+        min_p=0.05,
+        presence_penalty=0.55,
+        layer_contrast=0.65,
+        include_layer_contrast=True,
+    )
+    assert tuned["temperature"] == 0.90
+    assert tuned["top_p"] == 0.92
+    assert tuned["top_k"] == 40
+    assert tuned["min_p"] == 0.05
+    assert tuned["presence_penalty"] == 0.55
+    assert tuned["layer_contrast"] == 0.65
+    assert "repetition_penalty" not in tuned
+
+    # Unsupported model (include_layer_contrast=False) or 0.0 omits layer_contrast (avoids 400)
+    gated = build_messages_payload(
+        model="plain-chat",
+        system_prompt="Be deadpan.",
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking_enabled=False,
+        thinking_budget_tokens=0,
+        layer_contrast=0.65,
+        include_layer_contrast=False,
+    )
+    assert "layer_contrast" not in gated
+
+    zero_lc = build_messages_payload(
+        model="Qwen4-35B-A3B-MLX-8bit-e4bit",
+        system_prompt="Be deadpan.",
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking_enabled=False,
+        thinking_budget_tokens=0,
+        layer_contrast=0.0,
+        include_layer_contrast=True,
+    )
+    assert "layer_contrast" not in zero_lc

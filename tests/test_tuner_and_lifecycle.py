@@ -70,6 +70,8 @@ def test_model_info_parsing_and_reasoning_effort_adaptation() -> None:
     assert info.pick_voice_reasoning_effort("ultra", thinking_enabled=True) == "low"
     assert info.pick_voice_reasoning_effort("high", thinking_enabled=True) == "high"
     assert info.pick_voice_reasoning_effort(None, thinking_enabled=False) is None
+    # Regression: never emit reasoning_effort="low" alongside thinking_enabled=False (heylook conflicts)
+    assert info.pick_voice_reasoning_effort("low", thinking_enabled=False) is None
 
     # Depth-only model with no boolean `thinking` switch (e.g. Inkling-2-Mini)
     depth_only = HeylookModelInfo.from_api_dict(

@@ -56,9 +56,16 @@ class HeylookConfig(BaseModel):
     # Optional dead-air ceiling (seconds): if thinking runs longer than this before any spoken
     # text arrives, call POST /v1/requests/{id}/reasoning-end to close thinking gracefully.
     thinking_max_wait_seconds: float | None = None
-    # Optional overrides; None defers to heylook's 4-layer sampler cascade.
-    max_tokens: int | None = 180
+    # Optional sampler overrides; None omits the field so heylook's 4-layer sampler cascade applies.
+    # Keep max_tokens generous (safety ceiling, not a style hint) so TTS never clips mid-sentence.
+    max_tokens: int | None = 512
     temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    presence_penalty: float | None = None
+    # Layer Contrastive Decoding (DoLa) strength (0 = off); capability-gated on `layer_contrast`.
+    layer_contrast: float | None = None
     # Per-turn streaming read timeout on POST /v1/messages (kept tight because cold loads
     # run on POST /v1/models/{id}/load?warm=true under `load_timeout_seconds`).
     timeout_seconds: float = 30.0

@@ -6,7 +6,7 @@
 [orchestrator]
 host = "127.0.0.1"
 port = 8765
-# Default avatar persona ("teacher", "babushka", "therapist", "skeptic").
+# Default avatar persona ("dirk", "teacher", "babushka", "therapist", "skeptic").
 # Can be overridden at runtime via the UI or custom portrait upload.
 default_persona = "teacher"
 # Eagerly split LLM tokens into speakable clauses (toggle OFF in X-Ray HUD to demonstrate SaaS stalls).
@@ -40,8 +40,16 @@ thinking_budget_tokens = 128
 # reasoning_effort = "low"
 # Optional dead-air ceiling (s) when thinking is ON: triggers POST /v1/requests/{id}/reasoning-end.
 # thinking_max_wait_seconds = 3.0
-# Omit temperature to defer to heylook's 4-layer sampler cascade (vendor -> model config).
-max_tokens = 180
+# Omit unset sampler fields to defer to heylook's 4-layer sampler cascade (vendor -> model config).
+# For non-thinking live character voice on Qwen4, uncomment the voice profile below:
+# Keep max_tokens generous as a safety ceiling (system prompt + barge-in handle brevity; avoids mid-sentence TTS cuts).
+max_tokens = 512
+# temperature = 0.90
+# top_p = 0.92
+# top_k = 40
+# min_p = 0.05
+# presence_penalty = 0.55
+# layer_contrast = 0.65  # DoLa (capability-gated on `layer_contrast`; 0.0 keeps full MTP speed)
 # Tight per-turn /v1/messages streaming read timeout (cold loads run on /v1/models/{id}/load?warm=true).
 timeout_seconds = 30.0
 load_timeout_seconds = 180.0

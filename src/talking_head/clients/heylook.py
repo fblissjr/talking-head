@@ -148,6 +148,10 @@ class HeylookModelInfo:
         return "reasoning_effort" in self.capabilities and bool(self.thinking_depth_values)
 
     @property
+    def supports_layer_contrast(self) -> bool:
+        return "layer_contrast" in self.capabilities
+
+    @property
     def supports_stt(self) -> bool:
         return "stt" in self.capabilities
 
@@ -197,17 +201,20 @@ class HeylookModelInfo:
             return None
 
         allowed = self.thinking_depth_values
-        if preferred and preferred in allowed:
-            return preferred
-
         off_set = set(self.thinking_depth_off)
         if not thinking_enabled:
-            # Models with a depth-only off switch (no boolean `thinking` cap) can disable via depth.off
+            # Never emit a non-off reasoning_effort alongside `thinking: disabled` (heylook rejects as conflicting).
+            # Models with a depth-only off switch (no boolean `thinking` cap) disable via depth.off.
             if not self.supports_thinking:
+                if preferred and preferred in allowed and (preferred in off_set or preferred == "none"):
+                    return preferred
                 for off_val in (*self.thinking_depth_off, "none"):
                     if off_val in allowed:
                         return off_val
             return None
+
+        if preferred and preferred in allowed and preferred not in off_set and preferred != "none":
+            return preferred
 
         # Thinking enabled: choose the lowest-latency non-off tier for live voice calls.
         for tier in _VOICE_EFFORT_ORDER:
@@ -330,6 +337,11 @@ class LLMClient(Protocol):
         reasoning_effort: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        min_p: float | None = None,
+        presence_penalty: float | None = None,
+        layer_contrast: float | None = None,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
     ) -> AsyncIterator[LLMStreamEvent]: ...
@@ -384,11 +396,17 @@ def build_messages_payload(
     thinking_budget_tokens: int,
     max_tokens: int | None = None,
     temperature: float | None = None,
+    top_p: float | None = None,
+    top_k: int | None = None,
+    min_p: float | None = None,
+    presence_penalty: float | None = None,
+    layer_contrast: float | None = None,
     reasoning_effort: str | None = None,
     image_b64: str | None = None,
     image_media_type: str = "image/jpeg",
     include_thinking: bool = True,
     include_thinking_budget: bool = True,
+    include_layer_contrast: bool = True,
 ) -> dict[str, Any]:
     """Construct a schema-valid heylookitsanllm POST /v1/messages body.
 
@@ -441,12 +459,22 @@ def build_messages_payload(
         body["max_tokens"] = effective_max_tokens
     if temperature is not None:
         body["temperature"] = temperature
+    if top_p is not None:
+        body["top_p"] = top_p
+    if top_k is not None:
+        body["top_k"] = top_k
+    if min_p is not None:
+        body["min_p"] = min_p
+    if presence_penalty is not None:
+        body["presence_penalty"] = presence_penalty
+    if include_layer_contrast and layer_contrast is not None and layer_contrast > 0.0:
+        body["layer_contrast"] = layer_contrast
     if include_thinking:
         thinking: dict[str, Any] = {"type": "enabled" if thinking_enabled else "disabled"}
         if thinking_enabled and include_thinking_budget and thinking_budget_tokens > 0:
             thinking["budget_tokens"] = thinking_budget_tokens
         body["thinking"] = thinking
-    if reasoning_effort:
+    if reasoning_effort and (thinking_enabled or not include_thinking):
         body["reasoning_effort"] = reasoning_effort
     return body
 
@@ -728,6 +756,11 @@ class HeylookMessagesClient:
         reasoning_effort: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        min_p: float | None = None,
+        presence_penalty: float | None = None,
+        layer_contrast: float | None = None,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
     ) -> AsyncIterator[LLMStreamEvent]:
@@ -768,11 +801,19 @@ class HeylookMessagesClient:
             thinking_budget_tokens=budget,
             max_tokens=self._cfg.max_tokens if max_tokens is None else max_tokens,
             temperature=self._cfg.temperature if temperature is None else temperature,
+            top_p=self._cfg.top_p if top_p is None else top_p,
+            top_k=self._cfg.top_k if top_k is None else top_k,
+            min_p=self._cfg.min_p if min_p is None else min_p,
+            presence_penalty=(
+                self._cfg.presence_penalty if presence_penalty is None else presence_penalty
+            ),
+            layer_contrast=self._cfg.layer_contrast if layer_contrast is None else layer_contrast,
             reasoning_effort=resolved_effort,
             image_b64=image_b64,
             image_media_type=image_media_type,
             include_thinking=(meta.supports_thinking if meta is not None else True),
             include_thinking_budget=(meta.supports_thinking_budget if meta is not None else True),
+            include_layer_contrast=(meta.supports_layer_contrast if meta is not None else False),
         )
 
         # Fresh per-request X-Request-ID enables DELETE /v1/requests/{id} and /reasoning-end.
@@ -909,6 +950,11 @@ class MockHeylookClient:
         reasoning_effort: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        min_p: float | None = None,
+        presence_penalty: float | None = None,
+        layer_contrast: float | None = None,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
     ) -> AsyncIterator[LLMStreamEvent]:

@@ -232,6 +232,13 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
 
     app = FastAPI(title="talking-head", lifespan=lifespan)
 
+    @app.middleware("http")
+    async def _no_stale_ui_cache(request, call_next):
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.get("/api/status")
     async def status() -> dict[str, Any]:
         prof: RuntimeProfile | None = runtime_state.get("profile")

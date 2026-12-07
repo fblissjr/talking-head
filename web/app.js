@@ -149,7 +149,13 @@
     activeAudioSources.clear();
     pendingFrames.length = 0;
     turnClockOrigin = null;
-    nextAudioTime = mediaClockSec();
+    nextAudioTime = mediaClockSec() - 1.0;
+  }
+
+  function isAvatarPlayingWsAudio() {
+    if (activeAudioSources.size > 0) return true;
+    if (audioCtx && nextAudioTime > audioCtx.currentTime - 0.35) return true;
+    return false;
   }
 
   function schedulePcm16Base64(b64, sampleRate) {
@@ -265,8 +271,12 @@
   function unlockMediaPlayback() {
     ensureAudioContext();
     if (webrtcActive && els.avatarVideo.srcObject) {
-      els.avatarVideo.muted = audioMuted;
-      els.avatarVideo.play().catch(() => {});
+      if (els.avatarVideo.muted !== audioMuted) {
+        els.avatarVideo.muted = audioMuted;
+      }
+      if (els.avatarVideo.paused) {
+        els.avatarVideo.play().catch(() => {});
+      }
     }
   }
 
@@ -309,6 +319,10 @@
       els.avatarVideo.classList.remove("hidden");
       els.avatarImg.classList.add("hidden");
       els.avatarVideo.play().catch(() => {
+        // Autoplay blocked before first click: start video muted so avatar stays visible,
+        // then unmute automatically on first click/tap/Send/Start Mic.
+        els.avatarVideo.muted = true;
+        els.avatarVideo.play().catch(() => {});
         logEvent("Click anywhere or Start Mic to unlock WebRTC speaker audio");
       });
     };
@@ -909,16 +923,20 @@
         const worklet = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
         worklet.port.onmessage = (ev) => {
           if (!micActive) return;
+          // Without WebRTC <video> AEC, gate mic forwarding during speaker playback
+          // so avatar audio cannot loop back into VAD/STT; Interrupt button stays instant.
+          if (!audioMuted && isAvatarPlayingWsAudio()) return;
           sendJson({ type: "audio_pcm", pcm16_b64: int16BufferToBase64(ev.data) });
         };
         src.connect(worklet);
         worklet.connect(zeroGain);
         micNode = worklet;
-        logEvent("Mic started via AudioWorklet (16 kHz PCM16, AEC/NS/AGC on)");
+        logEvent("Mic started via AudioWorklet (WS half-duplex echo guard active; click Interrupt to cut off)");
       } else {
         const proc = audioCtx.createScriptProcessor(4096, 1, 1);
         proc.onaudioprocess = (e) => {
           if (!micActive) return;
+          if (!audioMuted && isAvatarPlayingWsAudio()) return;
           const input = e.inputBuffer.getChannelData(0);
           const pcm16_b64 = downsampleTo16kPcm16(input, audioCtx.sampleRate);
           sendJson({ type: "audio_pcm", pcm16_b64 });
@@ -926,7 +944,7 @@
         src.connect(proc);
         proc.connect(zeroGain);
         micNode = proc;
-        logEvent("Mic started via ScriptProcessor fallback (16 kHz PCM16)");
+        logEvent("Mic started via ScriptProcessor fallback (WS half-duplex echo guard active)");
       }
       micActive = true;
       els.micBtn.textContent = "Mic Live (VAD)";
@@ -1203,6 +1221,6 @@
     reader.readAsDataURL(file);
   });
 
-  document.addEventListener("pointerdown", unlockMediaPlayback, { once: true });
+  document.addEventListener("pointerdown", unlockMediaPlayback);
   Promise.all([loadPersonas(), loadModelsCatalog()]).then(connect);
 })();

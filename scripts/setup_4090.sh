@@ -81,8 +81,8 @@ if ! "${VENV_DIR}/bin/python" -c "import torch; assert '+${CUDA_TAG}' in torch._
   fi
 fi
 
-echo "==> Installing talking-head + unified CUDA renderer dependencies"
-${PIP_INSTALL} -e "${REPO_ROOT}[renderer-cuda]"
+echo "==> Installing talking-head + unified CUDA renderer + WebRTC AEC dependencies"
+${PIP_INSTALL} -e "${REPO_ROOT}[renderer-cuda,webrtc]"
 
 echo "==> Verifying CUDA PyTorch build (refusing silent +cpu fallback)"
 "${VENV_DIR}/bin/python" -c "

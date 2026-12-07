@@ -99,6 +99,7 @@ class TurnManager:
         self._media_bridge: Any = None
         self._last_idle_frame: RenderedFrameEvent | None = None
         self._last_spoken_frame_s: float = 0.0
+        self._ws_playback_end_s: float = 0.0
 
     def set_media_bridge(self, bridge: Any | None) -> None:
         """Attach or detach a WebRTC MediaSyncBridge (suppresses redundant WS frame payloads)."""
@@ -110,9 +111,12 @@ class TurnManager:
         """True while avatar speech audio is actively playing or within `grace_ms` echo tail."""
         if self._media_bridge is not None:
             return bool(self._media_bridge.is_playing(grace_ms=grace_ms))
+        now = time.monotonic()
+        if self._ws_playback_end_s > 0.0:
+            return self.is_busy or (now < self._ws_playback_end_s + (grace_ms / 1000.0))
         if self._last_spoken_frame_s <= 0.0:
             return self.is_busy
-        return self.is_busy or ((time.monotonic() - self._last_spoken_frame_s) * 1000.0 < grace_ms)
+        return self.is_busy or ((now - self._last_spoken_frame_s) * 1000.0 < grace_ms)
 
     @property
     def is_busy(self) -> bool:
@@ -150,7 +154,10 @@ class TurnManager:
         if frame.is_idle:
             self._last_idle_frame = frame
         else:
-            self._last_spoken_frame_s = time.monotonic()
+            now = time.monotonic()
+            self._last_spoken_frame_s = now
+            dur_s = max(0.0, float(frame.duration_ms)) / 1000.0
+            self._ws_playback_end_s = max(self._ws_playback_end_s, now) + dur_s
         if (
             not frame.is_idle
             and self._active_metrics is not None
@@ -192,6 +199,8 @@ class TurnManager:
 
         if self._media_bridge is not None:
             self._media_bridge.abort(turn_id)
+        self._ws_playback_end_s = 0.0
+        self._last_spoken_frame_s = 0.0
 
         if self._active_metrics is not None and task is not None and not task.done():
             self._active_metrics.aborted = True

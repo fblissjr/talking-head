@@ -226,3 +226,41 @@ async def test_turn_manager_forwards_samplers_tts_voice_and_tts_model() -> None:
         assert len(manager.effective_tts_instruct()) == 20
     finally:
         await renderer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ws_playback_clock_stays_speaking_after_fast_burst_render() -> None:
+    from talking_head.protocol import RenderedFrameEvent
+
+    events: list[dict] = []
+
+    async def emit(ev: dict) -> None:
+        events.append(ev)
+
+    manager = TurnManager(
+        llm=MockHeylookClient(token_delay_s=0.001),
+        stt=MockSTTClient(),
+        tts=MockTTSClient(),
+        renderer=InProcessRendererClient(MockAvatarBackend(target_fps=25)),
+        emit=emit,
+    )
+    # Simulate a 4090 fast burst delivering 50 frames (2.0s of audio) in <5ms
+    for i in range(50):
+        await manager.on_renderer_frame(
+            RenderedFrameEvent(
+                turn_id="t1",
+                chunk_index=0,
+                frame_index=i,
+                pts_ms=i * 40.0,
+                duration_ms=40.0,
+                jpeg_b64="AA==",
+                render_ms=8.0,
+                fps=25.0,
+                is_idle=False,
+            )
+        )
+    # Even though TurnManager is not busy and all frames were emitted instantaneously,
+    # real-time speaker playback still has ~2s left so echo guard must stay active.
+    assert manager.is_speaking_playback(grace_ms=350) is True
+    await manager.abort_active_turn(reason="manual", notify=False)
+    assert manager.is_speaking_playback(grace_ms=350) is False

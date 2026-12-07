@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import base64
 import json
+import math
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -24,7 +25,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from talking_head.clients.heylook import HeylookMessagesClient, create_llm_client
+from talking_head.clients.heylook import UNSET, HeylookMessagesClient, create_llm_client
 from talking_head.clients.renderer_client import (
     InProcessRendererClient,
     RendererClient,
@@ -57,6 +58,35 @@ class TuneRequest(BaseModel):
     probe_vision: bool = False
     probe_tts: bool = True
     dry_run: bool = False
+
+
+def _parse_opt_float(
+    val: Any, *, lo: float | None = None, hi: float | None = None
+) -> float | None:
+    if val is None or val == "":
+        return None
+    num = float(val)
+    if not math.isfinite(num):
+        raise ValueError(f"Non-finite numeric value: {val!r}")
+    if lo is not None:
+        num = max(lo, num)
+    if hi is not None:
+        num = min(hi, num)
+    return round(num, 4)
+
+
+def _parse_opt_int(val: Any, *, lo: int | None = None, hi: int | None = None) -> int | None:
+    if val is None or val == "":
+        return None
+    num_f = float(val)
+    if not math.isfinite(num_f):
+        raise ValueError(f"Non-finite integer value: {val!r}")
+    num = int(round(num_f))
+    if lo is not None:
+        num = max(lo, num)
+    if hi is not None:
+        num = min(hi, num)
+    return num
 
 
 def _find_web_dir() -> Path:
@@ -216,7 +246,12 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                     "reasoning_effort": config.heylook.reasoning_effort,
                 },
                 "stt": {"backend": config.stt.backend, "base_url": config.stt.base_url, "model": config.stt.model},
-                "tts": {"backend": config.tts.backend, "base_url": config.tts.base_url, "model": config.tts.model},
+                "tts": {
+                    "backend": config.tts.backend,
+                    "base_url": config.tts.base_url,
+                    "model": config.tts.model,
+                    "voice": config.tts.voice,
+                },
                 "vad": {"backend": config.vad.backend, "silence_ms": config.vad.silence_ms},
                 "renderer": {
                     "mode": "in_process" if in_process_renderer else "remote_ws",
@@ -239,30 +274,67 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                 resident = await llm.get_resident_models()
             except Exception:
                 resident = []
+        chat_rows: list[dict[str, Any]] = []
+        tts_rows: list[dict[str, Any]] = []
+        stt_rows: list[dict[str, Any]] = []
         if hasattr(llm, "list_model_info"):
             infos = await llm.list_model_info()
-            rows = [
-                {
-                    "id": m.id,
-                    "provider": m.provider,
-                    "capabilities": sorted(m.capabilities),
-                    "supports_vision": m.supports_vision,
-                    "supports_thinking": m.supports_thinking,
-                    "supports_reasoning_effort": m.supports_reasoning_effort,
-                    "thinking_depth_values": m.thinking_depth_values,
-                    "decoding_mode": m.decoding_mode,
-                    "speculative_drafter": m.speculative_drafter,
-                    "resident": m.id in resident,
-                }
-                for m in infos
-                if m.supports_chat
-            ]
+            for m in infos:
+                if m.supports_chat:
+                    chat_rows.append(
+                        {
+                            "id": m.id,
+                            "provider": m.provider,
+                            "capabilities": sorted(m.capabilities),
+                            "supports_vision": m.supports_vision,
+                            "supports_thinking": m.supports_thinking,
+                            "supports_thinking_budget": m.supports_thinking_budget,
+                            "supports_reasoning_effort": m.supports_reasoning_effort,
+                            "supports_layer_contrast": m.supports_layer_contrast,
+                            "thinking_depth_values": m.thinking_depth_values,
+                            "thinking_depth_default": m.thinking_depth_default,
+                            "thinking_depth_off": m.thinking_depth_off,
+                            "sampler_defaults": m.sampler_defaults,
+                            "decoding_mode": m.decoding_mode,
+                            "speculative_drafter": m.speculative_drafter,
+                            "resident": m.id in resident,
+                        }
+                    )
+                if m.supports_tts:
+                    tts_rows.append(
+                        {
+                            "id": m.id,
+                            "provider": m.provider,
+                            "voices": m.audio_voices,
+                            "sample_rate": m.audio_sample_rate,
+                            "tts_model_type": m.tts_model_type,
+                            "supports_streaming": m.supports_tts_streaming,
+                            "supports_ref_audio": bool(
+                                (m.audio_engine or {}).get("supports_ref_audio")
+                            ),
+                            "resident": m.id in resident,
+                        }
+                    )
+                if m.supports_stt:
+                    stt_rows.append(
+                        {
+                            "id": m.id,
+                            "provider": m.provider,
+                            "sample_rate": m.audio_sample_rate,
+                            "resident": m.id in resident,
+                        }
+                    )
         else:
-            rows = [{"id": mid, "resident": mid in resident} for mid in await llm.list_models()]
+            chat_rows = [{"id": mid, "resident": mid in resident} for mid in await llm.list_models()]
         return {
             "active_model": config.heylook.model,
+            "active_tts_model": config.tts.model,
+            "active_tts_voice": config.tts.voice,
+            "active_stt_model": config.stt.model,
             "resident": resident,
-            "models": rows,
+            "models": chat_rows,
+            "tts_models": tts_rows,
+            "stt_models": stt_rows,
         }
 
     @app.get("/api/profile")
@@ -319,6 +391,12 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                 mgr.chunk_max_chars = config.orchestrator.chunk_max_chars
                 mgr.reasoning_effort = config.heylook.reasoning_effort
                 mgr.thinking_max_wait_seconds = config.heylook.thinking_max_wait_seconds
+                sync_fn = sess.get("emit_config")
+                if sync_fn is not None:
+                    try:
+                        await sync_fn()
+                    except Exception:
+                        pass
 
         return report.to_dict()
 
@@ -414,7 +492,52 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
             chunk_max_chars=config.orchestrator.chunk_max_chars,
             show_inpaint_box=config.renderer.show_inpaint_box,
             model=config.heylook.model or None,
+            tts_model=config.tts.model or None,
+            tts_voice=config.tts.voice or None,
+            max_tokens=config.heylook.max_tokens,
+            temperature=config.heylook.temperature,
+            top_p=config.heylook.top_p,
+            top_k=config.heylook.top_k,
+            min_p=config.heylook.min_p,
+            presence_penalty=config.heylook.presence_penalty,
+            layer_contrast=config.heylook.layer_contrast,
         )
+        session_vision_max_edge = config.orchestrator.vision_max_edge
+
+        def _session_config_fields() -> dict[str, Any]:
+            prof_now: RuntimeProfile | None = runtime_state.get("profile")
+            return {
+                "persona": manager.persona.model_dump(),
+                "model": manager.model or (prof_now.selected_model if prof_now else ""),
+                "tts_model": manager.tts_model or config.tts.model,
+                "tts_voice": manager.effective_voice(),
+                "thinking_enabled": manager.thinking_enabled,
+                "thinking_budget_tokens": manager.thinking_budget_tokens,
+                "reasoning_effort": manager.reasoning_effort,
+                "thinking_max_wait_seconds": manager.thinking_max_wait_seconds,
+                "max_tokens": None if manager.max_tokens is UNSET else manager.max_tokens,
+                "temperature": None if manager.temperature is UNSET else manager.temperature,
+                "top_p": None if manager.top_p is UNSET else manager.top_p,
+                "top_k": None if manager.top_k is UNSET else manager.top_k,
+                "min_p": None if manager.min_p is UNSET else manager.min_p,
+                "presence_penalty": (
+                    None if manager.presence_penalty is UNSET else manager.presence_penalty
+                ),
+                "layer_contrast": (
+                    None if manager.layer_contrast is UNSET else manager.layer_contrast
+                ),
+                "vision_enabled": manager.vision_enabled,
+                "vision_max_edge": session_vision_max_edge,
+                "chunking_enabled": manager.chunking_enabled,
+                "first_chunk_min_chars": manager.first_chunk_min_chars,
+                "chunk_min_chars": manager.chunk_min_chars,
+                "chunk_max_chars": manager.chunk_max_chars,
+                "show_inpaint_box": manager.show_inpaint_box,
+            }
+
+        async def _emit_config_updated() -> None:
+            await emit({"type": "config_updated", **_session_config_fields()})
+
         vad = TurnEndpointDetector(config.vad)
         bridge = MediaSyncBridge(target_fps=config.renderer.target_fps)
 
@@ -450,6 +573,7 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
             "bridge": bridge,
             "on_mic_pcm16": process_mic_pcm16,
             "emit": emit,
+            "emit_config": _emit_config_updated,
         }
 
         try:
@@ -466,14 +590,7 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                 "type": "session_ready",
                 "session_id": session_id,
                 "webrtc_available": bool(config.orchestrator.prefer_webrtc and webrtc.available),
-                "persona": manager.persona.model_dump(),
-                "model": manager.model or (prof.selected_model if prof else ""),
-                "thinking_enabled": manager.thinking_enabled,
-                "reasoning_effort": manager.reasoning_effort,
-                "vision_enabled": manager.vision_enabled,
-                "vision_max_edge": config.orchestrator.vision_max_edge,
-                "chunking_enabled": manager.chunking_enabled,
-                "show_inpaint_box": manager.show_inpaint_box,
+                **_session_config_fields(),
                 "loading_model": runtime_state.get("loading_model"),
                 "drift_reasons": prof.drift_reasons if prof is not None else [],
                 "backends": {
@@ -523,80 +640,198 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                     await emit({"type": "history_cleared"})
 
                 elif mtype == "set_config":
-                    if "thinking_enabled" in msg:
-                        manager.thinking_enabled = bool(msg["thinking_enabled"])
-                    if "reasoning_effort" in msg:
-                        val = msg["reasoning_effort"]
-                        manager.reasoning_effort = str(val) if val else None
-                    if "thinking_max_wait_seconds" in msg:
-                        val = msg["thinking_max_wait_seconds"]
-                        manager.thinking_max_wait_seconds = float(val) if val else None
-                    if "vision_enabled" in msg:
-                        manager.vision_enabled = bool(msg["vision_enabled"])
-                    if "chunking_enabled" in msg:
-                        manager.chunking_enabled = bool(msg["chunking_enabled"])
-                    if "show_inpaint_box" in msg:
-                        manager.show_inpaint_box = bool(msg["show_inpaint_box"])
-                        await renderer.configure(show_inpaint_box=manager.show_inpaint_box)
-                    if "persona_id" in msg and msg["persona_id"] in DEFAULT_PERSONAS:
-                        manager.set_persona(DEFAULT_PERSONAS[msg["persona_id"]])
-                        await renderer.configure(persona_id=manager.persona.id)
-                    if "system_prompt" in msg and isinstance(msg["system_prompt"], str):
-                        updated = manager.persona.model_copy(
-                            update={"system_prompt": msg["system_prompt"]}
-                        )
-                        manager.set_persona(updated)
-                    if "portrait_b64" in msg:
-                        await renderer.configure(portrait_b64=msg["portrait_b64"])
-                    if "model" in msg and isinstance(msg["model"], str) and msg["model"].strip():
-                        new_model = msg["model"].strip()
-                        manager.model = new_model
-                        if isinstance(llm, HeylookMessagesClient):
-                            await emit({"type": "model_loading", "model": new_model})
-                            try:
-                                _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(
-                                    new_model, warm=True
+                    try:
+                        if "reset_samplers" in msg:
+                            mode = msg["reset_samplers"]
+                            if mode == "config":
+                                manager.thinking_enabled = config.heylook.thinking_enabled
+                                manager.thinking_budget_tokens = config.heylook.thinking_budget_tokens
+                                manager.reasoning_effort = config.heylook.reasoning_effort
+                                manager.thinking_max_wait_seconds = (
+                                    config.heylook.thinking_max_wait_seconds
                                 )
-                                sw_prof = await resolve_runtime_profile(
-                                    config, llm=llm, model_override=new_model
+                                manager.max_tokens = config.heylook.max_tokens
+                                manager.temperature = config.heylook.temperature
+                                manager.top_p = config.heylook.top_p
+                                manager.top_k = config.heylook.top_k
+                                manager.min_p = config.heylook.min_p
+                                manager.presence_penalty = config.heylook.presence_penalty
+                                manager.layer_contrast = config.heylook.layer_contrast
+                                manager.first_chunk_min_chars = (
+                                    config.orchestrator.first_chunk_min_chars
                                 )
-                                runtime_state["profile"] = sw_prof
-                                if not config.is_explicit("heylook", "reasoning_effort"):
-                                    manager.reasoning_effort = sw_prof.recommended_reasoning_effort
-                                if not config.is_explicit("orchestrator", "vision_max_edge"):
-                                    config.orchestrator.vision_max_edge = (
-                                        sw_prof.recommended_vision_max_edge
+                                manager.chunk_min_chars = config.orchestrator.chunk_min_chars
+                                manager.chunk_max_chars = config.orchestrator.chunk_max_chars
+                                session_vision_max_edge = config.orchestrator.vision_max_edge
+                            elif mode:
+                                # Clear optional sampler overrides -> let heylook's 4-layer cascade decide
+                                manager.temperature = None
+                                manager.top_p = None
+                                manager.top_k = None
+                                manager.min_p = None
+                                manager.presence_penalty = None
+                                manager.layer_contrast = None
+
+                        if "thinking_enabled" in msg:
+                            manager.thinking_enabled = bool(msg["thinking_enabled"])
+                        if "thinking_budget_tokens" in msg:
+                            val = _parse_opt_int(msg["thinking_budget_tokens"], lo=0, hi=8192)
+                            if val is not None:
+                                manager.thinking_budget_tokens = val
+                        if "reasoning_effort" in msg:
+                            val = msg["reasoning_effort"]
+                            manager.reasoning_effort = str(val).strip() if val else None
+                        if "thinking_max_wait_seconds" in msg:
+                            manager.thinking_max_wait_seconds = _parse_opt_float(
+                                msg["thinking_max_wait_seconds"], lo=0.1, hi=120.0
+                            )
+                        if "max_tokens" in msg:
+                            manager.max_tokens = _parse_opt_int(msg["max_tokens"], lo=16, hi=8192)
+                        if "temperature" in msg:
+                            manager.temperature = _parse_opt_float(
+                                msg["temperature"], lo=0.0, hi=2.0
+                            )
+                        if "top_p" in msg:
+                            manager.top_p = _parse_opt_float(msg["top_p"], lo=0.0, hi=1.0)
+                        if "top_k" in msg:
+                            manager.top_k = _parse_opt_int(msg["top_k"], lo=0, hi=1000)
+                        if "min_p" in msg:
+                            manager.min_p = _parse_opt_float(msg["min_p"], lo=0.0, hi=1.0)
+                        if "presence_penalty" in msg:
+                            manager.presence_penalty = _parse_opt_float(
+                                msg["presence_penalty"], lo=0.0, hi=2.0
+                            )
+                        if "layer_contrast" in msg:
+                            manager.layer_contrast = _parse_opt_float(
+                                msg["layer_contrast"], lo=0.0, hi=2.0
+                            )
+                        if "vision_enabled" in msg:
+                            manager.vision_enabled = bool(msg["vision_enabled"])
+                        if "vision_max_edge" in msg:
+                            edge = _parse_opt_int(msg["vision_max_edge"], lo=128, hi=2048)
+                            if edge is not None:
+                                session_vision_max_edge = edge
+                        if "chunking_enabled" in msg:
+                            manager.chunking_enabled = bool(msg["chunking_enabled"])
+                        if "first_chunk_min_chars" in msg:
+                            val = _parse_opt_int(msg["first_chunk_min_chars"], lo=4, hi=400)
+                            if val is not None:
+                                manager.first_chunk_min_chars = val
+                        if "chunk_min_chars" in msg:
+                            val = _parse_opt_int(msg["chunk_min_chars"], lo=4, hi=600)
+                            if val is not None:
+                                manager.chunk_min_chars = val
+                        if "chunk_max_chars" in msg:
+                            val = _parse_opt_int(msg["chunk_max_chars"], lo=16, hi=1000)
+                            if val is not None:
+                                manager.chunk_max_chars = val
+                        if manager.chunk_max_chars < max(
+                            manager.first_chunk_min_chars, manager.chunk_min_chars
+                        ):
+                            manager.chunk_max_chars = max(
+                                manager.first_chunk_min_chars, manager.chunk_min_chars
+                            )
+                        if "show_inpaint_box" in msg:
+                            manager.show_inpaint_box = bool(msg["show_inpaint_box"])
+                            await renderer.configure(show_inpaint_box=manager.show_inpaint_box)
+                        if "persona_id" in msg and msg["persona_id"] in DEFAULT_PERSONAS:
+                            manager.set_persona(DEFAULT_PERSONAS[msg["persona_id"]])
+                            await renderer.configure(persona_id=manager.persona.id)
+                        if "system_prompt" in msg and isinstance(msg["system_prompt"], str):
+                            updated = manager.persona.model_copy(
+                                update={"system_prompt": msg["system_prompt"]}
+                            )
+                            manager.set_persona(updated)
+                        if "tts_voice" in msg:
+                            val = msg["tts_voice"]
+                            manager.tts_voice = str(val).strip() if val else None
+                        if (
+                            "tts_model" in msg
+                            and isinstance(msg["tts_model"], str)
+                            and msg["tts_model"].strip()
+                        ):
+                            new_tts = msg["tts_model"].strip()
+                            manager.tts_model = new_tts
+                            if (
+                                isinstance(llm, HeylookMessagesClient)
+                                and config.tts.backend == "heylook_audio"
+                            ):
+                                await emit(
+                                    {"type": "model_loading", "model": new_tts, "kind": "tts"}
+                                )
+                                try:
+                                    _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(
+                                        new_tts, warm=True
                                     )
+                                    await emit(
+                                        {
+                                            "type": "model_ready",
+                                            "model": new_tts,
+                                            "kind": "tts",
+                                            "loaded_now": loaded_now,
+                                            "elapsed_ms": round(elapsed_ms, 1),
+                                        }
+                                    )
+                                except Exception as exc:
+                                    await emit(
+                                        {
+                                            "type": "error",
+                                            "message": f"Failed to load TTS model {new_tts}: {exc}",
+                                        }
+                                    )
+                        if "portrait_b64" in msg:
+                            await renderer.configure(portrait_b64=msg["portrait_b64"])
+                        if (
+                            "model" in msg
+                            and isinstance(msg["model"], str)
+                            and msg["model"].strip()
+                        ):
+                            new_model = msg["model"].strip()
+                            manager.model = new_model
+                            if isinstance(llm, HeylookMessagesClient):
                                 await emit(
-                                    {
-                                        "type": "model_ready",
-                                        "model": new_model,
-                                        "loaded_now": loaded_now,
-                                        "elapsed_ms": round(elapsed_ms, 1),
-                                        "vision_max_edge": config.orchestrator.vision_max_edge,
-                                        "reasoning_effort": manager.reasoning_effort,
-                                    }
+                                    {"type": "model_loading", "model": new_model, "kind": "llm"}
                                 )
-                            except Exception as exc:
-                                await emit(
-                                    {
-                                        "type": "error",
-                                        "message": f"Failed to load model {new_model}: {exc}",
-                                    }
-                                )
-                    await emit(
-                        {
-                            "type": "config_updated",
-                            "persona": manager.persona.model_dump(),
-                            "model": manager.model or "",
-                            "thinking_enabled": manager.thinking_enabled,
-                            "reasoning_effort": manager.reasoning_effort,
-                            "vision_enabled": manager.vision_enabled,
-                            "vision_max_edge": config.orchestrator.vision_max_edge,
-                            "chunking_enabled": manager.chunking_enabled,
-                            "show_inpaint_box": manager.show_inpaint_box,
-                        }
-                    )
+                                try:
+                                    _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(
+                                        new_model, warm=True
+                                    )
+                                    sw_prof = await resolve_runtime_profile(
+                                        config, llm=llm, model_override=new_model
+                                    )
+                                    runtime_state["profile"] = sw_prof
+                                    if not config.is_explicit("heylook", "reasoning_effort"):
+                                        manager.reasoning_effort = (
+                                            sw_prof.recommended_reasoning_effort
+                                        )
+                                    if not config.is_explicit("orchestrator", "vision_max_edge"):
+                                        config.orchestrator.vision_max_edge = (
+                                            sw_prof.recommended_vision_max_edge
+                                        )
+                                        session_vision_max_edge = (
+                                            sw_prof.recommended_vision_max_edge
+                                        )
+                                    await emit(
+                                        {
+                                            "type": "model_ready",
+                                            "model": new_model,
+                                            "kind": "llm",
+                                            "loaded_now": loaded_now,
+                                            "elapsed_ms": round(elapsed_ms, 1),
+                                            "vision_max_edge": session_vision_max_edge,
+                                            "reasoning_effort": manager.reasoning_effort,
+                                        }
+                                    )
+                                except Exception as exc:
+                                    await emit(
+                                        {
+                                            "type": "error",
+                                            "message": f"Failed to load model {new_model}: {exc}",
+                                        }
+                                    )
+                    except (TypeError, ValueError) as exc:
+                        await emit({"type": "error", "message": f"Invalid config value: {exc}"})
+                    await _emit_config_updated()
         except WebSocketDisconnect:
             pass
         finally:

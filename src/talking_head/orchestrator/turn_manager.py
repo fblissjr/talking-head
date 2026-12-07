@@ -18,7 +18,7 @@ import uuid
 from typing import Any, Awaitable, Callable
 
 from talking_head.chunking import SpeechChunker
-from talking_head.clients.heylook import LLMClient
+from talking_head.clients.heylook import UNSET, LLMClient
 from talking_head.clients.renderer_client import RendererClient
 from talking_head.clients.stt import STTClient
 from talking_head.clients.tts import TTSClient
@@ -48,6 +48,15 @@ class TurnManager:
         chunk_max_chars: int = 160,
         show_inpaint_box: bool = False,
         model: str | None = None,
+        tts_model: str | None = None,
+        tts_voice: str | None = None,
+        max_tokens: int | None = UNSET,
+        temperature: float | None = UNSET,
+        top_p: float | None = UNSET,
+        top_k: int | None = UNSET,
+        min_p: float | None = UNSET,
+        presence_penalty: float | None = UNSET,
+        layer_contrast: float | None = UNSET,
     ) -> None:
         self._llm = llm
         self._stt = stt
@@ -67,6 +76,15 @@ class TurnManager:
         self.chunk_max_chars = chunk_max_chars
         self.show_inpaint_box = show_inpaint_box
         self.model = model
+        self.tts_model = tts_model
+        self.tts_voice = tts_voice
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.top_p = top_p
+        self.top_k = top_k
+        self.min_p = min_p
+        self.presence_penalty = presence_penalty
+        self.layer_contrast = layer_contrast
 
         self.history: list[dict[str, Any]] = []
         self._active_task: asyncio.Task[None] | None = None
@@ -103,6 +121,12 @@ class TurnManager:
 
     def set_persona(self, persona: Persona) -> None:
         self.persona = persona.model_copy(deep=True)
+
+    def effective_voice(self) -> str:
+        """Return the active TTS voice (session/config override wins over generic 'default')."""
+        if self.tts_voice:
+            return self.tts_voice
+        return self.persona.voice or "default"
 
     def clear_history(self) -> None:
         self.history.clear()
@@ -325,7 +349,9 @@ class TurnManager:
                         }
                     )
                     async for audio in self._tts.synthesize_stream(
-                        clause_text, voice=self.persona.voice
+                        clause_text,
+                        voice=self.effective_voice(),
+                        model=self.tts_model,
                     ):
                         last_sample_rate = audio.sample_rate
                         if metrics.tts_first_audio_ms is None:
@@ -395,6 +421,13 @@ class TurnManager:
                     thinking_enabled=self.thinking_enabled,
                     thinking_budget_tokens=self.thinking_budget_tokens,
                     reasoning_effort=self.reasoning_effort,
+                    max_tokens=self.max_tokens,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                    top_k=self.top_k,
+                    min_p=self.min_p,
+                    presence_penalty=self.presence_penalty,
+                    layer_contrast=self.layer_contrast,
                     image_b64=image_b64,
                 ):
                     if ev.kind == "request_id" and ev.request_id:

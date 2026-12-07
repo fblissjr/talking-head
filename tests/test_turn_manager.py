@@ -167,3 +167,55 @@ def test_vad_pre_roll_preserves_audio_before_speech_start() -> None:
     assert len(ready[0].pcm16) == len(quiet) + len(loud) + len(silence)
     first_sample = np.frombuffer(ready[0].pcm16[:2], dtype="<i2")[0]
     assert first_sample == 100
+
+
+@pytest.mark.asyncio
+async def test_turn_manager_forwards_samplers_tts_voice_and_tts_model() -> None:
+    from talking_head.protocol import DEFAULT_PERSONAS
+
+    events: list[dict] = []
+
+    async def emit(ev: dict) -> None:
+        events.append(ev)
+
+    llm = MockHeylookClient(token_delay_s=0.001)
+    stt = MockSTTClient()
+    tts = MockTTSClient(sample_rate=24000, chunk_ms=160)
+    renderer = InProcessRendererClient(MockAvatarBackend(target_fps=15))
+
+    manager = TurnManager(
+        llm=llm,
+        stt=stt,
+        tts=tts,
+        renderer=renderer,
+        emit=emit,
+        persona=DEFAULT_PERSONAS["dirk"],
+        tts_model="Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+        tts_voice="ryan",
+        max_tokens=512,
+        temperature=0.90,
+        top_p=0.92,
+        top_k=40,
+        min_p=0.05,
+        presence_penalty=0.55,
+        layer_contrast=0.65,
+    )
+    await renderer.connect(manager.on_renderer_frame)
+
+    try:
+        await manager.start_text_turn("Why are you wearing that headscarf?")
+        metrics = await manager.wait_active_turn()
+        assert metrics is not None
+
+        # Regression: Persona.voice="default" must NOT shadow session/config tts_voice="ryan"
+        assert tts.last_call["voice"] == "ryan"
+        assert tts.last_call["model"] == "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+        assert llm.last_call["max_tokens"] == 512
+        assert llm.last_call["temperature"] == 0.90
+        assert llm.last_call["top_p"] == 0.92
+        assert llm.last_call["top_k"] == 40
+        assert llm.last_call["min_p"] == 0.05
+        assert llm.last_call["presence_penalty"] == 0.55
+        assert llm.last_call["layer_contrast"] == 0.65
+    finally:
+        await renderer.aclose()

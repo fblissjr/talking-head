@@ -111,36 +111,139 @@
         <section class="card">
           <div class="card-head">
             <h2>Live Illusion Controls</h2>
-            <span class="mono muted">changes apply next turn</span>
+            <span class="mono muted" id="controls-status">changes apply next turn</span>
           </div>
-          <div class="control-grid">
+          <div class="control-primary-grid">
             <label class="field">
               <span>Persona Preset</span>
               <select id="persona-select"></select>
             </label>
-            <div class="toggles">
-              <label class="toggle">
-                <input type="checkbox" id="chunking-toggle" checked />
-                <span>Eager Clause Chunking (off = SaaS stall)</span>
-              </label>
-              <label class="toggle">
-                <input type="checkbox" id="thinking-toggle" />
-                <span>Expose &lt;think&gt; (adds stall)</span>
-              </label>
-              <label class="toggle">
-                <input type="checkbox" id="vision-toggle" />
-                <span>Attach Webcam Frame (VLM)</span>
-              </label>
-              <label class="toggle">
-                <input type="checkbox" id="inpaint-box-toggle" />
-                <span>Show Inpaint Box (mouth mask)</span>
-              </label>
-            </div>
+            <label class="field">
+              <span>LLM Model <small class="field-hint" id="llm-model-hint"></small></span>
+              <select id="llm-model-select"></select>
+            </label>
+            <label class="field">
+              <span>TTS Voice <small class="field-hint" id="tts-voice-hint"></small></span>
+              <select id="tts-voice-select"></select>
+            </label>
+          </div>
+          <div class="toggles toggles-2col">
+            <label class="toggle">
+              <input type="checkbox" id="chunking-toggle" checked />
+              <span>Eager Clause Chunking</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="thinking-toggle" />
+              <span>Expose &lt;think&gt;</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="vision-toggle" />
+              <span>Attach Webcam Frame (VLM)</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="inpaint-box-toggle" />
+              <span>Show Inpaint Box</span>
+            </label>
           </div>
           <label class="field">
-            <span>System Prompt (edit live to break character)</span>
+            <span>System Prompt (edit live to steer or break character)</span>
             <textarea id="system-prompt" rows="3"></textarea>
           </label>
+
+          <details class="tune-drawer" id="drawer-samplers" open>
+            <summary>
+              <span>LLM Samplers &amp; Thinking</span>
+              <span class="mono muted drawer-summary" id="sampler-summary">--</span>
+            </summary>
+            <div class="drawer-body">
+              <div class="param-grid">
+                <label class="field" title="Sampling temperature (0.0–2.0). Blank = heylook cascade default.">
+                  <span>Temp</span>
+                  <input type="number" id="sampler-temperature" min="0" max="2" step="0.05" placeholder="auto" />
+                </label>
+                <label class="field" title="Nucleus sampling top_p (0.0–1.0). Blank = heylook cascade default.">
+                  <span>Top-P</span>
+                  <input type="number" id="sampler-top-p" min="0" max="1" step="0.01" placeholder="auto" />
+                </label>
+                <label class="field" title="Top-K candidate cap (>=0). Blank = heylook cascade default.">
+                  <span>Top-K</span>
+                  <input type="number" id="sampler-top-k" min="0" max="1000" step="1" placeholder="auto" />
+                </label>
+                <label class="field" title="Min-P probability floor (0.0–1.0). Blank = heylook cascade default.">
+                  <span>Min-P</span>
+                  <input type="number" id="sampler-min-p" min="0" max="1" step="0.01" placeholder="auto" />
+                </label>
+                <label class="field" title="Presence penalty (0.0–2.0, MTP-safe). Blank = heylook cascade default.">
+                  <span>Presence</span>
+                  <input type="number" id="sampler-presence-penalty" min="0" max="2" step="0.05" placeholder="auto" />
+                </label>
+                <label class="field" id="layer-contrast-field" title="DoLa layer contrast (0 = off; 0.65 = sharper voice adherence on Qwen4).">
+                  <span>Layer Contrast</span>
+                  <input type="number" id="sampler-layer-contrast" min="0" max="2" step="0.05" placeholder="off" />
+                </label>
+                <label class="field" title="Hard token ceiling (keep >=512 so spoken replies never clip mid-sentence).">
+                  <span>Max Tokens</span>
+                  <input type="number" id="sampler-max-tokens" min="16" max="8192" step="32" placeholder="512" />
+                </label>
+              </div>
+              <div class="param-grid param-grid-3" id="thinking-params-row">
+                <label class="field" title="Per-model reasoning depth (only sent when Expose <think> is ON).">
+                  <span>Reasoning Effort</span>
+                  <select id="reasoning-effort-select"></select>
+                </label>
+                <label class="field" title="Max thinking tokens when Expose <think> is ON.">
+                  <span>Think Budget</span>
+                  <input type="number" id="thinking-budget" min="0" max="8192" step="32" />
+                </label>
+                <label class="field" title="Auto-close <think> after N seconds via /reasoning-end. Blank = disabled.">
+                  <span>Think Max Wait (s)</span>
+                  <input type="number" id="thinking-max-wait" min="0.1" max="120" step="0.5" placeholder="off" />
+                </label>
+              </div>
+              <div class="drawer-actions">
+                <button class="btn btn-ghost btn-sm" id="reset-heylook-btn" type="button" title="Clear sampler overrides so heylook's 4-layer model cascade applies">
+                  Use heylook Defaults
+                </button>
+                <button class="btn btn-ghost btn-sm" id="reset-config-btn" type="button" title="Restore talking-head.toml server defaults">
+                  Reset to Config
+                </button>
+                <button class="btn btn-ghost btn-sm" id="retune-btn" type="button" title="Run empirical probe (POST /api/tune) against live heylook">
+                  Re-tune
+                </button>
+              </div>
+            </div>
+          </details>
+
+          <details class="tune-drawer" id="drawer-tts">
+            <summary>
+              <span>TTS Model, Chunking &amp; Vision</span>
+              <span class="mono muted drawer-summary" id="tts-chunk-summary">--</span>
+            </summary>
+            <div class="drawer-body">
+              <label class="field">
+                <span>TTS Model <small class="field-hint" id="tts-model-hint"></small></span>
+                <select id="tts-model-select"></select>
+              </label>
+              <div class="param-grid param-grid-4">
+                <label class="field" title="Minimum chars before dispatching the very first spoken clause to TTS.">
+                  <span>1st Clause Min</span>
+                  <input type="number" id="chunk-first-min" min="4" max="400" step="4" />
+                </label>
+                <label class="field" title="Minimum chars for subsequent TTS clauses.">
+                  <span>Clause Min</span>
+                  <input type="number" id="chunk-min" min="4" max="600" step="4" />
+                </label>
+                <label class="field" title="Maximum chars before forcing a clause flush to TTS.">
+                  <span>Clause Max</span>
+                  <input type="number" id="chunk-max" min="16" max="1000" step="10" />
+                </label>
+                <label class="field" title="Longest pixel edge for webcam frames sent to VLM.">
+                  <span>Vision Edge (px)</span>
+                  <input type="number" id="vision-max-edge" min="128" max="2048" step="64" />
+                </label>
+              </div>
+            </div>
+          </details>
         </section>
 
         <section class="card wire-card">

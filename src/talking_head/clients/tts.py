@@ -35,7 +35,11 @@ class TTSAudioChunk:
 
 class TTSClient(Protocol):
     def synthesize_stream(
-        self, text: str, *, voice: str | None = None
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        model: str | None = None,
     ) -> AsyncIterator[TTSAudioChunk]: ...
 
     async def abort_active(self) -> list[str]: ...
@@ -109,10 +113,14 @@ class HTTPTTSClient:
         return self._cached_ref_audio
 
     async def synthesize_stream(
-        self, text: str, *, voice: str | None = None
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        model: str | None = None,
     ) -> AsyncIterator[TTSAudioChunk]:
         payload: dict[str, Any] = {
-            "model": self._cfg.model,
+            "model": model or self._cfg.model,
             "input": text,
             "voice": voice or self._cfg.voice,
             "response_format": "pcm",
@@ -200,10 +208,16 @@ class MockTTSClient:
         self._chunk_ms = chunk_ms
         self._inflight_ids: set[str] = set()
         self.aborted_ids: list[str] = []
+        self.last_call: dict[str, Any] = {}
 
     async def synthesize_stream(
-        self, text: str, *, voice: str | None = None
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        model: str | None = None,
     ) -> AsyncIterator[TTSAudioChunk]:
+        self.last_call = {"text": text, "voice": voice, "model": model}
         req_id = f"mock-tts-{uuid.uuid4().hex[:8]}"
         self._inflight_ids.add(req_id)
         try:

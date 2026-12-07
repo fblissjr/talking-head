@@ -663,3 +663,171 @@ async def test_v20312_audio_discovery_and_tuned_overlay_includes_base_url() -> N
         assert cfg.tts.sample_rate == 24000
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_heylook_stream_turn_explicit_none_omits_config_samplers() -> None:
+    sent_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "Qwen4-35B",
+                            "provider": "mlx",
+                            "capabilities": ["chat", "thinking", "layer_contrast"],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1/system/metrics":
+            return httpx.Response(200, json={"models": {"Qwen4-35B": {}}})
+        if request.url.path == "/v1/messages":
+            sent_bodies.append(json.loads(request.content.decode("utf-8")))
+            sse = (
+                f"data: {json.dumps({'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'Ok.'}})}\n\n"
+                f"data: {json.dumps({'type': 'message_stop'})}\n\n"
+            )
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+        return httpx.Response(404)
+
+    cfg = HeylookConfig(
+        base_url="http://heylook.test",
+        model="Qwen4-35B",
+        temperature=0.90,
+        top_p=0.92,
+        layer_contrast=0.65,
+        preload_on_start=False,
+    )
+    client = HeylookMessagesClient(cfg)
+    await client.aclose()
+    client._client = httpx.AsyncClient(
+        base_url="http://heylook.test",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        # Omitted args fall back to HeylookConfig
+        async for _ in client.stream_turn(
+            system_prompt="Brief.",
+            messages=[{"role": "user", "content": "Hi"}],
+        ):
+            pass
+        assert sent_bodies[0]["temperature"] == 0.90
+        assert sent_bodies[0]["top_p"] == 0.92
+        assert sent_bodies[0]["layer_contrast"] == 0.65
+
+        # Explicit None omits fields from /v1/messages so heylook's cascade applies
+        async for _ in client.stream_turn(
+            system_prompt="Brief.",
+            messages=[{"role": "user", "content": "Hi"}],
+            temperature=None,
+            top_p=None,
+            layer_contrast=None,
+        ):
+            pass
+        assert "temperature" not in sent_bodies[1]
+        assert "top_p" not in sent_bodies[1]
+        assert "layer_contrast" not in sent_bodies[1]
+    finally:
+        await client.aclose()
+
+
+def test_orchestrator_models_and_ws_live_set_config() -> None:
+    from fastapi.testclient import TestClient
+
+    from talking_head.orchestrator.app import create_orchestrator_app
+
+    cfg = AppConfig().with_mock_mode()
+    cfg.orchestrator.default_persona = "dirk"
+    cfg.orchestrator.prefer_webrtc = False
+    cfg.heylook.temperature = 0.90
+    cfg.heylook.top_p = 0.92
+    cfg.heylook.top_k = 40
+    cfg.heylook.min_p = 0.05
+    cfg.heylook.presence_penalty = 0.55
+    cfg.heylook.layer_contrast = 0.65
+    cfg.heylook.max_tokens = 512
+    cfg.tts.voice = "ryan"
+
+    app = create_orchestrator_app(cfg, in_process_renderer=True)
+    with TestClient(app) as client:
+        resp = client.get("/api/models")
+        assert resp.status_code == 200
+        mdata = resp.json()
+        assert "models" in mdata
+        assert "tts_models" in mdata
+        assert "stt_models" in mdata
+        assert mdata["active_tts_voice"] == "ryan"
+
+        with client.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+            assert ready["persona"]["id"] == "dirk"
+            assert ready["tts_voice"] == "ryan"
+            assert ready["temperature"] == 0.90
+            assert ready["layer_contrast"] == 0.65
+            assert ready["max_tokens"] == 512
+
+            # Live update across LLM samplers, thinking, TTS voice/model, and chunker
+            ws.send_json(
+                {
+                    "type": "set_config",
+                    "temperature": 0.75,
+                    "top_p": 0.9,
+                    "top_k": 32,
+                    "min_p": 0.04,
+                    "presence_penalty": 0.35,
+                    "layer_contrast": 0.5,
+                    "max_tokens": 640,
+                    "thinking_budget_tokens": 96,
+                    "thinking_max_wait_seconds": 2.5,
+                    "tts_voice": "uncle_fu",
+                    "tts_model": "custom-tts-v1",
+                    "first_chunk_min_chars": 28,
+                    "chunk_min_chars": 44,
+                    "chunk_max_chars": 150,
+                    "vision_max_edge": 640,
+                }
+            )
+            upd = ws.receive_json()
+            while upd["type"] != "config_updated":
+                upd = ws.receive_json()
+            assert upd["temperature"] == 0.75
+            assert upd["top_p"] == 0.9
+            assert upd["top_k"] == 32
+            assert upd["min_p"] == 0.04
+            assert upd["presence_penalty"] == 0.35
+            assert upd["layer_contrast"] == 0.5
+            assert upd["max_tokens"] == 640
+            assert upd["thinking_budget_tokens"] == 96
+            assert upd["thinking_max_wait_seconds"] == 2.5
+            assert upd["tts_voice"] == "uncle_fu"
+            assert upd["tts_model"] == "custom-tts-v1"
+            assert upd["first_chunk_min_chars"] == 28
+            assert upd["chunk_min_chars"] == 44
+            assert upd["chunk_max_chars"] == 150
+            assert upd["vision_max_edge"] == 640
+
+            # Clear optional samplers -> heylook defaults
+            ws.send_json({"type": "set_config", "reset_samplers": "heylook_defaults"})
+            upd2 = ws.receive_json()
+            while upd2["type"] != "config_updated":
+                upd2 = ws.receive_json()
+            assert upd2["temperature"] is None
+            assert upd2["top_p"] is None
+            assert upd2["top_k"] is None
+            assert upd2["min_p"] is None
+            assert upd2["presence_penalty"] is None
+            assert upd2["layer_contrast"] is None
+
+            # Restore server talking-head.toml defaults
+            ws.send_json({"type": "set_config", "reset_samplers": "config"})
+            upd3 = ws.receive_json()
+            while upd3["type"] != "config_updated":
+                upd3 = ws.receive_json()
+            assert upd3["temperature"] == 0.90
+            assert upd3["layer_contrast"] == 0.65
+            assert upd3["max_tokens"] == 512

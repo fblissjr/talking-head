@@ -35,6 +35,9 @@ from talking_head.config import HeylookConfig
 _VOICE_EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
 _PARAM_B_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*[bB](?!\w)")
 _MOE_ACTIVE_RE = re.compile(r"[-_]A(\d+(?:\.\d+)?)[bB](?!\w)", re.IGNORECASE)
+# Sentinel distinguishing "caller omitted override (fall back to HeylookConfig)" from
+# explicit `None` ("omit from /v1/messages so heylook's 4-layer sampler cascade wins").
+UNSET: Any = object()
 
 
 def _fact_value(obj: Any) -> Any:
@@ -335,13 +338,13 @@ class LLMClient(Protocol):
         thinking_enabled: bool | None = None,
         thinking_budget_tokens: int | None = None,
         reasoning_effort: str | None = None,
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        top_p: float | None = None,
-        top_k: int | None = None,
-        min_p: float | None = None,
-        presence_penalty: float | None = None,
-        layer_contrast: float | None = None,
+        max_tokens: int | None = UNSET,
+        temperature: float | None = UNSET,
+        top_p: float | None = UNSET,
+        top_k: int | None = UNSET,
+        min_p: float | None = UNSET,
+        presence_penalty: float | None = UNSET,
+        layer_contrast: float | None = UNSET,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
     ) -> AsyncIterator[LLMStreamEvent]: ...
@@ -754,13 +757,13 @@ class HeylookMessagesClient:
         thinking_enabled: bool | None = None,
         thinking_budget_tokens: int | None = None,
         reasoning_effort: str | None = None,
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        top_p: float | None = None,
-        top_k: int | None = None,
-        min_p: float | None = None,
-        presence_penalty: float | None = None,
-        layer_contrast: float | None = None,
+        max_tokens: int | None = UNSET,
+        temperature: float | None = UNSET,
+        top_p: float | None = UNSET,
+        top_k: int | None = UNSET,
+        min_p: float | None = UNSET,
+        presence_penalty: float | None = UNSET,
+        layer_contrast: float | None = UNSET,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
     ) -> AsyncIterator[LLMStreamEvent]:
@@ -799,15 +802,15 @@ class HeylookMessagesClient:
             messages=messages,
             thinking_enabled=want_thinking,
             thinking_budget_tokens=budget,
-            max_tokens=self._cfg.max_tokens if max_tokens is None else max_tokens,
-            temperature=self._cfg.temperature if temperature is None else temperature,
-            top_p=self._cfg.top_p if top_p is None else top_p,
-            top_k=self._cfg.top_k if top_k is None else top_k,
-            min_p=self._cfg.min_p if min_p is None else min_p,
+            max_tokens=self._cfg.max_tokens if max_tokens is UNSET else max_tokens,
+            temperature=self._cfg.temperature if temperature is UNSET else temperature,
+            top_p=self._cfg.top_p if top_p is UNSET else top_p,
+            top_k=self._cfg.top_k if top_k is UNSET else top_k,
+            min_p=self._cfg.min_p if min_p is UNSET else min_p,
             presence_penalty=(
-                self._cfg.presence_penalty if presence_penalty is None else presence_penalty
+                self._cfg.presence_penalty if presence_penalty is UNSET else presence_penalty
             ),
-            layer_contrast=self._cfg.layer_contrast if layer_contrast is None else layer_contrast,
+            layer_contrast=self._cfg.layer_contrast if layer_contrast is UNSET else layer_contrast,
             reasoning_effort=resolved_effort,
             image_b64=image_b64,
             image_media_type=image_media_type,
@@ -895,6 +898,7 @@ class MockHeylookClient:
         self._delay = token_delay_s
         self.aborted_ids: list[str] = []
         self.reasoning_ended_ids: list[str] = []
+        self.last_call: dict[str, Any] = {}
 
     async def list_models(self) -> list[str]:
         return ["mock-mlx-qwen3-vl-8b"]
@@ -948,16 +952,31 @@ class MockHeylookClient:
         thinking_enabled: bool | None = None,
         thinking_budget_tokens: int | None = None,
         reasoning_effort: str | None = None,
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        top_p: float | None = None,
-        top_k: int | None = None,
-        min_p: float | None = None,
-        presence_penalty: float | None = None,
-        layer_contrast: float | None = None,
+        max_tokens: int | None = UNSET,
+        temperature: float | None = UNSET,
+        top_p: float | None = UNSET,
+        top_k: int | None = UNSET,
+        min_p: float | None = UNSET,
+        presence_penalty: float | None = UNSET,
+        layer_contrast: float | None = UNSET,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
     ) -> AsyncIterator[LLMStreamEvent]:
+        self.last_call = {
+            "system_prompt": system_prompt,
+            "model": model,
+            "thinking_enabled": thinking_enabled,
+            "thinking_budget_tokens": thinking_budget_tokens,
+            "reasoning_effort": reasoning_effort,
+            "max_tokens": None if max_tokens is UNSET else max_tokens,
+            "temperature": None if temperature is UNSET else temperature,
+            "top_p": None if top_p is UNSET else top_p,
+            "top_k": None if top_k is UNSET else top_k,
+            "min_p": None if min_p is UNSET else min_p,
+            "presence_penalty": None if presence_penalty is UNSET else presence_penalty,
+            "layer_contrast": None if layer_contrast is UNSET else layer_contrast,
+            "has_image": bool(image_b64),
+        }
         req_id = f"mock-req-{abs(hash((len(messages), system_prompt[:16]))) % 100000:05d}"
         yield LLMStreamEvent(kind="request_id", request_id=req_id)
 

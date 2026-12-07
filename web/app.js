@@ -34,6 +34,34 @@
     chipVram: $("chip-vram"),
     chipClauses: $("chip-clauses"),
     personaSelect: $("persona-select"),
+    llmModelSelect: $("llm-model-select"),
+    llmModelHint: $("llm-model-hint"),
+    ttsVoiceSelect: $("tts-voice-select"),
+    ttsVoiceHint: $("tts-voice-hint"),
+    ttsModelSelect: $("tts-model-select"),
+    ttsModelHint: $("tts-model-hint"),
+    controlsStatus: $("controls-status"),
+    samplerSummary: $("sampler-summary"),
+    ttsChunkSummary: $("tts-chunk-summary"),
+    layerContrastField: $("layer-contrast-field"),
+    thinkingParamsRow: $("thinking-params-row"),
+    samplerTemperature: $("sampler-temperature"),
+    samplerTopP: $("sampler-top-p"),
+    samplerTopK: $("sampler-top-k"),
+    samplerMinP: $("sampler-min-p"),
+    samplerPresencePenalty: $("sampler-presence-penalty"),
+    samplerLayerContrast: $("sampler-layer-contrast"),
+    samplerMaxTokens: $("sampler-max-tokens"),
+    reasoningEffortSelect: $("reasoning-effort-select"),
+    thinkingBudget: $("thinking-budget"),
+    thinkingMaxWait: $("thinking-max-wait"),
+    chunkFirstMin: $("chunk-first-min"),
+    chunkMin: $("chunk-min"),
+    chunkMax: $("chunk-max"),
+    visionMaxEdgeInput: $("vision-max-edge"),
+    resetHeylookBtn: $("reset-heylook-btn"),
+    resetConfigBtn: $("reset-config-btn"),
+    retuneBtn: $("retune-btn"),
     chunkingToggle: $("chunking-toggle"),
     thinkingToggle: $("thinking-toggle"),
     visionToggle: $("vision-toggle"),
@@ -71,6 +99,10 @@
   let clauseCount = 0;
   let xrayOn = true;
   let visionMaxEdge = 512;
+  let llmModelsCatalog = [];
+  let ttsModelsCatalog = [];
+  let currentConfig = {};
+  let forceNextConfigSync = false;
 
   function logEvent(msg) {
     const line = document.createElement("div");
@@ -346,6 +378,223 @@
     });
   }
 
+  async function loadModelsCatalog() {
+    try {
+      const resp = await fetch("/api/models");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      llmModelsCatalog = Array.isArray(data.models) ? data.models : [];
+      ttsModelsCatalog = Array.isArray(data.tts_models) ? data.tts_models : [];
+      renderModelSelectors();
+    } catch (_) {
+      // Keep UI usable even if catalog fetch fails transiently
+    }
+  }
+
+  function findActiveLlmInfo() {
+    const id = currentConfig.model || els.llmModelSelect.value;
+    return llmModelsCatalog.find((m) => m.id === id) || null;
+  }
+
+  function findActiveTtsInfo() {
+    const id = currentConfig.tts_model || els.ttsModelSelect.value;
+    return ttsModelsCatalog.find((m) => m.id === id) || null;
+  }
+
+  function renderModelSelectors() {
+    const activeLlm = currentConfig.model || "";
+    els.llmModelSelect.innerHTML = "";
+    const llmSeen = new Set();
+    llmModelsCatalog.forEach((m) => {
+      llmSeen.add(m.id);
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      const tags = [];
+      if (m.supports_vision) tags.push("VLM");
+      if (m.supports_layer_contrast) tags.push("DoLa");
+      if (m.speculative_drafter) tags.push("MTP");
+      const dot = m.resident ? "● " : "○ ";
+      opt.textContent = `${dot}${m.id}${tags.length ? ` [${tags.join("·")}]` : ""}`;
+      els.llmModelSelect.appendChild(opt);
+    });
+    if (activeLlm && !llmSeen.has(activeLlm)) {
+      const opt = document.createElement("option");
+      opt.value = activeLlm;
+      opt.textContent = activeLlm;
+      els.llmModelSelect.appendChild(opt);
+    }
+    if (activeLlm) {
+      els.llmModelSelect.value = activeLlm;
+    }
+
+    const llmInfo = findActiveLlmInfo();
+    if (llmInfo) {
+      els.llmModelHint.textContent = llmInfo.resident ? "resident" : "cold";
+      const dolaSupported = !!llmInfo.supports_layer_contrast;
+      els.samplerLayerContrast.disabled = !dolaSupported;
+      els.layerContrastField.classList.toggle("is-disabled", !dolaSupported);
+      els.layerContrastField.title = dolaSupported
+        ? "DoLa layer contrast (0 = off; 0.65 = sharper deadpan adherence on Qwen4)."
+        : `${llmInfo.id} does not advertise layer_contrast capability.`;
+
+      const sd = llmInfo.sampler_defaults || {};
+      els.samplerTemperature.placeholder = sd.temperature != null ? `auto (${sd.temperature})` : "auto";
+      els.samplerTopP.placeholder = sd.top_p != null ? `auto (${sd.top_p})` : "auto";
+      els.samplerTopK.placeholder = sd.top_k != null ? `auto (${sd.top_k})` : "auto";
+      els.samplerMinP.placeholder = sd.min_p != null ? `auto (${sd.min_p})` : "auto";
+      els.samplerPresencePenalty.placeholder =
+        sd.presence_penalty != null ? `auto (${sd.presence_penalty})` : "auto";
+    } else {
+      els.llmModelHint.textContent = "";
+      els.samplerLayerContrast.disabled = false;
+      els.layerContrastField.classList.remove("is-disabled");
+    }
+
+    // Reasoning effort options adapted to active model's thinking.depth.values
+    const activeEffort = currentConfig.reasoning_effort || "";
+    els.reasoningEffortSelect.innerHTML = "";
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "";
+    autoOpt.textContent = "auto";
+    els.reasoningEffortSelect.appendChild(autoOpt);
+    const depthVals = llmInfo && Array.isArray(llmInfo.thinking_depth_values)
+      ? llmInfo.thinking_depth_values
+      : [];
+    const effortSeen = new Set([""]);
+    depthVals.forEach((v) => {
+      effortSeen.add(v);
+      const opt = document.createElement("option");
+      opt.value = v;
+      opt.textContent = v;
+      els.reasoningEffortSelect.appendChild(opt);
+    });
+    if (activeEffort && !effortSeen.has(activeEffort)) {
+      const opt = document.createElement("option");
+      opt.value = activeEffort;
+      opt.textContent = activeEffort;
+      els.reasoningEffortSelect.appendChild(opt);
+    }
+    els.reasoningEffortSelect.value = activeEffort;
+    els.reasoningEffortSelect.disabled = !!(llmInfo && !llmInfo.supports_reasoning_effort);
+
+    // TTS models
+    const activeTtsModel = currentConfig.tts_model || "";
+    els.ttsModelSelect.innerHTML = "";
+    const ttsSeen = new Set();
+    ttsModelsCatalog.forEach((m) => {
+      ttsSeen.add(m.id);
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      const dot = m.resident ? "● " : "○ ";
+      const kind = m.tts_model_type ? ` [${m.tts_model_type}]` : "";
+      opt.textContent = `${dot}${m.id}${kind}`;
+      els.ttsModelSelect.appendChild(opt);
+    });
+    if (activeTtsModel && !ttsSeen.has(activeTtsModel)) {
+      const opt = document.createElement("option");
+      opt.value = activeTtsModel;
+      opt.textContent = activeTtsModel;
+      els.ttsModelSelect.appendChild(opt);
+    }
+    if (activeTtsModel) {
+      els.ttsModelSelect.value = activeTtsModel;
+    }
+
+    const ttsInfo = findActiveTtsInfo();
+    const voices = ttsInfo && Array.isArray(ttsInfo.voices) ? ttsInfo.voices : [];
+    els.ttsModelHint.textContent = ttsInfo
+      ? `${ttsInfo.resident ? "resident" : "cold"}${ttsInfo.sample_rate ? ` · ${Math.round(ttsInfo.sample_rate / 1000)}kHz` : ""}`
+      : "";
+    els.ttsVoiceHint.textContent = voices.length > 0 ? `${voices.length} speakers` : "";
+
+    const activeVoice = currentConfig.tts_voice || "default";
+    els.ttsVoiceSelect.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "default";
+    defOpt.textContent = voices.length > 0 ? `default (${voices[0]})` : "default";
+    els.ttsVoiceSelect.appendChild(defOpt);
+    const voiceSeen = new Set(["default"]);
+    voices.forEach((v) => {
+      voiceSeen.add(v);
+      const opt = document.createElement("option");
+      opt.value = v;
+      opt.textContent = v;
+      els.ttsVoiceSelect.appendChild(opt);
+    });
+    if (activeVoice && !voiceSeen.has(activeVoice)) {
+      const opt = document.createElement("option");
+      opt.value = activeVoice;
+      opt.textContent = activeVoice;
+      els.ttsVoiceSelect.appendChild(opt);
+    }
+    els.ttsVoiceSelect.value = activeVoice;
+  }
+
+  function updateControlSummaries() {
+    const parts = [];
+    if (currentConfig.temperature != null) parts.push(`T ${currentConfig.temperature}`);
+    if (currentConfig.top_p != null) parts.push(`p ${currentConfig.top_p}`);
+    if (currentConfig.layer_contrast != null && currentConfig.layer_contrast > 0) {
+      parts.push(`DoLa ${currentConfig.layer_contrast}`);
+    }
+    if (parts.length === 0) parts.push("heylook defaults");
+    if (currentConfig.max_tokens != null) parts.push(`max ${currentConfig.max_tokens}`);
+    els.samplerSummary.textContent = parts.join(" · ");
+
+    const voice = currentConfig.tts_voice || "default";
+    const c1 = currentConfig.first_chunk_min_chars ?? 24;
+    const c2 = currentConfig.chunk_min_chars ?? 40;
+    const c3 = currentConfig.chunk_max_chars ?? 160;
+    els.ttsChunkSummary.textContent = `${voice} · ${c1}/${c2}/${c3} ch`;
+  }
+
+  function setInputValueSafe(el, val, force) {
+    if (!force && document.activeElement === el) return;
+    el.value = val == null ? "" : String(val);
+  }
+
+  function applyConfigToControls(msg, { forceInputs = false } = {}) {
+    currentConfig = { ...currentConfig, ...msg };
+    if (msg.persona) {
+      els.personaSelect.value = msg.persona.id;
+      setInputValueSafe(els.systemPrompt, msg.persona.system_prompt, forceInputs);
+      els.frameBadge.textContent = msg.persona.badge || "WIDE · 1.00x";
+    }
+    if (msg.thinking_enabled != null) {
+      els.thinkingToggle.checked = !!msg.thinking_enabled;
+      els.thinkingParamsRow.style.opacity = msg.thinking_enabled ? "1" : "0.65";
+    }
+    if (msg.vision_enabled != null) {
+      els.visionToggle.checked = !!msg.vision_enabled;
+    }
+    if (msg.chunking_enabled != null) {
+      els.chunkingToggle.checked = !!msg.chunking_enabled;
+    }
+    if (msg.show_inpaint_box != null) {
+      els.inpaintBoxToggle.checked = !!msg.show_inpaint_box;
+    }
+    if (msg.vision_max_edge != null) {
+      visionMaxEdge = Number(msg.vision_max_edge) || 512;
+      setInputValueSafe(els.visionMaxEdgeInput, visionMaxEdge, forceInputs);
+    }
+
+    setInputValueSafe(els.samplerTemperature, currentConfig.temperature, forceInputs);
+    setInputValueSafe(els.samplerTopP, currentConfig.top_p, forceInputs);
+    setInputValueSafe(els.samplerTopK, currentConfig.top_k, forceInputs);
+    setInputValueSafe(els.samplerMinP, currentConfig.min_p, forceInputs);
+    setInputValueSafe(els.samplerPresencePenalty, currentConfig.presence_penalty, forceInputs);
+    setInputValueSafe(els.samplerLayerContrast, currentConfig.layer_contrast, forceInputs);
+    setInputValueSafe(els.samplerMaxTokens, currentConfig.max_tokens, forceInputs);
+    setInputValueSafe(els.thinkingBudget, currentConfig.thinking_budget_tokens, forceInputs);
+    setInputValueSafe(els.thinkingMaxWait, currentConfig.thinking_max_wait_seconds, forceInputs);
+    setInputValueSafe(els.chunkFirstMin, currentConfig.first_chunk_min_chars, forceInputs);
+    setInputValueSafe(els.chunkMin, currentConfig.chunk_min_chars, forceInputs);
+    setInputValueSafe(els.chunkMax, currentConfig.chunk_max_chars, forceInputs);
+
+    renderModelSelectors();
+    updateControlSummaries();
+  }
+
   function connect() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
     ws = new WebSocket(`${proto}://${location.host}/ws/session`);
@@ -368,22 +617,12 @@
         case "session_ready":
           sessionId = msg.session_id || null;
           renderBackendPills(msg.backends);
-          els.personaSelect.value = msg.persona.id;
-          els.systemPrompt.value = msg.persona.system_prompt;
-          els.frameBadge.textContent = msg.persona.badge || "WIDE · 1.00x";
-          els.thinkingToggle.checked = !!msg.thinking_enabled;
-          els.visionToggle.checked = !!msg.vision_enabled;
-          if (msg.chunking_enabled != null) {
-            els.chunkingToggle.checked = !!msg.chunking_enabled;
-          }
-          if (msg.show_inpaint_box != null) {
-            els.inpaintBoxToggle.checked = !!msg.show_inpaint_box;
-          }
-          if (msg.vision_max_edge) {
-            visionMaxEdge = Number(msg.vision_max_edge) || 512;
-          }
+          applyConfigToControls(msg, { forceInputs: true });
+          els.controlsStatus.textContent = msg.loading_model
+            ? `loading ${msg.loading_model}...`
+            : "changes apply next turn";
           logEvent(
-            `Session ready (${msg.persona.name}${msg.model ? ` · ${msg.model}` : ""})`
+            `Session ready (${msg.persona.name}${msg.model ? ` · ${msg.model}` : ""}${msg.tts_voice ? ` · voice=${msg.tts_voice}` : ""})`
           );
           if (msg.loading_model) {
             logEvent(`Loading model ${msg.loading_model} on heylook...`);
@@ -399,16 +638,19 @@
           break;
 
         case "model_loading":
-          logEvent(`Loading model ${msg.model} on heylook...`);
+          els.controlsStatus.textContent = `loading ${msg.model}...`;
+          logEvent(`Loading ${msg.kind || "model"} ${msg.model} on heylook...`);
           break;
 
         case "model_ready":
+          els.controlsStatus.textContent = "changes apply next turn";
           if (msg.vision_max_edge) {
             visionMaxEdge = Number(msg.vision_max_edge) || 512;
           }
           logEvent(
-            `Model ready: ${msg.model} (${msg.loaded_now ? `loaded in ${msg.elapsed_ms} ms` : "resident"}, vision<=${visionMaxEdge}px)`
+            `${msg.kind === "tts" ? "TTS" : "Model"} ready: ${msg.model} (${msg.loaded_now ? `loaded in ${msg.elapsed_ms} ms` : "resident"}${msg.kind === "tts" ? "" : `, vision<=${visionMaxEdge}px`})`
           );
+          loadModelsCatalog();
           break;
 
         case "llm_reasoning_ended":
@@ -417,22 +659,15 @@
           );
           break;
 
-        case "config_updated":
-          els.personaSelect.value = msg.persona.id;
-          els.systemPrompt.value = msg.persona.system_prompt;
-          els.frameBadge.textContent = msg.persona.badge || "WIDE · 1.00x";
-          els.thinkingToggle.checked = !!msg.thinking_enabled;
-          els.visionToggle.checked = !!msg.vision_enabled;
-          if (msg.chunking_enabled != null) {
-            els.chunkingToggle.checked = !!msg.chunking_enabled;
-          }
-          if (msg.show_inpaint_box != null) {
-            els.inpaintBoxToggle.checked = !!msg.show_inpaint_box;
-          }
+        case "config_updated": {
+          const force = forceNextConfigSync;
+          forceNextConfigSync = false;
+          applyConfigToControls(msg, { forceInputs: force });
           logEvent(
-            `Config updated: persona=${msg.persona.id}, chunk=${msg.chunking_enabled}, think=${msg.thinking_enabled}, vision=${msg.vision_enabled}, box=${msg.show_inpaint_box}`
+            `Config updated: persona=${msg.persona.id}, model=${msg.model || "auto"}, voice=${msg.tts_voice || "default"}, T=${msg.temperature ?? "auto"}, DoLa=${msg.layer_contrast ?? "off"}, think=${msg.thinking_enabled}`
           );
           break;
+        }
 
         case "frame_stats":
           els.videoStats.textContent = msg.is_idle
@@ -760,7 +995,129 @@
   });
 
   els.personaSelect.addEventListener("change", () => {
+    forceNextConfigSync = true;
     sendJson({ type: "set_config", persona_id: els.personaSelect.value });
+  });
+
+  els.llmModelSelect.addEventListener("change", () => {
+    const model = els.llmModelSelect.value;
+    if (!model) return;
+    currentConfig.model = model;
+    renderModelSelectors();
+    sendJson({ type: "set_config", model });
+  });
+
+  els.ttsModelSelect.addEventListener("change", () => {
+    const ttsModel = els.ttsModelSelect.value;
+    if (!ttsModel) return;
+    currentConfig.tts_model = ttsModel;
+    const nextInfo = ttsModelsCatalog.find((m) => m.id === ttsModel);
+    const nextVoices = nextInfo && Array.isArray(nextInfo.voices) ? nextInfo.voices : [];
+    const payload = { type: "set_config", tts_model: ttsModel };
+    if (
+      currentConfig.tts_voice &&
+      currentConfig.tts_voice !== "default" &&
+      nextVoices.length > 0 &&
+      !nextVoices.includes(currentConfig.tts_voice)
+    ) {
+      currentConfig.tts_voice = "default";
+      payload.tts_voice = "default";
+    }
+    renderModelSelectors();
+    updateControlSummaries();
+    sendJson(payload);
+  });
+
+  els.ttsVoiceSelect.addEventListener("change", () => {
+    const voice = els.ttsVoiceSelect.value || "default";
+    currentConfig.tts_voice = voice;
+    updateControlSummaries();
+    sendJson({ type: "set_config", tts_voice: voice });
+  });
+
+  els.reasoningEffortSelect.addEventListener("change", () => {
+    const effort = els.reasoningEffortSelect.value || null;
+    sendJson({ type: "set_config", reasoning_effort: effort });
+  });
+
+  function bindNumericInput(el, key, { isInt = false, allowNull = true } = {}) {
+    let timer = null;
+    const push = () => {
+      const raw = el.value.trim();
+      if (raw === "") {
+        if (!allowNull) return;
+        sendJson({ type: "set_config", [key]: null });
+        return;
+      }
+      const num = isInt ? parseInt(raw, 10) : parseFloat(raw);
+      if (!Number.isFinite(num)) return;
+      sendJson({ type: "set_config", [key]: num });
+    };
+    el.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(push, 260);
+    });
+    el.addEventListener("change", () => {
+      clearTimeout(timer);
+      push();
+    });
+  }
+
+  bindNumericInput(els.samplerTemperature, "temperature");
+  bindNumericInput(els.samplerTopP, "top_p");
+  bindNumericInput(els.samplerTopK, "top_k", { isInt: true });
+  bindNumericInput(els.samplerMinP, "min_p");
+  bindNumericInput(els.samplerPresencePenalty, "presence_penalty");
+  bindNumericInput(els.samplerLayerContrast, "layer_contrast");
+  bindNumericInput(els.samplerMaxTokens, "max_tokens", { isInt: true });
+  bindNumericInput(els.thinkingBudget, "thinking_budget_tokens", { isInt: true, allowNull: false });
+  bindNumericInput(els.thinkingMaxWait, "thinking_max_wait_seconds");
+  bindNumericInput(els.chunkFirstMin, "first_chunk_min_chars", { isInt: true, allowNull: false });
+  bindNumericInput(els.chunkMin, "chunk_min_chars", { isInt: true, allowNull: false });
+  bindNumericInput(els.chunkMax, "chunk_max_chars", { isInt: true, allowNull: false });
+  bindNumericInput(els.visionMaxEdgeInput, "vision_max_edge", { isInt: true, allowNull: false });
+
+  els.resetHeylookBtn.addEventListener("click", () => {
+    forceNextConfigSync = true;
+    sendJson({ type: "set_config", reset_samplers: "heylook_defaults" });
+  });
+
+  els.resetConfigBtn.addEventListener("click", () => {
+    forceNextConfigSync = true;
+    sendJson({ type: "set_config", reset_samplers: "config" });
+  });
+
+  els.retuneBtn.addEventListener("click", async () => {
+    els.retuneBtn.disabled = true;
+    els.controlsStatus.textContent = "running /api/tune...";
+    logEvent("Running empirical /api/tune probe against heylook...");
+    try {
+      const resp = await fetch("/api/tune", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: currentConfig.model || null,
+          probe_vision: false,
+          probe_tts: true,
+          dry_run: false,
+        }),
+      });
+      if (!resp.ok) {
+        const err = await resp.text();
+        throw new Error(`HTTP ${resp.status}: ${err.slice(0, 160)}`);
+      }
+      const report = await resp.json();
+      const m = report.metrics || {};
+      logEvent(
+        `Re-tune complete: warm_ttft=${m.warm_ttft_ms ?? "--"} ms, gen=${m.warm_generation_tps ?? "--"} tok/s, tts_ttfa=${m.tts_ttfa_ms ?? "--"} ms`
+      );
+      await loadModelsCatalog();
+    } catch (err) {
+      logEvent(`Re-tune failed: ${err.message}`);
+    } finally {
+      els.retuneBtn.disabled = false;
+      els.controlsStatus.textContent = "changes apply next turn";
+    }
   });
 
   els.thinkingToggle.addEventListener("change", () => {
@@ -799,5 +1156,5 @@
   });
 
   document.addEventListener("pointerdown", unlockMediaPlayback, { once: true });
-  loadPersonas().then(connect);
+  Promise.all([loadPersonas(), loadModelsCatalog()]).then(connect);
 })();

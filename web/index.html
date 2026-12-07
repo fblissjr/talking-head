@@ -166,7 +166,7 @@
               <button class="btn btn-ghost btn-sm" id="ws-draft-btn" type="button">Draft with LLM</button>
             </div>
 
-            <div class="control-primary-grid">
+            <div class="control-primary-grid control-primary-grid-4">
               <label class="field">
                 <span>Name</span>
                 <input type="text" id="ws-name" />
@@ -174,6 +174,13 @@
               <label class="field">
                 <span>Badge</span>
                 <input type="text" id="ws-badge" />
+              </label>
+              <label class="field">
+                <span>Voice Mode</span>
+                <select id="ws-voice-mode">
+                  <option value="custom_voice">custom_voice</option>
+                  <option value="cloned_voice">cloned_voice</option>
+                </select>
               </label>
               <label class="field">
                 <span>Voice ID</span>
@@ -231,7 +238,17 @@
             <audio id="ws-audition-audio" controls playsinline class="audition-audio hidden"></audio>
 
             <div class="wire-block">
-              <div class="wire-title">Caller Memories (Injected into Prompt)</div>
+              <div class="wire-title-row">
+                <div class="wire-title">Caller Memories (Injected into Prompt)</div>
+                <button
+                  class="btn btn-ghost btn-sm"
+                  id="ws-dream-btn"
+                  type="button"
+                  title="Extract durable caller memories from recent conversations when idle"
+                >
+                  Dream Memories
+                </button>
+              </div>
               <div class="memories-list" id="ws-memories-list"></div>
               <div class="memory-add-row">
                 <input type="text" id="ws-memory-input" placeholder="Remember a fact about the active caller profile..." />

@@ -334,6 +334,33 @@ def select_best_tts_model(
     return max(enumerate(tts_models), key=_score)[1]
 
 
+def select_best_stt_model(
+    infos: list[HeylookModelInfo],
+    *,
+    resident: list[str] | None = None,
+) -> HeylookModelInfo | None:
+    """Rank STT models from `/v1/models` preferring batch Parakeet TDT accuracy/latency."""
+    stt_models = [m for m in infos if m.supports_stt]
+    if not stt_models:
+        return None
+
+    resident_set = set(resident or [])
+
+    def _score(idx_model: tuple[int, HeylookModelInfo]) -> tuple[float, int]:
+        idx, m = idx_model
+        low = m.id.lower()
+        score = 0.0
+        if "parakeet" in low:
+            score += 25.0
+        if "nemotron" in low or "streaming" in low:
+            score -= 10.0
+        if m.id in resident_set:
+            score += 10.0
+        return (score, -idx)
+
+    return max(enumerate(stt_models), key=_score)[1]
+
+
 @dataclass
 class LLMStreamEvent:
     kind: str  # "request_id" | "prefill_progress" | "thinking" | "text" | "usage" | "performance" | "done"

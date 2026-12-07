@@ -143,6 +143,14 @@ export function patchMemory(memoryId, payload) {
   });
 }
 
+export function dreamCharacterMemories(characterId, profileId = "family") {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}/dream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ profile_id: profileId }),
+  });
+}
+
 export function fetchModelsCatalog() {
   return reqJson("/api/models");
 }

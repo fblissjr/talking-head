@@ -11,16 +11,19 @@ port = 8765
 default_persona = "teacher"
 # Eagerly split LLM tokens into speakable clauses (toggle OFF in X-Ray HUD to demonstrate SaaS stalls).
 chunking_enabled = true
-# Automatically use WebRTC H.264/Opus when `aiortc` is installed (`uv sync --extra webrtc`)
-# so open-speaker demos without headphones get full browser Acoustic Echo Cancellation.
+# Automatically use WebRTC H.264/Opus (`h264_nvenc` on RTX CUDA with `libx264` fallback)
+# when `aiortc` is installed (`uv sync --extra webrtc`) for open-speaker browser AEC.
 prefer_webrtc = true
 # Run zero-cost runtime capability discovery & model-aware adaptation on startup / model switch.
 auto_tune_runtime = true
+# Extract durable caller memories via free-form heylook generation when an idle session closes.
+auto_dream_on_close = true
 # SpeechChunker clause sizing (run `talking-head-tune` to adapt to your active model's tok/s).
 first_chunk_min_chars = 24
 chunk_min_chars = 40
 chunk_max_chars = 160
-# Longest edge (px) for browser webcam frames (auto-sized via /v1/models/{id}/image-plan).
+# Longest edge (px) for browser webcam frames (auto-sized via /v1/models/{id}/image-plan)
+# across Call UI vision modes: off, show_and_tell, smart_kv, proactive ([PASS]).
 vision_max_edge = 512
 
 [heylook]
@@ -62,17 +65,21 @@ preload_on_start = true
 # "mock"          -> instant deterministic echo/transcript for zero-dep pipeline testing
 backend = "heylook_audio"
 # base_url = "http://127.0.0.1:8081"             # only needed for openai_compat
-# model = "parakeet-tdt-0.6b-v3"                 # leave unset to auto-discover from heylook /v1/models
+# Prefers Parakeet batch TDT (`parakeet-tdt-0.6b-v3`, ~158 ms w/ punctuation) over
+# `nemotron-3.5-asr-streaming-0.6b-bf16` when auto-discovered from heylook /v1/models.
+# model = "parakeet-tdt-0.6b-v3"
 language = "en"
 timeout_seconds = 15.0
 
 [tts]
 # "heylook_audio" -> native heylookitsanllm v2.0.311+ POST /v1/audio/speech (headerless streaming PCM16)
-#                    (inherits [heylook].base_url and auto-selects CustomVoice / streaming TTS model)
+#                    (inherits [heylook].base_url and auto-routes CustomVoice / Base / VoiceDesign)
 # "openai_compat" -> standalone /v1/audio/speech server (e.g. mlx_audio.server on :8081)
 # "mock"          -> synthesizes local speech-cadence PCM16 so avatar lip-sync & timing can be tested offline
 backend = "heylook_audio"
 # base_url = "http://127.0.0.1:8081"             # only needed for openai_compat
+# Workshop supports CustomVoice built-in speakers, cloned Base voices (`POST /v1/audio/voices`),
+# and VoiceDesign instruct audition + one-click locking onto Base (`PreparedVoiceCache`).
 # model = "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16" # leave unset to auto-discover from heylook /v1/models
 voice = "default"
 # Optional voice style/emotion cue (heylook v2.0.317+ CustomVoice/VoiceDesign; capability-gated).
@@ -92,11 +99,13 @@ min_speech_ms = 220
 # Circular pre-roll buffer kept before speech_start so initial consonants are not clipped.
 pre_roll_ms = 250
 rms_threshold = 0.015
-# Optional Silero VAD v5 ONNX path (falls back to RMS speech framing if left empty)
+# Optional Silero VAD v5/v6 ONNX path (run `bash scripts/setup_vad.sh`; falls back to RMS if empty)
 silero_onnx_path = ""
+# e.g. "models/vad/silero_vad.onnx"
 silero_threshold = 0.5
-# Pipecat Smart Turn v3.2 ONNX path (e.g. smart-turn-v3.2-cpu.onnx from pipecat-ai/smart-turn-v3)
+# Pipecat Smart Turn v3.2 ONNX path (downloaded by `bash scripts/setup_vad.sh`)
 smart_turn_onnx_path = ""
+# e.g. "models/vad/smart-turn-v3.2-cpu.onnx"
 smart_turn_threshold = 0.5
 max_incomplete_silence_ms = 2200
 

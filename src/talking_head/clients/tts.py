@@ -55,7 +55,7 @@ class TTSClient(Protocol):
         streaming_interval: float | None = None,
     ) -> AsyncIterator[TTSAudioChunk]: ...
 
-    async def abort_active(self) -> list[str]: ...
+    async def abort_active(self, *, prefix: str | None = None) -> list[str]: ...
 
     async def synthesize_wav(
         self,
@@ -258,9 +258,13 @@ class HTTPTTSClient:
             logger.warning("TTS abort failed req=%s err=%s", request_id, exc)
             return False
 
-    async def abort_active(self) -> list[str]:
-        """Cancel any in-flight TTS requests on the server (barge-in safety)."""
-        active = list(self._inflight_request_ids)
+    async def abort_active(self, *, prefix: str | None = None) -> list[str]:
+        """Cancel any in-flight TTS requests on the server matching optional `prefix`."""
+        active = [
+            req_id
+            for req_id in list(self._inflight_request_ids)
+            if not prefix or req_id.startswith(prefix)
+        ]
         if not active or self._cfg.backend != "heylook_audio":
             return []
         cancelled: list[str] = []
@@ -387,8 +391,12 @@ class MockTTSClient:
         finally:
             self._inflight_ids.discard(req_id)
 
-    async def abort_active(self) -> list[str]:
-        active = list(self._inflight_ids)
+    async def abort_active(self, *, prefix: str | None = None) -> list[str]:
+        active = [
+            req_id
+            for req_id in list(self._inflight_ids)
+            if not prefix or req_id.startswith(prefix)
+        ]
         self.aborted_ids.extend(active)
         return active
 

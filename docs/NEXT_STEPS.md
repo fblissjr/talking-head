@@ -109,11 +109,14 @@ bash scripts/setup_4090.sh            # or: flashhead | musetalk
 ### Phase 4 — Conversational Feel & Production Polish
 Once Phases 1–3 are running end-to-end on real hardware:
 
-1. **Smart Turn v3.2 + Silero VAD (`src/talking_head/orchestrator/vad.py`):**
-   - Download `smart-turn-v3.2-cpu.onnx` (~8 MB INT8, BSD-2-Clause) from `huggingface.co/pipecat-ai/smart-turn-v3` and install `uv sync --extra vad`.
-   - Wire Silero VAD framing + `self._smart_turn_session.run(...)` on pause boundaries so the avatar waits naturally when you pause mid-thought ("umm...") instead of cutting off after 650 ms.
-2. **Optional WebRTC Transport (No-Headphones Speaker Demos):**
-   - Browser Web Audio + `AudioWorklet` with `echoCancellation: true` works well with headphones; for open-speaker family demos without headsets, upgrading frame/audio transport to WebRTC (`aiortc` or LiveKit) gives hardware NVENC H.264 plus reliable browser Acoustic Echo Cancellation on `<video>` tracks.
+1. **Refresh Auto-Tuning (`talking-head-tune`):**
+   - Run `uv run talking-head-tune --config talking-head.toml --probe-tts` whenever `heylookitsanllm` upgrades or you switch default LLM models so `talking-head.tuned.toml` stays free of capability drift.
+2. **Optional Neural Endpointing (Silero VAD + Smart Turn v3.2):**
+   - Run `bash scripts/setup_vad.sh` to install `onnxruntime` and download `models/vad/silero_vad.onnx` and `models/vad/smart-turn-v3.2-cpu.onnx`, then set `[vad].backend = "silero_smart_turn"` in `talking-head.toml` so pauses mid-thought ("umm...") wait naturally before committing a turn.
+3. **Memory Dreaming (Idle / Session-Close Extraction):**
+   - Use **Dream Memories** in the **Workshop** tab or rely on `orchestrator.auto_dream_on_close = true` to distill durable facts, preferences, events, inside jokes, and relationships into `character_memories` (watermarked via `dream_jobs` and skipped automatically if a live voice turn is active).
+4. **WebRTC Media (`h264_nvenc`) & Caddy + Authelia SSO:**
+   - Install `uv sync --extra webrtc` for automatic zero-delay `h264_nvenc` + 48 kHz Opus browser AEC (with `libx264` and WS-PTS fallbacks), and set `[auth].mode = "trusted_proxy"` per [`MASTER_ARCHITECTURE.md`](MASTER_ARCHITECTURE.md#6-homelab-sso-deployment-caddy--authelia) when exposing over Caddy.
 
 ---
 

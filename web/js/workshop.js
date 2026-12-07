@@ -5,6 +5,7 @@ import {
   createCharacterMemory,
   designCharacterVoice,
   draftCharacterIdea,
+  dreamCharacterMemories,
   exportCharacterBundle,
   fetchCharacter,
   fetchCharacterMemories,
@@ -102,6 +103,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     els.wsGreeting.value = v.greeting || "";
     els.wsBadge.value = v.badge || "CUSTOM · LIVE";
     els.wsSystemPrompt.value = v.system_prompt || "";
+    if (els.wsVoiceMode) els.wsVoiceMode.value = v.voice_mode || "custom_voice";
     els.wsVoiceId.value = v.voice_id || "default";
     els.wsTtsInstruct.value = v.tts_instruct || "";
     els.wsSpeed.value = v.speech_speed ?? 1.0;
@@ -125,6 +127,11 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     const pid = typeof getProfileId === "function" ? getProfileId() : "family";
     const data = await fetchCharacterMemories(charId, pid);
     const items = Array.isArray(data.memories) ? data.memories : [];
+    if (selectedChar && selectedChar.id === charId) {
+      selectedChar.memory_count = items.length;
+      const v = selectedChar.active_version || {};
+      els.wsCharMeta.textContent = `id=${selectedChar.id} · slug=${selectedChar.slug} · v${v.version_num || 1} · rev=${selectedChar.row_version} · memories=${items.length}`;
+    }
     els.wsMemoriesList.innerHTML = "";
     if (items.length === 0) {
       const empty = document.createElement("div");
@@ -439,6 +446,9 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
           change_note: "Workshop save",
         };
+        if (els.wsVoiceMode && els.wsVoiceMode.value) {
+          payload.voice_mode = els.wsVoiceMode.value;
+        }
         if (pendingPortraitB64) payload.portrait_b64 = pendingPortraitB64;
         if (pendingPortraitSha) payload.primary_portrait_sha256 = pendingPortraitSha;
         if (pendingFullFrameSha) payload.full_frame_sha256 = pendingFullFrameSha;
@@ -452,6 +462,8 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         pendingPortraitSha = null;
         pendingFullFrameSha = null;
         pendingPortraitCrop = null;
+        pendingVoiceRefSha = null;
+        pendingVoiceTranscript = "";
         logEvent(`Saved ${updated.display_name} v${updated.active_version?.version_num}`);
         await refreshCatalog(updated.id);
       } catch (err) {
@@ -483,6 +495,33 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           logEvent(`Added caller memory for ${selectedChar.display_name}`);
         } catch (err) {
           setStatus(`memory error: ${err.message}`);
+        }
+      });
+    }
+
+    if (els.wsDreamBtn) {
+      els.wsDreamBtn.addEventListener("click", async () => {
+        if (!selectedChar) return;
+        const pid = typeof getProfileId === "function" ? getProfileId() : "family";
+        els.wsDreamBtn.disabled = true;
+        setStatus("dreaming memories from recent turns...");
+        try {
+          const res = await dreamCharacterMemories(selectedChar.id, pid);
+          await loadMemories(selectedChar.id);
+          if (res.skipped) {
+            setStatus(`dream skipped (${res.reason || "idle"})`);
+          } else if (res.deferred) {
+            setStatus("dream deferred (heylook busy); retry when idle");
+          } else {
+            const addedCount = Array.isArray(res.added) ? res.added.length : 0;
+            const summary = `dreamed +${addedCount} memories (scanned ${res.turns_scanned || 0} turns)`;
+            setStatus(summary);
+            logEvent(`${selectedChar.display_name}: ${summary}`);
+          }
+        } catch (err) {
+          setStatus(`dream error: ${err.message}`);
+        } finally {
+          els.wsDreamBtn.disabled = false;
         }
       });
     }

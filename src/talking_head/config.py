@@ -41,6 +41,8 @@ class OrchestratorConfig(BaseModel):
     chunk_max_chars: int = 160
     # Longest edge (px) for browser webcam frames; auto-adjusted from /v1/models/{id}/image-plan.
     vision_max_edge: int = 512
+    # Run watermarked free-form Memory Dreaming when an idle session closes.
+    auto_dream_on_close: bool = True
 
 
 class HeylookConfig(BaseModel):

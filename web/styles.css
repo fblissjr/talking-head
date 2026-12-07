@@ -438,6 +438,17 @@ input[type="text"]:focus {
   align-items: end;
 }
 
+.control-primary-grid-4 {
+  grid-template-columns: 1.3fr 1fr 1fr 1.1fr;
+}
+
+.wire-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -1138,7 +1149,8 @@ select:disabled {
   .video-shell {
     max-height: 68dvh;
   }
-  .control-primary-grid {
+  .control-primary-grid,
+  .control-primary-grid-4 {
     grid-template-columns: 1fr;
   }
   .param-grid,

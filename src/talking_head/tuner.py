@@ -36,6 +36,7 @@ from talking_head.clients.heylook import (
     HeylookModelInfo,
     build_heylook_headers,
     resolve_heylook_api_key,
+    select_best_stt_model,
     select_best_tts_model,
     select_best_voice_model,
 )
@@ -395,8 +396,9 @@ async def resolve_runtime_profile(
         profile.audio_tts_models = [m.id for m in infos if m.supports_tts]
         if profile.audio_stt_models or profile.audio_tts_models:
             profile.audio_on_heylook = True
-        if profile.audio_stt_models:
-            profile.recommended_stt_model = profile.audio_stt_models[0]
+        best_stt = select_best_stt_model(infos, resident=profile.resident_models)
+        if best_stt is not None:
+            profile.recommended_stt_model = best_stt.id
         best_tts = select_best_tts_model(
             infos,
             resident=profile.resident_models,
@@ -640,7 +642,11 @@ async def run_empirical_tune(
             # 1. Explicit warm load if cold
             was_resident = target_model in profile.resident_models
             if not was_resident:
-                load_res = await client.load_model(target_model, warm=True)
+                load_res = await client.load_model(
+                    target_model,
+                    warm=True,
+                    warm_vision=("vision" in profile.model_capabilities),
+                )
                 metrics.was_cold = True
                 metrics.cold_load_ms = float(load_res.get("elapsed_ms") or 0.0)
                 # Refresh profile now that model is resident (observed decoding/speculative/memory_mb)

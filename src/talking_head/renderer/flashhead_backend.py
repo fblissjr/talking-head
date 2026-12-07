@@ -394,6 +394,7 @@ class FlashHeadLiteBackend(AvatarBackend):
         self._pose_bank_images: dict[str, Image.Image] = {}
         self._persona_pose_keys: dict[str, str] = {}
         self._active_pose_key: str | None = None
+        self._default_pose_key: str | None = None
         self._base_initialized: bool = False
         self.pose_bank_hits: int = 0
         self.pose_bank_misses: int = 0
@@ -519,6 +520,7 @@ class FlashHeadLiteBackend(AvatarBackend):
                 if isinstance(d, dict) and init_key in d and init_key != key:
                     d[key] = d.pop(init_key)
             self._pipeline.reset_person_name(key)
+            self._default_pose_key = key
             self._base_initialized = True
         else:
             import torch
@@ -721,9 +723,14 @@ class FlashHeadLiteBackend(AvatarBackend):
             else:
                 self._portrait = self._square_portrait_crop(img, size=512)
                 self._last_live_frame = self._portrait
-        elif persona_id and self._pipeline is not None and persona_id in self._persona_pose_keys:
-            cached_key = self._persona_pose_keys[persona_id]
-            await asyncio.to_thread(self._switch_pose_key_sync, cached_key, persona_id=persona_id)
+        elif self._pipeline is not None:
+            if persona_id and persona_id in self._persona_pose_keys:
+                cached_key = self._persona_pose_keys[persona_id]
+                await asyncio.to_thread(self._switch_pose_key_sync, cached_key, persona_id=persona_id)
+            elif self._default_pose_key is not None:
+                await asyncio.to_thread(
+                    self._switch_pose_key_sync, self._default_pose_key, persona_id=None
+                )
 
     async def abort(self, turn_id: str) -> None:
         logger.info("FlashHead abort turn=%s", turn_id)

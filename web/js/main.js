@@ -133,6 +133,7 @@ const els = {
   wsTagline: $("ws-tagline"),
   wsGreeting: $("ws-greeting"),
   wsBadge: $("ws-badge"),
+  wsVoiceMode: $("ws-voice-mode"),
   wsVoiceId: $("ws-voice-id"),
   wsSpeed: $("ws-speed"),
   wsPitch: $("ws-pitch"),
@@ -146,13 +147,16 @@ const els = {
   wsMemoriesList: $("ws-memories-list"),
   wsMemoryInput: $("ws-memory-input"),
   wsMemoryAddBtn: $("ws-memory-add-btn"),
+  wsDreamBtn: $("ws-dream-btn"),
 };
 
 let sessionId = null;
 let webrtcSupportedOnServer = false;
+let webrtcVideoEncoder = "";
 let userInteracted = false;
 let latestBackends = {};
 let activeTurnId = null;
+let proactivePendingText = false;
 let clauseCount = 0;
 let xrayOn = getStored("xray_open", "true") !== "false";
 let activeView = getStored("active_view", "call") || "call";
@@ -182,7 +186,12 @@ function renderBackendPills(backends) {
   latestBackends = { ...(backends || {}) };
   els.backendPills.innerHTML = "";
   const entries = Object.entries(latestBackends);
-  entries.push(["media", webrtcCtrl.isActive() ? "WebRTC (AEC)" : "WS-PTS"]);
+  const mediaLabel = webrtcCtrl.isActive()
+    ? (webrtcVideoEncoder && webrtcVideoEncoder !== "unavailable"
+        ? `WebRTC (${webrtcVideoEncoder})`
+        : "WebRTC (AEC)")
+    : "WS-PTS";
+  entries.push(["media", mediaLabel]);
   entries.forEach(([k, v]) => {
     const span = document.createElement("span");
     span.className = "pill";
@@ -220,6 +229,7 @@ const wsClient = createWsClient({
       case "session_ready":
         sessionId = msg.session_id || null;
         activeCharacterSlug = msg.persona?.id || "";
+        webrtcVideoEncoder = msg.webrtc_video_encoder || "";
         renderBackendPills(msg.backends);
         xrayCtrl.applyConfigToControls(msg, { forceInputs: true });
         callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
@@ -310,22 +320,23 @@ const wsClient = createWsClient({
         xrayCtrl.logEvent(`VAD utterance_ready (${msg.duration_ms} ms)`);
         break;
 
-      case "turn_start":
-        audioCtrl.resetAudioQueue();
-        audioCtrl.setTurnInFlight(true);
+      case "turn_start": {
+        const isProactive = msg.trigger_kind === "proactive_vision";
+        proactivePendingText = isProactive;
         activeTurnId = msg.turn_id;
-        clauseCount = 0;
         els.turnIdLabel.textContent = `turn: ${msg.turn_id}`;
-        els.wireStt.textContent =
-          msg.trigger_kind === "proactive_vision"
-            ? "[Proactive visual check...]"
-            : "Transcribing...";
-        els.wireThinking.textContent = msg.thinking_enabled ? "" : "(disabled)";
-        els.wireSpoken.textContent = "";
-        els.clauseList.innerHTML = "";
-        els.chipClauses.textContent = "0";
-        els.caption.textContent = "";
-        els.caption.classList.remove("visible");
+        els.wireStt.textContent = isProactive ? "[Proactive visual check...]" : "Transcribing...";
+        if (!isProactive) {
+          audioCtrl.resetAudioQueue();
+          audioCtrl.setTurnInFlight(true);
+          clauseCount = 0;
+          els.wireThinking.textContent = msg.thinking_enabled ? "" : "(disabled)";
+          els.wireSpoken.textContent = "";
+          els.clauseList.innerHTML = "";
+          els.chipClauses.textContent = "0";
+          els.caption.textContent = "";
+          els.caption.classList.remove("visible");
+        }
         if (msg.vision_preview_b64) {
           els.wireVisionImg.src = `data:image/jpeg;base64,${msg.vision_preview_b64}`;
           els.wireVisionImg.classList.remove("hidden");
@@ -337,8 +348,10 @@ const wsClient = createWsClient({
           `turn_start ${msg.turn_id} (${msg.trigger_kind || "turn"}${msg.vision_reason ? ", " + msg.vision_reason : ""})`
         );
         break;
+      }
 
       case "vision_passed":
+        proactivePendingText = false;
         audioCtrl.setTurnInFlight(false);
         if (activeTurnId === msg.turn_id) activeTurnId = null;
         els.turnIdLabel.textContent = `pass: ${msg.turn_id}`;
@@ -357,6 +370,17 @@ const wsClient = createWsClient({
         break;
 
       case "llm_text":
+        if (proactivePendingText) {
+          proactivePendingText = false;
+          audioCtrl.resetAudioQueue();
+          audioCtrl.setTurnInFlight(true);
+          clauseCount = 0;
+          els.wireSpoken.textContent = "";
+          els.clauseList.innerHTML = "";
+          els.chipClauses.textContent = "0";
+          els.caption.textContent = "";
+          els.caption.classList.remove("visible");
+        }
         els.wireSpoken.textContent += msg.delta;
         els.caption.textContent = els.wireSpoken.textContent;
         els.caption.classList.add("visible");
@@ -373,6 +397,7 @@ const wsClient = createWsClient({
       }
 
       case "turn_complete":
+        proactivePendingText = false;
         audioCtrl.setTurnInFlight(false);
         xrayCtrl.updateMetrics(msg.metrics);
         xrayCtrl.refreshTelemetryHistory();
@@ -380,6 +405,7 @@ const wsClient = createWsClient({
         break;
 
       case "turn_aborted":
+        proactivePendingText = false;
         audioCtrl.setTurnInFlight(false);
         audioCtrl.resetAudioQueue();
         xrayCtrl.refreshTelemetryHistory();
@@ -408,6 +434,7 @@ const wsClient = createWsClient({
         break;
 
       case "error":
+        proactivePendingText = false;
         audioCtrl.setTurnInFlight(false);
         xrayCtrl.logEvent(`ERROR: ${msg.message}`);
         break;
@@ -516,9 +543,13 @@ els.profileSelect.addEventListener("change", () => {
 els.addProfileBtn.addEventListener("click", async () => {
   const name = prompt("New family profile name:", "");
   if (!name || !name.trim()) return;
-  const created = await createProfile(name.trim());
-  setStored("profile_id", created.id);
-  await loadProfilesPicker();
+  try {
+    const created = await createProfile(name.trim());
+    setStored("profile_id", created.id);
+    await loadProfilesPicker();
+  } catch (err) {
+    xrayCtrl.logEvent(`Create profile failed: ${err.message}`);
+  }
 });
 
 els.tabCallBtn.addEventListener("click", () => setView("call"));

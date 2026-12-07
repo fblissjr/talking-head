@@ -63,11 +63,12 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
     async def ws_render(ws: WebSocket) -> None:
         await ws.accept()
         send_lock = asyncio.Lock()
-        chunk_queue: asyncio.Queue[RenderChunkRequest | None] = asyncio.Queue()
+        chunk_queue: asyncio.Queue[RenderChunkRequest | RenderConfigureRequest | None] = asyncio.Queue()
         aborted_turns = BoundedIdSet(256)
         speaking_turns: set[str] = set()
         current_turn_id: str | None = None
         current_render_task: asyncio.Task[None] | None = None
+        configuring = False
         disconnected = False
 
         async def send_json_safe(payload: str) -> None:
@@ -98,12 +99,25 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
 
         async def worker_loop() -> None:
             """Strict FIFO consumer: guarantees in-order frames and zero CUDA races."""
-            nonlocal current_turn_id, current_render_task
+            nonlocal current_turn_id, current_render_task, configuring
             try:
                 while True:
                     req = await chunk_queue.get()
                     if req is None:
                         break
+                    if isinstance(req, RenderConfigureRequest):
+                        configuring = True
+                        try:
+                            await backend.configure(
+                                portrait_b64=req.portrait_b64,
+                                persona_id=req.persona_id,
+                                show_inpaint_box=req.show_inpaint_box,
+                            )
+                            frame = await backend.render_idle_frame(0)
+                            await send_json_safe(frame.model_dump_json())
+                        finally:
+                            configuring = False
+                        continue
                     if req.turn_id in aborted_turns:
                         speaking_turns.discard(req.turn_id)
                         continue
@@ -131,7 +145,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
             try:
                 while not disconnected:
                     await asyncio.sleep(0.25)
-                    if not speaking_turns and chunk_queue.empty():
+                    if not speaking_turns and chunk_queue.empty() and not configuring:
                         idle_frame = await backend.render_idle_frame(frame_idx)
                         frame_idx += 1
                         await send_json_safe(idle_frame.model_dump_json())
@@ -153,13 +167,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
 
                 if msg_type == "configure":
                     cfg_req = RenderConfigureRequest.model_validate(data)
-                    await backend.configure(
-                        portrait_b64=cfg_req.portrait_b64,
-                        persona_id=cfg_req.persona_id,
-                        show_inpaint_box=cfg_req.show_inpaint_box,
-                    )
-                    frame = await backend.render_idle_frame(0)
-                    await send_json_safe(frame.model_dump_json())
+                    await chunk_queue.put(cfg_req)
                 elif msg_type == "audio_chunk":
                     chunk_req = RenderChunkRequest.model_validate(data)
                     if chunk_req.turn_id not in aborted_turns:

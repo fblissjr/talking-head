@@ -235,7 +235,15 @@ class TurnManager:
         tts_aborted_ids: list[str] = []
         if hasattr(self._tts, "abort_active"):
             try:
-                tts_aborted_ids = await self._tts.abort_active()
+                if turn_id:
+                    try:
+                        tts_aborted_ids = await self._tts.abort_active(
+                            prefix=f"th-{turn_id}-tts-"
+                        )
+                    except TypeError:
+                        tts_aborted_ids = await self._tts.abort_active()
+                else:
+                    tts_aborted_ids = await self._tts.abort_active()
             except Exception as exc:
                 logger.warning("TTS abort_active failed turn=%s: %s", turn_id, exc)
                 tts_aborted_ids = []
@@ -639,9 +647,9 @@ class TurnManager:
                     system_prompt=effective_system,
                     messages=llm_messages,
                     model=self.model,
-                    thinking_enabled=self.thinking_enabled,
+                    thinking_enabled=(False if is_proactive else self.thinking_enabled),
                     thinking_budget_tokens=self.thinking_budget_tokens,
-                    reasoning_effort=self.reasoning_effort,
+                    reasoning_effort=(None if is_proactive else self.reasoning_effort),
                     max_tokens=self.max_tokens,
                     temperature=self.temperature,
                     top_p=self.top_p,

@@ -213,10 +213,16 @@ async def check_renderer(cfg: AppConfig) -> CheckResult:
             fps = body.get("target_fps", "?")
             vram = body.get("vram_mb")
             vram_s = f"{vram:.0f} MiB VRAM" if isinstance(vram, (int, float)) else "CPU/no-CUDA"
+            pose_bank = body.get("pose_bank")
+            pose_s = (
+                f" | poses={pose_bank.get('size', 0)}/{pose_bank.get('capacity', 0)}"
+                if isinstance(pose_bank, dict)
+                else ""
+            )
             return CheckResult(
                 "Renderer (4090)",
                 "OK",
-                f"{health_url} | backend={backend} | {fps} FPS | {vram_s}",
+                f"{health_url} | backend={backend} | {fps} FPS | {vram_s}{pose_s}",
             )
     except Exception as exc:
         return CheckResult("Renderer (4090)", "FAIL", f"{health_url}: {exc}")

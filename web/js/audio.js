@@ -67,7 +67,7 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
       const prevNow = performance.now() / 1000.0;
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       masterGainNode = audioCtx.createGain();
-      masterGainNode.gain.value = 1.0;
+      masterGainNode.gain.value = audioMuted ? 0.0 : 1.0;
       masterGainNode.connect(audioCtx.destination);
       const delta = audioCtx.currentTime - prevNow;
       nextAudioTime = audioCtx.currentTime;
@@ -100,12 +100,12 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     nextAudioTime = mediaClockSec() - 1.0;
     if (audioCtx && masterGainNode) {
       masterGainNode.gain.cancelScheduledValues(audioCtx.currentTime);
-      masterGainNode.gain.setValueAtTime(1.0, audioCtx.currentTime);
+      masterGainNode.gain.setValueAtTime(audioMuted ? 0.0 : 1.0, audioCtx.currentTime);
     }
   }
 
   function setDuckGain(gain) {
-    const target = Math.max(0.05, Math.min(1.0, Number(gain) || 1.0));
+    const target = audioMuted ? 0.0 : Math.max(0.05, Math.min(1.0, Number(gain) || 1.0));
     if (audioCtx && masterGainNode) {
       const t = audioCtx.currentTime;
       masterGainNode.gain.cancelScheduledValues(t);
@@ -256,6 +256,11 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     setMuted: (muted) => {
       audioMuted = !!muted;
       avatarVideoEl.muted = audioMuted;
+      if (audioCtx && masterGainNode) {
+        const t = audioCtx.currentTime;
+        masterGainNode.gain.cancelScheduledValues(t);
+        masterGainNode.gain.setValueAtTime(audioMuted ? 0.0 : 1.0, t);
+      }
       return audioMuted;
     },
     suspendIfIdle: (micNodeActive) => {

@@ -146,7 +146,8 @@ export function createCallController({
         const proc = audioCtx.createScriptProcessor(4096, 1, 1);
         proc.onaudioprocess = (e) => {
           if (!micActive) return;
-          if (audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
+          if (!pttRecording && audioEnv === "ptt") return;
+          if (!pttRecording && audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
             return;
           }
           const input = e.inputBuffer.getChannelData(0);
@@ -484,17 +485,31 @@ export function createCallController({
     }
 
     if (els.pttBtn) {
+      let pttHeld = false;
       const startPtt = async (ev) => {
         if (ev && ev.preventDefault) ev.preventDefault();
+        if (pttHeld) return;
+        pttHeld = true;
+        try {
+          if (ev?.pointerId != null) els.pttBtn.setPointerCapture?.(ev.pointerId);
+        } catch (_) {}
         onUserInteracted();
         if (!micActive) await toggleMic();
+        if (!pttHeld || !micActive) return;
         pttRecording = true;
         sendJson({ type: "ptt_start" });
         els.pttBtn.classList.add("active");
         els.pttBtn.textContent = "Listening... Release to Send";
       };
       const stopPtt = (ev) => {
+        if (!pttHeld && !pttRecording) return;
         if (ev && ev.preventDefault) ev.preventDefault();
+        pttHeld = false;
+        try {
+          if (ev?.pointerId != null && els.pttBtn.hasPointerCapture?.(ev.pointerId)) {
+            els.pttBtn.releasePointerCapture(ev.pointerId);
+          }
+        } catch (_) {}
         if (!pttRecording) return;
         pttRecording = false;
         els.pttBtn.classList.remove("active");
@@ -505,6 +520,8 @@ export function createCallController({
       els.pttBtn.addEventListener("pointerdown", startPtt);
       els.pttBtn.addEventListener("pointerup", stopPtt);
       els.pttBtn.addEventListener("pointercancel", stopPtt);
+      window.addEventListener("pointerup", stopPtt);
+      window.addEventListener("pointercancel", stopPtt);
     }
 
     els.textForm.addEventListener("submit", (e) => {

@@ -185,33 +185,44 @@ def extract_portrait_candidates(
     import av  # type: ignore[import-not-found]
 
     sampled: list[tuple[float, float, np.ndarray, tuple[int, int, int, int] | None, float]] = []
-    with av.open(str(media_path)) as container:
-        vstreams = [s for s in container.streams if s.type == "video"]
-        if not vstreams:
-            return []
-        vstream = vstreams[0]
-        vstream.thread_type = "AUTO"
-        tb = float(vstream.time_base) if vstream.time_base else 1.0 / 30.0
-        dur = float(vstream.duration * tb) if vstream.duration else 8.0
-        dur = max(0.5, min(dur, max_seconds))
-        sample_interval = max(0.25, dur / 16.0)
-        next_sample_t = 0.0
+    try:
+        container = av.open(str(media_path))
+    except Exception as exc:
+        logger.debug("extract_portrait_candidates failed opening %s: %s", media_path, exc)
+        return []
 
-        for packet in container.demux(vstream):
-            for frame in packet.decode():
-                pts_s = float(frame.pts * tb) if frame.pts is not None else next_sample_t
-                if pts_s > max_seconds:
-                    break
-                if pts_s + 1e-4 < next_sample_t:
-                    continue
-                next_sample_t = pts_s + sample_interval
-                bgr = frame.to_ndarray(format="bgr24")
-                score, face, sharpness = _score_frame(bgr)
-                sampled.append((score, pts_s, bgr, face, sharpness))
+    try:
+        with container:
+            vstreams = [s for s in container.streams if s.type == "video"]
+            if not vstreams:
+                return []
+            vstream = vstreams[0]
+            vstream.thread_type = "AUTO"
+            tb = float(vstream.time_base) if vstream.time_base else 1.0 / 30.0
+            dur = float(vstream.duration * tb) if vstream.duration else 8.0
+            dur = max(0.5, min(dur, max_seconds))
+            sample_interval = max(0.25, dur / 16.0)
+            next_sample_t = 0.0
+
+            for packet in container.demux(vstream):
+                for frame in packet.decode():
+                    pts_s = float(frame.pts * tb) if frame.pts is not None else next_sample_t
+                    if pts_s > max_seconds:
+                        break
+                    if pts_s + 1e-4 < next_sample_t:
+                        continue
+                    next_sample_t = pts_s + sample_interval
+                    bgr = frame.to_ndarray(format="bgr24")
+                    score, face, sharpness = _score_frame(bgr)
+                    sampled.append((score, pts_s, bgr, face, sharpness))
+                    if len(sampled) >= 24:
+                        break
                 if len(sampled) >= 24:
                     break
-            if len(sampled) >= 24:
-                break
+    except Exception as exc:
+        logger.debug("extract_portrait_candidates decode aborted for %s: %s", media_path, exc)
+        if not sampled:
+            return []
 
     if not sampled:
         return []

@@ -54,14 +54,44 @@ export function createClipRecorder({ els, audioCtrl, webrtcCtrl, logEvent }) {
     }
     audioCtrl?.ensureAudioContext?.();
 
+    function resolveCanvasSize() {
+      const vid = els.avatarVideo;
+      const img = els.avatarImg;
+      let sw = 0;
+      let sh = 0;
+      if (webrtcCtrl?.isActive() && vid && vid.readyState >= 2 && vid.videoWidth > 0) {
+        sw = vid.videoWidth;
+        sh = vid.videoHeight;
+      } else if (img && img.naturalWidth > 0) {
+        sw = img.naturalWidth;
+        sh = img.naturalHeight;
+      }
+      if (!sw || !sh) return [512, 512];
+      const maxEdge = 720;
+      const scale = Math.min(1.0, maxEdge / Math.max(sw, sh));
+      const w = Math.max(2, Math.round((sw * scale) / 2) * 2);
+      const h = Math.max(2, Math.round((sh * scale) / 2) * 2);
+      return [w, h];
+    }
+
+    const [cw, ch] = resolveCanvasSize();
     const canvas = document.createElement("canvas");
-    canvas.width = 640;
-    canvas.height = 480;
+    canvas.width = cw;
+    canvas.height = ch;
     const ctx = canvas.getContext("2d");
     if (!ctx || typeof canvas.captureStream !== "function") {
       logEvent("Canvas captureStream unavailable in this browser.");
       return false;
     }
+
+    const drawSourceFit = (source, sw, sh) => {
+      const scale = Math.min(canvas.width / sw, canvas.height / sh);
+      const dw = sw * scale;
+      const dh = sh * scale;
+      const dx = (canvas.width - dw) / 2;
+      const dy = (canvas.height - dh) / 2;
+      ctx.drawImage(source, dx, dy, dw, dh);
+    };
 
     const drawFrame = () => {
       ctx.fillStyle = "#0e1320";
@@ -69,9 +99,9 @@ export function createClipRecorder({ els, audioCtrl, webrtcCtrl, logEvent }) {
       const vid = els.avatarVideo;
       const img = els.avatarImg;
       if (webrtcCtrl?.isActive() && vid && vid.readyState >= 2 && vid.videoWidth > 0) {
-        ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+        drawSourceFit(vid, vid.videoWidth, vid.videoHeight);
       } else if (img && img.naturalWidth > 0) {
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        drawSourceFit(img, img.naturalWidth, img.naturalHeight);
       }
       const capText = (els.caption?.textContent || "").trim();
       if (capText) {
@@ -90,12 +120,17 @@ export function createClipRecorder({ els, audioCtrl, webrtcCtrl, logEvent }) {
     const vStream = canvas.captureStream(24);
     vStream.getVideoTracks().forEach((t) => outStream.addTrack(t));
 
-    const audioStream = audioCtrl?.getRecordingAudioStream?.();
-    if (audioStream) {
-      audioStream.getAudioTracks().forEach((t) => outStream.addTrack(t));
-    }
-    if (webrtcCtrl?.isActive() && els.avatarVideo?.srcObject) {
-      els.avatarVideo.srcObject.getAudioTracks().forEach((t) => outStream.addTrack(t));
+    const webrtcAudioTracks =
+      webrtcCtrl?.isActive() && els.avatarVideo?.srcObject
+        ? els.avatarVideo.srcObject.getAudioTracks()
+        : [];
+    if (webrtcAudioTracks.length > 0) {
+      outStream.addTrack(webrtcAudioTracks[0]);
+    } else {
+      const audioStream = audioCtrl?.getRecordingAudioStream?.();
+      if (audioStream) {
+        audioStream.getAudioTracks().forEach((t) => outStream.addTrack(t));
+      }
     }
 
     const mimeType = pickMimeType();

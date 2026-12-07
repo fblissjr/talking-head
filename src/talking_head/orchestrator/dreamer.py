@@ -1,0 +1,268 @@
+"""Free-form Memory Dreaming (watermarked durable memory extraction on idle/close).
+
+Calls heylook /v1/messages WITHOUT `response_format` and with `thinking_enabled=False`
+so extraction completes quickly (<1 s) and never degrades creative prose or bypasses MTP,
+while respecting heylook's single process-wide MLX generation gate (skipping/deferring
+whenever any live voice/text turn is active).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from typing import Any, Callable
+
+from talking_head.clients.heylook import LLMClient
+from talking_head.db.repository import NotFoundError, Repository
+
+logger = logging.getLogger(__name__)
+
+VALID_MEMORY_CATEGORIES: tuple[str, ...] = (
+    "fact",
+    "preference",
+    "event",
+    "inside_joke",
+    "relationship",
+)
+
+_MEMORY_TAG_RE = re.compile(
+    r"<memory(?:\s+category\s*=\s*[\"']?([a-zA-Z_]+)[\"']?)?\s*>(.*?)</memory>",
+    re.IGNORECASE | re.DOTALL,
+)
+_BULLET_CAT_RE = re.compile(
+    r"^\s*[-*]\s*\[([a-zA-Z_]+)\]\s*(.+?)\s*$"
+)
+_NORM_RE = re.compile(r"[^0-9a-zA-Z]+")
+
+
+class DreamBusyError(RuntimeError):
+    """Raised when a live conversation turn is active during a manual dream request."""
+
+
+def _normalize_fact(text: str) -> str:
+    return _NORM_RE.sub(" ", text.strip().lower()).strip()
+
+
+def parse_dream_memories(raw_text: str) -> list[tuple[str, str]]:
+    """Leniently parse `<memory category="...">...</memory>` entries from free-form LLM output."""
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    has_memory_tag = "<memory" in text.lower()
+    if "<none" in text.lower() and not has_memory_tag:
+        return []
+
+    raw_items: list[tuple[str, str]] = []
+    for m in _MEMORY_TAG_RE.finditer(text):
+        raw_items.append((m.group(1) or "fact", m.group(2)))
+
+    if not raw_items:
+        for line in text.splitlines():
+            bm = _BULLET_CAT_RE.match(line)
+            if bm:
+                raw_items.append((bm.group(1), bm.group(2)))
+
+    results: list[tuple[str, str]] = []
+    seen_norms: set[str] = set()
+    for raw_cat, raw_fact in raw_items:
+        cat = raw_cat.strip().lower()
+        if cat not in VALID_MEMORY_CATEGORIES:
+            cat = "fact"
+        fact = " ".join(raw_fact.split()).strip()
+        if len(fact) < 4 or len(fact) > 240:
+            continue
+        norm = _normalize_fact(fact)
+        if not norm or norm in seen_norms:
+            continue
+        seen_norms.add(norm)
+        results.append((cat, fact))
+        if len(results) >= 6:
+            break
+    return results
+
+
+class MemoryDreamer:
+    """Watermarked per-(character, profile) memory extractor guarded by live turn activity."""
+
+    def __init__(
+        self,
+        *,
+        repo: Repository,
+        llm: LLMClient,
+        model_getter: Callable[[], str | None],
+        is_busy_fn: Callable[[], bool],
+    ) -> None:
+        self._repo = repo
+        self._llm = llm
+        self._model_getter = model_getter
+        self._is_busy_fn = is_busy_fn
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def _lock_for(self, character_id: str, profile_id: str) -> asyncio.Lock:
+        key = (character_id, profile_id)
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    async def dream(
+        self,
+        character_id: str,
+        *,
+        profile_id: str,
+        job_type: str = "manual",
+        skip_if_busy: bool = False,
+    ) -> dict[str, Any]:
+        char = self._repo.get_character(character_id)
+        if char is None:
+            raise NotFoundError(f"Character not found: {character_id}")
+        if not char.get("memory_enabled", True):
+            return {
+                "skipped": True,
+                "reason": "memory_disabled",
+                "added": [],
+                "skipped_duplicates": 0,
+                "turns_scanned": 0,
+            }
+
+        if self._is_busy_fn():
+            if skip_if_busy:
+                return {
+                    "skipped": True,
+                    "reason": "live_turn_active",
+                    "added": [],
+                    "skipped_duplicates": 0,
+                    "turns_scanned": 0,
+                }
+            raise DreamBusyError("Cannot dream memories while a live conversation turn is active")
+
+        async with self._lock_for(char["id"], profile_id):
+            if self._is_busy_fn():
+                if skip_if_busy:
+                    return {
+                        "skipped": True,
+                        "reason": "live_turn_active",
+                        "added": [],
+                        "skipped_duplicates": 0,
+                        "turns_scanned": 0,
+                    }
+                raise DreamBusyError(
+                    "Cannot dream memories while a live conversation turn is active"
+                )
+
+            cursor = self._repo.get_last_dream_cursor(char["id"], profile_id)
+            turns = self._repo.list_undreamed_turns(
+                char["id"], profile_id, after_turn_id=cursor, limit=30
+            )
+            if not turns:
+                return {
+                    "skipped": True,
+                    "reason": "no_new_turns",
+                    "added": [],
+                    "skipped_duplicates": 0,
+                    "turns_scanned": 0,
+                }
+
+            model_id = self._model_getter()
+            job = self._repo.create_dream_job(
+                character_id=char["id"],
+                profile_id=profile_id,
+                job_type=job_type,
+                model_id=model_id,
+            )
+
+            existing = self._repo.list_memories(char["id"], profile_id=profile_id, active_only=True)
+            existing_norms = {_normalize_fact(str(m["fact_text"])) for m in existing}
+
+            existing_lines = [
+                f"- [{m['category']}] {m['fact_text']}" for m in existing[:25]
+            ]
+            transcript_lines: list[str] = []
+            for t in turns:
+                u = " ".join(str(t.get("user_text") or "").split())
+                a = " ".join(str(t.get("assistant_text") or "").split())
+                transcript_lines.append(f"Caller: {u}")
+                if a:
+                    transcript_lines.append(f"Character: {a}")
+
+            prompt_parts = [
+                f"Character: {char['display_name']}",
+                "Extract ONLY durable, non-trivial new facts, preferences, events, inside jokes, or relationships about the caller.",
+                "Do NOT repeat facts already stored below. Do NOT invent anything not explicitly stated.",
+                'Output each new item on its own line as <memory category="fact|preference|event|inside_joke|relationship">short concise fact</memory>.',
+                "If there are no new durable memories, output ONLY <none/>.",
+                "",
+                "Already known memories:",
+                *(existing_lines or ["- (none yet)"]),
+                "",
+                "Recent conversation turns:",
+                *transcript_lines,
+            ]
+
+            chunks: list[str] = []
+            try:
+                # Free-form generation (never send response_format) with thinking disabled
+                async for ev in self._llm.stream_turn(
+                    system_prompt=(
+                        "You consolidate concise long-term memories about a caller from conversation transcripts."
+                    ),
+                    messages=[{"role": "user", "content": "\n".join(prompt_parts)}],
+                    model=model_id,
+                    thinking_enabled=False,
+                    reasoning_effort=None,
+                    max_tokens=256,
+                    temperature=0.2,
+                    request_id=f"th-dream-{job['id'][:8]}",
+                ):
+                    if ev.kind == "text" and ev.text:
+                        chunks.append(ev.text)
+            except Exception as exc:
+                err_str = str(exc)
+                finished = self._repo.finish_dream_job(
+                    job["id"],
+                    status="failed",
+                    error_text=err_str[:300],
+                )
+                logger.warning("Dream job %s failed: %s", job["id"], err_str)
+                return {
+                    "job": finished,
+                    "deferred": "503" in err_str,
+                    "error": err_str,
+                    "added": [],
+                    "skipped_duplicates": 0,
+                    "turns_scanned": len(turns),
+                }
+
+            parsed = parse_dream_memories("".join(chunks))
+            last_turn = turns[-1]
+            added: list[dict[str, Any]] = []
+            skipped_dups = 0
+            for category, fact_text in parsed:
+                norm = _normalize_fact(fact_text)
+                if not norm or norm in existing_norms:
+                    skipped_dups += 1
+                    continue
+                existing_norms.add(norm)
+                mem = self._repo.add_memory(
+                    char["id"],
+                    fact_text=fact_text,
+                    profile_id=profile_id,
+                    category=category,
+                    source_session_id=str(last_turn["session_id"]),
+                    source_turn_id=str(last_turn["id"]),
+                )
+                added.append(mem)
+
+            finished = self._repo.finish_dream_job(
+                job["id"],
+                status="succeeded",
+                cursor_turn_id=str(last_turn["id"]),
+            )
+            return {
+                "job": finished,
+                "added": added,
+                "skipped_duplicates": skipped_dups,
+                "turns_scanned": len(turns),
+            }

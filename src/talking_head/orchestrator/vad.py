@@ -364,6 +364,10 @@ class TurnEndpointDetector:
         """
         if not pcm16:
             return []
+        n_even = len(pcm16) - (len(pcm16) % 2)
+        if n_even < 2:
+            return []
+        pcm16 = pcm16[:n_even]
         samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
         if len(samples) == 0:
             return []

@@ -55,6 +55,7 @@ from talking_head.ingest import (
     pick_clean_voice_clip,
 )
 from talking_head.logging_setup import configure_logging, normalize_log_level, uvicorn_log_level
+from talking_head.orchestrator.dreamer import DreamBusyError, MemoryDreamer
 from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
 from talking_head.orchestrator.vad import TurnEndpointDetector, calibrate_noise_floor
@@ -202,6 +203,10 @@ class MemoryPatchRequest(BaseModel):
     fact_text: str | None = None
     pinned: bool | None = None
     active: bool | None = None
+
+
+class DreamRequest(BaseModel):
+    profile_id: str = "family"
 
 
 class WebRTCOfferRequest(BaseModel):
@@ -352,7 +357,15 @@ def create_orchestrator_app(
         "profile_error": None,
         "loading_model": None,
         "preload_task": None,
+        "shutting_down": False,
     }
+    dream_tasks: set[asyncio.Task[Any]] = set()
+    dreamer = MemoryDreamer(
+        repo=repo,
+        llm=llm,
+        model_getter=lambda: config.heylook.model or None,
+        is_busy_fn=lambda: any(s["manager"].is_busy for s in active_sessions.values()),
+    )
 
     async def _broadcast(event: dict[str, Any]) -> None:
         for sess in list(active_sessions.values()):
@@ -490,6 +503,19 @@ def create_orchestrator_app(
                         logger.warning("Self-healing register_voice failed for %s: %s", safe_name, exc)
         return target_tts, voice_name
 
+    def _tts_instruct_policy(tts_model_id: str | None) -> tuple[bool, int]:
+        if config.tts.backend == "mock":
+            return True, 512
+        if config.tts.backend != "heylook_audio":
+            return False, 512
+        if isinstance(llm, HeylookMessagesClient):
+            mid = tts_model_id or config.tts.model
+            info = llm.get_cached_model_info(mid)
+            if info is None:
+                return False, 512
+            return info.supports_tts_instruct, info.tts_max_instruct_chars
+        return False, 512
+
     async def _preload_model_bg(model_id: str) -> None:
         if not isinstance(llm, HeylookMessagesClient):
             return
@@ -587,7 +613,8 @@ def create_orchestrator_app(
 
         yield
 
-        for task in (runtime_state.get("preload_task"), audio_preload_task):
+        runtime_state["shutting_down"] = True
+        for task in (runtime_state.get("preload_task"), audio_preload_task, *list(dream_tasks)):
             if task is not None and not task.done():
                 task.cancel()
                 try:
@@ -948,8 +975,9 @@ def create_orchestrator_app(
         return repo.get_character(created["id"]) or created
 
     @app.get("/api/characters/{character_id}")
-    async def get_character(character_id: str) -> dict[str, Any]:
-        char = repo.get_character(character_id)
+    async def get_character(character_id: str, request: Request) -> dict[str, Any]:
+        caller_pid = str(_request_profile(request)["id"])
+        char = repo.get_character(character_id, profile_id=caller_pid)
         if char is None:
             raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
         return char
@@ -996,6 +1024,25 @@ def create_orchestrator_app(
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.post("/api/characters/{character_id}/dream")
+    async def dream_character_memories(
+        character_id: str, request: Request, req: DreamRequest | None = None
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, req.profile_id if req else None)
+        try:
+            return await dreamer.dream(character_id, profile_id=target_profile, job_type="manual")
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DreamBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/characters/{character_id}/dream-jobs")
+    async def list_character_dream_jobs(
+        character_id: str, request: Request, profile_id: str = "family"
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, profile_id)
+        return {"jobs": repo.list_dream_jobs(character_id, target_profile)}
+
     @app.delete("/api/characters/{character_id}")
     async def archive_character(character_id: str, row_version: int, request: Request) -> dict[str, Any]:
         existing = repo.get_character(character_id)
@@ -1010,6 +1057,25 @@ def create_orchestrator_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/characters/{character_id}/dream")
+    async def dream_character_memories(
+        character_id: str, request: Request, req: DreamRequest | None = None
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, req.profile_id if req else None)
+        try:
+            return await dreamer.dream(character_id, profile_id=target_profile, job_type="manual")
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DreamBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/characters/{character_id}/dream-jobs")
+    async def list_character_dream_jobs(
+        character_id: str, request: Request, profile_id: str = "family"
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, profile_id)
+        return {"jobs": repo.list_dream_jobs(character_id, target_profile)}
 
     @app.get("/api/characters/{character_id}/versions")
     async def list_character_versions(character_id: str) -> dict[str, Any]:
@@ -1033,6 +1099,25 @@ def create_orchestrator_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/characters/{character_id}/dream")
+    async def dream_character_memories(
+        character_id: str, request: Request, req: DreamRequest | None = None
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, req.profile_id if req else None)
+        try:
+            return await dreamer.dream(character_id, profile_id=target_profile, job_type="manual")
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DreamBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/characters/{character_id}/dream-jobs")
+    async def list_character_dream_jobs(
+        character_id: str, request: Request, profile_id: str = "family"
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, profile_id)
+        return {"jobs": repo.list_dream_jobs(character_id, target_profile)}
 
     @app.post("/api/ingest/media")
     async def ingest_media(
@@ -1154,6 +1239,12 @@ def create_orchestrator_app(
                     **clip_meta,
                 }
                 repo.add_ingest_artifact(job_id, "voice_clip", blob_sha256=voice_sha, payload=voice_info)
+
+            if not portrait_rows and voice_info is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Could not extract any portrait frames or audio from uploaded file",
+                )
 
             return {
                 "job_id": job_id,
@@ -1379,6 +1470,24 @@ def create_orchestrator_app(
             raise HTTPException(status_code=404, detail=f"No active version for {character_id}")
 
         target_tts, target_voice = await _sync_persona_voice(persona)
+        eff_tts_model = target_tts or config.tts.model or None
+        if (
+            isinstance(llm, HeylookMessagesClient)
+            and eff_tts_model
+            and llm.get_cached_model_info(eff_tts_model) is None
+        ):
+            try:
+                await llm.list_model_info()
+            except Exception:
+                pass
+        supported_instruct, max_instruct_chars = _tts_instruct_policy(eff_tts_model)
+        raw_instruct = (persona.tts_instruct or "").strip()
+        eff_instruct = (
+            raw_instruct[: max(1, max_instruct_chars)]
+            if (supported_instruct and raw_instruct)
+            else ""
+        )
+
         sample_text = (req.text or "").strip() or (char.get("active_version") or {}).get("greeting", "").strip()
         if not sample_text:
             sample_text = f"Hey there! It's {persona.name}. Can you hear me loud and clear?"
@@ -1387,8 +1496,8 @@ def create_orchestrator_app(
         sr = config.tts.sample_rate
         tts_kwargs: dict[str, Any] = {
             "voice": target_voice,
-            "model": target_tts or config.tts.model or None,
-            "instruct": persona.tts_instruct or None,
+            "model": eff_tts_model,
+            "instruct": eff_instruct,
             "request_id": f"th-aud-{uuid.uuid4().hex[:8]}",
         }
         for k in ("language", "temperature", "top_p", "repetition_penalty", "streaming_interval"):
@@ -1420,8 +1529,9 @@ def create_orchestrator_app(
             char = repo.get_character(character_id)
             if char is None:
                 raise NotFoundError(character_id)
+            caller_pid = str(_request_profile(request)["id"])
             dest = resolved_data_dir / "exports" / char["slug"]
-            out_dir = repo.export_character_bundle(character_id, dest)
+            out_dir = repo.export_character_bundle(character_id, dest, profile_id=caller_pid)
             exported_ref = (
                 f"exports/{char['slug']}" if config.auth.mode == "trusted_proxy" else str(out_dir)
             )
@@ -1475,6 +1585,25 @@ def create_orchestrator_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/characters/{character_id}/dream")
+    async def dream_character_memories(
+        character_id: str, request: Request, req: DreamRequest | None = None
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, req.profile_id if req else None)
+        try:
+            return await dreamer.dream(character_id, profile_id=target_profile, job_type="manual")
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DreamBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/characters/{character_id}/dream-jobs")
+    async def list_character_dream_jobs(
+        character_id: str, request: Request, profile_id: str = "family"
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, profile_id)
+        return {"jobs": repo.list_dream_jobs(character_id, target_profile)}
 
     @app.get("/api/telemetry/turns")
     async def list_telemetry_turns(
@@ -1600,20 +1729,16 @@ def create_orchestrator_app(
             elif default_persona.voice and default_persona.voice != "default":
                 initial_tts_voice = init_voice
 
-        def _tts_instruct_policy(tts_model_id: str | None) -> tuple[bool, int]:
-            if config.tts.backend == "mock":
-                return True, 512
-            if config.tts.backend != "heylook_audio":
-                return False, 512
-            if isinstance(llm, HeylookMessagesClient):
-                mid = tts_model_id or config.tts.model
-                info = llm.get_cached_model_info(mid)
-                if info is None:
-                    return False, 512
-                return info.supports_tts_instruct, info.tts_max_instruct_chars
-            return False, 512
+        session_completed_turns = 0
 
         async def _persist_turn(record: dict[str, Any]) -> None:
+            nonlocal session_completed_turns
+            if record.get("status") == "completed" and record.get("trigger_kind") in (
+                "voice",
+                "text",
+                "ptt",
+            ):
+                session_completed_turns += 1
             repo.record_turn(
                 turn_id=record["turn_id"],
                 session_id=session_id,
@@ -1913,7 +2038,19 @@ def create_orchestrator_app(
                             }
                         )
 
+                    async def _wait_for_playback_drain(
+                        mgr: TurnManager, *, max_wait_s: float = 15.0
+                    ) -> None:
+                        deadline = time.monotonic() + max_wait_s
+                        while (
+                            not disconnected
+                            and mgr.is_speaking_playback(grace_ms=100)
+                            and time.monotonic() < deadline
+                        ):
+                            await asyncio.sleep(0.05)
+
                     async def _run_banter_relay() -> None:
+                        banter_cancelled = False
                         try:
                             for idx in range(rounds):
                                 if idx % 2 == 0:
@@ -1943,11 +2080,16 @@ def create_orchestrator_app(
                                     )
                                 turn_metrics = await manager.wait_active_turn()
                                 if turn_metrics is not None and turn_metrics.aborted:
+                                    banter_cancelled = True
                                     break
+                                await _wait_for_playback_drain(manager)
                         except asyncio.CancelledError:
+                            banter_cancelled = True
                             await manager.abort_active_turn(reason="banter_cancelled")
                             raise
                         finally:
+                            if not disconnected and not banter_cancelled:
+                                await _wait_for_playback_drain(manager, max_wait_s=5.0)
                             session_state["character_id"] = host_id
                             session_state["character_version_id"] = host_ver_id
                             manager.tts_model = host_tts_model
@@ -2368,6 +2510,30 @@ def create_orchestrator_app(
             await manager.abort_active_turn(reason="disconnect", notify=False)
             await renderer.aclose()
             repo.end_session(session_id)
+            if (
+                not runtime_state.get("shutting_down")
+                and config.orchestrator.auto_dream_on_close
+                and session_completed_turns > 0
+                and session_state.get("character_id")
+                and config.heylook.backend != "mock"
+            ):
+                dream_char_id = str(session_state["character_id"])
+                dream_pid = str(profile["id"])
+
+                async def _bg_dream() -> None:
+                    try:
+                        await dreamer.dream(
+                            dream_char_id,
+                            profile_id=dream_pid,
+                            job_type="session_close",
+                            skip_if_busy=True,
+                        )
+                    except Exception as exc:
+                        logger.debug("Background session_close dream failed: %s", exc)
+
+                t = asyncio.create_task(_bg_dream())
+                dream_tasks.add(t)
+                t.add_done_callback(dream_tasks.discard)
 
     return app
 

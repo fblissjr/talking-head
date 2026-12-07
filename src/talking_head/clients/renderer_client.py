@@ -182,14 +182,15 @@ class InProcessRendererClient:
         persona_id: str | None = None,
         show_inpaint_box: bool | None = None,
     ) -> None:
-        await self._backend.configure(
-            portrait_b64=portrait_b64,
-            persona_id=persona_id,
-            show_inpaint_box=show_inpaint_box,
-        )
-        if self._on_frame is not None:
-            frame = await self._backend.render_idle_frame(0)
-            await self._on_frame(frame)
+        async with self._render_lock:
+            await self._backend.configure(
+                portrait_b64=portrait_b64,
+                persona_id=persona_id,
+                show_inpaint_box=show_inpaint_box,
+            )
+            if self._on_frame is not None:
+                frame = await self._backend.render_idle_frame(0)
+                await self._on_frame(frame)
 
     async def send_audio_chunk(
         self,

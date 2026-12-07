@@ -36,6 +36,14 @@ def _slugify(raw: str) -> str:
     return slug or f"char-{uuid.uuid4().hex[:6]}"
 
 
+def _build_fts_prefix_query(query: str) -> str | None:
+    """Convert arbitrary search text into a safe FTS5 prefix expression."""
+    tokens = re.findall(r"[0-9A-Za-z_]+", query.strip())
+    if not tokens:
+        return None
+    return " ".join(f'"{tok}"*' for tok in tokens[:8])
+
+
 def _json_loads_safe(raw: str | None, default: Any) -> Any:
     if not raw:
         return default
@@ -240,7 +248,9 @@ class Repository:
             rows = conn.execute(sql).fetchall()
         return [self._hydrate_character_summary(r) for r in rows]
 
-    def get_character(self, character_id: str) -> dict[str, Any] | None:
+    def get_character(
+        self, character_id: str, *, profile_id: str | None = None
+    ) -> dict[str, Any] | None:
         sql = """
             SELECT c.*,
                    v.version_num, v.parent_version_id, v.source_input_id, v.change_note,
@@ -273,10 +283,16 @@ class Repository:
                         (row["active_version_id"],),
                     ).fetchall()
                 ]
-            mem_cnt_row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM character_memories WHERE character_id = ? AND active = 1",
-                (row["id"],),
-            ).fetchone()
+            if profile_id:
+                mem_cnt_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM character_memories WHERE character_id = ? AND profile_id = ? AND active = 1",
+                    (row["id"], profile_id),
+                ).fetchone()
+            else:
+                mem_cnt_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM character_memories WHERE character_id = ? AND active = 1",
+                    (row["id"],),
+                ).fetchone()
             ver_cnt_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM character_versions WHERE character_id = ?",
                 (row["id"],),
@@ -809,47 +825,78 @@ class Repository:
             ).fetchone()
         return row is not None
 
-    def search_memories(self, query: str, *, character_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+    def search_memories(
+        self,
+        query: str,
+        *,
+        character_id: str | None = None,
+        profile_id: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
         clean = query.strip()
         if not clean:
             return []
+        clauses = ["m.active = 1"]
+        params: list[Any] = []
+        fts_expr = _build_fts_prefix_query(clean)
+        if fts_expr:
+            clauses.append(
+                "m.rowid IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?)"
+            )
+            params.append(fts_expr)
+        else:
+            clauses.append("m.fact_text LIKE ?")
+            params.append(f"%{clean}%")
+        if character_id:
+            clauses.append("m.character_id = ?")
+            params.append(character_id)
+        if profile_id:
+            clauses.append("m.profile_id = ?")
+            params.append(profile_id)
+        sql = f"""
+            SELECT m.* FROM character_memories m
+            WHERE {' AND '.join(clauses)}
+            ORDER BY m.pinned DESC, m.updated_at DESC
+            LIMIT ?
+        """
         with self._db.read_conn() as conn:
-            if character_id:
-                rows = conn.execute(
-                    """
-                    SELECT m.* FROM memories_fts f
-                    JOIN character_memories m ON m.rowid = f.rowid
-                    WHERE memories_fts MATCH ? AND m.character_id = ? AND m.active = 1
-                    ORDER BY rank LIMIT ?
-                    """,
-                    (clean, character_id, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT m.* FROM memories_fts f
-                    JOIN character_memories m ON m.rowid = f.rowid
-                    WHERE memories_fts MATCH ? AND m.active = 1
-                    ORDER BY rank LIMIT ?
-                    """,
-                    (clean, limit),
-                ).fetchall()
+            rows = conn.execute(sql, (*params, limit)).fetchall()
         return [dict(r) for r in rows]
 
-    def search_turns(self, query: str, *, limit: int = 20) -> list[dict[str, Any]]:
+    def search_turns(
+        self, query: str, *, profile_id: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
         clean = query.strip()
         if not clean:
             return []
+        joins: list[str] = []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if profile_id:
+            joins.append("JOIN sessions s ON s.id = t.session_id")
+            clauses.append("s.profile_id = ?")
+            params.append(profile_id)
+        fts_expr = _build_fts_prefix_query(clean)
+        if fts_expr:
+            clauses.append(
+                "t.rowid IN (SELECT rowid FROM turns_fts WHERE turns_fts MATCH ?)"
+            )
+            params.append(fts_expr)
+        else:
+            like_pat = f"%{clean}%"
+            clauses.append("(t.user_text LIKE ? OR t.assistant_text LIKE ?)")
+            params.extend([like_pat, like_pat])
+        join_sql = "\n            ".join(joins)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"""
+            SELECT t.* FROM turns t
+            {join_sql}
+            {where}
+            ORDER BY t.created_at DESC
+            LIMIT ?
+        """
         with self._db.read_conn() as conn:
-            rows = conn.execute(
-                """
-                SELECT t.* FROM turns_fts f
-                JOIN turns t ON t.rowid = f.rowid
-                WHERE turns_fts MATCH ?
-                ORDER BY rank LIMIT ?
-                """,
-                (clean, limit),
-            ).fetchall()
+            rows = conn.execute(sql, (*params, limit)).fetchall()
         return [dict(r) for r in rows]
 
     # ── Sessions & Turn Telemetry ─────────────────────────────────────────
@@ -1034,9 +1081,8 @@ class Repository:
 
         clean_q = (query or "").strip()
         if clean_q:
-            tokens = re.findall(r"[0-9A-Za-z_]+", clean_q)
-            if tokens:
-                fts_expr = " ".join(f'"{tok}"*' for tok in tokens[:8])
+            fts_expr = _build_fts_prefix_query(clean_q)
+            if fts_expr:
                 clauses.append(
                     "t.rowid IN (SELECT rowid FROM turns_fts WHERE turns_fts MATCH ?)"
                 )
@@ -1088,7 +1134,9 @@ class Repository:
 
     # ── Portable character.toml Bundle Export / Import ────────────────────
 
-    def export_character_bundle(self, character_id: str, dest_dir: str | Path) -> Path:
+    def export_character_bundle(
+        self, character_id: str, dest_dir: str | Path, *, profile_id: str = "family"
+    ) -> Path:
         char = self.get_character(character_id)
         if char is None or not char.get("active_version"):
             raise NotFoundError(f"Character not found: {character_id}")
@@ -1121,7 +1169,7 @@ class Repository:
                 poses_dir.mkdir(parents=True, exist_ok=True)
                 (poses_dir / f"{pose['pose_key']}.{meta['ext']}").write_bytes(raw)
 
-        memories = self.list_memories(char["id"], active_only=True)
+        memories = self.list_memories(char["id"], profile_id=profile_id, active_only=True)
         if memories:
             lines = [f"- [{m['category']}] {m['fact_text']}" for m in memories]
             (out_dir / "memory.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1374,3 +1422,130 @@ class Repository:
             "created_at": row["created_at"],
             "last_used_at": row["last_used_at"],
         }
+
+    # ── Dream Jobs & Undreamed Turn Cursors ───────────────────────────────
+
+    def get_last_dream_cursor(self, character_id: str, profile_id: str) -> str | None:
+        char = self.get_character(character_id)
+        if char is None:
+            return None
+        with self._db.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT cursor_turn_id FROM dream_jobs
+                WHERE character_id = ? AND profile_id = ?
+                  AND status = 'succeeded' AND cursor_turn_id IS NOT NULL
+                ORDER BY started_at DESC
+                LIMIT 1
+                """,
+                (char["id"], profile_id),
+            ).fetchone()
+        return str(row["cursor_turn_id"]) if row and row["cursor_turn_id"] else None
+
+    def list_undreamed_turns(
+        self,
+        character_id: str,
+        profile_id: str,
+        *,
+        after_turn_id: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        char = self.get_character(character_id)
+        if char is None:
+            return []
+        clauses = [
+            "s.profile_id = ?",
+            "COALESCE(cv.character_id, s.character_id) = ?",
+            "t.status = 'completed'",
+            "t.trigger_kind IN ('voice', 'text', 'ptt')",
+            "trim(t.user_text) != ''",
+        ]
+        params: list[Any] = [profile_id, char["id"]]
+        with self._db.read_conn() as conn:
+            if after_turn_id:
+                row_ref = conn.execute(
+                    "SELECT rowid FROM turns WHERE id = ?", (after_turn_id,)
+                ).fetchone()
+                if row_ref is not None:
+                    clauses.append("t.rowid > ?")
+                    params.append(int(row_ref["rowid"]))
+            sql = f"""
+                SELECT t.id, t.session_id, t.seq_num, t.user_text, t.assistant_text, t.created_at
+                FROM turns t
+                JOIN sessions s ON s.id = t.session_id
+                LEFT JOIN character_versions cv ON cv.id = t.character_version_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY t.rowid ASC
+                LIMIT ?
+            """
+            rows = conn.execute(sql, (*params, int(limit))).fetchall()
+        return [dict(r) for r in rows]
+
+    def create_dream_job(
+        self,
+        *,
+        character_id: str,
+        profile_id: str,
+        job_type: str = "extract_memories",
+        model_id: str | None = None,
+        cursor_turn_id: str | None = None,
+    ) -> dict[str, Any]:
+        char = self.get_character(character_id)
+        if char is None:
+            raise NotFoundError(f"Character not found: {character_id}")
+        job_id = f"drm-{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO dream_jobs(
+                    id, job_type, character_id, profile_id, cursor_turn_id,
+                    status, model_id, started_at
+                ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)
+                RETURNING *
+                """,
+                (job_id, job_type, char["id"], profile_id, cursor_turn_id, model_id, now),
+            ).fetchone()
+        return dict(row)
+
+    def finish_dream_job(
+        self,
+        job_id: str,
+        *,
+        status: str,
+        cursor_turn_id: str | None = None,
+        error_text: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                """
+                UPDATE dream_jobs
+                SET status = ?,
+                    cursor_turn_id = COALESCE(?, cursor_turn_id),
+                    finished_at = ?,
+                    error_text = ?
+                WHERE id = ?
+                RETURNING *
+                """,
+                (status, cursor_turn_id, now, error_text, job_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_dream_jobs(
+        self, character_id: str, profile_id: str, *, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        char = self.get_character(character_id)
+        if char is None:
+            return []
+        with self._db.read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM dream_jobs
+                WHERE character_id = ? AND profile_id = ?
+                ORDER BY started_at DESC
+                LIMIT ?
+                """,
+                (char["id"], profile_id, int(limit)),
+            ).fetchall()
+        return [dict(r) for r in rows]

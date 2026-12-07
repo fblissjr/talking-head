@@ -48,24 +48,26 @@ load_timeout_seconds = 180.0
 preload_on_start = true
 
 [stt]
-# "heylook_audio" -> POST {base_url}/v1/audio/transcriptions
-# "openai_compat" -> any OpenAI-compatible /v1/audio/transcriptions server (e.g. mlx_audio.server, sglang-omni)
+# "heylook_audio" -> native heylookitsanllm v2.0.311+ POST /v1/audio/transcriptions
+#                    (inherits [heylook].base_url and auto-discovers STT model from /v1/models)
+# "openai_compat" -> standalone /v1/audio/transcriptions server (e.g. mlx_audio.server on :8081)
 # "mock"          -> instant deterministic echo/transcript for zero-dep pipeline testing
-backend = "openai_compat"
-base_url = "http://127.0.0.1:8081"
-model = "mlx-community/parakeet-tdt-0.6b-v3"
+backend = "heylook_audio"
+# base_url = "http://127.0.0.1:8081"             # only needed for openai_compat
+# model = "parakeet-tdt-0.6b-v3"                 # leave unset to auto-discover from heylook /v1/models
 language = "en"
 timeout_seconds = 15.0
 
 [tts]
-# "heylook_audio" -> POST {base_url}/v1/audio/speech (streaming PCM16)
-# "openai_compat" -> any OpenAI-compatible /v1/audio/speech server (e.g. mlx_audio.server, sglang-omni)
+# "heylook_audio" -> native heylookitsanllm v2.0.311+ POST /v1/audio/speech (headerless streaming PCM16)
+#                    (inherits [heylook].base_url and auto-selects CustomVoice / streaming TTS model)
+# "openai_compat" -> standalone /v1/audio/speech server (e.g. mlx_audio.server on :8081)
 # "mock"          -> synthesizes local speech-cadence PCM16 so avatar lip-sync & timing can be tested offline
-backend = "openai_compat"
-base_url = "http://127.0.0.1:8081"
-model = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
+backend = "heylook_audio"
+# base_url = "http://127.0.0.1:8081"             # only needed for openai_compat
+# model = "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16" # leave unset to auto-discover from heylook /v1/models
 voice = "default"
-# Optional path to 3-10s reference wav for zero-shot voice cloning (Qwen3-TTS / Fish S2 Pro)
+# Optional path to 3-10s reference wav for zero-shot voice cloning (uploaded inline as base64 on heylook_audio)
 ref_audio_path = ""
 ref_text = ""
 sample_rate = 24000

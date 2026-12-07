@@ -305,6 +305,15 @@
             </label>
           </div>
           <label class="field">
+            <span>Vision Mode (VLM attachment &amp; battery gating)</span>
+            <select id="vision-mode-select">
+              <option value="off">Off</option>
+              <option value="show_and_tell">Show &amp; Tell (on-demand per turn)</option>
+              <option value="smart_kv">Smart KV Reuse (motion-gated)</option>
+              <option value="proactive">Proactive Companion ([PASS])</option>
+            </select>
+          </label>
+          <label class="field">
             <span>System Prompt (session override)</span>
             <textarea id="system-prompt" rows="3"></textarea>
           </label>

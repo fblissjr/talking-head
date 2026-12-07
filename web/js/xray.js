@@ -1,6 +1,6 @@
 import { fetchModelsCatalog, fetchTelemetryTurns, triggerTune } from "./api.js";
 
-export function createXrayController({ els, sendJson, onToggleWebcam }) {
+export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisionMode }) {
   let llmModelsCatalog = [];
   let ttsModelsCatalog = [];
   let currentConfig = {};
@@ -234,6 +234,9 @@ export function createXrayController({ els, sendJson, onToggleWebcam }) {
       els.thinkingParamsRow.style.opacity = msg.thinking_enabled ? "1" : "0.65";
     }
     if (msg.vision_enabled != null) els.visionToggle.checked = !!msg.vision_enabled;
+    if (msg.vision_mode != null && els.visionModeSelect) {
+      els.visionModeSelect.value = msg.vision_mode;
+    }
     if (msg.chunking_enabled != null) els.chunkingToggle.checked = !!msg.chunking_enabled;
     if (msg.show_inpaint_box != null) els.inpaintBoxToggle.checked = !!msg.show_inpaint_box;
     if (msg.vision_max_edge != null) {
@@ -414,6 +417,16 @@ export function createXrayController({ els, sendJson, onToggleWebcam }) {
     els.visionToggle.addEventListener("change", () => {
       onToggleWebcam(els.visionToggle.checked);
     });
+    if (els.visionModeSelect) {
+      els.visionModeSelect.addEventListener("change", () => {
+        const mode = els.visionModeSelect.value || "off";
+        if (onSetVisionMode) {
+          onSetVisionMode(mode);
+        } else {
+          sendJson({ type: "set_config", vision_mode: mode, vision_enabled: mode !== "off" });
+        }
+      });
+    }
     els.inpaintBoxToggle.addEventListener("change", () => {
       sendJson({ type: "set_config", show_inpaint_box: els.inpaintBoxToggle.checked });
     });

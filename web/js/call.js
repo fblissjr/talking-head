@@ -39,6 +39,9 @@ export function createCallController({
   let webcamStream = null;
   let webcamTimer = null;
   let pushWebcamFrameFn = null;
+  let visionMode = "off";
+  let lastMotionGray = null;
+  let lastMotionSentAt = 0;
   let pttRecording = false;
   let audioEnv = getStored("audio_env", "speakers") || "speakers";
 
@@ -161,18 +164,45 @@ export function createCallController({
     }
   }
 
-  async function toggleWebcam(enabled) {
+  function configureWebcamTimer() {
+    if (webcamTimer) {
+      clearInterval(webcamTimer);
+      webcamTimer = null;
+    }
+    if (!webcamStream) return;
+    if (visionMode === "smart_kv" || visionMode === "proactive") {
+      webcamTimer = setInterval(() => {
+        if (pushWebcamFrameFn) pushWebcamFrameFn({ force: false });
+      }, 1500);
+    }
+  }
+
+  async function toggleWebcam(enabled, modeOverride = null) {
     if (!enabled) {
       if (webcamTimer) clearInterval(webcamTimer);
       if (webcamStream) webcamStream.getTracks().forEach((t) => t.stop());
       webcamTimer = null;
       webcamStream = null;
       pushWebcamFrameFn = null;
+      lastMotionGray = null;
+      lastMotionSentAt = 0;
+      visionMode = "off";
       els.webcamVideo.classList.add("hidden");
       els.wireVisionImg.classList.add("hidden");
-      sendJson({ type: "set_config", vision_enabled: false });
+      if (els.visionToggle) els.visionToggle.checked = false;
+      if (els.visionModeSelect) els.visionModeSelect.value = "off";
+      sendJson({ type: "set_config", vision_enabled: false, vision_mode: "off" });
       return;
     }
+
+    const nextMode = modeOverride && modeOverride !== "off"
+      ? modeOverride
+      : (visionMode !== "off" ? visionMode : "show_and_tell");
+    visionMode = nextMode;
+    lastMotionGray = null;
+    lastMotionSentAt = 0;
+    if (els.visionToggle) els.visionToggle.checked = true;
+    if (els.visionModeSelect) els.visionModeSelect.value = visionMode;
 
     try {
       webcamStream = await navigator.mediaDevices.getUserMedia({
@@ -182,9 +212,40 @@ export function createCallController({
       els.webcamVideo.classList.remove("hidden");
       const canvas = document.createElement("canvas");
       const ctx = canvas.getContext("2d");
+      const motionCanvas = document.createElement("canvas");
+      motionCanvas.width = 32;
+      motionCanvas.height = 32;
+      const motionCtx = motionCanvas.getContext("2d", { willReadFrequently: true });
 
-      const pushFrame = () => {
+      const pushFrame = ({ force = true } = {}) => {
         if (!webcamStream || els.webcamVideo.readyState < 2) return;
+        const now = performance.now();
+        let graySample = null;
+        if (motionCtx) {
+          motionCtx.drawImage(els.webcamVideo, 0, 0, 32, 32);
+          const rgba = motionCtx.getImageData(0, 0, 32, 32).data;
+          graySample = new Uint8Array(1024);
+          let diffSum = 0;
+          for (let i = 0, p = 0; i < 1024; i += 1, p += 4) {
+            const luma = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+            graySample[i] = luma;
+            if (lastMotionGray) {
+              diffSum += Math.abs(luma - lastMotionGray[i]);
+            }
+          }
+          if (
+            !force &&
+            lastMotionGray &&
+            (visionMode === "smart_kv" || visionMode === "proactive")
+          ) {
+            const meanDiff = diffSum / (1024 * 255);
+            const elapsedMs = now - lastMotionSentAt;
+            if (meanDiff < 0.035 && elapsedMs < 25000) {
+              return;
+            }
+          }
+        }
+
         const vw = els.webcamVideo.videoWidth || 640;
         const vh = els.webcamVideo.videoHeight || 480;
         const maxEdge = getVisionMaxEdge();
@@ -197,17 +258,44 @@ export function createCallController({
         }
         ctx.drawImage(els.webcamVideo, 0, 0, cw, ch);
         const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+        if (graySample) {
+          lastMotionGray = graySample;
+          lastMotionSentAt = now;
+        }
         sendJson({ type: "webcam_frame", jpeg_b64: dataUrl });
       };
       pushWebcamFrameFn = pushFrame;
-      pushFrame();
-      webcamTimer = setInterval(pushFrame, 1000);
-      sendJson({ type: "set_config", vision_enabled: true });
-      logEvent("Webcam vision enabled");
+      pushFrame({ force: true });
+      configureWebcamTimer();
+      sendJson({ type: "set_config", vision_enabled: true, vision_mode: visionMode });
+      logEvent(`Webcam vision enabled (${visionMode})`);
     } catch (err) {
+      visionMode = "off";
       els.visionToggle.checked = false;
+      if (els.visionModeSelect) els.visionModeSelect.value = "off";
       logEvent(`Webcam failed: ${err.message}`);
     }
+  }
+
+  async function setVisionMode(nextMode) {
+    const mode = nextMode || "off";
+    if (mode === "off") {
+      await toggleWebcam(false);
+      return;
+    }
+    visionMode = mode;
+    lastMotionGray = null;
+    lastMotionSentAt = 0;
+    if (!webcamStream) {
+      await toggleWebcam(true, mode);
+      return;
+    }
+    if (els.visionToggle) els.visionToggle.checked = true;
+    if (els.visionModeSelect) els.visionModeSelect.value = mode;
+    if (pushWebcamFrameFn) pushWebcamFrameFn({ force: true });
+    configureWebcamTimer();
+    sendJson({ type: "set_config", vision_enabled: true, vision_mode: mode });
+    logEvent(`Vision mode switched -> ${mode}`);
   }
 
   function renderCastStrip(characters, activeSlug) {
@@ -345,6 +433,7 @@ export function createCallController({
         pttRecording = false;
         els.pttBtn.classList.remove("active");
         els.pttBtn.textContent = "Hold to Talk";
+        if (pushWebcamFrameFn) pushWebcamFrameFn({ force: true });
         sendJson({ type: "ptt_end" });
       };
       els.pttBtn.addEventListener("pointerdown", startPtt);
@@ -377,6 +466,10 @@ export function createCallController({
   return {
     bindEvents,
     toggleWebcam,
+    setVisionMode,
+    pushWebcamFrame: (opts = { force: true }) => {
+      if (pushWebcamFrameFn) pushWebcamFrameFn(opts);
+    },
     renderCastStrip,
     applyAudioEnvUi,
     hasMicNode: () => !!micNode,

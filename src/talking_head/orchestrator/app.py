@@ -55,6 +55,7 @@ from talking_head.ingest import (
 )
 from talking_head.logging_setup import configure_logging, normalize_log_level, uvicorn_log_level
 from talking_head.orchestrator.turn_manager import TurnManager
+from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
 from talking_head.orchestrator.vad import TurnEndpointDetector, calibrate_noise_floor
 from talking_head.protocol import DEFAULT_PERSONAS
 from talking_head.renderer.base import create_renderer_backend
@@ -1364,6 +1365,7 @@ def create_orchestrator_app(
             rows = repo.list_memories(str(char_id), profile_id=str(profile["id"]), active_only=True)
             return [str(r["fact_text"]) for r in rows[:12] if str(r.get("fact_text") or "").strip()]
 
+        vision_observer = SmartVisionObserver()
         manager = TurnManager(
             llm=llm,
             stt=clients["stt"],
@@ -1376,6 +1378,8 @@ def create_orchestrator_app(
             reasoning_effort=config.heylook.reasoning_effort,
             thinking_max_wait_seconds=config.heylook.thinking_max_wait_seconds,
             vision_enabled=False,
+            vision_mode="off",
+            vision_observer=vision_observer,
             chunking_enabled=config.orchestrator.chunking_enabled,
             first_chunk_min_chars=config.orchestrator.first_chunk_min_chars,
             chunk_min_chars=config.orchestrator.chunk_min_chars,
@@ -1425,6 +1429,7 @@ def create_orchestrator_app(
                     None if manager.layer_contrast is UNSET else manager.layer_contrast
                 ),
                 "vision_enabled": manager.vision_enabled,
+                "vision_mode": manager.vision_mode,
                 "vision_max_edge": session_vision_max_edge,
                 "chunking_enabled": manager.chunking_enabled,
                 "first_chunk_min_chars": manager.first_chunk_min_chars,
@@ -1607,7 +1612,13 @@ def create_orchestrator_app(
                     await emit({"type": "room_calibrated", **cal})
 
                 elif mtype == "webcam_frame":
-                    manager.update_webcam_frame(msg.get("jpeg_b64") or "")
+                    b64 = msg.get("jpeg_b64") or ""
+                    manager.update_webcam_frame(b64)
+                    should_trigger, _diff, v_reason = vision_observer.observe_frame(
+                        b64, mode=manager.vision_mode
+                    )
+                    if should_trigger:
+                        await manager.start_proactive_vision_turn(reason=v_reason)
 
                 elif mtype == "abort":
                     await manager.abort_active_turn(reason="manual_interrupt")
@@ -1683,11 +1694,25 @@ def create_orchestrator_app(
                             manager.layer_contrast = _parse_opt_float(
                                 msg["layer_contrast"], lo=0.0, hi=2.0
                             )
+                        if "vision_mode" in msg:
+                            req_vm = str(msg["vision_mode"] or "off").strip().lower()
+                            if req_vm == "smart":
+                                req_vm = "smart_kv"
+                            if req_vm not in VISION_MODES:
+                                raise ValueError(f"Unsupported vision_mode: {req_vm}")
+                            manager.vision_mode = req_vm
+                            if "vision_enabled" not in msg:
+                                manager.vision_enabled = req_vm != "off"
+                            repo.update_session(session_id, vision_mode=req_vm)
                         if "vision_enabled" in msg:
                             manager.vision_enabled = bool(msg["vision_enabled"])
+                            if manager.vision_enabled and manager.vision_mode == "off":
+                                manager.vision_mode = "show_and_tell"
+                            elif not manager.vision_enabled and "vision_mode" not in msg:
+                                manager.vision_mode = "off"
                             repo.update_session(
                                 session_id,
-                                vision_mode="show_and_tell" if manager.vision_enabled else "off",
+                                vision_mode=manager.vision_mode,
                             )
                         if "vision_max_edge" in msg:
                             edge = _parse_opt_int(msg["vision_max_edge"], lo=128, hi=2048)
@@ -1726,6 +1751,7 @@ def create_orchestrator_app(
                         char_lookup = msg.get("character_id") or msg.get("persona_id")
                         if char_lookup:
                             char_row = repo.get_character(str(char_lookup))
+                            vision_observer.reset()
                             if char_row is not None:
                                 next_persona = repo.to_persona(char_row["id"])
                                 if next_persona is not None:

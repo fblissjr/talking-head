@@ -24,6 +24,8 @@ from talking_head.clients.heylook import UNSET, LLMClient
 from talking_head.clients.renderer_client import RendererClient
 from talking_head.clients.stt import STTClient
 from talking_head.clients.tts import TTSClient
+from talking_head.interfaces import VisionDecision, VisionObserver
+from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
 from talking_head.protocol import DEFAULT_PERSONAS, Persona, RenderedFrameEvent, TurnMetrics
 
 EventSink = Callable[[dict[str, Any]], Awaitable[None]]
@@ -47,6 +49,8 @@ class TurnManager:
         reasoning_effort: str | None = None,
         thinking_max_wait_seconds: float | None = None,
         vision_enabled: bool = False,
+        vision_mode: str | None = None,
+        vision_observer: VisionObserver | None = None,
         chunking_enabled: bool = True,
         first_chunk_min_chars: int = 24,
         chunk_min_chars: int = 40,
@@ -78,6 +82,11 @@ class TurnManager:
         self.reasoning_effort = reasoning_effort
         self.thinking_max_wait_seconds = thinking_max_wait_seconds
         self.vision_enabled = vision_enabled
+        if vision_mode is not None and vision_mode in VISION_MODES:
+            self.vision_mode = vision_mode
+        else:
+            self.vision_mode = "show_and_tell" if vision_enabled else "off"
+        self.vision_observer: VisionObserver = vision_observer or SmartVisionObserver()
         self.chunking_enabled = chunking_enabled
         self.first_chunk_min_chars = first_chunk_min_chars
         self.chunk_min_chars = chunk_min_chars
@@ -159,6 +168,8 @@ class TurnManager:
 
     def clear_history(self) -> None:
         self.history.clear()
+        if hasattr(self.vision_observer, "reset"):
+            self.vision_observer.reset()
 
     async def on_renderer_frame(self, frame: RenderedFrameEvent) -> None:
         """Forward rendered avatar frames (to WebRTC bridge or WS) and record telemetry."""
@@ -278,6 +289,30 @@ class TurnManager:
         )
         return turn_id
 
+    async def start_proactive_vision_turn(self, *, reason: str = "scene_change") -> str | None:
+        """Optionally speak on a visual scene change; drops silently if busy or [PASS]."""
+        if (
+            self.is_busy
+            or self.is_speaking_playback()
+            or not self.vision_enabled
+            or self.vision_mode != "proactive"
+            or not self._last_webcam_b64
+        ):
+            return None
+
+        turn_id = uuid.uuid4().hex[:10]
+        self._active_turn_id = turn_id
+        self._active_task = asyncio.create_task(
+            self._run_turn(
+                turn_id=turn_id,
+                pcm16=None,
+                sample_rate=16000,
+                user_text=None,
+                proactive_reason=reason,
+            )
+        )
+        return turn_id
+
     async def wait_active_turn(self) -> TurnMetrics | None:
         if self._active_task is not None:
             try:
@@ -293,6 +328,7 @@ class TurnManager:
         pcm16: bytes | None,
         sample_rate: int,
         user_text: str | None,
+        proactive_reason: str | None = None,
     ) -> None:
         self._turn_t0 = time.perf_counter()
         self._frame_times_ms = []
@@ -300,12 +336,28 @@ class TurnManager:
         self._abort_reason = None
         self._turn_seq += 1
         seq_num = self._turn_seq
-        trigger_kind = "text" if user_text is not None else "voice"
+        is_proactive = proactive_reason is not None
+        trigger_kind = (
+            "proactive_vision"
+            if is_proactive
+            else ("text" if user_text is not None else "voice")
+        )
         full_thinking = ""
         full_reply = ""
         final_status = "completed"
 
-        image_b64 = self._last_webcam_b64 if self.vision_enabled else None
+        if is_proactive:
+            vision_decision = VisionDecision(
+                attach_image_b64=self._last_webcam_b64,
+                reason=proactive_reason or "proactive",
+            )
+        else:
+            vision_decision = await self.vision_observer.inspect_turn(
+                latest_jpeg_b64=self._last_webcam_b64,
+                vision_enabled=self.vision_enabled,
+                mode=self.vision_mode,
+            )
+        image_b64 = vision_decision.attach_image_b64
         use_chunking = self.chunking_enabled
         metrics = TurnMetrics(
             turn_id=turn_id,
@@ -315,11 +367,13 @@ class TurnManager:
         )
         self._active_metrics = metrics
         logger.info(
-            "turn_start turn=%s persona=%s trigger=%s vision=%s chunking=%s think=%s",
+            "turn_start turn=%s persona=%s trigger=%s vision=%s mode=%s reason=%s chunking=%s think=%s",
             turn_id,
             self.persona.id,
             trigger_kind,
             metrics.vision_attached,
+            self.vision_mode,
+            vision_decision.reason,
             use_chunking,
             self.thinking_enabled,
         )
@@ -329,8 +383,11 @@ class TurnManager:
                 "type": "turn_start",
                 "turn_id": turn_id,
                 "persona": self.persona.model_dump(),
+                "trigger_kind": trigger_kind,
                 "thinking_enabled": self.thinking_enabled,
                 "vision_attached": metrics.vision_attached,
+                "vision_mode": self.vision_mode,
+                "vision_reason": vision_decision.reason,
                 "chunking_enabled": use_chunking,
                 "vision_preview_b64": image_b64 or "",
             }
@@ -341,7 +398,16 @@ class TurnManager:
 
         try:
             # ── Stage 1: STT ────────────────────────────────────────────────
-            if user_text is None:
+            proactive_cue = ""
+            if is_proactive:
+                metrics.stt_ms = 0.0
+                proactive_cue = (
+                    f"[Proactive visual check ({proactive_reason}). Look at the current camera frame. "
+                    "If something interesting, funny, or helpful just happened worth commenting on out loud, "
+                    "respond naturally in character in 1-2 short spoken sentences. "
+                    "If nothing needs commentary, reply with the exact token [PASS] and nothing else.]"
+                )
+            elif user_text is None:
                 assert pcm16 is not None
                 stt_req_id = f"th-{turn_id}-stt"
                 metrics.heylook_stt_req_id = stt_req_id
@@ -374,7 +440,7 @@ class TurnManager:
                     }
                 )
 
-            if not user_text:
+            if not is_proactive and not user_text:
                 metrics.e2e_turn_ms = round((time.perf_counter() - self._turn_t0) * 1000.0, 1)
                 await self._emit(
                     {
@@ -385,10 +451,15 @@ class TurnManager:
                 )
                 return
 
-            self.history.append({"role": "user", "content": user_text})
-            # Keep conversation window bounded for predictable KV/RAM cost
-            if len(self.history) > 16:
-                self.history = self.history[-16:]
+            if is_proactive:
+                llm_messages = list(self.history) + [{"role": "user", "content": proactive_cue}]
+            else:
+                assert user_text is not None
+                self.history.append({"role": "user", "content": user_text})
+                # Keep conversation window bounded for predictable KV/RAM cost
+                if len(self.history) > 16:
+                    self.history = self.history[-16:]
+                llm_messages = list(self.history)
 
             # ── Stage 2+3+4 overlapped: LLM -> SpeechChunker -> TTS -> 4090 ──
             async def tts_and_render_worker() -> None:
@@ -533,10 +604,13 @@ class TurnManager:
             llm_req_id = f"th-{turn_id}-llm"
             self._active_heylook_req_id = llm_req_id
             metrics.heylook_request_id = llm_req_id
+            pass_gate_open = not is_proactive
+            pass_prefix_buf = ""
+            proactive_passed = False
             try:
                 async for ev in self._llm.stream_turn(
                     system_prompt=effective_system,
-                    messages=list(self.history),
+                    messages=llm_messages,
                     model=self.model,
                     thinking_enabled=self.thinking_enabled,
                     thinking_budget_tokens=self.thinking_budget_tokens,
@@ -589,12 +663,27 @@ class TurnManager:
                             reasoning_watchdog.cancel()
                         if metrics.llm_ttft_ms is None:
                             metrics.llm_ttft_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
-                        assistant_chunks.append(ev.text)
+                        if not pass_gate_open:
+                            pass_prefix_buf += ev.text
+                            stripped = pass_prefix_buf.lstrip()
+                            upper = stripped.upper()
+                            if upper.startswith("[PASS]"):
+                                proactive_passed = True
+                                break
+                            if not stripped or "[PASS]".startswith(upper):
+                                continue
+                            # Definitely not [PASS]; release buffered prefix into TTS/UI
+                            pass_gate_open = True
+                            emit_delta = pass_prefix_buf
+                            pass_prefix_buf = ""
+                        else:
+                            emit_delta = ev.text
+                        assistant_chunks.append(emit_delta)
                         await self._emit(
-                            {"type": "llm_text", "turn_id": turn_id, "delta": ev.text}
+                            {"type": "llm_text", "turn_id": turn_id, "delta": emit_delta}
                         )
                         if use_chunking:
-                            for ready in chunker.push(ev.text):
+                            for ready in chunker.push(emit_delta):
                                 await tts_queue.put((clause_idx, ready))
                                 clause_idx += 1
                     elif ev.kind == "usage":
@@ -629,6 +718,37 @@ class TurnManager:
                     except asyncio.CancelledError:
                         pass
 
+            if is_proactive and not pass_gate_open and not proactive_passed:
+                leftover = pass_prefix_buf.strip()
+                if not leftover or leftover.upper().startswith("[PASS]"):
+                    proactive_passed = True
+                else:
+                    pass_gate_open = True
+                    assistant_chunks.append(pass_prefix_buf)
+                    await self._emit(
+                        {"type": "llm_text", "turn_id": turn_id, "delta": pass_prefix_buf}
+                    )
+                    if use_chunking:
+                        for ready in chunker.push(pass_prefix_buf):
+                            await tts_queue.put((clause_idx, ready))
+                            clause_idx += 1
+
+            if proactive_passed:
+                final_status = "passed"
+                metrics.llm_total_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
+                await tts_queue.put(None)
+                await tts_worker_task
+                metrics.e2e_turn_ms = round((time.perf_counter() - self._turn_t0) * 1000.0, 1)
+                await self._emit(
+                    {
+                        "type": "vision_passed",
+                        "turn_id": turn_id,
+                        "reason": proactive_reason or "proactive",
+                        "metrics": metrics.model_dump(),
+                    }
+                )
+                return
+
             if use_chunking:
                 trailing = chunker.flush()
                 if trailing:
@@ -645,6 +765,12 @@ class TurnManager:
             full_thinking = "".join(assistant_thinking_chunks).strip()
             full_reply = "".join(assistant_chunks).strip()
             if full_reply:
+                if is_proactive:
+                    self.history.append(
+                        {"role": "user", "content": f"[Proactive visual observation: {proactive_reason}]"}
+                    )
+                    if len(self.history) > 16:
+                        self.history = self.history[-16:]
                 if full_thinking:
                     # Replay thinking blocks in multi-turn history so heylook preserves KV prefixes
                     self.history.append(
@@ -708,7 +834,7 @@ class TurnManager:
                 }
             )
         finally:
-            if self._on_turn_finished is not None and user_text:
+            if self._on_turn_finished is not None and (user_text or is_proactive):
                 try:
                     await self._on_turn_finished(
                         {

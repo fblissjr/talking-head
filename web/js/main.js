@@ -86,6 +86,7 @@ const els = {
   chunkingToggle: $("chunking-toggle"),
   thinkingToggle: $("thinking-toggle"),
   visionToggle: $("vision-toggle"),
+  visionModeSelect: $("vision-mode-select"),
   inpaintBoxToggle: $("inpaint-box-toggle"),
   systemPrompt: $("system-prompt"),
   rmsFill: $("rms-fill"),
@@ -265,6 +266,7 @@ const wsClient = createWsClient({
 
       case "vad_speech_start":
         audioCtrl.setDuckGain(1.0);
+        callCtrl.pushWebcamFrame({ force: true });
         xrayCtrl.logEvent(`VAD speech_start (rms=${msg.rms})`);
         break;
 
@@ -289,6 +291,7 @@ const wsClient = createWsClient({
         break;
 
       case "vad_utterance_ready":
+        callCtrl.pushWebcamFrame({ force: true });
         xrayCtrl.logEvent(`VAD utterance_ready (${msg.duration_ms} ms)`);
         break;
 
@@ -298,7 +301,10 @@ const wsClient = createWsClient({
         activeTurnId = msg.turn_id;
         clauseCount = 0;
         els.turnIdLabel.textContent = `turn: ${msg.turn_id}`;
-        els.wireStt.textContent = "Transcribing...";
+        els.wireStt.textContent =
+          msg.trigger_kind === "proactive_vision"
+            ? "[Proactive visual check...]"
+            : "Transcribing...";
         els.wireThinking.textContent = msg.thinking_enabled ? "" : "(disabled)";
         els.wireSpoken.textContent = "";
         els.clauseList.innerHTML = "";
@@ -312,7 +318,18 @@ const wsClient = createWsClient({
           els.wireVisionImg.classList.add("hidden");
         }
         xrayCtrl.updateMetrics({});
-        xrayCtrl.logEvent(`turn_start ${msg.turn_id}`);
+        xrayCtrl.logEvent(
+          `turn_start ${msg.turn_id} (${msg.trigger_kind || "turn"}${msg.vision_reason ? ", " + msg.vision_reason : ""})`
+        );
+        break;
+
+      case "vision_passed":
+        audioCtrl.setTurnInFlight(false);
+        if (activeTurnId === msg.turn_id) activeTurnId = null;
+        els.turnIdLabel.textContent = `pass: ${msg.turn_id}`;
+        els.wireStt.textContent = `[PASS] (${msg.reason || "silent"})`;
+        xrayCtrl.updateMetrics(msg.metrics);
+        xrayCtrl.logEvent(`Proactive check [PASS] (${msg.reason || "silent"})`);
         break;
 
       case "stt_result":
@@ -376,7 +393,8 @@ const webrtcCtrl = createWebRTCController({
 xrayCtrl = createXrayController({
   els,
   sendJson: wsClient.sendJson,
-  onToggleWebcam: (en) => callCtrl.toggleWebcam(en),
+  onToggleWebcam: (en, modeOverride) => callCtrl.toggleWebcam(en, modeOverride),
+  onSetVisionMode: (mode) => callCtrl.setVisionMode(mode),
 });
 
 callCtrl = createCallController({

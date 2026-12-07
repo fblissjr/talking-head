@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import Counter
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+import cv2
 import httpx
 import numpy as np
 import pytest
@@ -28,6 +31,7 @@ from talking_head.config import (
     HeylookConfig,
     OrchestratorConfig,
     RendererConfig,
+    StorageConfig,
     STTConfig,
     TTSConfig,
     VADConfig,
@@ -36,7 +40,7 @@ from talking_head.db import BlobStore, Database, Repository
 from talking_head.orchestrator.app import create_orchestrator_app
 from talking_head.orchestrator.dreamer import parse_dream_memories
 from talking_head.orchestrator.turn_manager import TurnManager
-from talking_head.orchestrator.vad import TurnEndpointDetector
+from talking_head.orchestrator.vad import TurnEndpointDetector, calibrate_noise_floor
 from talking_head.renderer.flashhead_backend import FlashHeadLiteBackend
 from talking_head.renderer.mock_backend import MockAvatarBackend
 from talking_head.renderer.server import create_renderer_app
@@ -496,3 +500,146 @@ def test_renderer_ws_serializes_configure_with_audio_chunks() -> None:
             assert seen_before and seen_before[-1]["is_turn_final"] is True
             assert saw_inpaint_idle is True
             assert all(f.get("inpaint_bbox") is not None for f in seen_after)
+
+
+def test_no_duplicate_fastapi_routes(tmp_path: Path) -> None:
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=tmp_path / "data",
+    )
+    keys = [
+        (getattr(r, "path", None), tuple(sorted(getattr(r, "methods", ()) or ())))
+        for r in app.routes
+    ]
+    dups = {k: v for k, v in Counter(keys).items() if v > 1}
+    assert dups == {}
+
+
+def test_shared_vad_sessions_loaded_once_and_per_session_silero_isolated(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import talking_head.orchestrator.app as app_mod
+
+    load_calls = 0
+
+    class _FakeSileroSession:
+        def get_inputs(self) -> list[Any]:
+            return []
+
+        def run(self, _out: Any, feed: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+            return np.array([[0.1]], dtype=np.float32), feed["state"]
+
+    class _FakeSmartTurn:
+        def predict_complete_prob(self, _audio: np.ndarray) -> float:
+            return 0.9
+
+    fake_silero_sess = _FakeSileroSession()
+    fake_smart_turn = _FakeSmartTurn()
+
+    def fake_load_shared(_cfg: VADConfig) -> tuple[Any, Any]:
+        nonlocal load_calls
+        load_calls += 1
+        return fake_silero_sess, fake_smart_turn
+
+    monkeypatch.setattr(app_mod, "load_shared_vad_sessions", fake_load_shared)
+
+    created_silero_ids: list[int] = []
+    created_smart_turns: list[Any] = []
+    orig_det = app_mod.TurnEndpointDetector
+
+    def tracking_detector(*args: Any, **kwargs: Any) -> Any:
+        det = orig_det(*args, **kwargs)
+        created_silero_ids.append(id(det._silero))
+        created_smart_turns.append(det._smart_turn)
+        return det
+
+    monkeypatch.setattr(app_mod, "TurnEndpointDetector", tracking_detector)
+
+    cfg = AppConfig(
+        vad=VADConfig(
+            backend="silero_smart_turn",
+            silero_onnx_path="dummy_silero.onnx",
+            smart_turn_onnx_path="dummy_st.onnx",
+        )
+    ).with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/session") as ws1:
+            assert ws1.receive_json()["type"] == "session_ready"
+        with client.websocket_connect("/ws/session") as ws2:
+            assert ws2.receive_json()["type"] == "session_ready"
+
+    assert load_calls == 1
+    assert len(created_silero_ids) == 2
+    assert created_silero_ids[0] != created_silero_ids[1]
+    assert created_smart_turns == [fake_smart_turn, fake_smart_turn]
+
+
+def test_calibrate_noise_floor_computes_silero_barge_in_threshold() -> None:
+    quiet_pcm = (np.ones(16000, dtype=np.float32) * 0.003 * 32767.0).astype("<i2").tobytes()
+    noisy_pcm = (np.ones(16000, dtype=np.float32) * 0.04 * 32767.0).astype("<i2").tobytes()
+
+    q_cal = calibrate_noise_floor(quiet_pcm, sample_rate=16000)
+    n_cal = calibrate_noise_floor(noisy_pcm, sample_rate=16000)
+
+    assert "silero_barge_in_threshold" in q_cal
+    assert "silero_barge_in_threshold" in n_cal
+    assert n_cal["silero_barge_in_threshold"] > q_cal["silero_barge_in_threshold"]
+
+
+def test_persona_switch_preserves_configured_default_tts_voice(tmp_path: Path) -> None:
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(default_persona="dirk", auto_dream_on_close=False),
+        tts=TTSConfig(backend="mock", voice="ryan"),
+    ).with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+            assert ready["tts_voice"] == "ryan"
+
+            ws.send_json({"type": "set_config", "character_id": "teacher"})
+            while True:
+                msg = ws.receive_json()
+                if msg["type"] == "config_updated":
+                    assert msg["persona"]["id"] == "teacher"
+                    assert msg["tts_voice"] == "ryan"
+                    break
+
+
+def test_store_vision_snapshots_persists_webcam_snap_blob(tmp_path: Path) -> None:
+    img = np.full((64, 64, 3), 140, dtype=np.uint8)
+    ok, enc = cv2.imencode(".jpg", img)
+    assert ok
+    jpeg_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+
+    for enabled, expected_blob in ((True, True), (False, False)):
+        sub_dir = tmp_path / f"snap_{enabled}"
+        cfg = AppConfig(
+            orchestrator=OrchestratorConfig(auto_dream_on_close=False),
+            storage=StorageConfig(data_dir=str(sub_dir), store_vision_snapshots=enabled),
+        ).with_mock_mode()
+        app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=sub_dir)
+        with TestClient(app) as client:
+            with client.websocket_connect("/ws/session") as ws:
+                assert ws.receive_json()["type"] == "session_ready"
+                ws.send_json({"type": "set_config", "vision_enabled": True, "vision_mode": "show_and_tell"})
+                ws.send_json({"type": "webcam_frame", "jpeg_b64": jpeg_b64})
+                ws.send_json({"type": "text_turn", "text": "What do you see?"})
+                while True:
+                    if ws.receive_json()["type"] == "turn_complete":
+                        break
+
+        with sqlite3.connect(str(sub_dir / "talking_head.db")) as conn:
+            trow = conn.execute("SELECT vision_blob_sha256 FROM turns LIMIT 1").fetchone()
+            assert trow is not None
+            if expected_blob:
+                assert trow[0]
+                brow = conn.execute(
+                    "SELECT kind, mime_type FROM media_blobs WHERE sha256 = ?", (trow[0],)
+                ).fetchone()
+                assert brow == ("webcam_snap", "image/jpeg")
+            else:
+                assert trow[0] is None

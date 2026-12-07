@@ -95,14 +95,19 @@ timeout_seconds = 30.0
 # "energy" (always available, zero deps) or "silero_smart_turn" (requires `uv sync --extra vad`)
 backend = "energy"
 silence_ms = 650
-min_speech_ms = 220
+min_speech_ms = 260
 # Circular pre-roll buffer kept before speech_start so initial consonants are not clipped.
 pre_roll_ms = 250
-rms_threshold = 0.015
+rms_threshold = 0.028
+# Open-speaker echo/barge-in guards while avatar audio plays back.
+barge_in_rms_multiplier = 2.4
+barge_in_min_speech_ms = 220
 # Optional Silero VAD v5/v6 ONNX path (run `bash scripts/setup_vad.sh`; falls back to RMS if empty)
 silero_onnx_path = ""
 # e.g. "models/vad/silero_vad.onnx"
 silero_threshold = 0.5
+silero_barge_in_threshold = 0.78
+barge_in_grace_ms = 350
 # Pipecat Smart Turn v3.2 ONNX path (downloaded by `bash scripts/setup_vad.sh`)
 smart_turn_onnx_path = ""
 # e.g. "models/vad/smart-turn-v3.2-cpu.onnx"
@@ -146,6 +151,7 @@ store_vision_snapshots = false
 
 [auth]
 # "none" = local family profile switcher; "trusted_proxy" = read identity from Caddy + Authelia forward_auth headers.
+# Note: Caddy terminates HTTPS externally and reverse-proxies plain HTTP to [orchestrator].host:port.
 mode = "none"
 # When mode = "trusted_proxy", startup refuses empty trusted_proxy_ips or empty proxy secret:
 # set trusted_proxy_ips = ["<caddy-proxy-ip>/32"] and either proxy_secret_file,

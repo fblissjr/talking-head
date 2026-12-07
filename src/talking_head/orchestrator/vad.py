@@ -250,6 +250,7 @@ def calibrate_noise_floor(pcm16: bytes, sample_rate: int = _SR) -> dict[str, flo
             "ambient_db": -44.4,
             "rms_threshold": 0.015,
             "barge_in_rms_multiplier": 2.4,
+            "silero_barge_in_threshold": 0.78,
         }
     samples = np.frombuffer(pcm16[:n_even], dtype="<i2").astype(np.float32) / 32768.0
     win = max(160, int(round(sample_rate * 0.032)))
@@ -265,13 +266,39 @@ def calibrate_noise_floor(pcm16: bytes, sample_rate: int = _SR) -> dict[str, flo
     ambient_db = round(20.0 * math.log10(max(p90_rms, 1e-6)), 1)
     rms_threshold = round(max(0.008, min(0.08, p90_rms * 2.8)), 5)
     barge_in_mult = round(max(2.2, min(4.5, 2.2 + p90_rms * 20.0)), 2)
+    silero_barge = round(max(0.65, min(0.92, 0.72 + p90_rms * 4.0)), 2)
     return {
         "median_rms": round(median_rms, 5),
         "p90_rms": round(p90_rms, 5),
         "ambient_db": ambient_db,
         "rms_threshold": rms_threshold,
         "barge_in_rms_multiplier": barge_in_mult,
+        "silero_barge_in_threshold": silero_barge,
     }
+
+
+def load_shared_vad_sessions(config: VADConfig) -> tuple[Any | None, SmartTurnV3Onnx | None]:
+    """Pre-load shared CPU ONNX sessions once at startup so WS connects don't block."""
+    if config.backend != "silero_smart_turn":
+        return None, None
+    if not config.smart_turn_onnx_path:
+        raise RuntimeError(
+            "vad.backend='silero_smart_turn' requires [vad].smart_turn_onnx_path "
+            "(e.g. smart-turn-v3.2-cpu.onnx from huggingface.co/pipecat-ai/smart-turn-v3)."
+        )
+    try:
+        import onnxruntime as _ort  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "vad.backend='silero_smart_turn' requires onnxruntime (`uv sync --extra vad`)."
+        ) from exc
+    smart_turn = SmartTurnV3Onnx.from_path(config.smart_turn_onnx_path)
+    silero_session = (
+        SileroVADOnnx.from_path(config.silero_onnx_path)._session
+        if config.silero_onnx_path
+        else None
+    )
+    return silero_session, smart_turn
 
 
 class TurnEndpointDetector:

@@ -892,6 +892,7 @@ class TurnManager:
                             "thinking_text": full_thinking,
                             "status": final_status,
                             "abort_reason": self._abort_reason,
+                            "vision_b64": image_b64,
                             "metrics": metrics,
                         }
                     )

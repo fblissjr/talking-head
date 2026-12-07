@@ -58,7 +58,12 @@ from talking_head.logging_setup import configure_logging, normalize_log_level, u
 from talking_head.orchestrator.dreamer import DreamBusyError, MemoryDreamer
 from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
-from talking_head.orchestrator.vad import TurnEndpointDetector, calibrate_noise_floor
+from talking_head.orchestrator.vad import (
+    SileroVADOnnx,
+    TurnEndpointDetector,
+    calibrate_noise_floor,
+    load_shared_vad_sessions,
+)
 from talking_head.protocol import DEFAULT_PERSONAS
 from talking_head.renderer.base import create_renderer_backend
 from talking_head.transport.webrtc import MediaSyncBridge, WebRTCManager
@@ -360,6 +365,7 @@ def create_orchestrator_app(
         "shutting_down": False,
     }
     dream_tasks: set[asyncio.Task[Any]] = set()
+    shared_vad: dict[str, Any] = {"silero_session": None, "smart_turn": None}
     dreamer = MemoryDreamer(
         repo=repo,
         llm=llm,
@@ -562,6 +568,10 @@ def create_orchestrator_app(
     async def lifespan(_app: FastAPI):
         db.migrate()
         repo.seed_defaults()
+        if config.vad.backend == "silero_smart_turn":
+            sil_sess, st_runner = await asyncio.to_thread(load_shared_vad_sessions, config.vad)
+            shared_vad["silero_session"] = sil_sess
+            shared_vad["smart_turn"] = st_runner
         audio_preload_task: asyncio.Task[None] | None = None
         if config.heylook.backend != "mock" and config.orchestrator.auto_tune_runtime:
             try:
@@ -1024,25 +1034,6 @@ def create_orchestrator_app(
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    @app.post("/api/characters/{character_id}/dream")
-    async def dream_character_memories(
-        character_id: str, request: Request, req: DreamRequest | None = None
-    ) -> dict[str, Any]:
-        target_profile = _scoped_profile_id(request, req.profile_id if req else None)
-        try:
-            return await dreamer.dream(character_id, profile_id=target_profile, job_type="manual")
-        except NotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except DreamBusyError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    @app.get("/api/characters/{character_id}/dream-jobs")
-    async def list_character_dream_jobs(
-        character_id: str, request: Request, profile_id: str = "family"
-    ) -> dict[str, Any]:
-        target_profile = _scoped_profile_id(request, profile_id)
-        return {"jobs": repo.list_dream_jobs(character_id, target_profile)}
-
     @app.delete("/api/characters/{character_id}")
     async def archive_character(character_id: str, row_version: int, request: Request) -> dict[str, Any]:
         existing = repo.get_character(character_id)
@@ -1057,25 +1048,6 @@ def create_orchestrator_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    @app.post("/api/characters/{character_id}/dream")
-    async def dream_character_memories(
-        character_id: str, request: Request, req: DreamRequest | None = None
-    ) -> dict[str, Any]:
-        target_profile = _scoped_profile_id(request, req.profile_id if req else None)
-        try:
-            return await dreamer.dream(character_id, profile_id=target_profile, job_type="manual")
-        except NotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except DreamBusyError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    @app.get("/api/characters/{character_id}/dream-jobs")
-    async def list_character_dream_jobs(
-        character_id: str, request: Request, profile_id: str = "family"
-    ) -> dict[str, Any]:
-        target_profile = _scoped_profile_id(request, profile_id)
-        return {"jobs": repo.list_dream_jobs(character_id, target_profile)}
 
     @app.get("/api/characters/{character_id}/versions")
     async def list_character_versions(character_id: str) -> dict[str, Any]:
@@ -1099,25 +1071,6 @@ def create_orchestrator_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    @app.post("/api/characters/{character_id}/dream")
-    async def dream_character_memories(
-        character_id: str, request: Request, req: DreamRequest | None = None
-    ) -> dict[str, Any]:
-        target_profile = _scoped_profile_id(request, req.profile_id if req else None)
-        try:
-            return await dreamer.dream(character_id, profile_id=target_profile, job_type="manual")
-        except NotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except DreamBusyError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    @app.get("/api/characters/{character_id}/dream-jobs")
-    async def list_character_dream_jobs(
-        character_id: str, request: Request, profile_id: str = "family"
-    ) -> dict[str, Any]:
-        target_profile = _scoped_profile_id(request, profile_id)
-        return {"jobs": repo.list_dream_jobs(character_id, target_profile)}
 
     @app.post("/api/ingest/media")
     async def ingest_media(
@@ -1739,6 +1692,19 @@ def create_orchestrator_app(
                 "ptt",
             ):
                 session_completed_turns += 1
+            snap_sha: str | None = None
+            raw_vision = record.get("vision_b64")
+            if config.storage.store_vision_snapshots and isinstance(raw_vision, str) and raw_vision:
+                try:
+                    raw_img, mime = _decode_data_url(raw_vision)
+                    snap_sha = blobs.put_bytes(
+                        raw_img,
+                        kind="webcam_snap",
+                        mime_type=mime,
+                        ext=_ext_for_mime(mime),
+                    )
+                except ValueError as exc:
+                    logger.debug("Skipping non-image vision snapshot persistence: %s", exc)
             repo.record_turn(
                 turn_id=record["turn_id"],
                 session_id=session_id,
@@ -1751,6 +1717,7 @@ def create_orchestrator_app(
                 status=record["status"],
                 abort_reason=record["abort_reason"],
                 metrics=record["metrics"],
+                vision_blob_sha256=snap_sha,
             )
 
         def _memories_for_turn() -> list[str]:
@@ -1840,7 +1807,10 @@ def create_orchestrator_app(
             await emit({"type": "config_updated", **_session_config_fields()})
 
         vad_cfg = config.vad.model_copy(deep=True)
-        vad = TurnEndpointDetector(vad_cfg)
+        sil_sess = shared_vad.get("silero_session")
+        sil_runner = SileroVADOnnx(sil_sess, sample_rate=16000) if sil_sess is not None else None
+        st_runner = shared_vad.get("smart_turn")
+        vad = TurnEndpointDetector(vad_cfg, silero_runner=sil_runner, smart_turn_runner=st_runner)
         bridge = MediaSyncBridge(target_fps=config.renderer.target_fps)
         ptt_active = False
         ptt_buf = bytearray()
@@ -1875,6 +1845,7 @@ def create_orchestrator_app(
                     cal = calibrate_noise_floor(raw_cal, sample_rate=16000)
                     vad_cfg.rms_threshold = cal["rms_threshold"]
                     vad_cfg.barge_in_rms_multiplier = cal["barge_in_rms_multiplier"]
+                    vad_cfg.silero_barge_in_threshold = cal["silero_barge_in_threshold"]
                     await emit({"type": "room_calibrated", **cal})
                 return
             if ptt_active:
@@ -2010,10 +1981,15 @@ def create_orchestrator_app(
                         round_idx: int,
                     ) -> None:
                         target_tts, target_voice = await _sync_persona_voice(persona_obj)
+                        eff_voice = (
+                            target_voice
+                            if (persona_obj.voice_mode == "cloned_voice" or target_voice != "default")
+                            else (config.tts.voice or "default")
+                        )
                         if target_tts:
                             manager.tts_model = target_tts
-                        manager.tts_voice = target_voice
-                        manager.set_persona(persona_obj.model_copy(update={"voice": target_voice}))
+                        manager.tts_voice = eff_voice
+                        manager.set_persona(persona_obj.model_copy(update={"voice": eff_voice}))
                         session_state["character_id"] = char_row["id"] if char_row else None
                         session_state["character_version_id"] = (
                             char_row["active_version_id"] if char_row else None
@@ -2163,6 +2139,7 @@ def create_orchestrator_app(
                     cal = calibrate_noise_floor(pcm, sample_rate=16000)
                     vad_cfg.rms_threshold = cal["rms_threshold"]
                     vad_cfg.barge_in_rms_multiplier = cal["barge_in_rms_multiplier"]
+                    vad_cfg.silero_barge_in_threshold = cal["silero_barge_in_threshold"]
                     logger.info(
                         "Room calibrated session=%s ambient_db=%.1f rms_threshold=%.5f mult=%.2f",
                         session_id,
@@ -2325,10 +2302,20 @@ def create_orchestrator_app(
                                 next_persona = repo.to_persona(char_row["id"])
                                 if next_persona is not None:
                                     target_tts, target_voice = await _sync_persona_voice(next_persona)
+                                    eff_voice = (
+                                        target_voice
+                                        if (
+                                            next_persona.voice_mode == "cloned_voice"
+                                            or target_voice != "default"
+                                        )
+                                        else (config.tts.voice or "default")
+                                    )
                                     if target_tts:
                                         manager.tts_model = target_tts
-                                    manager.tts_voice = target_voice
-                                    next_persona = next_persona.model_copy(update={"voice": target_voice})
+                                    manager.tts_voice = eff_voice
+                                    next_persona = next_persona.model_copy(
+                                        update={"voice": eff_voice}
+                                    )
                                     manager.set_persona(next_persona)
                                     session_state["character_id"] = char_row["id"]
                                     session_state["character_version_id"] = char_row["active_version_id"]

@@ -984,6 +984,7 @@ class Repository:
         status: str,
         abort_reason: str | None,
         metrics: TurnMetrics,
+        vision_blob_sha256: str | None = None,
     ) -> None:
         now = utc_now_iso()
         with self._db.write_tx() as conn:
@@ -991,11 +992,13 @@ class Repository:
                 """
                 INSERT INTO turns(
                     id, session_id, seq_num, character_version_id, trigger_kind,
-                    user_text, assistant_text, thinking_text, status, abort_reason, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    user_text, assistant_text, thinking_text, vision_blob_sha256,
+                    status, abort_reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     assistant_text = excluded.assistant_text,
                     thinking_text = excluded.thinking_text,
+                    vision_blob_sha256 = COALESCE(excluded.vision_blob_sha256, turns.vision_blob_sha256),
                     status = excluded.status,
                     abort_reason = excluded.abort_reason
                 """,
@@ -1008,6 +1011,7 @@ class Repository:
                     user_text,
                     assistant_text,
                     thinking_text,
+                    vision_blob_sha256,
                     status,
                     abort_reason,
                     now,

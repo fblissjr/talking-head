@@ -35,6 +35,7 @@ from talking_head.clients.heylook import (
     HeylookMessagesClient,
     HeylookModelInfo,
     resolve_heylook_api_key,
+    select_best_tts_model,
     select_best_voice_model,
 )
 from talking_head.config import (
@@ -265,6 +266,10 @@ class RuntimeProfile:
     audio_on_heylook: bool = False
     audio_stt_models: list[str] = field(default_factory=list)
     audio_tts_models: list[str] = field(default_factory=list)
+    recommended_stt_model: str = ""
+    recommended_tts_model: str = ""
+    recommended_tts_sample_rate: int | None = None
+    recommended_tts_voices: list[str] = field(default_factory=list)
     selected_model: str = ""
     resident_models: list[str] = field(default_factory=list)
     resident_memory_mb: float | None = None
@@ -388,6 +393,17 @@ async def resolve_runtime_profile(
         profile.audio_tts_models = [m.id for m in infos if m.supports_tts]
         if profile.audio_stt_models or profile.audio_tts_models:
             profile.audio_on_heylook = True
+        if profile.audio_stt_models:
+            profile.recommended_stt_model = profile.audio_stt_models[0]
+        best_tts = select_best_tts_model(
+            infos,
+            resident=profile.resident_models,
+            prefer_voice_cloning=bool(cfg.tts.ref_audio_path.strip()),
+        )
+        if best_tts is not None:
+            profile.recommended_tts_model = best_tts.id
+            profile.recommended_tts_sample_rate = best_tts.audio_sample_rate
+            profile.recommended_tts_voices = list(best_tts.audio_voices)
 
         requested = model_override or cfg.heylook.model
         chosen: HeylookModelInfo | None = None
@@ -468,17 +484,25 @@ def apply_runtime_profile(cfg: AppConfig, profile: RuntimeProfile) -> dict[str, 
 
     # If heylook exposes native audio routes and user hasn't explicitly configured STT/TTS URLs
     if profile.audio_on_heylook:
+        stt_model = profile.recommended_stt_model or (
+            profile.audio_stt_models[0] if profile.audio_stt_models else ""
+        )
+        tts_model = profile.recommended_tts_model or (
+            profile.audio_tts_models[0] if profile.audio_tts_models else ""
+        )
         if not cfg.is_explicit("stt", "base_url") and not cfg.is_explicit("stt", "backend"):
             cfg.stt.backend = "heylook_audio"
             cfg.stt.base_url = cfg.heylook.base_url
-            if profile.audio_stt_models and not cfg.is_explicit("stt", "model"):
-                cfg.stt.model = profile.audio_stt_models[0]
+            if stt_model and not cfg.is_explicit("stt", "model"):
+                cfg.stt.model = stt_model
             applied["stt.backend"] = "heylook_audio"
         if not cfg.is_explicit("tts", "base_url") and not cfg.is_explicit("tts", "backend"):
             cfg.tts.backend = "heylook_audio"
             cfg.tts.base_url = cfg.heylook.base_url
-            if profile.audio_tts_models and not cfg.is_explicit("tts", "model"):
-                cfg.tts.model = profile.audio_tts_models[0]
+            if tts_model and not cfg.is_explicit("tts", "model"):
+                cfg.tts.model = tts_model
+            if profile.recommended_tts_sample_rate and not cfg.is_explicit("tts", "sample_rate"):
+                cfg.tts.sample_rate = profile.recommended_tts_sample_rate
             applied["tts.backend"] = "heylook_audio"
 
     return applied
@@ -531,20 +555,28 @@ def _make_probe_jpeg_b64(edge: int = 384) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-async def _probe_tts_ttfa(cfg: AppConfig) -> tuple[float | None, bool | None]:
-    if cfg.tts.backend == "mock":
+async def _probe_tts_ttfa(
+    cfg: AppConfig,
+    *,
+    backend_override: str | None = None,
+    base_url_override: str | None = None,
+    model_override: str | None = None,
+) -> tuple[float | None, bool | None]:
+    backend = backend_override or cfg.tts.backend
+    if backend == "mock":
         return None, None
     headers: dict[str, str] = {}
     if cfg.tts.api_key:
         headers["x-api-key"] = cfg.tts.api_key
-    elif cfg.tts.backend == "heylook_audio":
-        key = resolve_heylook_api_key()
+    elif backend == "heylook_audio":
+        key = resolve_heylook_api_key(cfg.heylook.api_key)
         if key:
             headers["x-api-key"] = key
 
-    base = cfg.tts.base_url.rstrip("/")
+    base = (base_url_override or cfg.tts.base_url).rstrip("/")
+    model = model_override or cfg.tts.model
     try:
-        async with httpx.AsyncClient(base_url=base, headers=headers, timeout=12.0) as hc:
+        async with httpx.AsyncClient(base_url=base, headers=headers, timeout=20.0) as hc:
             t0 = time.perf_counter()
             ttfa_ms: float | None = None
             head = b""
@@ -552,7 +584,7 @@ async def _probe_tts_ttfa(cfg: AppConfig) -> tuple[float | None, bool | None]:
                 "POST",
                 "/v1/audio/speech",
                 json={
-                    "model": cfg.tts.model,
+                    "model": model,
                     "input": "Hello there.",
                     "voice": cfg.tts.voice,
                     "response_format": "pcm",
@@ -716,7 +748,35 @@ async def run_empirical_tune(
             hist_load_ms = None
 
         if probe_tts:
-            metrics.tts_ttfa_ms, metrics.tts_raw_pcm = await _probe_tts_ttfa(cfg)
+            # If heylook exposes native audio and user did not force a different non-mock server,
+            # warm-load the audio model (non-evicting in heylook v2.0.312+) and measure real TTFA.
+            if (
+                client is not None
+                and profile.audio_on_heylook
+                and profile.recommended_tts_model
+                and (
+                    cfg.tts.backend == "heylook_audio"
+                    or (cfg.tts.backend == "mock" and not cfg.is_explicit("tts", "backend"))
+                )
+            ):
+                tts_model = (
+                    cfg.tts.model
+                    if cfg.is_explicit("tts", "model") and cfg.tts.model
+                    else profile.recommended_tts_model
+                )
+                if tts_model not in profile.resident_models:
+                    try:
+                        await client.load_model(tts_model, warm=True)
+                    except Exception:
+                        pass
+                metrics.tts_ttfa_ms, metrics.tts_raw_pcm = await _probe_tts_ttfa(
+                    cfg,
+                    backend_override="heylook_audio",
+                    base_url_override=cfg.heylook.base_url,
+                    model_override=tts_model,
+                )
+            else:
+                metrics.tts_ttfa_ms, metrics.tts_raw_pcm = await _probe_tts_ttfa(cfg)
         metrics.renderer_backend, metrics.renderer_vram_mb = await _probe_renderer_health(cfg)
     finally:
         if client is not None:
@@ -757,16 +817,27 @@ async def run_empirical_tune(
     }
 
     if profile.audio_on_heylook:
-        if profile.audio_stt_models:
+        stt_model = profile.recommended_stt_model or (
+            profile.audio_stt_models[0] if profile.audio_stt_models else ""
+        )
+        tts_model = profile.recommended_tts_model or (
+            profile.audio_tts_models[0] if profile.audio_tts_models else ""
+        )
+        if stt_model:
             tuned_sections["stt"] = {
                 "backend": "heylook_audio",
-                "model": profile.audio_stt_models[0],
+                "base_url": cfg.heylook.base_url,
+                "model": stt_model,
             }
-        if profile.audio_tts_models:
-            tuned_sections["tts"] = {
+        if tts_model:
+            tts_sec: dict[str, Any] = {
                 "backend": "heylook_audio",
-                "model": profile.audio_tts_models[0],
+                "base_url": cfg.heylook.base_url,
+                "model": tts_model,
             }
+            if profile.recommended_tts_sample_rate:
+                tts_sec["sample_rate"] = profile.recommended_tts_sample_rate
+            tuned_sections["tts"] = tts_sec
 
     if profile.recommended_renderer:
         tuned_sections["renderer"] = dict(profile.recommended_renderer)

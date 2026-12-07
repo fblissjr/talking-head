@@ -156,6 +156,26 @@ class HeylookModelInfo:
         return "tts" in self.capabilities
 
     @property
+    def supports_tts_streaming(self) -> bool:
+        return "tts_streaming" in self.capabilities or bool(
+            (self.audio_engine or {}).get("supports_streaming_pcm")
+        )
+
+    @property
+    def audio_voices(self) -> list[str]:
+        raw = (self.audio_engine or {}).get("voices")
+        return [str(v) for v in raw] if isinstance(raw, list) else []
+
+    @property
+    def audio_sample_rate(self) -> int | None:
+        raw = (self.audio_engine or {}).get("sample_rate")
+        return int(raw) if isinstance(raw, (int, float)) and raw > 0 else None
+
+    @property
+    def tts_model_type(self) -> str:
+        return str((self.audio_engine or {}).get("tts_model_type") or "").lower()
+
+    @property
     def is_diffusion(self) -> bool:
         return self.decoding_mode == "diffusion" or "diffusion" in self.id.lower()
 
@@ -244,6 +264,45 @@ def select_best_voice_model(
         return (score, -idx)
 
     return max(enumerate(chat_models), key=_score)[1]
+
+
+def select_best_tts_model(
+    infos: list[HeylookModelInfo],
+    *,
+    resident: list[str] | None = None,
+    prefer_voice_cloning: bool = False,
+) -> HeylookModelInfo | None:
+    """Rank TTS models from `/v1/models` for consistent multi-clause avatar speech.
+
+    Prefers streaming PCM16 models with deterministic voices (CustomVoice built-in
+    speakers or Base models with server-side `<model_dir>/voices/` clips) over
+    unconditioned Base checkpoints that randomize speaker identity per clause.
+    """
+    tts_models = [m for m in infos if m.supports_tts]
+    if not tts_models:
+        return None
+
+    resident_set = set(resident or [])
+
+    def _score(idx_model: tuple[int, HeylookModelInfo]) -> tuple[float, int]:
+        idx, m = idx_model
+        score = 0.0
+        if m.supports_tts_streaming:
+            score += 20.0
+        if prefer_voice_cloning:
+            if "voice_cloning" in m.capabilities or bool((m.audio_engine or {}).get("supports_ref_audio")):
+                score += 40.0
+        else:
+            # Deterministic voice across SpeechChunker clauses is critical for avatars
+            if m.audio_voices:
+                score += 30.0
+            if m.tts_model_type == "custom_voice":
+                score += 10.0
+        if m.id in resident_set:
+            score += 10.0
+        return (score, -idx)
+
+    return max(enumerate(tts_models), key=_score)[1]
 
 
 @dataclass

@@ -124,8 +124,21 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
             if runtime_state["loading_model"] == model_id:
                 runtime_state["loading_model"] = None
 
+    async def _preload_audio_models_bg(model_ids: list[str]) -> None:
+        """Warm-load heylook STT/TTS models into the isolated non-evicting audio worker."""
+        if not isinstance(llm, HeylookMessagesClient):
+            return
+        for mid in model_ids:
+            try:
+                await llm.ensure_model_loaded(mid, warm=True)
+            except Exception as exc:
+                await _broadcast(
+                    {"type": "error", "message": f"Audio model preload failed ({mid}): {exc}"}
+                )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        audio_preload_task: asyncio.Task[None] | None = None
         if config.heylook.backend != "mock" and config.orchestrator.auto_tune_runtime:
             try:
                 hl_client = llm if isinstance(llm, HeylookMessagesClient) else None
@@ -143,27 +156,45 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                     await clients["tts"].aclose()
                     clients["tts"] = create_tts_client(config.tts)
 
-                if (
-                    config.heylook.preload_on_start
-                    and isinstance(llm, HeylookMessagesClient)
-                    and profile.selected_model
-                    and profile.selected_model not in profile.resident_models
-                ):
-                    runtime_state["preload_task"] = asyncio.create_task(
-                        _preload_model_bg(profile.selected_model)
-                    )
+                if config.heylook.preload_on_start and isinstance(llm, HeylookMessagesClient):
+                    if (
+                        profile.selected_model
+                        and profile.selected_model not in profile.resident_models
+                    ):
+                        runtime_state["preload_task"] = asyncio.create_task(
+                            _preload_model_bg(profile.selected_model)
+                        )
+                    # Non-evicting audio worker warm-load (heylook v2.0.311+)
+                    cold_audio: list[str] = []
+                    if (
+                        config.stt.backend == "heylook_audio"
+                        and config.stt.model
+                        and config.stt.model in profile.audio_stt_models
+                        and config.stt.model not in profile.resident_models
+                    ):
+                        cold_audio.append(config.stt.model)
+                    if (
+                        config.tts.backend == "heylook_audio"
+                        and config.tts.model
+                        and config.tts.model in profile.audio_tts_models
+                        and config.tts.model not in profile.resident_models
+                        and config.tts.model not in cold_audio
+                    ):
+                        cold_audio.append(config.tts.model)
+                    if cold_audio:
+                        audio_preload_task = asyncio.create_task(_preload_audio_models_bg(cold_audio))
             except Exception as exc:
                 runtime_state["profile_error"] = str(exc)
 
         yield
 
-        preload_task = runtime_state.get("preload_task")
-        if preload_task is not None and not preload_task.done():
-            preload_task.cancel()
-            try:
-                await preload_task
-            except asyncio.CancelledError:
-                pass
+        for task in (runtime_state.get("preload_task"), audio_preload_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         await webrtc.aclose()
         await llm.aclose()
         await clients["stt"].aclose()

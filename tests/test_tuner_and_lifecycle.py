@@ -482,3 +482,167 @@ async def test_resolve_runtime_profile_audio_detection_is_accurate() -> None:
             assert prof.audio_on_heylook is has_audio
         finally:
             await client.aclose()
+
+
+def test_select_best_tts_model_prefers_custom_voice_and_deterministic_voices() -> None:
+    from talking_head.clients.heylook import select_best_tts_model
+
+    base_no_voices = HeylookModelInfo.from_api_dict(
+        {
+            "id": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            "provider": "mlx",
+            "capabilities": ["tts", "tts_streaming", "voice_cloning"],
+            "engine": {
+                "audio": {
+                    "kind": "tts",
+                    "tts_model_type": "base",
+                    "sample_rate": 24000,
+                    "supports_streaming_pcm": True,
+                    "supports_ref_audio": True,
+                    "voices": [],
+                }
+            },
+        }
+    )
+    custom_voice = HeylookModelInfo.from_api_dict(
+        {
+            "id": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "provider": "mlx",
+            "capabilities": ["tts", "tts_streaming"],
+            "engine": {
+                "audio": {
+                    "kind": "tts",
+                    "tts_model_type": "custom_voice",
+                    "sample_rate": 24000,
+                    "supports_streaming_pcm": True,
+                    "supports_ref_audio": False,
+                    "voices": ["aiden", "ryan", "serena", "vivian"],
+                }
+            },
+        }
+    )
+    # Without ref_audio cloning, CustomVoice beats unconditioned Base
+    picked = select_best_tts_model([base_no_voices, custom_voice])
+    assert picked is not None and picked.id == "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+    assert picked.audio_sample_rate == 24000
+    assert "serena" in picked.audio_voices
+
+    # With ref_audio cloning requested, Base (supports_ref_audio=True) wins
+    cloner = select_best_tts_model([base_no_voices, custom_voice], prefer_voice_cloning=True)
+    assert cloner is not None and cloner.id == "Qwen3-TTS-12Hz-1.7B-Base-bf16"
+
+
+def test_heylook_audio_inherits_heylook_base_url_when_unset(tmp_path: Path) -> None:
+    user_toml = tmp_path / "talking-head.toml"
+    user_toml.write_text(
+        """
+[heylook]
+base_url = "https://heylook.example.test"
+
+[stt]
+backend = "heylook_audio"
+
+[tts]
+backend = "heylook_audio"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(user_toml)
+    assert cfg.stt.base_url == "https://heylook.example.test"
+    assert cfg.tts.base_url == "https://heylook.example.test"
+
+
+@pytest.mark.asyncio
+async def test_v20312_audio_discovery_and_tuned_overlay_includes_base_url() -> None:
+    from talking_head.tuner import resolve_runtime_profile
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={
+                    "server_version": "2.0.312",
+                    "endpoints": {
+                        "messages": {"endpoint": "/v1/messages"},
+                        "audio_transcriptions": {"endpoint": "/v1/audio/transcriptions"},
+                        "audio_speech": {
+                            "endpoint": "/v1/audio/speech",
+                            "supports_streaming_pcm": True,
+                        },
+                    },
+                },
+            )
+        if request.url.path == "/v1/system/metrics":
+            return httpx.Response(200, json={"system": {"ram_total_gb": 192.0}, "models": {}})
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "Qwen4-35B-A3B-MLX-8bit", "provider": "mlx", "capabilities": ["chat", "vision"]},
+                        {
+                            "id": "parakeet-tdt-0.6b-v3",
+                            "provider": "mlx",
+                            "capabilities": ["stt"],
+                            "engine": {"audio": {"kind": "stt", "sample_rate": 16000}},
+                        },
+                        {
+                            "id": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+                            "provider": "mlx",
+                            "capabilities": ["tts", "tts_streaming", "voice_cloning"],
+                            "engine": {
+                                "audio": {
+                                    "kind": "tts",
+                                    "tts_model_type": "base",
+                                    "sample_rate": 24000,
+                                    "supports_streaming_pcm": True,
+                                    "supports_ref_audio": True,
+                                    "voices": [],
+                                }
+                            },
+                        },
+                        {
+                            "id": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+                            "provider": "mlx",
+                            "capabilities": ["tts", "tts_streaming"],
+                            "engine": {
+                                "audio": {
+                                    "kind": "tts",
+                                    "tts_model_type": "custom_voice",
+                                    "sample_rate": 24000,
+                                    "supports_streaming_pcm": True,
+                                    "supports_ref_audio": False,
+                                    "voices": ["serena", "ryan"],
+                                }
+                            },
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = AppConfig(heylook=HeylookConfig(base_url="https://heylook.example.test"))
+    client = HeylookMessagesClient(cfg.heylook)
+    await client.aclose()
+    client._client = httpx.AsyncClient(
+        base_url="https://heylook.example.test",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        prof = await resolve_runtime_profile(cfg, llm=client)
+        assert prof.audio_on_heylook is True
+        assert prof.recommended_stt_model == "parakeet-tdt-0.6b-v3"
+        assert prof.recommended_tts_model == "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+        assert prof.recommended_tts_sample_rate == 24000
+        assert prof.recommended_tts_voices == ["serena", "ryan"]
+        assert prof.selected_model == "Qwen4-35B-A3B-MLX-8bit"
+        apply_runtime_profile(cfg, prof)
+        assert cfg.stt.backend == "heylook_audio"
+        assert cfg.stt.base_url == "https://heylook.example.test"
+        assert cfg.stt.model == "parakeet-tdt-0.6b-v3"
+        assert cfg.tts.backend == "heylook_audio"
+        assert cfg.tts.base_url == "https://heylook.example.test"
+        assert cfg.tts.model == "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+        assert cfg.tts.sample_rate == 24000
+    finally:
+        await client.aclose()

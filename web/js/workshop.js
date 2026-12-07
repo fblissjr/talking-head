@@ -1,14 +1,17 @@
 import {
   activateCharacterVersion,
   createCharacter,
+  createCharacterMemory,
   exportCharacterBundle,
   fetchCharacter,
+  fetchCharacterMemories,
   fetchCharacters,
   fetchCharacterVersions,
   patchCharacter,
+  patchMemory,
 } from "./api.js";
 
-export function createWorkshopController({ els, sendJson, logEvent, onCastUpdated, onCallCharacter }) {
+export function createWorkshopController({ els, sendJson, logEvent, getProfileId, onCastUpdated, onCallCharacter }) {
   let catalog = [];
   let selectedChar = null;
   let pendingPortraitB64 = null;
@@ -93,8 +96,43 @@ export function createWorkshopController({ els, sendJson, logEvent, onCastUpdate
     }
 
     renderGrid();
-    await loadVersions(char.id);
+    await Promise.all([loadVersions(char.id), loadMemories(char.id)]);
     setStatus("loaded");
+  }
+
+  async function loadMemories(charId) {
+    if (!els.wsMemoriesList) return;
+    const pid = typeof getProfileId === "function" ? getProfileId() : "family";
+    const data = await fetchCharacterMemories(charId, pid);
+    const items = Array.isArray(data.memories) ? data.memories : [];
+    els.wsMemoriesList.innerHTML = "";
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted mono";
+      empty.textContent = "No active memories for this caller profile yet.";
+      els.wsMemoriesList.appendChild(empty);
+      return;
+    }
+    items.forEach((m) => {
+      const row = document.createElement("div");
+      row.className = "memory-row";
+      const txt = document.createElement("span");
+      txt.textContent = m.fact_text;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-ghost btn-sm";
+      btn.textContent = "Archive";
+      btn.addEventListener("click", async () => {
+        try {
+          await patchMemory(m.id, { row_version: m.row_version, active: false });
+          await loadMemories(charId);
+        } catch (err) {
+          setStatus(`memory error: ${err.message}`);
+        }
+      });
+      row.append(txt, btn);
+      els.wsMemoriesList.appendChild(row);
+    });
   }
 
   async function loadVersions(charId) {
@@ -204,6 +242,23 @@ export function createWorkshopController({ els, sendJson, logEvent, onCastUpdate
       }
     });
 
+    if (els.wsMemoryAddBtn && els.wsMemoryInput) {
+      els.wsMemoryAddBtn.addEventListener("click", async () => {
+        if (!selectedChar) return;
+        const fact = els.wsMemoryInput.value.trim();
+        if (!fact) return;
+        const pid = typeof getProfileId === "function" ? getProfileId() : "family";
+        try {
+          await createCharacterMemory(selectedChar.id, { fact_text: fact, profile_id: pid });
+          els.wsMemoryInput.value = "";
+          await loadMemories(selectedChar.id);
+          logEvent(`Added caller memory for ${selectedChar.display_name}`);
+        } catch (err) {
+          setStatus(`memory error: ${err.message}`);
+        }
+      });
+    }
+
     els.wsCallNowBtn.addEventListener("click", () => {
       if (!selectedChar) return;
       sendJson({ type: "set_config", character_id: selectedChar.id });
@@ -211,5 +266,9 @@ export function createWorkshopController({ els, sendJson, logEvent, onCastUpdate
     });
   }
 
-  return { bindEvents, refreshCatalog };
+  return {
+    bindEvents,
+    refreshCatalog,
+    reloadMemories: () => (selectedChar ? loadMemories(selectedChar.id) : Promise.resolve()),
+  };
 }

@@ -129,14 +129,25 @@ def extract_whisper_mel_8s(audio_16k: np.ndarray) -> np.ndarray:
 
 
 class SileroVADOnnx:
-    """Streaming Silero VAD v5 ONNX runner (512-sample / 32 ms frames @ 16 kHz)."""
+    """Streaming Silero VAD v5/v6 ONNX runner (512-sample / 32 ms frames @ 16 kHz)."""
 
     WINDOW_SAMPLES = 512
 
-    def __init__(self, session: Any, *, sample_rate: int = _SR) -> None:
+    def __init__(
+        self,
+        session: Any,
+        *,
+        sample_rate: int = _SR,
+        context_samples: int | None = None,
+    ) -> None:
         self._session = session
         self._sr = sample_rate
+        if context_samples is None:
+            # Real onnxruntime Silero v5/v6 models expect 64 context samples @ 16 kHz (576 total).
+            context_samples = (64 if sample_rate == 16000 else 32) if hasattr(session, "get_inputs") else 0
+        self._context_samples = max(0, int(context_samples))
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros((1, self._context_samples), dtype=np.float32)
         self._pending = np.zeros(0, dtype=np.float32)
         self._last_prob: float = 0.0
 
@@ -152,6 +163,7 @@ class SileroVADOnnx:
 
     def reset(self) -> None:
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros((1, self._context_samples), dtype=np.float32)
         self._pending = np.zeros(0, dtype=np.float32)
         self._last_prob = 0.0
 
@@ -167,11 +179,18 @@ class SileroVADOnnx:
         offset = 0
         while offset + self.WINDOW_SAMPLES <= len(buf):
             win = buf[offset : offset + self.WINDOW_SAMPLES].reshape(1, self.WINDOW_SAMPLES)
+            model_in = (
+                np.concatenate([self._context, win], axis=1)
+                if self._context_samples > 0
+                else win
+            )
             out_prob, new_state = self._session.run(
                 None,
-                {"input": win, "state": self._state, "sr": sr_in},
+                {"input": model_in, "state": self._state, "sr": sr_in},
             )
             self._state = new_state
+            if self._context_samples > 0:
+                self._context = win[:, -self._context_samples :]
             prob = float(np.asarray(out_prob).reshape(-1)[0])
             max_prob = max(max_prob, prob)
             self._last_prob = prob

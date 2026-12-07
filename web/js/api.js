@@ -1,11 +1,11 @@
 import { getStored } from "./storage.js";
 
-function profileHeaders() {
+export function profileHeaders() {
   const pid = getStored("profile_id", "family");
   return pid ? { "X-Profile-Id": pid } : {};
 }
 
-function triggerAuthReload() {
+export function triggerAuthReload() {
   try {
     const last = Number(sessionStorage.getItem("th_auth_reload_ts") || "0");
     const now = Date.now();
@@ -118,6 +118,28 @@ export function activateCharacterVersion(characterId, versionId, rowVersion) {
 export function exportCharacterBundle(characterId) {
   return reqJson(`/api/characters/${encodeURIComponent(characterId)}/export`, {
     method: "POST",
+  });
+}
+
+export function fetchCharacterMemories(characterId, profileId = "family") {
+  return reqJson(
+    `/api/characters/${encodeURIComponent(characterId)}/memories?profile_id=${encodeURIComponent(profileId)}`
+  );
+}
+
+export function createCharacterMemory(characterId, payload) {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}/memories`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function patchMemory(memoryId, payload) {
+  return reqJson(`/api/memories/${encodeURIComponent(memoryId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
   });
 }
 

@@ -1,3 +1,5 @@
+import { profileHeaders, triggerAuthReload } from "./api.js";
+
 export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onStateChange }) {
   let pc = null;
   let webrtcActive = false;
@@ -38,7 +40,11 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
     avatarVideoEl.classList.remove("is-live");
     onStateChange?.(false);
     if (notifyServer && currentSessionId) {
-      fetch(`/api/webrtc/${encodeURIComponent(currentSessionId)}`, { method: "DELETE" }).catch(() => {});
+      fetch(`/api/webrtc/${encodeURIComponent(currentSessionId)}`, {
+        method: "DELETE",
+        redirect: "manual",
+        headers: profileHeaders(),
+      }).catch(() => {});
     }
   }
 
@@ -85,13 +91,18 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
 
       const resp = await fetch("/api/webrtc/offer", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        redirect: "manual",
+        headers: { ...profileHeaders(), "Content-Type": "application/json" },
         body: JSON.stringify({
           session_id: sid,
           sdp: peer.localDescription.sdp,
           type: peer.localDescription.type,
         }),
       });
+      if (resp.type === "opaqueredirect" || resp.status === 401 || resp.status === 403) {
+        triggerAuthReload();
+        return false;
+      }
       if (!resp.ok) {
         const msg = await resp.text();
         throw new Error(`HTTP ${resp.status}: ${msg.slice(0, 160)}`);

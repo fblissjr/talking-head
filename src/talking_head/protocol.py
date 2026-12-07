@@ -46,6 +46,7 @@ class Persona(BaseModel):
     system_prompt: str
     voice: str = "default"
     tts_instruct: str = ""
+    tts_overrides: dict[str, Any] = Field(default_factory=dict)
     speech_speed: float = 1.0
     speech_pitch_semitones: float = 0.0
     voice_fx_preset: str = "none"

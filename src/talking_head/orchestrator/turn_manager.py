@@ -64,6 +64,7 @@ class TurnManager:
         presence_penalty: float | None = UNSET,
         layer_contrast: float | None = UNSET,
         on_turn_finished: TurnFinishedCallback | None = None,
+        memories_provider: Callable[[], list[str]] | None = None,
     ) -> None:
         self._llm = llm
         self._stt = stt
@@ -94,6 +95,7 @@ class TurnManager:
         self.presence_penalty = presence_penalty
         self.layer_contrast = layer_contrast
         self._on_turn_finished = on_turn_finished
+        self._memories_provider = memories_provider
 
         self.history: list[dict[str, Any]] = []
         self._active_task: asyncio.Task[None] | None = None
@@ -413,12 +415,24 @@ class TurnManager:
                         voice_fx_preset=self.persona.voice_fx_preset,
                     )
                     dsp: AudioDSPProcessor | None = None
+                    tts_kwargs: dict[str, Any] = {
+                        "voice": self.effective_voice(),
+                        "model": self.tts_model,
+                        "instruct": self.effective_tts_instruct(),
+                        "request_id": tts_req_id,
+                    }
+                    for opt_key in (
+                        "language",
+                        "temperature",
+                        "top_p",
+                        "repetition_penalty",
+                        "streaming_interval",
+                    ):
+                        if opt_key in self.persona.tts_overrides and self.persona.tts_overrides[opt_key] is not None:
+                            tts_kwargs[opt_key] = self.persona.tts_overrides[opt_key]
                     async for audio in self._tts.synthesize_stream(
                         clause_text,
-                        voice=self.effective_voice(),
-                        model=self.tts_model,
-                        instruct=self.effective_tts_instruct(),
-                        request_id=tts_req_id,
+                        **tts_kwargs,
                     ):
                         last_sample_rate = audio.sample_rate
                         if dsp is None and not dsp_cfg.is_identity():
@@ -502,12 +516,26 @@ class TurnManager:
                     }
                 )
 
+            effective_system = self.persona.system_prompt
+            if self._memories_provider is not None:
+                try:
+                    raw_facts = self._memories_provider() or []
+                except Exception as exc:
+                    logger.debug("memories_provider failed: %s", exc)
+                    raw_facts = []
+                facts = [str(f).strip() for f in raw_facts if str(f).strip()][:12]
+                if facts:
+                    effective_system = (
+                        f"{effective_system.rstrip()}\n\nKnown facts about this caller:\n"
+                        + "\n".join(f"- {f}" for f in facts)
+                    )
+
             llm_req_id = f"th-{turn_id}-llm"
             self._active_heylook_req_id = llm_req_id
             metrics.heylook_request_id = llm_req_id
             try:
                 async for ev in self._llm.stream_turn(
-                    system_prompt=self.persona.system_prompt,
+                    system_prompt=effective_system,
                     messages=list(self.history),
                     model=self.model,
                     thinking_enabled=self.thinking_enabled,

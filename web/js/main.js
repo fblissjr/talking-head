@@ -1,4 +1,4 @@
-import { createProfile, fetchMe, fetchPersonas, fetchProfiles } from "./api.js";
+import { createProfile, fetchMe, fetchPersonas, fetchProfiles, triggerAuthReload } from "./api.js";
 import { createAudioController } from "./audio.js";
 import { createCallController } from "./call.js";
 import { getStored, setStored } from "./storage.js";
@@ -119,6 +119,9 @@ const els = {
   wsExportBtn: $("ws-export-btn"),
   wsCallNowBtn: $("ws-call-now-btn"),
   wsVersionsList: $("ws-versions-list"),
+  wsMemoriesList: $("ws-memories-list"),
+  wsMemoryInput: $("ws-memory-input"),
+  wsMemoryAddBtn: $("ws-memory-add-btn"),
 };
 
 let sessionId = null;
@@ -174,6 +177,7 @@ let callCtrl = null;
 let xrayCtrl = null;
 
 const wsClient = createWsClient({
+  getProfileId: () => getStored("profile_id", "family"),
   onOpen: () => {
     els.connDot.classList.add("ok");
     xrayCtrl.logEvent("Connected to orchestrator /ws/session");
@@ -389,6 +393,7 @@ const workshopCtrl = createWorkshopController({
   els,
   sendJson: wsClient.sendJson,
   logEvent: (m) => xrayCtrl.logEvent(m),
+  getProfileId: () => getStored("profile_id", "family"),
   onCastUpdated: (chars) => {
     latestCharacters = chars;
     callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
@@ -435,6 +440,8 @@ async function loadProfilesPicker() {
 els.profileSelect.addEventListener("change", () => {
   setStored("profile_id", els.profileSelect.value);
   xrayCtrl.logEvent(`Switched profile -> ${els.profileSelect.value}`);
+  wsClient.reconnect();
+  workshopCtrl.reloadMemories().catch(() => {});
 });
 
 els.addProfileBtn.addEventListener("click", async () => {
@@ -451,6 +458,24 @@ els.toggleXrayBtn.addEventListener("click", () => setXray(!xrayOn));
 
 document.addEventListener("pointerdown", () => {
   userInteracted = true;
+});
+
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState !== "visible") return;
+  try {
+    const probe = await fetch("/api/me", { redirect: "manual", cache: "no-store" });
+    if (probe.status === 401 || probe.status === 403 || probe.type === "opaqueredirect") {
+      triggerAuthReload();
+      return;
+    }
+  } catch (_) {}
+  const ctx = audioCtrl.getAudioContext();
+  if (ctx && ctx.state === "suspended") {
+    ctx.resume().catch(() => {});
+  }
+  if (webrtcCtrl.isActive() && els.avatarVideo.srcObject && els.avatarVideo.paused) {
+    els.avatarVideo.play().catch(() => {});
+  }
 });
 
 callCtrl.bindEvents();

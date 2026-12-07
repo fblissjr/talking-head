@@ -622,6 +622,11 @@ class Repository:
             return None
         v = char["active_version"]
         qtts = (v.get("engine_overrides") or {}).get("qwen3_tts") or {}
+        tts_overrides = {
+            k: qtts[k]
+            for k in ("language", "temperature", "top_p", "repetition_penalty", "streaming_interval")
+            if k in qtts and qtts[k] is not None
+        }
         return Persona(
             id=char["slug"],
             name=v["name"],
@@ -629,6 +634,7 @@ class Repository:
             system_prompt=v["system_prompt"],
             voice=v["voice_id"] or "default",
             tts_instruct=str(qtts.get("instruct") or ""),
+            tts_overrides=tts_overrides,
             speech_speed=float(v.get("speech_speed") or 1.0),
             speech_pitch_semitones=float(v.get("speech_pitch_semitones") or 0.0),
             voice_fx_preset=str(v.get("voice_fx_preset") or "none"),
@@ -869,6 +875,26 @@ class Repository:
                 "UPDATE sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
                 (utc_now_iso(), session_id),
             )
+
+    def update_session(self, session_id: str, **fields: Any) -> None:
+        allowed = {
+            "character_id",
+            "character_version_id",
+            "conversation_engine",
+            "audio_env_preset",
+            "vision_mode",
+            "transport_mode",
+            "active_llm_model",
+            "active_tts_model",
+            "active_renderer",
+        }
+        updates = [(k, v) for k, v in fields.items() if k in allowed]
+        if not updates:
+            return
+        set_clause = ", ".join(f"{k} = ?" for k, _ in updates)
+        params = [v for _, v in updates] + [session_id]
+        with self._db.write_tx() as conn:
+            conn.execute(f"UPDATE sessions SET {set_clause} WHERE id = ?", params)
 
     def record_turn(
         self,

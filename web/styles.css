@@ -24,7 +24,7 @@ body {
   background: var(--bg);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
 }
@@ -48,7 +48,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 10px 16px;
-  padding: 10px 18px;
+  padding: calc(10px + env(safe-area-inset-top, 0px)) calc(18px + env(safe-area-inset-right, 0px)) 10px calc(18px + env(safe-area-inset-left, 0px));
   border-bottom: 1px solid var(--border);
   background: rgba(17, 21, 32, 0.9);
   backdrop-filter: blur(8px);
@@ -985,6 +985,44 @@ select:disabled {
   font-weight: 600;
 }
 
+#ptt-btn {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.memories-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 160px;
+  overflow-y: auto;
+  margin-bottom: 8px;
+}
+
+.memory-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.memory-add-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.memory-add-row input {
+  flex: 1;
+}
+
 @media (max-width: 1120px) {
   .workshop-pane {
     grid-template-columns: 1fr;
@@ -995,7 +1033,7 @@ select:disabled {
   .workspace,
   .workspace:has(.workshop-pane:not(.hidden)) {
     grid-template-columns: 1fr;
-    padding: 12px;
+    padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px));
   }
   .video-shell {
     max-height: 68dvh;
@@ -1013,5 +1051,17 @@ select:disabled {
   input[type="number"],
   .field input[type="text"] {
     font-size: 16px;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar {
+    padding: calc(8px + env(safe-area-inset-top, 0px)) calc(12px + env(safe-area-inset-right, 0px)) 8px calc(12px + env(safe-area-inset-left, 0px));
+  }
+  .backend-pills {
+    display: none;
+  }
+  .video-shell {
+    max-height: 62dvh;
   }
 }

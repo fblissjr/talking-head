@@ -40,9 +40,6 @@ export function createCallController({
   let webcamTimer = null;
   let pushWebcamFrameFn = null;
   let pttRecording = false;
-  let pttChunks = [];
-  let calibrating = false;
-  let calChunks = [];
   let audioEnv = getStored("audio_env", "speakers") || "speakers";
 
   function applyAudioEnvUi(env) {
@@ -120,18 +117,10 @@ export function createCallController({
       micSink = zeroGain;
 
       const handlePcmBuffer = (buf) => {
-        if (calibrating) {
-          calChunks.push(new Int16Array(buf.slice(0)));
-          return;
-        }
         if (!micActive) return;
-        if (pttRecording) {
-          pttChunks.push(new Int16Array(buf.slice(0)));
-          return;
-        }
-        if (audioEnv === "ptt") return;
+        if (!pttRecording && audioEnv === "ptt") return;
         // Fix WS headphone barge-in: only half-duplex gate when NOT wearing headphones
-        if (audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
+        if (!pttRecording && audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
           return;
         }
         sendJson({ type: "audio_pcm", pcm16_b64: int16BufferToBase64(buf) });
@@ -269,58 +258,69 @@ export function createCallController({
 
     if (els.calibrateBtn) {
       els.calibrateBtn.addEventListener("click", async () => {
-        if (calibrating) return;
+        if (els.calibrateBtn.disabled) return;
         const origLabel = els.calibrateBtn.textContent;
         els.calibrateBtn.disabled = true;
         els.calibrateBtn.textContent = "Calibrating (1.5s)...";
         try {
-          if (micActive && micNode) {
-            calChunks = [];
-            calibrating = true;
-            await new Promise((r) => setTimeout(r, 1500));
-            calibrating = false;
-            const total = calChunks.reduce((acc, a) => acc + a.length, 0);
-            const merged = new Int16Array(total);
-            let off = 0;
-            for (const c of calChunks) {
-              merged.set(c, off);
-              off += c.length;
-            }
-            calChunks = [];
-            sendJson({ type: "calibrate_room", pcm16_b64: int16BufferToBase64(merged.buffer), sample_rate: 16000 });
+          if (micActive) {
+            // Reuses live WebRTC or AudioWorklet mic stream cleanly (safe for iOS AVAudioSession)
+            sendJson({ type: "start_calibrate_room", duration_ms: 1500 });
+            await new Promise((r) => setTimeout(r, 1700));
+            logEvent("Calibrating room noise floor via live mic stream...");
           } else {
             const tempStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, channelCount: 1 } });
             const ctx = audioCtrl.ensureAudioContext();
             if (ctx.state === "suspended") await ctx.resume();
             const src = ctx.createMediaStreamSource(tempStream);
-            const proc = ctx.createScriptProcessor(4096, 1, 1);
-            const parts = [];
-            proc.onaudioprocess = (e) => {
-              parts.push(new Float32Array(e.inputBuffer.getChannelData(0)));
-            };
             const zero = ctx.createGain();
             zero.gain.value = 0.0;
-            src.connect(proc);
-            proc.connect(zero);
             zero.connect(ctx.destination);
+            const pcmChunks = [];
+            const floatParts = [];
+            let node = null;
+            if (ctx.audioWorklet) {
+              if (!micWorkletLoaded) {
+                await ctx.audioWorklet.addModule("/static/pcm-worklet.js");
+                micWorkletLoaded = true;
+              }
+              node = new AudioWorkletNode(ctx, "pcm16-downsampler");
+              node.port.onmessage = (ev) => pcmChunks.push(new Int16Array(ev.data.slice(0)));
+            } else {
+              node = ctx.createScriptProcessor(4096, 1, 1);
+              node.onaudioprocess = (e) => {
+                floatParts.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+              };
+            }
+            src.connect(node);
+            node.connect(zero);
             await new Promise((r) => setTimeout(r, 1500));
-            proc.disconnect();
+            node.disconnect();
             zero.disconnect();
             src.disconnect();
             tempStream.getTracks().forEach((t) => t.stop());
-            const totalF = parts.reduce((acc, a) => acc + a.length, 0);
-            const flat = new Float32Array(totalF);
-            let foff = 0;
-            for (const p of parts) {
-              flat.set(p, foff);
-              foff += p.length;
+            if (pcmChunks.length > 0) {
+              const total = pcmChunks.reduce((acc, a) => acc + a.length, 0);
+              const merged = new Int16Array(total);
+              let off = 0;
+              for (const c of pcmChunks) {
+                merged.set(c, off);
+                off += c.length;
+              }
+              sendJson({ type: "calibrate_room", pcm16_b64: int16BufferToBase64(merged.buffer), sample_rate: 16000 });
+            } else {
+              const totalF = floatParts.reduce((acc, a) => acc + a.length, 0);
+              const flat = new Float32Array(totalF);
+              let foff = 0;
+              for (const p of floatParts) {
+                flat.set(p, foff);
+                foff += p.length;
+              }
+              sendJson({ type: "calibrate_room", pcm16_b64: downsampleTo16kPcm16(flat, ctx.sampleRate), sample_rate: 16000 });
             }
-            sendJson({ type: "calibrate_room", pcm16_b64: downsampleTo16kPcm16(flat, ctx.sampleRate), sample_rate: 16000 });
+            logEvent("Sent 1.5s room silence sample for VAD calibration");
           }
-          logEvent("Sent 1.5s room silence sample for VAD calibration");
         } catch (err) {
-          calibrating = false;
-          calChunks = [];
           logEvent(`Room calibration failed: ${err.message}`);
         } finally {
           els.calibrateBtn.disabled = false;
@@ -330,29 +330,22 @@ export function createCallController({
     }
 
     if (els.pttBtn) {
-      const startPtt = async () => {
+      const startPtt = async (ev) => {
+        if (ev && ev.preventDefault) ev.preventDefault();
+        onUserInteracted();
         if (!micActive) await toggleMic();
-        pttChunks = [];
         pttRecording = true;
+        sendJson({ type: "ptt_start" });
         els.pttBtn.classList.add("active");
         els.pttBtn.textContent = "Listening... Release to Send";
       };
-      const stopPtt = () => {
+      const stopPtt = (ev) => {
+        if (ev && ev.preventDefault) ev.preventDefault();
         if (!pttRecording) return;
         pttRecording = false;
         els.pttBtn.classList.remove("active");
         els.pttBtn.textContent = "Hold to Talk";
-        const total = pttChunks.reduce((acc, a) => acc + a.length, 0);
-        if (total > 1600) {
-          const merged = new Int16Array(total);
-          let off = 0;
-          for (const c of pttChunks) {
-            merged.set(c, off);
-            off += c.length;
-          }
-          sendJson({ type: "ptt_audio", pcm16_b64: int16BufferToBase64(merged.buffer), sample_rate: 16000 });
-        }
-        pttChunks = [];
+        sendJson({ type: "ptt_end" });
       };
       els.pttBtn.addEventListener("pointerdown", startPtt);
       els.pttBtn.addEventListener("pointerup", stopPtt);

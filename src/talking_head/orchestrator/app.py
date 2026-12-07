@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
+import numpy as np
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -272,13 +273,21 @@ def create_orchestrator_app(
                 except Exception as exc:
                     logger.debug("Broadcast error: %s", exc)
 
+    def _supports_vision_model(model_id: str) -> bool:
+        if not isinstance(llm, HeylookMessagesClient):
+            return False
+        info = llm.get_cached_model_info(model_id)
+        return bool(info is not None and info.supports_vision)
+
     async def _preload_model_bg(model_id: str) -> None:
         if not isinstance(llm, HeylookMessagesClient):
             return
         runtime_state["loading_model"] = model_id
         await _broadcast({"type": "model_loading", "model": model_id})
         try:
-            _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(model_id, warm=True)
+            _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(
+                model_id, warm=True, warm_vision=_supports_vision_model(model_id)
+            )
             profile = await resolve_runtime_profile(config, llm=llm, model_override=model_id)
             applied = apply_runtime_profile(config, profile)
             runtime_state["profile"] = profile
@@ -599,10 +608,12 @@ def create_orchestrator_app(
         def _on_connected() -> None:
             if active_sessions.get(req.session_id) is sess:
                 manager.set_media_bridge(bridge)
+                repo.update_session(req.session_id, transport_mode="webrtc")
 
         def _on_disconnected() -> None:
             if active_sessions.get(req.session_id) is sess:
                 manager.set_media_bridge(None)
+                repo.update_session(req.session_id, transport_mode="ws_pts")
 
         answer = await webrtc.handle_offer(
             session_id=req.session_id,
@@ -911,6 +922,16 @@ def create_orchestrator_app(
                 metrics=record["metrics"],
             )
 
+        def _memories_for_turn() -> list[str]:
+            char_id = session_state.get("character_id")
+            if not char_id:
+                return []
+            char = repo.get_character(str(char_id))
+            if char is None or not char.get("memory_enabled", True):
+                return []
+            rows = repo.list_memories(str(char_id), profile_id=str(profile["id"]), active_only=True)
+            return [str(r["fact_text"]) for r in rows[:12] if str(r.get("fact_text") or "").strip()]
+
         manager = TurnManager(
             llm=llm,
             stt=clients["stt"],
@@ -940,6 +961,7 @@ def create_orchestrator_app(
             presence_penalty=config.heylook.presence_penalty,
             layer_contrast=config.heylook.layer_contrast,
             on_turn_finished=_persist_turn,
+            memories_provider=_memories_for_turn,
         )
         session_vision_max_edge = config.orchestrator.vision_max_edge
 
@@ -985,8 +1007,39 @@ def create_orchestrator_app(
         vad_cfg = config.vad.model_copy(deep=True)
         vad = TurnEndpointDetector(vad_cfg)
         bridge = MediaSyncBridge(target_fps=config.renderer.target_fps)
+        ptt_active = False
+        ptt_buf = bytearray()
+        max_ptt_bytes = 16000 * 2 * 60
+        cal_active = False
+        cal_target_bytes = 48000
+        cal_buf = bytearray()
 
         async def process_mic_pcm16(pcm: bytes) -> None:
+            nonlocal cal_active, ptt_active
+            if cal_active:
+                cal_buf.extend(pcm)
+                if pcm:
+                    samples = np.frombuffer(pcm[: len(pcm) - (len(pcm) % 2)], dtype="<i2").astype(np.float32) / 32768.0
+                    if len(samples):
+                        await emit({"type": "vad_rms", "rms": round(float(np.sqrt(np.mean(samples * samples))), 5), "speaking": False})
+                if len(cal_buf) >= cal_target_bytes:
+                    cal_active = False
+                    raw_cal = bytes(cal_buf)
+                    cal_buf.clear()
+                    cal = calibrate_noise_floor(raw_cal, sample_rate=16000)
+                    vad_cfg.rms_threshold = cal["rms_threshold"]
+                    vad_cfg.barge_in_rms_multiplier = cal["barge_in_rms_multiplier"]
+                    await emit({"type": "room_calibrated", **cal})
+                return
+            if ptt_active:
+                if len(ptt_buf) < max_ptt_bytes:
+                    ptt_buf.extend(pcm[: max(0, max_ptt_bytes - len(ptt_buf))])
+                if pcm:
+                    samples = np.frombuffer(pcm[: len(pcm) - (len(pcm) % 2)], dtype="<i2").astype(np.float32) / 32768.0
+                    if len(samples):
+                        await emit({"type": "vad_rms", "rms": round(float(np.sqrt(np.mean(samples * samples))), 5), "speaking": True})
+                return
+
             playing = manager.is_speaking_playback(grace_ms=vad_cfg.barge_in_grace_ms)
             for vad_ev in vad.push_pcm16(pcm, speaking_playback=playing):
                 if vad_ev.kind == "rms":
@@ -1082,6 +1135,27 @@ def create_orchestrator_app(
                             pcm = resample_pcm16_bytes(pcm, sr, 16000)
                             sr = 16000
                         await manager.start_audio_turn(pcm, sample_rate=sr)
+
+                elif mtype == "ptt_start":
+                    ptt_active = True
+                    ptt_buf.clear()
+                    vad.reset()
+                    if manager.is_busy:
+                        await manager.abort_active_turn(reason="ptt_barge_in")
+
+                elif mtype == "ptt_end":
+                    ptt_active = False
+                    pcm = bytes(ptt_buf)
+                    ptt_buf.clear()
+                    if len(pcm) >= 3200:
+                        await manager.start_audio_turn(pcm, sample_rate=16000)
+
+                elif mtype == "start_calibrate_room":
+                    dur_ms = max(400, min(5000, int(msg.get("duration_ms") or 1500)))
+                    cal_target_bytes = int(16000 * 2 * (dur_ms / 1000.0))
+                    cal_buf.clear()
+                    cal_active = True
+                    await emit({"type": "calibration_started", "duration_ms": dur_ms})
 
                 elif mtype == "calibrate_room":
                     pcm = base64.b64decode(msg.get("pcm16_b64") or "")
@@ -1179,6 +1253,10 @@ def create_orchestrator_app(
                             )
                         if "vision_enabled" in msg:
                             manager.vision_enabled = bool(msg["vision_enabled"])
+                            repo.update_session(
+                                session_id,
+                                vision_mode="show_and_tell" if manager.vision_enabled else "off",
+                            )
                         if "vision_max_edge" in msg:
                             edge = _parse_opt_int(msg["vision_max_edge"], lo=128, hi=2048)
                             if edge is not None:
@@ -1211,6 +1289,7 @@ def create_orchestrator_app(
                             session_state["audio_env"] = env_name
                             for k, v in _AUDIO_ENV_PRESETS[env_name].items():
                                 setattr(vad_cfg, k, v)
+                            repo.update_session(session_id, audio_env_preset=env_name)
                             logger.info("Updated audio_env=%s session=%s", env_name, session_id)
                         char_lookup = msg.get("character_id") or msg.get("persona_id")
                         if char_lookup:
@@ -1221,6 +1300,11 @@ def create_orchestrator_app(
                                     manager.set_persona(next_persona)
                                     session_state["character_id"] = char_row["id"]
                                     session_state["character_version_id"] = char_row["active_version_id"]
+                                    repo.update_session(
+                                        session_id,
+                                        character_id=char_row["id"],
+                                        character_version_id=char_row["active_version_id"],
+                                    )
                                     portrait_b64 = None
                                     p_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
                                     if p_sha:
@@ -1270,6 +1354,7 @@ def create_orchestrator_app(
                         ):
                             new_tts = msg["tts_model"].strip()
                             manager.tts_model = new_tts
+                            repo.update_session(session_id, active_tts_model=new_tts)
                             if (
                                 isinstance(llm, HeylookMessagesClient)
                                 and config.tts.backend == "heylook_audio"
@@ -1320,13 +1405,14 @@ def create_orchestrator_app(
                         ):
                             new_model = msg["model"].strip()
                             manager.model = new_model
+                            repo.update_session(session_id, active_llm_model=new_model)
                             if isinstance(llm, HeylookMessagesClient):
                                 await emit(
                                     {"type": "model_loading", "model": new_model, "kind": "llm"}
                                 )
                                 try:
                                     _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(
-                                        new_model, warm=True
+                                        new_model, warm=True, warm_vision=_supports_vision_model(new_model)
                                     )
                                     sw_prof = await resolve_runtime_profile(
                                         config, llm=llm, model_override=new_model

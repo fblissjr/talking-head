@@ -11,11 +11,18 @@ function triggerWsAuthReload() {
   }
 }
 
-export function createWsClient({ onOpen, onClose, onMessage }) {
+export function createWsClient({ onOpen, onClose, onMessage, getProfileId }) {
   let ws = null;
+  let reconnectTimer = null;
+  let manualClose = false;
 
   async function handleClose() {
     onClose?.();
+    if (manualClose) {
+      manualClose = false;
+      connect();
+      return;
+    }
     try {
       const probe = await fetch("/api/me", { redirect: "manual", cache: "no-store" });
       if (probe.status === 401 || probe.status === 403 || probe.type === "opaqueredirect") {
@@ -25,12 +32,16 @@ export function createWsClient({ onOpen, onClose, onMessage }) {
     } catch {
       // Network hiccup; fall through to standard reconnect timer.
     }
-    setTimeout(connect, 1500);
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connect, 1500);
   }
 
   function connect() {
+    clearTimeout(reconnectTimer);
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    ws = new WebSocket(`${proto}://${location.host}/ws/session`);
+    const pid = typeof getProfileId === "function" ? getProfileId() : "";
+    const qs = pid ? `?profile_id=${encodeURIComponent(pid)}` : "";
+    ws = new WebSocket(`${proto}://${location.host}/ws/session${qs}`);
 
     ws.onopen = () => {
       onOpen?.();
@@ -44,11 +55,21 @@ export function createWsClient({ onOpen, onClose, onMessage }) {
     };
   }
 
+  function reconnect() {
+    clearTimeout(reconnectTimer);
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      manualClose = true;
+      ws.close();
+      return;
+    }
+    connect();
+  }
+
   function sendJson(obj) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(obj));
     }
   }
 
-  return { connect, sendJson };
+  return { connect, reconnect, sendJson };
 }

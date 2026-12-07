@@ -111,9 +111,7 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
       masterGainNode.gain.setValueAtTime(masterGainNode.gain.value, t);
       masterGainNode.gain.linearRampToValueAtTime(target, t + 0.05);
     }
-    if (avatarVideoEl && avatarVideoEl.srcObject) {
-      avatarVideoEl.volume = target;
-    }
+    // WebRTC video element audio is ducked server-side by MediaSyncBridge.set_duck_gain().
   }
 
   function isAvatarPlayingWsAudio() {

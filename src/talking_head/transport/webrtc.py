@@ -36,6 +36,124 @@ _VAD_AUDIO_SR = 16000
 
 MicCallback = Callable[[bytes], Awaitable[None]]
 
+_NVENC_PROBED: bool | None = None
+_NVENC_PATCHED = False
+_NVENC_OPTIONS: dict[str, str] = {
+    "preset": "p1",
+    "tune": "ull",
+    "zerolatency": "1",
+    "delay": "0",
+    "rc-lookahead": "0",
+    "profile": "baseline",
+    "level": "3.1",
+    "rc": "cbr",
+    "forced-idr": "1",
+}
+
+
+def probe_nvenc_h264() -> bool:
+    """Return True if FFmpeg `h264_nvenc` initializes and encodes a frame on this GPU."""
+    global _NVENC_PROBED
+    if _NVENC_PROBED is not None:
+        return _NVENC_PROBED
+    try:
+        import fractions
+        import av  # type: ignore[import-not-found]
+
+        if "h264_nvenc" not in getattr(av, "codecs_available", set()):
+            _NVENC_PROBED = False
+            return False
+        ctx = av.CodecContext.create("h264_nvenc", "w")
+        ctx.width = 256
+        ctx.height = 256
+        ctx.pix_fmt = "yuv420p"
+        ctx.bit_rate = 500_000
+        ctx.framerate = fractions.Fraction(25, 1)
+        ctx.time_base = fractions.Fraction(1, 25)
+        ctx.max_b_frames = 0
+        ctx.options = dict(_NVENC_OPTIONS)
+        ctx.open()
+        frame = av.VideoFrame.from_ndarray(
+            np.zeros((256, 256, 3), dtype=np.uint8), format="rgb24"
+        ).reformat(format="yuv420p")
+        frame.pts = 0
+        frame.pict_type = av.video.frame.PictureType.I
+        pkts = list(ctx.encode(frame))
+        _NVENC_PROBED = len(pkts) > 0
+    except Exception as exc:
+        logger.debug("h264_nvenc probe unavailable; falling back to libx264: %s", exc)
+        _NVENC_PROBED = False
+    return _NVENC_PROBED
+
+
+def install_nvenc_h264_encoder() -> str:
+    """Upgrade `aiortc`'s H264Encoder to use `h264_nvenc` when verified on CUDA, else `libx264`."""
+    global _NVENC_PATCHED
+    if not is_webrtc_available():
+        return "unavailable"
+    if not probe_nvenc_h264():
+        return "libx264"
+    if _NVENC_PATCHED:
+        return "h264_nvenc"
+
+    import fractions
+    import av  # type: ignore[import-not-found]
+    import aiortc.codecs.h264 as h264_mod  # type: ignore[import-not-found]
+
+    orig_encode_frame = h264_mod.H264Encoder._encode_frame
+
+    def _nvenc_encode_frame(self: Any, frame: Any, force_keyframe: bool) -> Any:
+        if getattr(self, "_nvenc_disabled", False):
+            return orig_encode_frame(self, frame, force_keyframe)
+
+        if self.codec and (
+            frame.width != self.codec.width
+            or frame.height != self.codec.height
+            or abs(self.target_bitrate - self.codec.bit_rate) / max(1, self.codec.bit_rate) > 0.1
+        ):
+            self.reset()
+
+        frame.pict_type = (
+            av.video.frame.PictureType.I if force_keyframe else av.video.frame.PictureType.NONE
+        )
+
+        if self.codec is None:
+            try:
+                ctx = av.CodecContext.create("h264_nvenc", "w")
+                ctx.width = frame.width
+                ctx.height = frame.height
+                ctx.bit_rate = self.target_bitrate
+                ctx.pix_fmt = "yuv420p"
+                ctx.framerate = fractions.Fraction(h264_mod.MAX_FRAME_RATE, 1)
+                ctx.time_base = fractions.Fraction(1, h264_mod.MAX_FRAME_RATE)
+                ctx.max_b_frames = 0
+                ctx.options = dict(_NVENC_OPTIONS)
+                ctx.open()
+                self.codec = ctx
+            except Exception as exc:
+                logger.warning("h264_nvenc init failed at runtime; falling back to libx264: %s", exc)
+                self._nvenc_disabled = True
+                self.codec = None
+                return orig_encode_frame(self, frame, force_keyframe)
+
+        try:
+            data_to_send = b""
+            for package in self.codec.encode(frame):
+                data_to_send += bytes(package)
+            if data_to_send:
+                return self._split_bitstream(data_to_send)
+            return iter(())
+        except Exception as exc:
+            logger.warning("h264_nvenc encode error; falling back to libx264: %s", exc)
+            self._nvenc_disabled = True
+            self.codec = None
+            return orig_encode_frame(self, frame, force_keyframe)
+
+    h264_mod.H264Encoder._encode_frame = _nvenc_encode_frame  # type: ignore[method-assign]
+    _NVENC_PATCHED = True
+    logger.info("WebRTC video encoder configured: h264_nvenc (zero-delay RTX NVENC)")
+    return "h264_nvenc"
+
 
 def is_webrtc_available() -> bool:
     """Return True if optional `aiortc` and `av` packages are importable."""
@@ -288,6 +406,12 @@ class WebRTCManager:
     def available(self) -> bool:
         return is_webrtc_available()
 
+    @property
+    def video_encoder_name(self) -> str:
+        if not self.available:
+            return "unavailable"
+        return "h264_nvenc" if probe_nvenc_h264() else "libx264"
+
     async def handle_offer(
         self,
         *,
@@ -310,8 +434,11 @@ class WebRTCManager:
             MediaStreamTrack,
             RTCConfiguration,
             RTCPeerConnection,
+            RTCRtpSender,
             RTCSessionDescription,
         )
+
+        encoder_name = install_nvenc_h264_encoder()
 
         class AvatarAudioTrack(MediaStreamTrack):
             kind = "audio"
@@ -421,6 +548,17 @@ class WebRTCManager:
         await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=offer_type))
         pc.addTrack(AvatarAudioTrack(bridge))
         pc.addTrack(AvatarVideoTrack(bridge))
+        if encoder_name == "h264_nvenc":
+            try:
+                caps = RTCRtpSender.getCapabilities("video").codecs
+                h264_first = [c for c in caps if c.mimeType.lower() == "video/h264"] + [
+                    c for c in caps if c.mimeType.lower() != "video/h264"
+                ]
+                for transceiver in pc.getTransceivers():
+                    if transceiver.kind == "video" and h264_first:
+                        transceiver.setCodecPreferences(h264_first)
+            except Exception as exc:
+                logger.debug("WebRTC H264 codec preference skipped: %s", exc)
         answer = await pc.createAnswer()
         await pc.setLocalDescription(answer)
 

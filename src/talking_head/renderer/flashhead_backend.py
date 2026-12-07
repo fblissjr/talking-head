@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import importlib.util
 import io
 import logging
@@ -384,9 +385,18 @@ class FlashHeadLiteBackend(AvatarBackend):
         self._fn_get_base_data: Any = None
         self._fn_get_audio_embedding: Any = None
         self._fn_run_pipeline: Any = None
+        self._fn_resize_and_centercrop: Any = None
         self._portrait: Image.Image | None = None
         self._last_live_frame: Image.Image | None = None
         self._tmp_portrait_path: Path | None = None
+        self._max_pose_bank: int = 24
+        self._pose_bank_order: list[str] = []
+        self._pose_bank_images: dict[str, Image.Image] = {}
+        self._persona_pose_keys: dict[str, str] = {}
+        self._active_pose_key: str | None = None
+        self._base_initialized: bool = False
+        self.pose_bank_hits: int = 0
+        self.pose_bank_misses: int = 0
         self._frame_num: int = 33
         self._motion_frames_num: int = 9
         self._slice_len: int = 24
@@ -420,31 +430,120 @@ class FlashHeadLiteBackend(AvatarBackend):
             rgb = rgb.crop((left, top, left + side, top + side))
         return rgb.resize((size, size), Image.Resampling.LANCZOS)
 
-    def _prepare_portrait_sync(self, img: Image.Image) -> None:
-        """Persist 512x512 portrait to a temp PNG and prime FlashHead's base condition data."""
+    def pose_bank_stats(self) -> dict[str, Any]:
+        return {
+            "size": len(self._pose_bank_order),
+            "capacity": self._max_pose_bank,
+            "hits": self.pose_bank_hits,
+            "misses": self.pose_bank_misses,
+            "active_key": self._active_pose_key,
+        }
+
+    def _touch_pose_key(self, key: str) -> None:
+        if key in self._pose_bank_order:
+            self._pose_bank_order.remove(key)
+        self._pose_bank_order.append(key)
+        while len(self._pose_bank_order) > self._max_pose_bank:
+            evict = self._pose_bank_order.pop(0)
+            self._pose_bank_images.pop(evict, None)
+            if self._pipeline is not None:
+                for attr in ("cond_image_dict", "cond_image_tensor_dict", "ref_img_latent_dict"):
+                    d = getattr(self._pipeline, attr, None)
+                    if isinstance(d, dict):
+                        d.pop(evict, None)
+            for pid, pkey in list(self._persona_pose_keys.items()):
+                if pkey == evict:
+                    del self._persona_pose_keys[pid]
+
+    def _switch_pose_key_sync(self, key: str, *, persona_id: str | None = None) -> bool:
+        assert self._pipeline is not None
+        latents = getattr(self._pipeline, "ref_img_latent_dict", None)
+        if not self._base_initialized or not isinstance(latents, dict) or key not in latents:
+            return False
+        self._pipeline.reset_person_name(key)
+        self._touch_pose_key(key)
+        self._active_pose_key = key
+        cached_img = self._pose_bank_images.get(key)
+        if cached_img is not None:
+            self._portrait = cached_img
+            self._last_live_frame = cached_img
+        if persona_id:
+            self._persona_pose_keys[persona_id] = key
+        self.pose_bank_hits += 1
+        return True
+
+    def _prepare_portrait_sync(
+        self,
+        img: Image.Image,
+        *,
+        pose_key: str | None = None,
+        persona_id: str | None = None,
+    ) -> tuple[str, bool, float]:
+        """Encode or hot-swap a 512x512 portrait in FlashHead's VRAM latent bank."""
         assert self._pipeline is not None and self._fn_get_base_data is not None
         assert self._repo_dir is not None
 
+        t0 = time.perf_counter()
         resized = self._square_portrait_crop(img, size=512)
+        key = pose_key or hashlib.sha256(resized.tobytes()).hexdigest()[:16]
+
+        if self._switch_pose_key_sync(key, persona_id=persona_id):
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            logger.debug("FlashHead pose bank HIT key=%s persona=%s (%.2f ms)", key, persona_id, elapsed_ms)
+            return key, True, elapsed_ms
+
         self._portrait = resized
         self._last_live_frame = resized
+        self._pose_bank_images[key] = resized
 
-        if self._tmp_portrait_path is None:
-            fd, name = tempfile.mkstemp(prefix="flashhead_portrait_", suffix=".png")
-            Path(name).write_bytes(b"")
-            os.close(fd)
-            self._tmp_portrait_path = Path(name)
-        resized.save(self._tmp_portrait_path, format="PNG")
+        if not self._base_initialized:
+            if self._tmp_portrait_path is None:
+                fd, name = tempfile.mkstemp(prefix="flashhead_portrait_", suffix=".png")
+                Path(name).write_bytes(b"")
+                os.close(fd)
+                self._tmp_portrait_path = Path(name)
+            resized.save(self._tmp_portrait_path, format="PNG")
 
-        # Portrait is already aspect-cropped to 512x512 above; skip upstream MediaPipe
-        # facecrop (which breaks on modern mediapipe>=1.0 where mp.solutions was removed).
-        with _pushd(self._repo_dir):
-            self._fn_get_base_data(
-                self._pipeline,
-                cond_image_path_or_dir=str(self._tmp_portrait_path),
-                base_seed=42,
-                use_face_crop=False,
-            )
+            # Portrait is already aspect-cropped to 512x512 above; skip upstream MediaPipe
+            # facecrop (which breaks on modern mediapipe>=1.0 where mp.solutions was removed).
+            with _pushd(self._repo_dir):
+                self._fn_get_base_data(
+                    self._pipeline,
+                    cond_image_path_or_dir=str(self._tmp_portrait_path),
+                    base_seed=42,
+                    use_face_crop=False,
+                )
+            init_key = self._tmp_portrait_path.stem
+            for attr in ("cond_image_dict", "cond_image_tensor_dict", "ref_img_latent_dict"):
+                d = getattr(self._pipeline, attr, None)
+                if isinstance(d, dict) and init_key in d and init_key != key:
+                    d[key] = d.pop(init_key)
+            self._pipeline.reset_person_name(key)
+            self._base_initialized = True
+        else:
+            import torch
+
+            assert self._fn_resize_and_centercrop is not None
+            with torch.no_grad():
+                cond_tensor = self._fn_resize_and_centercrop(
+                    resized, (self._pipeline.target_h, self._pipeline.target_w)
+                ).to(self._pipeline.device, dtype=self._pipeline.param_dtype)
+                cond_tensor = (cond_tensor / 255 - 0.5) * 2
+                video_frames = cond_tensor.repeat(1, 1, self._pipeline.frame_num, 1, 1)
+                latent = self._pipeline.vae.encode(video_frames)
+            self._pipeline.cond_image_dict[key] = resized
+            self._pipeline.cond_image_tensor_dict[key] = cond_tensor
+            self._pipeline.ref_img_latent_dict[key] = latent
+            self._pipeline.reset_person_name(key)
+
+        self._touch_pose_key(key)
+        self._active_pose_key = key
+        if persona_id:
+            self._persona_pose_keys[persona_id] = key
+        self.pose_bank_misses += 1
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        logger.debug("FlashHead pose bank MISS key=%s persona=%s encoded in %.1f ms", key, persona_id, elapsed_ms)
+        return key, False, elapsed_ms
 
     async def warmup(self) -> None:
         try:
@@ -579,6 +678,7 @@ class FlashHeadLiteBackend(AvatarBackend):
             self._fn_get_base_data = get_base_data
             self._fn_get_audio_embedding = get_audio_embedding
             self._fn_run_pipeline = run_pipeline
+            self._fn_resize_and_centercrop = fhp.resize_and_centercrop
 
             self._prepare_portrait_sync(initial_portrait)
 
@@ -617,10 +717,13 @@ class FlashHeadLiteBackend(AvatarBackend):
             raw = base64.b64decode(portrait_b64.split(",", 1)[-1])
             img = Image.open(io.BytesIO(raw)).convert("RGB")
             if self._pipeline is not None:
-                await asyncio.to_thread(self._prepare_portrait_sync, img)
+                await asyncio.to_thread(self._prepare_portrait_sync, img, persona_id=persona_id)
             else:
                 self._portrait = self._square_portrait_crop(img, size=512)
                 self._last_live_frame = self._portrait
+        elif persona_id and self._pipeline is not None and persona_id in self._persona_pose_keys:
+            cached_key = self._persona_pose_keys[persona_id]
+            await asyncio.to_thread(self._switch_pose_key_sync, cached_key, persona_id=persona_id)
 
     async def abort(self, turn_id: str) -> None:
         logger.info("FlashHead abort turn=%s", turn_id)

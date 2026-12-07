@@ -49,12 +49,15 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "status": "ok",
             "backend": backend.name,
             "target_fps": config.target_fps,
             "vram_mb": query_cuda_vram_mb(),
         }
+        if hasattr(backend, "pose_bank_stats"):
+            payload["pose_bank"] = backend.pose_bank_stats()
+        return payload
 
     @app.websocket("/ws/render")
     async def ws_render(ws: WebSocket) -> None:

@@ -637,6 +637,7 @@ def create_orchestrator_app(
         return {
             "status": "ok",
             "webrtc_available": bool(config.orchestrator.prefer_webrtc and webrtc.available),
+            "webrtc_video_encoder": webrtc.video_encoder_name,
             "backends": {
                 "llm": {
                     "backend": config.heylook.backend,
@@ -1818,6 +1819,7 @@ def create_orchestrator_app(
                 "type": "session_ready",
                 "session_id": session_id,
                 "webrtc_available": bool(config.orchestrator.prefer_webrtc and webrtc.available),
+                "webrtc_video_encoder": webrtc.video_encoder_name,
                 **_session_config_fields(),
                 "loading_model": runtime_state.get("loading_model"),
                 "drift_reasons": prof.drift_reasons if prof is not None else [],

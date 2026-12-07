@@ -69,7 +69,7 @@ bash scripts/setup_4090.sh musetalk
    flashhead_repo_dir = "vendor/flashhead-stack/SoulX-FlashHead"
    flashhead_ckpt_dir = "vendor/flashhead-stack/checkpoints/SoulX-FlashHead-1_3B"
    flashhead_wav2vec_dir = "vendor/flashhead-stack/checkpoints/wav2vec2-base-960h"
-   flashhead_portrait = "vendor/flashhead-stack/SoulX-FlashHead/examples/girl.png"
+   flashhead_portrait = "assets/uploads/portrait.jpg"
    ```
 2. Launch `.venv/bin/talking-head-renderer --config talking-head.toml` on the 4090 box and point `[renderer].ws_url` on the Mac at `ws://<4090-lan-ip>:8766/ws/render`.
 

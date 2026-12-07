@@ -168,7 +168,7 @@ FlashHead Lite [renderer] keys:
   flashhead_repo_dir = "vendor/flashhead-stack/SoulX-FlashHead"
   flashhead_ckpt_dir = "vendor/flashhead-stack/checkpoints/SoulX-FlashHead-1_3B"
   flashhead_wav2vec_dir = "vendor/flashhead-stack/checkpoints/wav2vec2-base-960h"
-  flashhead_portrait = "vendor/flashhead-stack/SoulX-FlashHead/examples/girl.png"
+  flashhead_portrait = "assets/uploads/portrait.jpg"
 
 MuseTalk 1.5 prep + [renderer] keys:
   ${VENV_DIR}/bin/talking-head-prep-avatar \\

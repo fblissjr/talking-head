@@ -530,6 +530,15 @@ def test_workshop_audition_uses_tts_config_voice_fallback_and_unsaved_custom_ove
         assert r3.status_code == 200
         assert tts_calls[-1]["voice"] == "saved_clone_v1"
 
+        # Switching cloned_voice character to custom_voice with cleared Voice ID ("")
+        # resolves to "default" -> config.tts.voice ("ryan"), not the old clone voice ID.
+        r4 = client.post(
+            f"/api/characters/{created['id']}/audition",
+            json={"text": "Cleared box", "voice_mode": "custom_voice", "voice_id": ""},
+        )
+        assert r4.status_code == 200
+        assert tts_calls[-1]["voice"] == "ryan"
+
 
 def test_ingest_media_uses_config_tts_sample_rate(tmp_path: Path) -> None:
     from talking_head.audio_utils import pcm16_to_wav_bytes
@@ -587,7 +596,7 @@ def test_workshop_draft_uses_heylook_config_and_voice_design_clamps_by_model_pol
     from talking_head.config import HeylookConfig, STTConfig, TTSConfig
 
     cfg = AppConfig(
-        orchestrator=OrchestratorConfig(auto_dream_on_close=False),
+        orchestrator=OrchestratorConfig(auto_tune_runtime=False, auto_dream_on_close=False),
         heylook=HeylookConfig(
             backend="heylook_messages",
             model="Qwen4-test",
@@ -663,7 +672,11 @@ def test_ws_session_records_resolved_cloned_voice_tts_model_in_db(tmp_path: Path
     from talking_head.config import HeylookConfig, STTConfig, TTSConfig
 
     cfg = AppConfig(
-        orchestrator=OrchestratorConfig(default_persona="clone-star", auto_dream_on_close=False),
+        orchestrator=OrchestratorConfig(
+            default_persona="clone-star",
+            auto_tune_runtime=False,
+            auto_dream_on_close=False,
+        ),
         heylook=HeylookConfig(backend="heylook_messages", model="Qwen4-test", preload_on_start=False),
         stt=STTConfig(backend="mock"),
         tts=TTSConfig(backend="mock", model="Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", voice="ryan"),

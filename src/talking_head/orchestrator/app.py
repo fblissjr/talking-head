@@ -1502,7 +1502,11 @@ def create_orchestrator_app(
         eff_voice_mode = "custom_voice" if req.voice_mode == "custom_voice" else persona.voice_mode
         if eff_voice_mode == "custom_voice":
             target_tts = await _resolve_tts_model_for_mode("custom_voice")
-            raw_voice = (req.voice_id or "").strip() or persona.voice or "default"
+            raw_voice = (
+                (req.voice_id.strip() or "default")
+                if req.voice_id is not None
+                else (persona.voice or "default")
+            )
             eff_voice = (config.tts.voice or "default") if raw_voice == "default" else raw_voice
         else:
             target_tts, eff_voice = await _sync_persona_voice(persona)

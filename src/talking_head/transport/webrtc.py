@@ -64,6 +64,8 @@ class MediaSyncBridge:
         self._aborted_turns = BoundedIdSet(256)
         self._audio_clock_ms: float = 0.0
         self._last_playback_end_s: float = 0.0
+        self._duck_gain: float = 1.0
+        self._target_duck_gain: float = 1.0
         self._audio_resampler: Any = None
         self._audio_resampler_src_rate: int = 0
         self._prev_resample_sample: float | None = None
@@ -227,6 +229,10 @@ class MediaSyncBridge:
                 self._audio_remainder = np.zeros(0, dtype=np.int16)
             self._reset_audio_resampler()
 
+    def set_duck_gain(self, gain: float) -> None:
+        """Set target playback gain for 2-stage Soft-Duck (ramped smoothly per 20 ms packet)."""
+        self._target_duck_gain = max(0.05, min(1.0, float(gain)))
+
     def abort(self, turn_id: str | None = None) -> None:
         """Flush queued audio & video immediately so WebRTC silences within 20 ms."""
         if turn_id:
@@ -237,6 +243,8 @@ class MediaSyncBridge:
         self._active_turn_id = None
         self._last_spoken_rgb = None
         self._audio_clock_ms = 0.0
+        self._duck_gain = 1.0
+        self._target_duck_gain = 1.0
         self._reset_audio_resampler()
 
     def pop_audio_20ms(self) -> tuple[np.ndarray, bool]:
@@ -245,6 +253,10 @@ class MediaSyncBridge:
             pkt = self._audio_queue.popleft()
             self._audio_clock_ms += float(_WEBRTC_FRAME_MS)
             self._last_playback_end_s = time.monotonic()
+            if self._duck_gain != 1.0 or self._target_duck_gain != 1.0:
+                ramp = np.linspace(self._duck_gain, self._target_duck_gain, len(pkt), dtype=np.float32)
+                pkt = np.clip(np.round(pkt.astype(np.float32) * ramp), -32768, 32767).astype(np.int16)
+                self._duck_gain = self._target_duck_gain
             return pkt, True
         return np.zeros(_WEBRTC_SAMPLES_PER_FRAME, dtype=np.int16), False
 

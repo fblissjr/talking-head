@@ -41,6 +41,8 @@ export function createCallController({
   let pushWebcamFrameFn = null;
   let pttRecording = false;
   let pttChunks = [];
+  let calibrating = false;
+  let calChunks = [];
   let audioEnv = getStored("audio_env", "speakers") || "speakers";
 
   function applyAudioEnvUi(env) {
@@ -118,6 +120,10 @@ export function createCallController({
       micSink = zeroGain;
 
       const handlePcmBuffer = (buf) => {
+        if (calibrating) {
+          calChunks.push(new Int16Array(buf.slice(0)));
+          return;
+        }
         if (!micActive) return;
         if (pttRecording) {
           pttChunks.push(new Int16Array(buf.slice(0)));
@@ -258,6 +264,68 @@ export function createCallController({
         applyAudioEnvUi(nextEnv);
         sendJson({ type: "set_config", audio_env: nextEnv });
         logEvent(`Audio environment set to ${nextEnv}`);
+      });
+    }
+
+    if (els.calibrateBtn) {
+      els.calibrateBtn.addEventListener("click", async () => {
+        if (calibrating) return;
+        const origLabel = els.calibrateBtn.textContent;
+        els.calibrateBtn.disabled = true;
+        els.calibrateBtn.textContent = "Calibrating (1.5s)...";
+        try {
+          if (micActive && micNode) {
+            calChunks = [];
+            calibrating = true;
+            await new Promise((r) => setTimeout(r, 1500));
+            calibrating = false;
+            const total = calChunks.reduce((acc, a) => acc + a.length, 0);
+            const merged = new Int16Array(total);
+            let off = 0;
+            for (const c of calChunks) {
+              merged.set(c, off);
+              off += c.length;
+            }
+            calChunks = [];
+            sendJson({ type: "calibrate_room", pcm16_b64: int16BufferToBase64(merged.buffer), sample_rate: 16000 });
+          } else {
+            const tempStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, channelCount: 1 } });
+            const ctx = audioCtrl.ensureAudioContext();
+            if (ctx.state === "suspended") await ctx.resume();
+            const src = ctx.createMediaStreamSource(tempStream);
+            const proc = ctx.createScriptProcessor(4096, 1, 1);
+            const parts = [];
+            proc.onaudioprocess = (e) => {
+              parts.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+            };
+            const zero = ctx.createGain();
+            zero.gain.value = 0.0;
+            src.connect(proc);
+            proc.connect(zero);
+            zero.connect(ctx.destination);
+            await new Promise((r) => setTimeout(r, 1500));
+            proc.disconnect();
+            zero.disconnect();
+            src.disconnect();
+            tempStream.getTracks().forEach((t) => t.stop());
+            const totalF = parts.reduce((acc, a) => acc + a.length, 0);
+            const flat = new Float32Array(totalF);
+            let foff = 0;
+            for (const p of parts) {
+              flat.set(p, foff);
+              foff += p.length;
+            }
+            sendJson({ type: "calibrate_room", pcm16_b64: downsampleTo16kPcm16(flat, ctx.sampleRate), sample_rate: 16000 });
+          }
+          logEvent("Sent 1.5s room silence sample for VAD calibration");
+        } catch (err) {
+          calibrating = false;
+          calChunks = [];
+          logEvent(`Room calibration failed: ${err.message}`);
+        } finally {
+          els.calibrateBtn.disabled = false;
+          els.calibrateBtn.textContent = origLabel;
+        }
       });
     }
 

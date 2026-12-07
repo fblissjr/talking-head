@@ -213,12 +213,46 @@ class SmartTurnV3Onnx:
 
 @dataclass
 class VADEvent:
-    kind: str  # "speech_start" | "turn_incomplete" | "utterance_ready" | "rms"
+    kind: str  # "speech_start" | "soft_duck" | "soft_duck_release" | "turn_incomplete" | "utterance_ready" | "rms"
     rms: float = 0.0
     pcm16: bytes = b""
     duration_ms: float = 0.0
     smart_turn_prob: float | None = None
     vad_prob: float | None = None
+
+
+def calibrate_noise_floor(pcm16: bytes, sample_rate: int = _SR) -> dict[str, float]:
+    """Compute room ambient RMS stats and recommended VAD / barge-in thresholds."""
+    n_even = len(pcm16) - (len(pcm16) % 2)
+    if n_even < 64:
+        return {
+            "median_rms": 0.004,
+            "p90_rms": 0.006,
+            "ambient_db": -44.4,
+            "rms_threshold": 0.015,
+            "barge_in_rms_multiplier": 2.4,
+        }
+    samples = np.frombuffer(pcm16[:n_even], dtype="<i2").astype(np.float32) / 32768.0
+    win = max(160, int(round(sample_rate * 0.032)))
+    frame_rms: list[float] = []
+    for off in range(0, len(samples) - win + 1, win):
+        seg = samples[off : off + win]
+        frame_rms.append(float(np.sqrt(np.mean(seg * seg))))
+    if not frame_rms:
+        frame_rms = [float(np.sqrt(np.mean(samples * samples)))]
+    arr = np.asarray(frame_rms, dtype=np.float64)
+    median_rms = float(np.median(arr))
+    p90_rms = float(np.percentile(arr, 90))
+    ambient_db = round(20.0 * math.log10(max(p90_rms, 1e-6)), 1)
+    rms_threshold = round(max(0.008, min(0.08, p90_rms * 2.8)), 5)
+    barge_in_mult = round(max(2.2, min(4.5, 2.2 + p90_rms * 20.0)), 2)
+    return {
+        "median_rms": round(median_rms, 5),
+        "p90_rms": round(p90_rms, 5),
+        "ambient_db": ambient_db,
+        "rms_threshold": rms_threshold,
+        "barge_in_rms_multiplier": barge_in_mult,
+    }
 
 
 class TurnEndpointDetector:
@@ -239,6 +273,7 @@ class TurnEndpointDetector:
         self._silence_ms = 0.0
         self._barge_in_ms = 0.0
         self._barge_in_chunks: list[bytes] = []
+        self._soft_ducked = False
         self._last_smart_turn_eval_ms = 0.0
         self._buffer = bytearray()
         self._pre_roll: deque[bytes] = deque()
@@ -282,6 +317,7 @@ class TurnEndpointDetector:
         self._silence_ms = 0.0
         self._barge_in_ms = 0.0
         self._barge_in_chunks.clear()
+        self._soft_ducked = False
         self._last_smart_turn_eval_ms = 0.0
         self._buffer.clear()
         self._pre_roll.clear()
@@ -347,7 +383,17 @@ class TurnEndpointDetector:
                     self._barge_in_ms += chunk_ms
                     self._barge_in_chunks.append(pcm16)
                     if self._barge_in_ms < min_barge_ms:
+                        if not self._soft_ducked:
+                            self._soft_ducked = True
+                            events.append(
+                                VADEvent(
+                                    kind="soft_duck",
+                                    rms=round(rms, 5),
+                                    vad_prob=round(vad_prob, 3) if vad_prob is not None else None,
+                                )
+                            )
                         return events
+                    self._soft_ducked = False
                 self._speaking = True
                 self._speech_ms = 0.0
                 self._silence_ms = 0.0
@@ -439,5 +485,14 @@ class TurnEndpointDetector:
                     self._append_pre_roll(bchunk)
                 self._barge_in_chunks.clear()
                 self._barge_in_ms = 0.0
+            if self._soft_ducked:
+                self._soft_ducked = False
+                events.append(
+                    VADEvent(
+                        kind="soft_duck_release",
+                        rms=round(rms, 5),
+                        vad_prob=round(vad_prob, 3) if vad_prob is not None else None,
+                    )
+                )
             self._append_pre_roll(pcm16)
         return events

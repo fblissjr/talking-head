@@ -18,6 +18,7 @@ import time
 import uuid
 from typing import Any, Awaitable, Callable
 
+from talking_head.audio_dsp import AudioDSPConfig, AudioDSPProcessor
 from talking_head.chunking import SpeechChunker
 from talking_head.clients.heylook import UNSET, LLMClient
 from talking_head.clients.renderer_client import RendererClient
@@ -406,6 +407,12 @@ class TurnManager:
                             "text": clause_text,
                         }
                     )
+                    dsp_cfg = AudioDSPConfig(
+                        speech_speed=self.persona.speech_speed,
+                        speech_pitch_semitones=self.persona.speech_pitch_semitones,
+                        voice_fx_preset=self.persona.voice_fx_preset,
+                    )
+                    dsp: AudioDSPProcessor | None = None
                     async for audio in self._tts.synthesize_stream(
                         clause_text,
                         voice=self.effective_voice(),
@@ -414,6 +421,11 @@ class TurnManager:
                         request_id=tts_req_id,
                     ):
                         last_sample_rate = audio.sample_rate
+                        if dsp is None and not dsp_cfg.is_identity():
+                            dsp = AudioDSPProcessor(audio.sample_rate, dsp_cfg)
+                        pcm_out = dsp.process(audio.pcm16) if dsp is not None else audio.pcm16
+                        if not pcm_out:
+                            continue
                         if metrics.tts_first_audio_ms is None:
                             metrics.tts_first_audio_ms = round(
                                 (time.perf_counter() - self._turn_t0) * 1000.0, 1
@@ -422,12 +434,29 @@ class TurnManager:
                         await self._renderer.send_audio_chunk(
                             turn_id=turn_id,
                             chunk_index=audio_chunk_seq,
-                            pcm16=audio.pcm16,
+                            pcm16=pcm_out,
                             sample_rate=audio.sample_rate,
                             text=clause_text,
                             is_final=False,
                         )
                         audio_chunk_seq += 1
+                    if dsp is not None:
+                        tail = dsp.flush()
+                        if tail:
+                            if metrics.tts_first_audio_ms is None:
+                                metrics.tts_first_audio_ms = round(
+                                    (time.perf_counter() - self._turn_t0) * 1000.0, 1
+                                )
+                            metrics.tts_chunks += 1
+                            await self._renderer.send_audio_chunk(
+                                turn_id=turn_id,
+                                chunk_index=audio_chunk_seq,
+                                pcm16=tail,
+                                sample_rate=last_sample_rate,
+                                text=clause_text,
+                                is_final=False,
+                            )
+                            audio_chunk_seq += 1
 
                 # Always send explicit end-of-turn flush so buffered neural renderers
                 # drain their tail frames and resume idle animation.

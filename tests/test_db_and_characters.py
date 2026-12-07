@@ -431,3 +431,61 @@ def test_orchestrator_rest_and_ws_persistence_end_to_end(tmp_path: Path) -> None
         assert len(turns) >= 1
         assert turns[0]["user_text"] == "Hi Ada, say hello!"
         assert turns[0]["status"] == "completed"
+
+
+def test_loopback_xff_refused_and_uvicorn_proxy_headers_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import sys
+
+    import httpx
+
+    from talking_head.config import RendererConfig
+    from talking_head.orchestrator import app as orch_mod
+    from talking_head.renderer import server as ren_mod
+
+    # 1. Renderer default binds to loopback (because /ws/render is unauthenticated)
+    assert RendererConfig().host == "127.0.0.1"
+
+    # 2. Loopback client spoofing X-Forwarded-For: 192.0.2.251 must be refused (401)
+    cfg = AppConfig(
+        auth=AuthConfig(
+            mode="trusted_proxy",
+            trusted_proxy_ips=["192.0.2.251/32"],
+            proxy_secret="caddy-shared-secret",
+        )
+    ).with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "xff_data")
+
+    async def probe_loopback_xff() -> int:
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 54321))
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as ac:
+            resp = await ac.get(
+                "/api/me",
+                headers={
+                    "X-Forwarded-For": "192.0.2.251",
+                    "X-Proxy-Secret": "caddy-shared-secret",
+                    "Remote-User": "alice",
+                },
+            )
+            return resp.status_code
+
+    assert asyncio.run(probe_loopback_xff()) == 401
+
+    # 3. Both orchestrator.main() and renderer.main() pass proxy_headers=False to uvicorn.run
+    monkeypatch.chdir(tmp_path)
+    uv_calls: list[dict] = []
+    monkeypatch.setattr(orch_mod.uvicorn, "run", lambda _app, **kw: uv_calls.append(kw))
+
+    monkeypatch.setattr(sys, "argv", ["talking-head", "--mock"])
+    orch_mod.main()
+    assert len(uv_calls) == 1
+    assert uv_calls[0].get("proxy_headers") is False
+
+    uv_calls.clear()
+    monkeypatch.setattr(sys, "argv", ["talking-head-renderer", "--backend", "mock"])
+    ren_mod.main()
+    assert len(uv_calls) == 1
+    assert uv_calls[0].get("proxy_headers") is False
+    assert uv_calls[0].get("host") == "127.0.0.1"

@@ -103,8 +103,9 @@ max_incomplete_silence_ms = 2200
 [renderer]
 # WebSocket URL of talking-head-renderer (run on your RTX 4090 box over LAN, or locally in mock mode)
 ws_url = "ws://127.0.0.1:8766/ws/render"
-# Renderer-side config (used when running `talking-head-renderer`)
-host = "0.0.0.0"
+# Renderer-side config (used when running `talking-head-renderer`).
+# /ws/render is unauthenticated; keep bound to loopback when co-located with the orchestrator.
+host = "127.0.0.1"
 port = 8766
 # Backend on the renderer host: "mock", "musetalk", "flashhead_lite"
 backend = "mock"

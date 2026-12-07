@@ -63,6 +63,9 @@
             <option value="noisy">Noisy Room</option>
             <option value="ptt">Walkie-Talkie (PTT)</option>
           </select>
+          <button class="btn btn-ghost" id="calibrate-btn" type="button" title="Sample 1.5s of room silence to tune VAD">
+            Calibrate
+          </button>
           <label class="btn btn-ghost file-btn">
             Quick Portrait
             <input type="file" id="portrait-input" accept="image/*" hidden />
@@ -137,14 +140,29 @@
               </label>
             </div>
 
-            <div class="control-primary-grid" style="grid-template-columns: 2fr 1fr;">
+            <div class="control-primary-grid" style="grid-template-columns: 2fr 1fr 1fr 1fr;">
               <label class="field">
                 <span>Tagline</span>
                 <input type="text" id="ws-tagline" />
               </label>
               <label class="field">
-                <span>Speech Speed (0.75–1.35x)</span>
+                <span>Speed (0.75–1.35x)</span>
                 <input type="number" id="ws-speed" min="0.75" max="1.35" step="0.05" value="1.0" />
+              </label>
+              <label class="field">
+                <span>Pitch (st)</span>
+                <input type="number" id="ws-pitch" min="-6" max="6" step="0.5" value="0" />
+              </label>
+              <label class="field">
+                <span>Voice FX</span>
+                <select id="ws-voice-fx">
+                  <option value="none">none</option>
+                  <option value="warm">warm</option>
+                  <option value="radio">radio</option>
+                  <option value="robot">robot</option>
+                  <option value="phone">phone</option>
+                  <option value="whisper">whisper</option>
+                </select>
               </label>
             </div>
 

@@ -119,7 +119,8 @@ class VADConfig(BaseModel):
 
 class RendererConfig(BaseModel):
     ws_url: str = "ws://127.0.0.1:8766/ws/render"
-    host: str = "0.0.0.0"
+    # /ws/render is unauthenticated; keep bound to loopback unless running on a dedicated GPU host.
+    host: str = "127.0.0.1"
     port: int = 8766
     backend: Literal["mock", "musetalk", "flashhead_lite"] = "mock"
     target_fps: int = 25

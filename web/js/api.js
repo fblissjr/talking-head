@@ -19,15 +19,33 @@ function triggerAuthReload() {
 }
 
 async function reqJson(url, opts = {}) {
-  const resp = await fetch(url, {
-    ...opts,
-    headers: {
-      ...profileHeaders(),
-      ...(opts.headers || {}),
-    },
-  });
+  let resp;
+  try {
+    resp = await fetch(url, {
+      ...opts,
+      redirect: "manual",
+      headers: {
+        ...profileHeaders(),
+        ...(opts.headers || {}),
+      },
+    });
+  } catch (err) {
+    try {
+      const probe = await fetch("/api/me", { redirect: "manual", cache: "no-store" });
+      if (probe.status === 401 || probe.status === 403 || probe.type === "opaqueredirect") {
+        triggerAuthReload();
+      }
+    } catch {
+      // Ignore secondary probe failure and rethrow original error.
+    }
+    throw err;
+  }
   const ctype = resp.headers.get("content-type") || "";
-  if (resp.status === 401 || (resp.redirected && !ctype.includes("application/json"))) {
+  if (
+    resp.type === "opaqueredirect" ||
+    resp.status === 401 ||
+    (resp.redirected && !ctype.includes("application/json"))
+  ) {
     triggerAuthReload();
     throw new Error("Session expired; reloading...");
   }

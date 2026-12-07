@@ -32,6 +32,7 @@ const els = {
   interruptBtn: $("interrupt-btn"),
   portraitInput: $("portrait-input"),
   audioEnvSelect: $("audio-env-select"),
+  calibrateBtn: $("calibrate-btn"),
   muteBtn: $("mute-btn"),
   clearBtn: $("clear-btn"),
   textForm: $("text-form"),
@@ -110,6 +111,8 @@ const els = {
   wsBadge: $("ws-badge"),
   wsVoiceId: $("ws-voice-id"),
   wsSpeed: $("ws-speed"),
+  wsPitch: $("ws-pitch"),
+  wsVoiceFx: $("ws-voice-fx"),
   wsTtsInstruct: $("ws-tts-instruct"),
   wsSystemPrompt: $("ws-system-prompt"),
   wsSaveBtn: $("ws-save-btn"),
@@ -246,7 +249,24 @@ const wsClient = createWsClient({
       }
 
       case "vad_speech_start":
+        audioCtrl.setDuckGain(1.0);
         xrayCtrl.logEvent(`VAD speech_start (rms=${msg.rms})`);
+        break;
+
+      case "soft_duck":
+        audioCtrl.setDuckGain(msg.gain ?? 0.22);
+        xrayCtrl.logEvent(`Soft-duck active (rms=${msg.rms})`);
+        break;
+
+      case "soft_duck_release":
+        audioCtrl.setDuckGain(1.0);
+        xrayCtrl.logEvent(`Soft-duck released (rms=${msg.rms})`);
+        break;
+
+      case "room_calibrated":
+        xrayCtrl.logEvent(
+          `Room calibrated: ${msg.ambient_db} dB · rms_thresh=${msg.rms_threshold} · barge_mult=${msg.barge_in_rms_multiplier}`
+        );
         break;
 
       case "vad_turn_incomplete":

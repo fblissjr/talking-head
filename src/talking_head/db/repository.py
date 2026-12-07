@@ -629,6 +629,9 @@ class Repository:
             system_prompt=v["system_prompt"],
             voice=v["voice_id"] or "default",
             tts_instruct=str(qtts.get("instruct") or ""),
+            speech_speed=float(v.get("speech_speed") or 1.0),
+            speech_pitch_semitones=float(v.get("speech_pitch_semitones") or 0.0),
+            voice_fx_preset=str(v.get("voice_fx_preset") or "none"),
             badge=v["badge"] or "LIVE",
         )
 

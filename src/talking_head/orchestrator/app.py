@@ -42,7 +42,7 @@ from talking_head.config import AppConfig, load_config
 from talking_head.db import BlobStore, ConflictError, Database, NotFoundError, Repository
 from talking_head.logging_setup import configure_logging, normalize_log_level, uvicorn_log_level
 from talking_head.orchestrator.turn_manager import TurnManager
-from talking_head.orchestrator.vad import TurnEndpointDetector
+from talking_head.orchestrator.vad import TurnEndpointDetector, calibrate_noise_floor
 from talking_head.protocol import DEFAULT_PERSONAS
 from talking_head.renderer.base import create_renderer_backend
 from talking_head.transport.webrtc import MediaSyncBridge, WebRTCManager
@@ -991,7 +991,14 @@ def create_orchestrator_app(
             for vad_ev in vad.push_pcm16(pcm, speaking_playback=playing):
                 if vad_ev.kind == "rms":
                     await emit({"type": "vad_rms", "rms": vad_ev.rms, "speaking": vad.is_speaking})
+                elif vad_ev.kind == "soft_duck":
+                    bridge.set_duck_gain(0.22)
+                    await emit({"type": "soft_duck", "gain": 0.22, "rms": vad_ev.rms})
+                elif vad_ev.kind == "soft_duck_release":
+                    bridge.set_duck_gain(1.0)
+                    await emit({"type": "soft_duck_release", "rms": vad_ev.rms})
                 elif vad_ev.kind == "speech_start":
+                    bridge.set_duck_gain(1.0)
                     await emit({"type": "vad_speech_start", "rms": vad_ev.rms})
                     if manager.is_busy:
                         await manager.abort_active_turn(reason="vad_barge_in")
@@ -1075,6 +1082,23 @@ def create_orchestrator_app(
                             pcm = resample_pcm16_bytes(pcm, sr, 16000)
                             sr = 16000
                         await manager.start_audio_turn(pcm, sample_rate=sr)
+
+                elif mtype == "calibrate_room":
+                    pcm = base64.b64decode(msg.get("pcm16_b64") or "")
+                    sr = int(msg.get("sample_rate") or 16000)
+                    if pcm and sr != 16000:
+                        pcm = resample_pcm16_bytes(pcm, sr, 16000)
+                    cal = calibrate_noise_floor(pcm, sample_rate=16000)
+                    vad_cfg.rms_threshold = cal["rms_threshold"]
+                    vad_cfg.barge_in_rms_multiplier = cal["barge_in_rms_multiplier"]
+                    logger.info(
+                        "Room calibrated session=%s ambient_db=%.1f rms_threshold=%.5f mult=%.2f",
+                        session_id,
+                        cal["ambient_db"],
+                        cal["rms_threshold"],
+                        cal["barge_in_rms_multiplier"],
+                    )
+                    await emit({"type": "room_calibrated", **cal})
 
                 elif mtype == "webcam_frame":
                     manager.update_webcam_frame(msg.get("jpeg_b64") or "")
@@ -1224,6 +1248,21 @@ def create_orchestrator_app(
                         if "tts_voice" in msg:
                             val = msg["tts_voice"]
                             manager.tts_voice = str(val).strip() if val else None
+                        if "speech_speed" in msg:
+                            val = _parse_opt_float(msg["speech_speed"], lo=0.75, hi=1.35)
+                            if val is not None:
+                                manager.set_persona(manager.persona.model_copy(update={"speech_speed": val}))
+                        if "speech_pitch_semitones" in msg:
+                            val = _parse_opt_float(msg["speech_pitch_semitones"], lo=-6.0, hi=6.0)
+                            if val is not None:
+                                manager.set_persona(
+                                    manager.persona.model_copy(update={"speech_pitch_semitones": val})
+                                )
+                        if "voice_fx_preset" in msg:
+                            fx_val = str(msg["voice_fx_preset"] or "none").strip().lower()
+                            manager.set_persona(
+                                manager.persona.model_copy(update={"voice_fx_preset": fx_val})
+                            )
                         if (
                             "tts_model" in msg
                             and isinstance(msg["tts_model"], str)
@@ -1378,6 +1417,7 @@ def main() -> None:
         host=cfg.orchestrator.host,
         port=cfg.orchestrator.port,
         log_level=uvicorn_log_level(lvl),
+        proxy_headers=False,
     )
 
 

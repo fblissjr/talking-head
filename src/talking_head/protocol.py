@@ -46,6 +46,9 @@ class Persona(BaseModel):
     system_prompt: str
     voice: str = "default"
     tts_instruct: str = ""
+    speech_speed: float = 1.0
+    speech_pitch_semitones: float = 0.0
+    voice_fx_preset: str = "none"
     badge: str = "WIDE · 1.00x"
 
 

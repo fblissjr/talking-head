@@ -215,7 +215,13 @@ def main() -> None:
         rcfg.port = args.port
 
     app = create_renderer_app(rcfg)
-    uvicorn.run(app, host=rcfg.host, port=rcfg.port, log_level=uvicorn_log_level(lvl))
+    uvicorn.run(
+        app,
+        host=rcfg.host,
+        port=rcfg.port,
+        log_level=uvicorn_log_level(lvl),
+        proxy_headers=False,
+    )
 
 
 if __name__ == "__main__":

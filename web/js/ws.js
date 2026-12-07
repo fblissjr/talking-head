@@ -14,12 +14,8 @@ function triggerWsAuthReload() {
 export function createWsClient({ onOpen, onClose, onMessage }) {
   let ws = null;
 
-  async function handleClose(ev) {
+  async function handleClose() {
     onClose?.();
-    if (ev && ev.code === 4401) {
-      triggerWsAuthReload();
-      return;
-    }
     try {
       const probe = await fetch("/api/me", { redirect: "manual", cache: "no-store" });
       if (probe.status === 401 || probe.status === 403 || probe.type === "opaqueredirect") {
@@ -39,8 +35,8 @@ export function createWsClient({ onOpen, onClose, onMessage }) {
     ws.onopen = () => {
       onOpen?.();
     };
-    ws.onclose = (ev) => {
-      handleClose(ev);
+    ws.onclose = () => {
+      handleClose();
     };
     ws.onmessage = (ev) => {
       const msg = JSON.parse(ev.data);

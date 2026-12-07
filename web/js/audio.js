@@ -1,5 +1,6 @@
 export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl }) {
   let audioCtx = null;
+  let masterGainNode = null;
   let pcmPlayerNode = null;
   let pcmPlayerLoading = false;
   let pcmPlayerAvailable = true;
@@ -41,7 +42,7 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
             }
           }
         };
-        node.connect(audioCtx.destination);
+        node.connect(masterGainNode || audioCtx.destination);
         pcmPlayerNode = node;
         while (pcmPlayerPending.length > 0) {
           const item = pcmPlayerPending.shift();
@@ -64,6 +65,9 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     if (!audioCtx) {
       const prevNow = performance.now() / 1000.0;
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      masterGainNode = audioCtx.createGain();
+      masterGainNode.gain.value = 1.0;
+      masterGainNode.connect(audioCtx.destination);
       const delta = audioCtx.currentTime - prevNow;
       nextAudioTime = audioCtx.currentTime;
       if (turnClockOrigin != null) turnClockOrigin += delta;
@@ -93,6 +97,23 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     pendingFrames.length = 0;
     turnClockOrigin = null;
     nextAudioTime = mediaClockSec() - 1.0;
+    if (audioCtx && masterGainNode) {
+      masterGainNode.gain.cancelScheduledValues(audioCtx.currentTime);
+      masterGainNode.gain.setValueAtTime(1.0, audioCtx.currentTime);
+    }
+  }
+
+  function setDuckGain(gain) {
+    const target = Math.max(0.05, Math.min(1.0, Number(gain) || 1.0));
+    if (audioCtx && masterGainNode) {
+      const t = audioCtx.currentTime;
+      masterGainNode.gain.cancelScheduledValues(t);
+      masterGainNode.gain.setValueAtTime(masterGainNode.gain.value, t);
+      masterGainNode.gain.linearRampToValueAtTime(target, t + 0.05);
+    }
+    if (avatarVideoEl && avatarVideoEl.srcObject) {
+      avatarVideoEl.volume = target;
+    }
   }
 
   function isAvatarPlayingWsAudio() {
@@ -151,7 +172,7 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     buffer.getChannelData(0).set(pcmFloat);
     const src = audioCtx.createBufferSource();
     src.buffer = buffer;
-    src.connect(audioCtx.destination);
+    src.connect(masterGainNode || audioCtx.destination);
     activeAudioSources.add(src);
     src.onended = () => {
       activeAudioSources.delete(src);
@@ -211,6 +232,7 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     getAudioContext: () => audioCtx,
     ensureAudioContext,
     resetAudioQueue,
+    setDuckGain,
     isAvatarPlayingWsAudio,
     handleWsFrame,
     setTurnInFlight: (val) => {

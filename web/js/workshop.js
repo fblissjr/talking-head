@@ -82,6 +82,8 @@ export function createWorkshopController({ els, sendJson, logEvent, onCastUpdate
     els.wsVoiceId.value = v.voice_id || "default";
     els.wsTtsInstruct.value = v.tts_instruct || "";
     els.wsSpeed.value = v.speech_speed ?? 1.0;
+    if (els.wsPitch) els.wsPitch.value = v.speech_pitch_semitones ?? 0.0;
+    if (els.wsVoiceFx) els.wsVoiceFx.value = v.voice_fx_preset || "none";
 
     if (char.portrait_url) {
       els.wsPortraitPreview.src = char.portrait_url;
@@ -177,6 +179,8 @@ export function createWorkshopController({ els, sendJson, logEvent, onCastUpdate
           voice_id: els.wsVoiceId.value.trim() || "default",
           tts_instruct: els.wsTtsInstruct.value.trim(),
           speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
+          speech_pitch_semitones: els.wsPitch ? (parseFloat(els.wsPitch.value) || 0.0) : 0.0,
+          voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
           change_note: "Workshop save",
         };
         if (pendingPortraitB64) payload.portrait_b64 = pendingPortraitB64;

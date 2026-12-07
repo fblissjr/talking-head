@@ -424,14 +424,29 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
         bridge: MediaSyncBridge = sess["bridge"]
         manager: TurnManager = sess["manager"]
         on_mic_pcm16 = sess["on_mic_pcm16"]
+        # Seed the idle frame immediately so the first WebRTC video frame shows the avatar,
+        # but keep WS frames flowing until ICE actually reaches `connected` (critical for iOS Safari).
+        manager.set_media_bridge(None)
+        if manager._last_idle_frame is not None:
+            bridge.push_frame(manager._last_idle_frame)
+
+        def _on_connected() -> None:
+            if active_sessions.get(req.session_id) is sess:
+                manager.set_media_bridge(bridge)
+
+        def _on_disconnected() -> None:
+            if active_sessions.get(req.session_id) is sess:
+                manager.set_media_bridge(None)
+
         answer = await webrtc.handle_offer(
             session_id=req.session_id,
             sdp=req.sdp,
             offer_type=req.type,
             bridge=bridge,
             on_mic_pcm16=on_mic_pcm16,
+            on_connected=_on_connected,
+            on_disconnected=_on_disconnected,
         )
-        manager.set_media_bridge(bridge)
         return answer
 
     @app.delete("/api/webrtc/{session_id}")

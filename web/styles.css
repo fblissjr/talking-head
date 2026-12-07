@@ -155,10 +155,31 @@ body {
 
 #avatar-img,
 #avatar-video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+  z-index: 0;
+}
+
+#avatar-video {
+  z-index: 1;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+
+#avatar-video.is-live {
+  opacity: 1;
+}
+
+.video-badge,
+.video-stats,
+.caption-overlay,
+.webcam-pip {
+  z-index: 2;
 }
 
 .video-badge {
@@ -695,6 +716,10 @@ select:disabled {
 @media (max-width: 920px) {
   .workspace {
     grid-template-columns: 1fr;
+    padding: 12px;
+  }
+  .video-shell {
+    max-height: 68dvh;
   }
   .control-primary-grid {
     grid-template-columns: 1fr;
@@ -702,5 +727,12 @@ select:disabled {
   .param-grid,
   .param-grid-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .text-bar input,
+  select,
+  textarea,
+  input[type="number"],
+  .field input[type="text"] {
+    font-size: 16px;
   }
 }

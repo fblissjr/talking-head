@@ -84,8 +84,15 @@
   let pc = null;
   let webrtcAudioTransceiver = null;
   let webrtcActive = false;
+  let webrtcSupportedOnServer = false;
+  let userInteracted = false;
+  let micWorkletLoaded = false;
   let latestBackends = {};
   let audioCtx = null;
+  let pcmPlayerNode = null;
+  let pcmPlayerLoading = false;
+  let pcmPlayerAvailable = true;
+  const pcmPlayerPending = [];
   let nextAudioTime = 0;
   let turnClockOrigin = null;
   const activeAudioSources = new Set();
@@ -122,6 +129,39 @@
     return performance.now() / 1000.0;
   }
 
+  function ensurePcmPlayer() {
+    if (!audioCtx || !audioCtx.audioWorklet || !pcmPlayerAvailable || pcmPlayerNode || pcmPlayerLoading) {
+      return;
+    }
+    pcmPlayerLoading = true;
+    audioCtx.audioWorklet
+      .addModule("/static/pcm-player-worklet.js")
+      .then(() => {
+        if (!audioCtx) return;
+        const node = new AudioWorkletNode(audioCtx, "pcm-stream-player", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        node.connect(audioCtx.destination);
+        pcmPlayerNode = node;
+        while (pcmPlayerPending.length > 0) {
+          const item = pcmPlayerPending.shift();
+          node.port.postMessage(
+            { type: "push", samples: item.samples, sampleRate: item.sampleRate },
+            [item.samples.buffer]
+          );
+        }
+      })
+      .catch(() => {
+        pcmPlayerAvailable = false;
+        pcmPlayerPending.length = 0;
+      })
+      .finally(() => {
+        pcmPlayerLoading = false;
+      });
+  }
+
   function ensureAudioContext() {
     if (!audioCtx) {
       const prevNow = performance.now() / 1000.0;
@@ -130,6 +170,7 @@
       nextAudioTime = audioCtx.currentTime;
       if (turnClockOrigin != null) turnClockOrigin += delta;
       for (const f of pendingFrames) f.playAt += delta;
+      ensurePcmPlayer();
     }
     if (audioCtx.state === "suspended") {
       audioCtx.resume();
@@ -147,6 +188,10 @@
       }
     }
     activeAudioSources.clear();
+    pcmPlayerPending.length = 0;
+    if (pcmPlayerNode) {
+      pcmPlayerNode.port.postMessage({ type: "clear" });
+    }
     pendingFrames.length = 0;
     turnClockOrigin = null;
     nextAudioTime = mediaClockSec() - 1.0;
@@ -184,19 +229,35 @@
     ensureAudioContext();
     const ctxNow = audioCtx.currentTime;
     const view = new DataView(bytes.buffer);
-    const buffer = audioCtx.createBuffer(1, samples, sampleRate);
-    const channel = buffer.getChannelData(0);
+    const pcmFloat = new Float32Array(samples);
     for (let i = 0; i < samples; i++) {
-      channel[i] = view.getInt16(i * 2, true) / 32768.0;
+      pcmFloat[i] = view.getInt16(i * 2, true) / 32768.0;
     }
 
-    const src = audioCtx.createBufferSource();
-    src.buffer = buffer;
-    src.connect(audioCtx.destination);
     if (nextAudioTime < ctxNow + 0.015) {
       nextAudioTime = ctxNow + 0.03;
     }
     const playAt = nextAudioTime;
+
+    if (audioCtx.audioWorklet && pcmPlayerAvailable) {
+      ensurePcmPlayer();
+      if (pcmPlayerNode) {
+        pcmPlayerNode.port.postMessage(
+          { type: "push", samples: pcmFloat, sampleRate },
+          [pcmFloat.buffer]
+        );
+      } else {
+        pcmPlayerPending.push({ samples: pcmFloat, sampleRate });
+      }
+      nextAudioTime += duration;
+      return { playAt, duration };
+    }
+
+    const buffer = audioCtx.createBuffer(1, samples, sampleRate);
+    buffer.getChannelData(0).set(pcmFloat);
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(audioCtx.destination);
     activeAudioSources.add(src);
     src.onended = () => {
       activeAudioSources.delete(src);
@@ -269,14 +330,19 @@
   }
 
   function unlockMediaPlayback() {
-    ensureAudioContext();
+    userInteracted = true;
     if (webrtcActive && els.avatarVideo.srcObject) {
+      // Never spin up WebAudio alongside WebRTC on iOS Safari (breaks AVAudioSession routing)
       if (els.avatarVideo.muted !== audioMuted) {
         els.avatarVideo.muted = audioMuted;
       }
       if (els.avatarVideo.paused) {
         els.avatarVideo.play().catch(() => {});
       }
+      return;
+    }
+    if (!webrtcActive) {
+      ensureAudioContext();
     }
   }
 
@@ -285,22 +351,43 @@
     webrtcAudioTransceiver = null;
     if (pc) {
       try {
+        pc.onconnectionstatechange = null;
+        pc.oniceconnectionstatechange = null;
+        pc.ontrack = null;
         pc.close();
       } catch (_) {
         // Ignore close errors
       }
       pc = null;
     }
+    els.avatarVideo.onloadeddata = null;
+    els.avatarVideo.onplaying = null;
     els.avatarVideo.srcObject = null;
-    els.avatarVideo.classList.add("hidden");
-    els.avatarImg.classList.remove("hidden");
+    els.avatarVideo.classList.remove("is-live");
     renderBackendPills(latestBackends);
     if (notifyServer && sessionId) {
       fetch(`/api/webrtc/${encodeURIComponent(sessionId)}`, { method: "DELETE" }).catch(() => {});
     }
   }
 
-  async function startWebRTC(sid) {
+  function isPeerConnected(peer) {
+    return (
+      peer.connectionState === "connected" ||
+      peer.iceConnectionState === "connected" ||
+      peer.iceConnectionState === "completed"
+    );
+  }
+
+  function isPeerFailed(peer) {
+    return (
+      peer.connectionState === "failed" ||
+      peer.connectionState === "closed" ||
+      peer.iceConnectionState === "failed" ||
+      peer.iceConnectionState === "closed"
+    );
+  }
+
+  async function startWebRTC(sid, { micTrack = null, micMediaStream = null } = {}) {
     if (!window.RTCPeerConnection || !sid) return false;
     await stopWebRTC({ notifyServer: false });
 
@@ -308,31 +395,22 @@
     pc = peer;
     const remoteStream = new MediaStream();
 
-    // Pre-negotiate sendrecv audio so toggling Mic ON/OFF needs zero SDP renegotiation
-    webrtcAudioTransceiver = peer.addTransceiver("audio", { direction: "sendrecv" });
+    // Attach real mic track directly in the SDP offer when available (avoids iOS WebKit
+    // null-track replaceTrack bugs and unlocks real LAN ICE candidates after getUserMedia).
+    if (micTrack) {
+      webrtcAudioTransceiver = peer.addTransceiver(micTrack, {
+        direction: "sendrecv",
+        streams: micMediaStream ? [micMediaStream] : [],
+      });
+    } else {
+      webrtcAudioTransceiver = peer.addTransceiver("audio", { direction: "recvonly" });
+    }
     peer.addTransceiver("video", { direction: "recvonly" });
 
     peer.ontrack = (ev) => {
       remoteStream.addTrack(ev.track);
-      els.avatarVideo.srcObject = remoteStream;
-      els.avatarVideo.muted = audioMuted;
-      els.avatarVideo.classList.remove("hidden");
-      els.avatarImg.classList.add("hidden");
-      els.avatarVideo.play().catch(() => {
-        // Autoplay blocked before first click: start video muted so avatar stays visible,
-        // then unmute automatically on first click/tap/Send/Start Mic.
-        els.avatarVideo.muted = true;
-        els.avatarVideo.play().catch(() => {});
-        logEvent("Click anywhere or Start Mic to unlock WebRTC speaker audio");
-      });
-    };
-
-    peer.onconnectionstatechange = () => {
-      if (peer.connectionState === "failed" || peer.connectionState === "closed") {
-        if (webrtcActive) {
-          logEvent(`WebRTC ${peer.connectionState}; falling back to WebSocket frames`);
-          stopWebRTC({ notifyServer: true });
-        }
+      if (els.avatarVideo.srcObject !== remoteStream) {
+        els.avatarVideo.srcObject = remoteStream;
       }
     };
 
@@ -365,14 +443,87 @@
         throw new Error(`HTTP ${resp.status}: ${msg.slice(0, 160)}`);
       }
       const answer = await resp.json();
+      if (pc !== peer) return false;
       await peer.setRemoteDescription(answer);
+
+      // Do NOT activate WebRTC or hide WS frames until ICE actually reaches connected
+      const connected = await new Promise((resolve) => {
+        if (isPeerConnected(peer)) return resolve(true);
+        if (isPeerFailed(peer)) return resolve(false);
+        const timer = setTimeout(() => resolve(false), 4500);
+        const onState = () => {
+          if (pc !== peer) {
+            clearTimeout(timer);
+            resolve(false);
+            return;
+          }
+          if (isPeerConnected(peer)) {
+            clearTimeout(timer);
+            resolve(true);
+          } else if (isPeerFailed(peer)) {
+            clearTimeout(timer);
+            resolve(false);
+          }
+        };
+        peer.onconnectionstatechange = onState;
+        peer.oniceconnectionstatechange = onState;
+      });
+
+      if (!connected || pc !== peer) {
+        throw new Error(
+          `ICE did not connect (conn=${peer.connectionState}, ice=${peer.iceConnectionState})`
+        );
+      }
+
       webrtcActive = true;
+      // Suspend idle WebAudio so it does not compete with iOS AVAudioSession during WebRTC
+      if (audioCtx && !micNode && audioCtx.state === "running") {
+        audioCtx.suspend().catch(() => {});
+      }
+
+      els.avatarVideo.srcObject = remoteStream;
+      els.avatarVideo.muted = audioMuted || !userInteracted;
+      const revealVideoIfReady = () => {
+        if (pc !== peer || !webrtcActive) return;
+        if (els.avatarVideo.videoWidth > 0 && els.avatarVideo.videoHeight > 0) {
+          els.avatarVideo.classList.add("is-live");
+        }
+      };
+      els.avatarVideo.onloadeddata = revealVideoIfReady;
+      els.avatarVideo.onplaying = revealVideoIfReady;
+      // Keep #avatar-img visible underneath (not display:none on #avatar-video so iOS Safari
+      // decodes frames immediately) and cross-fade to WebRTC video once real pixels arrive.
+      await els.avatarVideo.play().catch(async () => {
+        els.avatarVideo.muted = true;
+        await els.avatarVideo.play().catch(() => {});
+        logEvent("Tap anywhere or Start Mic to unmute WebRTC speaker audio");
+      });
+      revealVideoIfReady();
+      // Safety net: if WebRTC connected but no video pixels decode within 3.5s, fall back cleanly
+      setTimeout(() => {
+        if (pc === peer && webrtcActive && els.avatarVideo.videoWidth === 0) {
+          logEvent("WebRTC video decoded 0 frames after 3.5s; falling back to WS-PTS");
+          stopWebRTC({ notifyServer: true });
+        }
+      }, 3500);
+
+      const onDrop = () => {
+        if (pc === peer && webrtcActive && isPeerFailed(peer)) {
+          logEvent(
+            `WebRTC dropped (conn=${peer.connectionState}, ice=${peer.iceConnectionState}); falling back to WS-PTS`
+          );
+          stopWebRTC({ notifyServer: true });
+        }
+      };
+      peer.onconnectionstatechange = onDrop;
+      peer.oniceconnectionstatechange = onDrop;
+
       renderBackendPills(latestBackends);
-      logEvent("WebRTC media active (browser <video> AEC enabled for open speakers)");
+      logEvent("WebRTC media connected (browser <video> AEC enabled for open speakers)");
       return true;
     } catch (err) {
-      logEvent(`WebRTC negotiation skipped (${err.message}); using PTS WebSocket`);
-      await stopWebRTC({ notifyServer: false });
+      logEvent(`WebRTC unavailable (${err.message}); using continuous AudioWorklet WS-PTS`);
+      await stopWebRTC({ notifyServer: true });
       return false;
     }
   }
@@ -669,7 +820,8 @@
               `Capability drift: ${msg.drift_reasons.join("; ")} (run talking-head-tune)`
             );
           }
-          if (msg.webrtc_available && sessionId) {
+          webrtcSupportedOnServer = !!msg.webrtc_available;
+          if (webrtcSupportedOnServer && sessionId) {
             startWebRTC(sessionId);
           }
           break;
@@ -876,9 +1028,7 @@
       micActive = false;
       els.micBtn.textContent = "Start Mic (VAD)";
       els.micBtn.classList.remove("active");
-      if (webrtcAudioTransceiver?.sender) {
-        await webrtcAudioTransceiver.sender.replaceTrack(null).catch(() => {});
-      }
+      const wasWebrtc = webrtcActive;
       if (micNode) micNode.disconnect();
       if (micSink) micSink.disconnect();
       if (micStream) micStream.getTracks().forEach((t) => t.stop());
@@ -886,12 +1036,15 @@
       micSink = null;
       micStream = null;
       els.rmsFill.style.width = "0%";
+      if (wasWebrtc && sessionId) {
+        startWebRTC(sessionId);
+      }
       logEvent("Mic stopped");
       return;
     }
 
     try {
-      unlockMediaPlayback();
+      userInteracted = true;
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -901,16 +1054,31 @@
         },
       });
 
-      if (webrtcActive && webrtcAudioTransceiver?.sender) {
+      // After getUserMedia grants mic permission (unlocking LAN ICE candidates on iOS Safari),
+      // start/renegotiate WebRTC with the real audio track directly in the offer.
+      if (webrtcSupportedOnServer && sessionId) {
         const [audioTrack] = micStream.getAudioTracks();
-        await webrtcAudioTransceiver.sender.replaceTrack(audioTrack);
-        micActive = true;
-        els.micBtn.textContent = "Mic Live (WebRTC AEC)";
-        els.micBtn.classList.add("active");
-        logEvent("Mic started over WebRTC Opus (hardware/browser AEC active)");
-        return;
+        const ok = await startWebRTC(sessionId, {
+          micTrack: audioTrack,
+          micMediaStream: micStream,
+        });
+        if (ok) {
+          // Re-unlock <video> after getUserMedia switches iOS AVAudioSession to PlayAndRecord
+          els.avatarVideo.muted = audioMuted;
+          await els.avatarVideo.play().catch(() => {});
+          micActive = true;
+          els.micBtn.textContent = "Mic Live (WebRTC AEC)";
+          els.micBtn.classList.add("active");
+          logEvent("Mic started over WebRTC Opus (hardware/browser AEC active)");
+          return;
+        }
       }
 
+      // Fallback: WS AudioWorklet + continuous AudioWorklet playback (works over cellular/Private Relay)
+      ensureAudioContext();
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume();
+      }
       const src = audioCtx.createMediaStreamSource(micStream);
       // Muted sink keeps graph active without routing mic back to speakers
       const zeroGain = audioCtx.createGain();
@@ -919,7 +1087,10 @@
       micSink = zeroGain;
 
       if (audioCtx.audioWorklet) {
-        await audioCtx.audioWorklet.addModule("/static/pcm-worklet.js");
+        if (!micWorkletLoaded) {
+          await audioCtx.audioWorklet.addModule("/static/pcm-worklet.js");
+          micWorkletLoaded = true;
+        }
         const worklet = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
         worklet.port.onmessage = (ev) => {
           if (!micActive) return;
@@ -1222,5 +1393,7 @@
   });
 
   document.addEventListener("pointerdown", unlockMediaPlayback);
+  document.addEventListener("touchend", unlockMediaPlayback);
+  document.addEventListener("click", unlockMediaPlayback);
   Promise.all([loadPersonas(), loadModelsCatalog()]).then(connect);
 })();

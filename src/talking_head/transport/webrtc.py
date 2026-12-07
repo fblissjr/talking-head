@@ -74,6 +74,9 @@ class MediaSyncBridge:
         self._aborted_turns: set[str] = set()
         self._audio_clock_ms: float = 0.0
         self._last_playback_end_s: float = 0.0
+        self._audio_resampler: Any = None
+        self._audio_resampler_src_rate: int = 0
+        self._prev_resample_sample: float | None = None
 
         w, h = default_size
         self._fallback_rgb = np.full((h, w, 3), 18, dtype=np.uint8)
@@ -114,6 +117,68 @@ class MediaSyncBridge:
             arr = arr[:eh, :ew, :]
         return np.ascontiguousarray(arr)
 
+    def _reset_audio_resampler(self) -> None:
+        self._audio_resampler = None
+        self._audio_resampler_src_rate = 0
+        self._prev_resample_sample = None
+
+    def _resample_stream_pcm16(
+        self, raw_pcm: bytes, src_rate: int, *, flush: bool = False
+    ) -> np.ndarray:
+        """Stateful 24 kHz -> 48 kHz streaming resampler (zero 40 ms boundary clicks)."""
+        if src_rate <= 0:
+            src_rate = 24000
+        if src_rate == _WEBRTC_AUDIO_SR:
+            if not raw_pcm:
+                return np.zeros(0, dtype=np.int16)
+            return np.frombuffer(raw_pcm, dtype="<i2").astype(np.int16, copy=True)
+
+        # Prefer stateful FFmpeg libswresample via PyAV when available (polyphase FIR, zero aliasing)
+        try:
+            import av  # type: ignore[import-not-found]
+
+            if self._audio_resampler is None or self._audio_resampler_src_rate != src_rate:
+                self._audio_resampler = av.AudioResampler(
+                    format="s16", layout="mono", rate=_WEBRTC_AUDIO_SR
+                )
+                self._audio_resampler_src_rate = src_rate
+
+            out_parts: list[np.ndarray] = []
+            if raw_pcm:
+                samples = np.frombuffer(raw_pcm, dtype="<i2")
+                if len(samples) > 0:
+                    frame = av.AudioFrame.from_ndarray(
+                        samples.reshape(1, -1), format="s16", layout="mono"
+                    )
+                    frame.sample_rate = src_rate
+                    for resampled in self._audio_resampler.resample(frame):
+                        out_parts.append(resampled.to_ndarray().reshape(-1).astype(np.int16))
+            if flush and self._audio_resampler is not None:
+                for resampled in self._audio_resampler.resample(None):
+                    out_parts.append(resampled.to_ndarray().reshape(-1).astype(np.int16))
+                self._audio_resampler = None
+            return np.concatenate(out_parts) if out_parts else np.zeros(0, dtype=np.int16)
+        except ImportError:
+            pass
+
+        if not raw_pcm:
+            return np.zeros(0, dtype=np.int16)
+        samples_f = np.frombuffer(raw_pcm, dtype="<i2").astype(np.float64)
+        if len(samples_f) == 0:
+            return np.zeros(0, dtype=np.int16)
+        ratio = _WEBRTC_AUDIO_SR / float(src_rate)
+        out_len = max(1, int(round(len(samples_f) * ratio)))
+        if self._prev_resample_sample is not None:
+            # Bridge previous frame's tail sample to eliminate 25 Hz step discontinuities
+            extended = np.concatenate([[self._prev_resample_sample], samples_f])
+            src_x = np.arange(len(extended), dtype=np.float64)
+            dst_x = np.linspace(1.0 / ratio, len(samples_f), num=out_len, endpoint=True)
+            interp = np.interp(dst_x, src_x, extended)
+        else:
+            interp = resample_pcm16_mono(raw_pcm, src_rate, _WEBRTC_AUDIO_SR).astype(np.float64)
+        self._prev_resample_sample = float(samples_f[-1])
+        return np.clip(np.round(interp), -32768, 32767).astype(np.int16)
+
     def push_frame(self, frame: RenderedFrameEvent) -> None:
         """Ingest one `RenderedFrameEvent` from the 4090 renderer into the A/V sync queues."""
         rgb = self._decode_jpeg_rgb(frame.jpeg_b64)
@@ -133,13 +198,18 @@ class MediaSyncBridge:
             self._video_queue.clear()
             self._audio_clock_ms = 0.0
             self._last_spoken_rgb = None
+            self._reset_audio_resampler()
 
         if rgb is not None:
             self._video_queue.append((float(frame.pts_ms), rgb))
 
-        if frame.pcm16_b64:
-            raw_pcm = base64.b64decode(frame.pcm16_b64)
-            pcm_48k = resample_pcm16_mono(raw_pcm, frame.sample_rate or 24000, _WEBRTC_AUDIO_SR)
+        raw_pcm = base64.b64decode(frame.pcm16_b64) if frame.pcm16_b64 else b""
+        if raw_pcm or frame.is_turn_final:
+            pcm_48k = self._resample_stream_pcm16(
+                raw_pcm,
+                frame.sample_rate or 24000,
+                flush=frame.is_turn_final,
+            )
             if len(pcm_48k):
                 merged = (
                     np.concatenate([self._audio_remainder, pcm_48k])
@@ -154,10 +224,14 @@ class MediaSyncBridge:
                     offset += _WEBRTC_SAMPLES_PER_FRAME
                 self._audio_remainder = merged[offset:].copy()
 
-        if frame.is_turn_final and len(self._audio_remainder) > 0:
-            pad = np.zeros(_WEBRTC_SAMPLES_PER_FRAME - len(self._audio_remainder), dtype=np.int16)
-            self._audio_queue.append(np.concatenate([self._audio_remainder, pad]))
-            self._audio_remainder = np.zeros(0, dtype=np.int16)
+        if frame.is_turn_final:
+            if len(self._audio_remainder) > 0:
+                pad = np.zeros(
+                    _WEBRTC_SAMPLES_PER_FRAME - len(self._audio_remainder), dtype=np.int16
+                )
+                self._audio_queue.append(np.concatenate([self._audio_remainder, pad]))
+                self._audio_remainder = np.zeros(0, dtype=np.int16)
+            self._reset_audio_resampler()
 
     def abort(self, turn_id: str | None = None) -> None:
         """Flush queued audio & video immediately so WebRTC silences within 20 ms."""
@@ -169,6 +243,7 @@ class MediaSyncBridge:
         self._active_turn_id = None
         self._last_spoken_rgb = None
         self._audio_clock_ms = 0.0
+        self._reset_audio_resampler()
 
     def pop_audio_20ms(self) -> tuple[np.ndarray, bool]:
         """Return `(960-sample 48 kHz int16 packet, is_speaking)` and advance audio clock."""
@@ -215,6 +290,8 @@ class WebRTCManager:
         offer_type: str,
         bridge: MediaSyncBridge,
         on_mic_pcm16: MicCallback,
+        on_connected: Callable[[], None] | None = None,
+        on_disconnected: Callable[[], None] | None = None,
     ) -> dict[str, str]:
         if not self.available:
             raise RuntimeError(
@@ -277,7 +354,9 @@ class WebRTCManager:
                         await asyncio.sleep(delay)
 
                 rgb = self._bridge.pop_video_rgb()
-                vframe = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+                vframe = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(
+                    format="yuv420p"
+                )
                 vframe.pts = int(round((self._frame_idx / float(self._fps)) * 90000.0))
                 vframe.time_base = Fraction(1, 90000)
                 self._frame_idx += 1
@@ -316,8 +395,17 @@ class WebRTCManager:
 
         @pc.on("connectionstatechange")
         async def on_state_change() -> None:
-            if pc.connectionState in ("failed", "closed"):
-                await self.close_session(session_id)
+            if self._pcs.get(session_id) is not pc:
+                return
+            state = pc.connectionState
+            if state == "connected":
+                if on_connected is not None:
+                    on_connected()
+            elif state in ("failed", "closed", "disconnected"):
+                if on_disconnected is not None:
+                    on_disconnected()
+                if state in ("failed", "closed"):
+                    await self.close_session(session_id)
 
         # Apply remote SDP first so aiortc binds tracks onto the browser's exact m-lines
         await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=offer_type))

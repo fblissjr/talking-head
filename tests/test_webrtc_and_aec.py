@@ -149,3 +149,41 @@ def test_orchestrator_exposes_webrtc_status_and_session_id() -> None:
             json={"session_id": "nonexistent", "sdp": "v=0", "type": "offer"},
         )
         assert resp.status_code in (404, 503)
+
+
+def test_media_sync_bridge_stateful_resampler_avoids_40ms_boundary_clicks() -> None:
+    bridge = MediaSyncBridge(target_fps=25)
+    jpeg = _make_jpeg_b64((12, 12, 12))
+    # Feed 5 consecutive 40ms frames of a continuous 440 Hz sine wave at 24 kHz
+    for i in range(5):
+        t = (np.arange(960, dtype=np.float64) + i * 960) / 24000.0
+        pcm = (np.sin(2.0 * np.pi * 440.0 * t) * 16000.0).astype("<i2").tobytes()
+        bridge.push_frame(
+            RenderedFrameEvent(
+                turn_id="sine-1",
+                chunk_index=0,
+                frame_index=i,
+                pts_ms=i * 40.0,
+                duration_ms=40.0,
+                jpeg_b64=jpeg,
+                pcm16_b64=base64.b64encode(pcm).decode("ascii"),
+                sample_rate=24000,
+                render_ms=8.0,
+                fps=25.0,
+                is_idle=False,
+                is_turn_final=(i == 4),
+            )
+        )
+
+    pkts: list[np.ndarray] = []
+    while bridge.queued_audio_packets > 0:
+        pkt, speaking = bridge.pop_audio_20ms()
+        assert speaking is True
+        pkts.append(pkt)
+    merged = np.concatenate(pkts).astype(np.float64)
+    # 5 * 40ms @ 48 kHz = 9600 samples; check smooth waveform across 1920-sample frame boundaries
+    assert len(merged) >= 9600
+    interior_diffs = np.abs(np.diff(merged[100:9400]))
+    # Expected max adjacent sample step for 440 Hz @ 48 kHz with amp=16000 is ~921;
+    # boundary clicks/resets would spike well above 2500.
+    assert float(interior_diffs.max()) < 1600.0

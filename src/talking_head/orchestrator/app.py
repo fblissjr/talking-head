@@ -342,7 +342,7 @@ def create_orchestrator_app(
         if str(prof.get("role") or "member") != "admin":
             raise HTTPException(status_code=403, detail=detail)
 
-    def _pick_tts_model_for_mode(voice_mode: str) -> str | None:
+    def _match_tts_model_from_cache(voice_mode: str) -> str | None:
         if not isinstance(llm, HeylookMessagesClient):
             return config.tts.model or None
         infos = [info for info in llm._model_meta.values() if info.supports_tts]
@@ -359,12 +359,30 @@ def create_orchestrator_app(
                 mt in ("custom_voice", "customvoice") or "customvoice" in low
             ):
                 return info.id
+        return None
+
+    async def _resolve_tts_model_for_mode(voice_mode: str) -> str | None:
+        if not isinstance(llm, HeylookMessagesClient):
+            return config.tts.model or None
+        matched = _match_tts_model_from_cache(voice_mode)
+        if matched:
+            return matched
+        try:
+            await llm.list_model_info()
+        except Exception as exc:
+            logger.debug("TTS model discovery failed for mode=%s: %s", voice_mode, exc)
+        matched = _match_tts_model_from_cache(voice_mode)
+        if matched:
+            return matched
+        if voice_mode in ("cloned_voice", "voice_design"):
+            return None
+        infos = [info for info in llm._model_meta.values() if info.supports_tts]
         return config.tts.model or (infos[0].id if infos else None)
 
     async def _sync_persona_voice(persona: Any) -> tuple[str | None, str]:
         voice_mode = str(getattr(persona, "voice_mode", "custom_voice") or "custom_voice")
         voice_name = str(getattr(persona, "voice", "default") or "default").strip() or "default"
-        target_tts = _pick_tts_model_for_mode(voice_mode)
+        target_tts = await _resolve_tts_model_for_mode(voice_mode)
 
         if (
             voice_mode == "cloned_voice"
@@ -1089,23 +1107,27 @@ def create_orchestrator_app(
 
         reg_model: str | None = None
         if req.register_on_heylook and isinstance(llm, HeylookMessagesClient):
-            reg_model = _pick_tts_model_for_mode("cloned_voice")
-            if reg_model:
-                await llm.register_voice(
-                    reg_model,
-                    safe_name,
-                    wav_bytes,
-                    ref_text=req.ref_text.strip(),
-                    overwrite=True,
+            reg_model = await _resolve_tts_model_for_mode("cloned_voice")
+            if not reg_model:
+                raise HTTPException(
+                    status_code=503,
+                    detail="No Base voice-cloning TTS model available on heylook",
                 )
-                repo.upsert_derived_cache(
-                    f"voice:{reg_model}:{safe_name}",
-                    source_blob_sha256=voice_sha,
-                    backend_id="heylook_audio",
-                    backend_version=reg_model,
-                    external_ref=safe_name,
-                    meta={"voice_name": safe_name, "ref_text": req.ref_text.strip()},
-                )
+            await llm.register_voice(
+                reg_model,
+                safe_name,
+                wav_bytes,
+                ref_text=req.ref_text.strip(),
+                overwrite=True,
+            )
+            repo.upsert_derived_cache(
+                f"voice:{reg_model}:{safe_name}",
+                source_blob_sha256=voice_sha,
+                backend_id="heylook_audio",
+                backend_version=reg_model,
+                external_ref=safe_name,
+                meta={"voice_name": safe_name, "ref_text": req.ref_text.strip()},
+            )
 
         try:
             updated = repo.patch_character(
@@ -1145,7 +1167,12 @@ def create_orchestrator_app(
             or str(v.get("greeting") or "").strip()
             or f"Hello there! It's {v.get('name') or char['display_name']}, nice and clear over the call."
         )
-        design_model = _pick_tts_model_for_mode("voice_design")
+        design_model = await _resolve_tts_model_for_mode("voice_design")
+        if isinstance(llm, HeylookMessagesClient) and not design_model:
+            raise HTTPException(
+                status_code=503,
+                detail="No VoiceDesign TTS model available on heylook",
+            )
         wav_bytes = await clients["tts"].synthesize_wav(
             sample_text,
             voice="default",
@@ -1168,8 +1195,13 @@ def create_orchestrator_app(
         if not VOICE_NAME_RE.match(safe_name):
             safe_name = f"vd_{voice_sha[:8]}"
 
-        reg_model = _pick_tts_model_for_mode("cloned_voice")
-        if isinstance(llm, HeylookMessagesClient) and reg_model:
+        reg_model = await _resolve_tts_model_for_mode("cloned_voice")
+        if isinstance(llm, HeylookMessagesClient):
+            if not reg_model:
+                raise HTTPException(
+                    status_code=503,
+                    detail="No Base voice-cloning TTS model available on heylook",
+                )
             await llm.register_voice(
                 reg_model,
                 safe_name,

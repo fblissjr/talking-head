@@ -14,7 +14,7 @@ from talking_head.clients.heylook import HeylookMessagesClient, LLMStreamEvent
 from talking_head.clients.renderer_client import InProcessRendererClient
 from talking_head.clients.stt import MockSTTClient
 from talking_head.clients.tts import HTTPTTSClient, MockTTSClient
-from talking_head.config import AppConfig, AuthConfig, HeylookConfig, TTSConfig
+from talking_head.config import AppConfig, AuthConfig, HeylookConfig, OrchestratorConfig, RendererConfig, STTConfig, TTSConfig
 from talking_head.orchestrator.app import create_orchestrator_app
 from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.renderer.mock_backend import MockAvatarBackend
@@ -304,3 +304,139 @@ def test_ws_banter_soundboard_and_fts5_telemetry(tmp_path: Path) -> None:
         # Punctuation / FTS5 operators in q must not raise SQLite syntax errors
         tel_weird = client.get("/api/telemetry/turns", params={"q": '":*(OR)---!'}).json()
         assert "turns" in tel_weird and "summary" in tel_weird
+
+
+def test_voice_design_lazily_discovers_models_when_meta_cache_empty(tmp_path: Path) -> None:
+    import json
+
+    requests_log: list[tuple[str, str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            requests_log.append(("GET", "/v1/models", None))
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "Chat-Model",
+                            "capabilities": ["chat"],
+                            "limits": {"max_tokens": 4096},
+                        },
+                        {
+                            "id": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+                            "capabilities": ["audio", "tts"],
+                            "engine": {
+                                "audio": {
+                                    "tts_model_type": "custom_voice",
+                                    "supports_streaming_pcm": True,
+                                    "supports_instruct": True,
+                                    "sample_rate": 24000,
+                                    "voices": ["ryan"],
+                                }
+                            },
+                        },
+                        {
+                            "id": "Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16",
+                            "capabilities": ["audio", "tts"],
+                            "engine": {
+                                "audio": {
+                                    "tts_model_type": "voice_design",
+                                    "supports_streaming_pcm": True,
+                                    "supports_instruct": True,
+                                    "sample_rate": 24000,
+                                    "voices": [],
+                                }
+                            },
+                        },
+                        {
+                            "id": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+                            "capabilities": ["audio", "tts"],
+                            "engine": {
+                                "audio": {
+                                    "tts_model_type": "base",
+                                    "supports_streaming_pcm": True,
+                                    "supports_instruct": False,
+                                    "supports_ref_audio": True,
+                                    "sample_rate": 24000,
+                                    "voices": [],
+                                }
+                            },
+                        },
+                    ]
+                },
+            )
+        if request.url.path == "/v1/audio/speech":
+            body = json.loads(request.content.decode("utf-8"))
+            requests_log.append(("POST", "/v1/audio/speech", body["model"]))
+            return httpx.Response(200, content=b"RIFF\x24\x00\x00\x00WAVEfmt ")
+        if request.url.path == "/v1/audio/voices":
+            requests_log.append(("POST", "/v1/audio/voices", request.content[:200]))
+            assert b"Qwen3-TTS-12Hz-1.7B-Base-bf16" in request.content
+            return httpx.Response(200, json={"status": "ok"})
+        return httpx.Response(404)
+
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(auto_tune_runtime=False),
+        heylook=HeylookConfig(
+            backend="heylook_messages",
+            base_url="http://heylook.test",
+            model="Chat-Model",
+            preload_on_start=False,
+        ),
+        stt=STTConfig(backend="mock"),
+        tts=TTSConfig(
+            backend="heylook_audio",
+            base_url="http://heylook.test",
+            model="Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+        ),
+        renderer=RendererConfig(backend="mock"),
+    )
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    models_ep = next(r.endpoint for r in app.routes if getattr(r, "path", None) == "/api/models")
+    hl_client = next(
+        cell.cell_contents
+        for cell in (models_ep.__closure__ or ())
+        if isinstance(cell.cell_contents, HeylookMessagesClient)
+    )
+    vd_ep = next(
+        r.endpoint
+        for r in app.routes
+        if getattr(r, "path", None) == "/api/characters/{character_id}/voice-design"
+    )
+    clients_dict = next(
+        cell.cell_contents
+        for cell in (vd_ep.__closure__ or ())
+        if isinstance(cell.cell_contents, dict) and "tts" in cell.cell_contents
+    )
+    tts_client = clients_dict["tts"]
+    assert isinstance(tts_client, HTTPTTSClient)
+
+    hl_client._client = httpx.AsyncClient(
+        base_url="http://heylook.test", transport=httpx.MockTransport(handler)
+    )
+    tts_client._client = httpx.AsyncClient(
+        base_url="http://heylook.test", transport=httpx.MockTransport(handler)
+    )
+    assert hl_client._model_meta == {}
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/characters",
+            json={"name": "Lazy Cache Check", "system_prompt": "Short replies."},
+        ).json()
+        resp = client.post(
+            f"/api/characters/{created['id']}/voice-design",
+            json={
+                "instruct": "Warm crisp narrator",
+                "sample_text": "Testing lazy discovery.",
+                "lock_to_base": True,
+                "row_version": created["row_version"],
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["design_model"] == "Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
+        assert body["registered_model"] == "Qwen3-TTS-12Hz-1.7B-Base-bf16"
+        assert any(r[:2] == ("GET", "/v1/models") for r in requests_log)
+        assert ("POST", "/v1/audio/speech", "Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16") in requests_log

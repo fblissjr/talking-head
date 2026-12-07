@@ -314,13 +314,23 @@ async def test_dreamer_abort_active_preempts_before_turn_start(tmp_path: Path) -
 
     await tm.start_text_turn("Hi Dirk!")
     await tm.wait_active_turn()
-    await dream_task
-    await renderer.aclose()
-    db.close()
+    dream_res = await dream_task
 
     assert len(aborted_ids) == 1
     assert aborted_ids[0].startswith("th-dream-")
     assert any(ev.get("type") == "turn_complete" for ev in events)
+    assert dream_res.get("aborted") is True
+    assert dream_res.get("deferred") is True
+    assert dream_res["job"]["status"] == "failed"
+    assert repo.get_last_dream_cursor(char["id"], prof["id"]) is None
+
+    # Next idle dream retries the previously aborted turns and advances the cursor
+    retry_res = await dreamer.dream(char["id"], profile_id=prof["id"])
+    assert retry_res.get("turns_scanned", 0) >= 1
+    assert repo.get_last_dream_cursor(char["id"], prof["id"]) is not None
+
+    await renderer.aclose()
+    db.close()
 
 
 def test_webrtc_nvenc_reformats_non_yuv420p_and_probe_is_clean(monkeypatch: pytest.MonkeyPatch) -> None:

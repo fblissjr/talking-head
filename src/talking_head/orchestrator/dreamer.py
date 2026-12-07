@@ -99,12 +99,14 @@ class MemoryDreamer:
         self._is_busy_fn = is_busy_fn
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_req_ids: set[str] = set()
+        self._aborted_req_ids: set[str] = set()
 
     async def abort_active(self) -> list[str]:
         """Cancel any in-flight background dream requests so live turns never hit B=1 503."""
         req_ids = list(self._active_req_ids)
         aborted: list[str] = []
         for req_id in req_ids:
+            self._aborted_req_ids.add(req_id)
             try:
                 await self._llm.abort_request(req_id)
                 aborted.append(req_id)
@@ -217,6 +219,7 @@ class MemoryDreamer:
             chunks: list[str] = []
             req_id = f"th-dream-{job['id'][:8]}"
             self._active_req_ids.add(req_id)
+            was_aborted = False
             try:
                 # Free-form generation (never send response_format) with thinking disabled
                 async for ev in self._llm.stream_turn(
@@ -250,7 +253,24 @@ class MemoryDreamer:
                     "turns_scanned": len(turns),
                 }
             finally:
+                was_aborted = req_id in self._aborted_req_ids
                 self._active_req_ids.discard(req_id)
+                self._aborted_req_ids.discard(req_id)
+
+            if was_aborted:
+                finished = self._repo.finish_dream_job(
+                    job["id"],
+                    status="failed",
+                    error_text="aborted_by_live_turn",
+                )
+                return {
+                    "job": finished,
+                    "deferred": True,
+                    "aborted": True,
+                    "added": [],
+                    "skipped_duplicates": 0,
+                    "turns_scanned": len(turns),
+                }
 
             parsed = parse_dream_memories("".join(chunks))
             last_turn = turns[-1]

@@ -551,6 +551,21 @@ backend = "heylook_audio"
     assert cfg.stt.base_url == "https://heylook.example.test"
     assert cfg.tts.base_url == "https://heylook.example.test"
 
+    # Even with backend='heylook_audio' explicitly set, runtime profile fills unpinned model IDs
+    prof = RuntimeProfile(
+        audio_on_heylook=True,
+        audio_stt_models=["parakeet-tdt-0.6b-v3"],
+        audio_tts_models=["Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"],
+        recommended_stt_model="parakeet-tdt-0.6b-v3",
+        recommended_tts_model="Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+        recommended_tts_sample_rate=24000,
+    )
+    applied = apply_runtime_profile(cfg, prof)
+    assert cfg.stt.model == "parakeet-tdt-0.6b-v3"
+    assert cfg.tts.model == "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+    assert applied["stt.model"] == "parakeet-tdt-0.6b-v3"
+    assert applied["tts.model"] == "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+
 
 @pytest.mark.asyncio
 async def test_v20312_audio_discovery_and_tuned_overlay_includes_base_url() -> None:

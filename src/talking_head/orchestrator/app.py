@@ -148,11 +148,11 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                 runtime_state["auto_applied"] = applied
                 runtime_state["profile_error"] = None
 
-                # If native heylook /v1/audio/* was auto-discovered, rebuild STT/TTS clients
-                if "stt.backend" in applied:
+                # If native heylook /v1/audio/* settings were auto-resolved, rebuild STT/TTS clients
+                if any(k.startswith("stt.") for k in applied):
                     await clients["stt"].aclose()
                     clients["stt"] = create_stt_client(config.stt)
-                if "tts.backend" in applied:
+                if any(k.startswith("tts.") for k in applied):
                     await clients["tts"].aclose()
                     clients["tts"] = create_tts_client(config.tts)
 

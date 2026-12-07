@@ -482,7 +482,8 @@ def apply_runtime_profile(cfg: AppConfig, profile: RuntimeProfile) -> dict[str, 
         cfg.orchestrator.vision_max_edge = profile.recommended_vision_max_edge
         applied["orchestrator.vision_max_edge"] = profile.recommended_vision_max_edge
 
-    # If heylook exposes native audio routes and user hasn't explicitly configured STT/TTS URLs
+    # If heylook exposes native audio routes, wire backend/base_url when unset and
+    # fill install-local STT/TTS model IDs whenever `heylook_audio` is active without an explicit pin.
     if profile.audio_on_heylook:
         stt_model = profile.recommended_stt_model or (
             profile.audio_stt_models[0] if profile.audio_stt_models else ""
@@ -493,17 +494,29 @@ def apply_runtime_profile(cfg: AppConfig, profile: RuntimeProfile) -> dict[str, 
         if not cfg.is_explicit("stt", "base_url") and not cfg.is_explicit("stt", "backend"):
             cfg.stt.backend = "heylook_audio"
             cfg.stt.base_url = cfg.heylook.base_url
-            if stt_model and not cfg.is_explicit("stt", "model"):
-                cfg.stt.model = stt_model
             applied["stt.backend"] = "heylook_audio"
+        if cfg.stt.backend == "heylook_audio":
+            if not cfg.is_explicit("stt", "base_url") and cfg.stt.base_url != cfg.heylook.base_url:
+                cfg.stt.base_url = cfg.heylook.base_url
+                applied["stt.base_url"] = cfg.heylook.base_url
+            if stt_model and not cfg.is_explicit("stt", "model") and cfg.stt.model not in profile.audio_stt_models:
+                cfg.stt.model = stt_model
+                applied["stt.model"] = stt_model
+
         if not cfg.is_explicit("tts", "base_url") and not cfg.is_explicit("tts", "backend"):
             cfg.tts.backend = "heylook_audio"
             cfg.tts.base_url = cfg.heylook.base_url
-            if tts_model and not cfg.is_explicit("tts", "model"):
+            applied["tts.backend"] = "heylook_audio"
+        if cfg.tts.backend == "heylook_audio":
+            if not cfg.is_explicit("tts", "base_url") and cfg.tts.base_url != cfg.heylook.base_url:
+                cfg.tts.base_url = cfg.heylook.base_url
+                applied["tts.base_url"] = cfg.heylook.base_url
+            if tts_model and not cfg.is_explicit("tts", "model") and cfg.tts.model not in profile.audio_tts_models:
                 cfg.tts.model = tts_model
+                applied["tts.model"] = tts_model
             if profile.recommended_tts_sample_rate and not cfg.is_explicit("tts", "sample_rate"):
                 cfg.tts.sample_rate = profile.recommended_tts_sample_rate
-            applied["tts.backend"] = "heylook_audio"
+                applied["tts.sample_rate"] = profile.recommended_tts_sample_rate
 
     return applied
 

@@ -187,6 +187,9 @@ class WorkshopDraftRequest(BaseModel):
 
 class AuditionRequest(BaseModel):
     text: str = ""
+    voice_mode: str | None = None
+    voice_id: str | None = None
+    tts_instruct: str | None = None
     speech_speed: float | None = None
     speech_pitch_semitones: float | None = None
     voice_fx_preset: str | None = None
@@ -1175,10 +1178,12 @@ def create_orchestrator_app(
             )
             params_hash = hashlib.sha256(f"{clean_framing}:{transcribe}".encode("utf-8")).hexdigest()[:16]
 
+            target_sr = int(config.tts.sample_rate or 24000)
+
             def _extract_sync() -> tuple[list[dict[str, Any]], bytes, dict[str, float]]:
                 cands = extract_portrait_candidates(tmp_path, framing=clean_framing, max_candidates=4)
-                pcm24k = extract_audio_pcm16(tmp_path, target_sr=24000)
-                clip_pcm, clip_meta = pick_clean_voice_clip(pcm24k, sample_rate=24000)
+                pcm_audio = extract_audio_pcm16(tmp_path, target_sr=target_sr)
+                clip_pcm, clip_meta = pick_clean_voice_clip(pcm_audio, sample_rate=target_sr)
                 return cands, clip_pcm, clip_meta
 
             cands, clip_pcm, clip_meta = await asyncio.to_thread(_extract_sync)
@@ -1225,13 +1230,13 @@ def create_orchestrator_app(
 
             voice_info: dict[str, Any] | None = None
             if clip_pcm:
-                wav_bytes = pcm16_to_wav_bytes(clip_pcm, sample_rate=24000)
+                wav_bytes = pcm16_to_wav_bytes(clip_pcm, sample_rate=target_sr)
                 voice_sha = blobs.put_bytes(
                     wav_bytes,
                     kind="audio_isolated",
                     mime_type="audio/wav",
                     ext="wav",
-                    sample_rate=24000,
+                    sample_rate=target_sr,
                     duration_ms=int(round(clip_meta.get("duration_s", 0.0) * 1000)),
                     meta=clip_meta,
                 )
@@ -1240,7 +1245,7 @@ def create_orchestrator_app(
                     try:
                         stt_res = await clients["stt"].transcribe(
                             clip_pcm,
-                            sample_rate=24000,
+                            sample_rate=target_sr,
                             request_id=f"th-ing-{job_id[:8]}-stt",
                         )
                         transcript = stt_res.text
@@ -1355,10 +1360,26 @@ def create_orchestrator_app(
         clean_instruct = req.instruct.strip()
         if not clean_instruct:
             raise HTTPException(status_code=400, detail="Voice design instruct must not be empty")
-        if len(clean_instruct) > 512:
-            clean_instruct = clean_instruct[:512]
         if req.lock_to_base and char.get("is_builtin"):
             _require_admin(request, "Built-in character voices require admin role")
+
+        design_model = await _resolve_tts_model_for_mode("voice_design")
+        if isinstance(llm, HeylookMessagesClient) and not design_model:
+            raise HTTPException(
+                status_code=503,
+                detail="No VoiceDesign TTS model available on heylook",
+            )
+        if (
+            isinstance(llm, HeylookMessagesClient)
+            and design_model
+            and llm.get_cached_model_info(design_model) is None
+        ):
+            try:
+                await llm.list_model_info()
+            except Exception:
+                pass
+        _, max_instruct_chars = _tts_instruct_policy(design_model)
+        clean_instruct = clean_instruct[: max(1, max_instruct_chars)]
 
         v = char.get("active_version") or {}
         sample_text = (
@@ -1369,12 +1390,6 @@ def create_orchestrator_app(
         if req.lock_to_base and len(sample_text) < 48:
             sample_text = (
                 f"{sample_text} Pull up a chair, settle in, and let me tell you what's on my mind today."
-            )
-        design_model = await _resolve_tts_model_for_mode("voice_design")
-        if isinstance(llm, HeylookMessagesClient) and not design_model:
-            raise HTTPException(
-                status_code=503,
-                detail="No VoiceDesign TTS model available on heylook",
             )
         wav_bytes = await clients["tts"].synthesize_wav(
             sample_text,
@@ -1458,6 +1473,7 @@ def create_orchestrator_app(
         if req.transcript.strip():
             prompt_parts.append(f"Sample Speech Cadence From Clip: {req.transcript.strip()}")
 
+        draft_max_tokens = max(480, int(config.heylook.max_tokens or 480))
         chunks: list[str] = []
         # Free-form generation (never send response_format)
         async for ev in llm.stream_turn(
@@ -1465,8 +1481,8 @@ def create_orchestrator_app(
             messages=[{"role": "user", "content": "\n".join(prompt_parts)}],
             model=config.heylook.model or None,
             thinking_enabled=False,
-            max_tokens=480,
-            temperature=0.85,
+            max_tokens=draft_max_tokens,
+            temperature=config.heylook.temperature,
             request_id=f"th-draft-{uuid.uuid4().hex[:8]}",
         ):
             if ev.kind == "text" and ev.text:
@@ -1483,7 +1499,13 @@ def create_orchestrator_app(
         if persona is None:
             raise HTTPException(status_code=404, detail=f"No active version for {character_id}")
 
-        target_tts, target_voice = await _sync_persona_voice(persona)
+        eff_voice_mode = "custom_voice" if req.voice_mode == "custom_voice" else persona.voice_mode
+        if eff_voice_mode == "custom_voice":
+            target_tts = await _resolve_tts_model_for_mode("custom_voice")
+            raw_voice = (req.voice_id or "").strip() or persona.voice or "default"
+            eff_voice = (config.tts.voice or "default") if raw_voice == "default" else raw_voice
+        else:
+            target_tts, eff_voice = await _sync_persona_voice(persona)
         eff_tts_model = target_tts or config.tts.model or None
         if (
             isinstance(llm, HeylookMessagesClient)
@@ -1495,7 +1517,11 @@ def create_orchestrator_app(
             except Exception:
                 pass
         supported_instruct, max_instruct_chars = _tts_instruct_policy(eff_tts_model)
-        raw_instruct = (persona.tts_instruct or "").strip()
+        raw_instruct = (
+            req.tts_instruct.strip()
+            if req.tts_instruct is not None
+            else (persona.tts_instruct or "").strip()
+        )
         eff_instruct = (
             raw_instruct[: max(1, max_instruct_chars)]
             if (supported_instruct and raw_instruct)
@@ -1509,7 +1535,7 @@ def create_orchestrator_app(
         pcm_parts: list[bytes] = []
         sr = config.tts.sample_rate
         tts_kwargs: dict[str, Any] = {
-            "voice": target_voice,
+            "voice": eff_voice,
             "model": eff_tts_model,
             "instruct": eff_instruct,
             "request_id": f"th-aud-{uuid.uuid4().hex[:8]}",
@@ -1713,16 +1739,6 @@ def create_orchestrator_app(
             "audio_env": "speakers",
         }
 
-        repo.create_session(
-            session_id=session_id,
-            profile_id=str(profile["id"]),
-            character_id=session_state["character_id"],
-            character_version_id=session_state["character_version_id"],
-            active_llm_model=config.heylook.model or "",
-            active_tts_model=config.tts.model or "",
-            active_renderer=config.renderer.backend,
-        )
-
         if (
             isinstance(llm, HeylookMessagesClient)
             and config.tts.backend == "heylook_audio"
@@ -1750,6 +1766,16 @@ def create_orchestrator_app(
                 default_persona = default_persona.model_copy(update={"voice": init_voice})
             elif default_persona.voice and default_persona.voice != "default":
                 initial_tts_voice = init_voice
+
+        repo.create_session(
+            session_id=session_id,
+            profile_id=str(profile["id"]),
+            character_id=session_state["character_id"],
+            character_version_id=session_state["character_version_id"],
+            active_llm_model=config.heylook.model or "",
+            active_tts_model=initial_tts_model or "",
+            active_renderer=config.renderer.backend,
+        )
 
         session_completed_turns = 0
 
@@ -2369,7 +2395,10 @@ def create_orchestrator_app(
                             env_name = str(msg["audio_env"])
                             session_state["audio_env"] = env_name
                             for k, v in _AUDIO_ENV_PRESETS[env_name].items():
-                                setattr(vad_cfg, k, v)
+                                if env_name == "speakers" and config.is_explicit("vad", k):
+                                    setattr(vad_cfg, k, getattr(config.vad, k))
+                                else:
+                                    setattr(vad_cfg, k, v)
                             repo.update_session(session_id, audio_env_preset=env_name)
                             logger.info("Updated audio_env=%s session=%s", env_name, session_id)
                         char_lookup = msg.get("character_id") or msg.get("persona_id")

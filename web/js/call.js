@@ -45,11 +45,15 @@ export function createCallController({
   let lastMotionGray = null;
   let lastMotionSentAt = 0;
   let pttRecording = false;
-  let audioEnv = getStored("audio_env", "speakers") || "speakers";
+  let storedAudioEnv = getStored("audio_env", "") || "";
+  let audioEnv = storedAudioEnv || "speakers";
 
-  function applyAudioEnvUi(env) {
+  function applyAudioEnvUi(env, { persist = false } = {}) {
     audioEnv = env || "speakers";
-    setStored("audio_env", audioEnv);
+    if (persist) {
+      storedAudioEnv = audioEnv;
+      setStored("audio_env", audioEnv);
+    }
     if (els.audioEnvSelect) {
       els.audioEnvSelect.value = audioEnv;
     }
@@ -57,7 +61,7 @@ export function createCallController({
       els.pttBtn.classList.toggle("hidden", audioEnv !== "ptt");
     }
   }
-  applyAudioEnvUi(audioEnv);
+  applyAudioEnvUi(audioEnv, { persist: false });
 
   async function toggleMic() {
     if (micActive) {
@@ -405,7 +409,7 @@ export function createCallController({
     if (els.audioEnvSelect) {
       els.audioEnvSelect.addEventListener("change", () => {
         const nextEnv = els.audioEnvSelect.value;
-        applyAudioEnvUi(nextEnv);
+        applyAudioEnvUi(nextEnv, { persist: true });
         sendJson({ type: "set_config", audio_env: nextEnv });
         logEvent(`Audio environment set to ${nextEnv}`);
       });
@@ -557,5 +561,6 @@ export function createCallController({
     applyAudioEnvUi,
     hasMicNode: () => !!micNode,
     getAudioEnv: () => audioEnv,
+    hasStoredAudioEnv: () => !!storedAudioEnv,
   };
 }

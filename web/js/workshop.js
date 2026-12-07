@@ -329,6 +329,9 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         try {
           const blob = await auditionCharacterVoice(selectedChar.id, {
             text: els.wsGreeting.value.trim(),
+            voice_mode: els.wsVoiceMode ? els.wsVoiceMode.value : undefined,
+            voice_id: els.wsVoiceId ? els.wsVoiceId.value.trim() : undefined,
+            tts_instruct: els.wsTtsInstruct ? els.wsTtsInstruct.value.trim() : undefined,
             speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
             speech_pitch_semitones: els.wsPitch ? (parseFloat(els.wsPitch.value) || 0.0) : 0.0,
             voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",

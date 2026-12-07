@@ -400,3 +400,316 @@ def test_select_best_stt_model_prefers_ane_parakeet_regardless_of_order() -> Non
 
     assert select_best_stt_model([mlx_parakeet, ane_parakeet, nemotron]).id == ane_parakeet.id  # type: ignore[union-attr]
     assert select_best_stt_model([ane_parakeet, mlx_parakeet, nemotron]).id == ane_parakeet.id  # type: ignore[union-attr]
+
+
+def test_audio_env_speakers_preserves_explicit_vad_toml_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    toml_path = tmp_path / "talking-head.toml"
+    toml_path.write_text(
+        "\n".join(
+            [
+                "[vad]",
+                "silence_ms = 910",
+                "barge_in_grace_ms = 420",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    from talking_head.config import load_config
+    from talking_head.orchestrator import app as app_mod
+
+    cfg = load_config(toml_path, load_tuned=False).with_mock_mode()
+    seen_vad_cfgs: list[Any] = []
+    orig_vad_cls = app_mod.TurnEndpointDetector
+
+    def _capture_vad(vad_cfg: Any, **kwargs: Any) -> Any:
+        seen_vad_cfgs.append(vad_cfg)
+        return orig_vad_cls(vad_cfg, **kwargs)
+
+    monkeypatch.setattr(app_mod, "TurnEndpointDetector", _capture_vad)
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+            assert len(seen_vad_cfgs) == 1
+            vad_cfg = seen_vad_cfgs[0]
+            assert vad_cfg.silence_ms == 910
+            assert vad_cfg.barge_in_grace_ms == 420
+
+            # Sending "speakers" restores/preserves explicit TOML [vad] keys rather than wiping them
+            ws.send_json({"type": "set_config", "audio_env": "speakers"})
+            for _ in range(20):
+                ev = ws.receive_json()
+                if ev.get("type") == "config_updated":
+                    break
+            assert vad_cfg.silence_ms == 910
+            assert vad_cfg.barge_in_grace_ms == 420
+
+            # Switching to another preset ("headphones") applies preset values
+            ws.send_json({"type": "set_config", "audio_env": "headphones"})
+            for _ in range(20):
+                ev = ws.receive_json()
+                if ev.get("type") == "config_updated":
+                    break
+            assert vad_cfg.silence_ms == 600
+            assert vad_cfg.barge_in_grace_ms == 50
+
+            # Switching back to "speakers" restores explicit TOML [vad] keys again
+            ws.send_json({"type": "set_config", "audio_env": "speakers"})
+            for _ in range(20):
+                ev = ws.receive_json()
+                if ev.get("type") == "config_updated":
+                    break
+            assert vad_cfg.silence_ms == 910
+            assert vad_cfg.barge_in_grace_ms == 420
+
+
+def test_workshop_audition_uses_tts_config_voice_fallback_and_unsaved_custom_overrides(
+    tmp_path: Path,
+) -> None:
+    from talking_head.clients.tts import TTSAudioChunk
+    from talking_head.config import TTSConfig
+
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(auto_dream_on_close=False),
+        tts=TTSConfig(backend="mock", voice="ryan", sample_rate=24000),
+    ).with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+
+    clients_dict: dict[str, Any] | None = None
+    for r in app.routes:
+        if getattr(r, "path", None) == "/api/characters/{character_id}/audition":
+            for cell in r.endpoint.__closure__ or ():
+                if isinstance(cell.cell_contents, dict) and "tts" in cell.cell_contents:
+                    clients_dict = cell.cell_contents
+                    break
+    assert clients_dict is not None
+
+    tts_calls: list[dict[str, Any]] = []
+
+    async def _fake_synth_stream(text: str, **kwargs: Any) -> AsyncIterator[TTSAudioChunk]:
+        tts_calls.append({"text": text, **kwargs})
+        yield TTSAudioChunk(pcm16=b"\x00\x00" * 400, sample_rate=24000, text=text)
+
+    clients_dict["tts"].synthesize_stream = _fake_synth_stream  # type: ignore[method-assign]
+
+    with TestClient(app) as client:
+        # Built-in Dirk has voice_id="default" -> should audition in config.tts.voice ("ryan")
+        r1 = client.post("/api/characters/dirk/audition", json={"text": "Hello!"})
+        assert r1.status_code == 200
+        assert tts_calls[-1]["voice"] == "ryan"
+
+        # Unsaved custom_voice overrides should take effect immediately without saving
+        r2 = client.post(
+            "/api/characters/dirk/audition",
+            json={
+                "text": "Preview line",
+                "voice_mode": "custom_voice",
+                "voice_id": "serena",
+                "tts_instruct": "Crisp upbeat tone",
+            },
+        )
+        assert r2.status_code == 200
+        assert tts_calls[-1]["voice"] == "serena"
+        assert tts_calls[-1]["instruct"] == "Crisp upbeat tone"
+
+        # Cloned-voice character ignores arbitrary unsaved voice_id override unless switching to custom_voice
+        created = client.post(
+            "/api/characters",
+            json={
+                "name": "Clone Host",
+                "system_prompt": "Hi.",
+                "voice_mode": "cloned_voice",
+                "voice_id": "saved_clone_v1",
+            },
+        ).json()
+        r3 = client.post(
+            f"/api/characters/{created['id']}/audition",
+            json={"text": "Clone test", "voice_id": "spoofed_voice"},
+        )
+        assert r3.status_code == 200
+        assert tts_calls[-1]["voice"] == "saved_clone_v1"
+
+
+def test_ingest_media_uses_config_tts_sample_rate(tmp_path: Path) -> None:
+    from talking_head.audio_utils import pcm16_to_wav_bytes
+    from talking_head.clients.stt import STTResult
+    from talking_head.config import TTSConfig
+
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(auto_dream_on_close=False),
+        tts=TTSConfig(backend="mock", sample_rate=16000),
+    ).with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+
+    clients_dict: dict[str, Any] | None = None
+    blobs: BlobStore | None = None
+    for r in app.routes:
+        if getattr(r, "path", None) == "/api/ingest/media":
+            for cell in r.endpoint.__closure__ or ():
+                if isinstance(cell.cell_contents, dict) and "stt" in cell.cell_contents:
+                    clients_dict = cell.cell_contents
+                elif isinstance(cell.cell_contents, BlobStore):
+                    blobs = cell.cell_contents
+    assert clients_dict is not None and blobs is not None
+
+    stt_srs: list[int] = []
+
+    async def _fake_stt(pcm16: bytes, *, sample_rate: int = 16000, request_id: str | None = None) -> STTResult:
+        stt_srs.append(sample_rate)
+        return STTResult(text="clean test clip", latency_ms=5.0, backend="mock", model="mock")
+
+    clients_dict["stt"].transcribe = _fake_stt  # type: ignore[method-assign]
+
+    # 2 seconds of audible sine wave at 16 kHz so VAD picks a clean voice clip
+    t = np.linspace(0, 2.0, 32000, endpoint=False)
+    pcm = (np.sin(2.0 * np.pi * 440.0 * t) * 12000.0).astype("<i2").tobytes()
+    wav = pcm16_to_wav_bytes(pcm, sample_rate=16000)
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/ingest/media",
+            params={"filename": "sample.wav", "transcribe": "true"},
+            content=wav,
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert stt_srs == [16000]
+        voice_sha = body["voice_clip"]["voice_ref_sha256"]
+        meta = blobs.get_metadata(voice_sha)
+        assert meta is not None and meta["sample_rate"] == 16000
+
+
+def test_workshop_draft_uses_heylook_config_and_voice_design_clamps_by_model_policy(
+    tmp_path: Path,
+) -> None:
+    from talking_head.audio_utils import pcm16_to_wav_bytes
+    from talking_head.config import HeylookConfig, STTConfig, TTSConfig
+
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(auto_dream_on_close=False),
+        heylook=HeylookConfig(
+            backend="heylook_messages",
+            model="Qwen4-test",
+            temperature=0.73,
+            max_tokens=200,
+            preload_on_start=False,
+        ),
+        stt=STTConfig(backend="mock"),
+        tts=TTSConfig(backend="heylook_audio", model="Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"),
+    )
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+
+    llm_obj: Any = None
+    clients_dict: dict[str, Any] | None = None
+    for r in app.routes:
+        if getattr(r, "path", None) == "/api/characters/{character_id}/voice-design":
+            for cell in r.endpoint.__closure__ or ():
+                if hasattr(cell.cell_contents, "stream_turn") and hasattr(cell.cell_contents, "_model_meta"):
+                    llm_obj = cell.cell_contents
+                elif isinstance(cell.cell_contents, dict) and "tts" in cell.cell_contents:
+                    clients_dict = cell.cell_contents
+    assert llm_obj is not None and clients_dict is not None
+
+    llm_obj._model_meta["Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"] = HeylookModelInfo.from_api_dict(
+        {
+            "id": "Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16",
+            "capabilities": ["tts", "tts_instruct"],
+            "engine": {
+                "audio": {
+                    "tts_model_type": "voice_design",
+                    "supports_instruct": True,
+                    "limits": {"max_instruct_chars": 40},
+                }
+            },
+        }
+    )
+
+    draft_calls: list[dict[str, Any]] = []
+
+    async def _fake_draft_stream(**kwargs: Any) -> AsyncIterator[LLMStreamEvent]:
+        draft_calls.append(kwargs)
+        yield LLMStreamEvent(
+            kind="text",
+            text="<name>Test</name><tagline>Tag</tagline><badge>T</badge><greeting>Hi</greeting><tts_instruct>Calm</tts_instruct><system_prompt>Hello.</system_prompt>",
+        )
+        yield LLMStreamEvent(kind="done", stop_reason="end_turn")
+
+    vd_calls: list[dict[str, Any]] = []
+
+    async def _fake_synth_wav(text: str, **kwargs: Any) -> bytes:
+        vd_calls.append({"text": text, **kwargs})
+        return pcm16_to_wav_bytes(b"\x00\x00" * 400, sample_rate=24000)
+
+    llm_obj.stream_turn = _fake_draft_stream
+    clients_dict["tts"].synthesize_wav = _fake_synth_wav  # type: ignore[method-assign]
+
+    with TestClient(app) as client:
+        r_draft = client.post("/api/workshop/draft", json={"idea": "Calm lighthouse keeper"})
+        assert r_draft.status_code == 200
+        assert draft_calls[-1]["temperature"] == pytest.approx(0.73)
+        assert draft_calls[-1]["max_tokens"] == 480
+
+        r_vd = client.post(
+            "/api/characters/dirk/voice-design",
+            json={"instruct": "X" * 90, "lock_to_base": False},
+        )
+        assert r_vd.status_code == 200
+        assert len(vd_calls[-1]["instruct"]) == 40
+        assert vd_calls[-1]["model"] == "Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
+
+
+def test_ws_session_records_resolved_cloned_voice_tts_model_in_db(tmp_path: Path) -> None:
+    from talking_head.config import HeylookConfig, STTConfig, TTSConfig
+
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(default_persona="clone-star", auto_dream_on_close=False),
+        heylook=HeylookConfig(backend="heylook_messages", model="Qwen4-test", preload_on_start=False),
+        stt=STTConfig(backend="mock"),
+        tts=TTSConfig(backend="mock", model="Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", voice="ryan"),
+    )
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+
+    llm_obj: Any = None
+    db_obj: Database | None = None
+    for r in app.routes:
+        if getattr(r, "path", None) == "/api/characters":
+            for cell in r.endpoint.__closure__ or ():
+                if isinstance(cell.cell_contents, Repository):
+                    db_obj = cell.cell_contents._db
+        elif getattr(r, "path", None) == "/api/models":
+            for cell in r.endpoint.__closure__ or ():
+                if hasattr(cell.cell_contents, "_model_meta"):
+                    llm_obj = cell.cell_contents
+    assert llm_obj is not None and db_obj is not None
+
+    llm_obj._model_meta["Qwen3-TTS-12Hz-1.7B-Base-bf16"] = HeylookModelInfo.from_api_dict(
+        {
+            "id": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            "capabilities": ["tts"],
+            "engine": {"audio": {"tts_model_type": "base"}},
+        }
+    )
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/characters",
+            json={
+                "name": "Clone Star",
+                "slug": "clone-star",
+                "system_prompt": "Be friendly.",
+                "voice_mode": "cloned_voice",
+                "voice_id": "clone_star_v1",
+            },
+        )
+        assert created.status_code == 200
+
+        with client.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+            sid = ready["session_id"]
+
+        with db_obj.read_conn() as conn:
+            row = conn.execute("SELECT active_tts_model FROM sessions WHERE id = ?", (sid,)).fetchone()
+        assert row is not None
+        assert row["active_tts_model"] == "Qwen3-TTS-12Hz-1.7B-Base-bf16"

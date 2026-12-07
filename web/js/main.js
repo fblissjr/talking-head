@@ -246,8 +246,10 @@ const wsClient = createWsClient({
             micNodeActive: callCtrl.hasMicNode(),
           });
         }
-        // Sync local audio_env preset to server session
-        wsClient.sendJson({ type: "set_config", audio_env: callCtrl.getAudioEnv() });
+        // Sync local audio_env preset only when user has explicitly chosen one
+        if (callCtrl.hasStoredAudioEnv()) {
+          wsClient.sendJson({ type: "set_config", audio_env: callCtrl.getAudioEnv() });
+        }
         break;
 
       case "model_loading":

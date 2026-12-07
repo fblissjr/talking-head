@@ -785,6 +785,30 @@ class Repository:
                 raise ConflictError(f"Memory {memory_id} conflict (expected row_version={row_version})")
         return dict(row)
 
+    def get_memory(self, memory_id: str) -> dict[str, Any] | None:
+        with self._db.read_conn() as conn:
+            row = conn.execute("SELECT * FROM character_memories WHERE id = ?", (memory_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def is_voice_owned_by_other_character(
+        self, voice_id: str, *, exclude_character_id: str
+    ) -> bool:
+        with self._db.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT 1
+                FROM characters c
+                JOIN character_versions cv ON cv.id = c.active_version_id
+                WHERE c.archived_at IS NULL
+                  AND c.id != ?
+                  AND cv.voice_id = ?
+                  AND cv.voice_mode = 'cloned_voice'
+                LIMIT 1
+                """,
+                (exclude_character_id, voice_id),
+            ).fetchone()
+        return row is not None
+
     def search_memories(self, query: str, *, character_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
         clean = query.strip()
         if not clean:
@@ -990,11 +1014,17 @@ class Repository:
         *,
         limit: int = 50,
         session_id: str | None = None,
+        profile_id: str | None = None,
         query: str | None = None,
         trigger_kind: str | None = None,
     ) -> list[dict[str, Any]]:
+        joins = ["LEFT JOIN turn_metrics m ON m.turn_id = t.id"]
         clauses: list[str] = []
         params: list[Any] = []
+        if profile_id:
+            joins.append("JOIN sessions s ON s.id = t.session_id")
+            clauses.append("s.profile_id = ?")
+            params.append(profile_id)
         if session_id:
             clauses.append("t.session_id = ?")
             params.append(session_id)
@@ -1016,6 +1046,7 @@ class Repository:
                 clauses.append("(t.user_text LIKE ? OR t.assistant_text LIKE ?)")
                 params.extend([like_pat, like_pat])
 
+        join_sql = "\n            ".join(joins)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"""
             SELECT t.id, t.session_id, t.seq_num, t.trigger_kind, t.user_text,
@@ -1027,7 +1058,7 @@ class Repository:
                    m.llm_cache_cause, m.llm_cache_read_tokens,
                    m.heylook_stt_req_id, m.heylook_llm_req_id
             FROM turns t
-            LEFT JOIN turn_metrics m ON m.turn_id = t.id
+            {join_sql}
             {where}
             ORDER BY t.created_at DESC
             LIMIT ?

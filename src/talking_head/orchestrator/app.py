@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -256,20 +257,56 @@ def _find_web_dir() -> Path:
     raise FileNotFoundError("Could not locate web/ directory")
 
 
-def _decode_data_url(raw_b64: str) -> tuple[bytes, str]:
-    header = ""
-    payload = raw_b64
-    if "," in raw_b64 and raw_b64.startswith("data:"):
-        header, payload = raw_b64.split(",", 1)
-    mime = "image/jpeg"
-    ext = "jpg"
-    if "image/png" in header:
-        mime = "image/png"
-        ext = "png"
-    elif "image/webp" in header:
-        mime = "image/webp"
-        ext = "webp"
-    return base64.b64decode(payload), mime if ext != "jpg" else "image/jpeg"
+MAX_PORTRAIT_BYTES = 12 * 1024 * 1024
+MAX_WAV_B64_BYTES = 25 * 1024 * 1024
+
+
+def _decode_data_url(raw_b64: str, *, max_bytes: int = MAX_PORTRAIT_BYTES) -> tuple[bytes, str]:
+    payload = raw_b64.strip()
+    if "," in payload and payload.startswith("data:"):
+        _, payload = payload.split(",", 1)
+    compact = "".join(payload.split())
+    if not compact:
+        raise ValueError("Empty image payload")
+    max_b64_chars = ((max_bytes + 2) // 3) * 4 + 16
+    if len(compact) > max_b64_chars:
+        raise ValueError(f"Image payload exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)")
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"Invalid base64 image payload: {exc}") from exc
+    if not raw:
+        raise ValueError("Empty decoded image payload")
+    if len(raw) > max_bytes:
+        raise ValueError(f"Image payload exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)")
+    if raw.startswith(b"\xff\xd8\xff"):
+        return raw, "image/jpeg"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return raw, "image/png"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return raw, "image/webp"
+    raise ValueError("Unsupported image format (expected JPEG, PNG, or WebP)")
+
+
+def _decode_wav_b64(raw_b64: str, *, max_bytes: int = MAX_WAV_B64_BYTES) -> bytes:
+    payload = raw_b64.strip()
+    if "," in payload and payload.startswith("data:"):
+        _, payload = payload.split(",", 1)
+    compact = "".join(payload.split())
+    if not compact:
+        raise ValueError("Empty audio payload")
+    max_b64_chars = ((max_bytes + 2) // 3) * 4 + 16
+    if len(compact) > max_b64_chars:
+        raise ValueError(f"Audio payload exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)")
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"Invalid base64 WAV payload: {exc}") from exc
+    if len(raw) > max_bytes:
+        raise ValueError(f"Audio payload exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)")
+    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise ValueError("Unsupported audio format (expected RIFF WAVE)")
+    return raw
 
 
 def _ext_for_mime(mime: str) -> str:
@@ -335,12 +372,42 @@ def create_orchestrator_app(
     def _request_profile(request: Request) -> dict[str, Any]:
         return getattr(request.state, "profile", None) or auth_resolver.resolve_profile(request)
 
+    def _is_admin_profile(prof: dict[str, Any]) -> bool:
+        if config.auth.mode != "trusted_proxy":
+            return True
+        return str(prof.get("role") or "member") == "admin"
+
+    def _scoped_profile_id(request: Request, requested: str | None) -> str:
+        caller = _request_profile(request)
+        if config.auth.mode == "trusted_proxy" and not _is_admin_profile(caller):
+            return str(caller["id"])
+        clean = (requested or "").strip()
+        return clean or str(caller["id"])
+
     def _require_admin(request: Request, detail: str = "Admin role required for this action") -> None:
         if config.auth.mode != "trusted_proxy":
             return
         prof = _request_profile(request)
         if str(prof.get("role") or "member") != "admin":
             raise HTTPException(status_code=403, detail=detail)
+
+    def _scope_voice_name(
+        char: dict[str, Any], raw_name: str, fallback_sha: str, caller: dict[str, Any]
+    ) -> str:
+        base_clean = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_name).strip("._-")
+        if config.auth.mode == "trusted_proxy" and not _is_admin_profile(caller):
+            prefix = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{char['slug']}_{char['id'][:6]}").strip("_")
+            if not base_clean.startswith(f"{prefix}_"):
+                base_clean = f"{prefix}_{base_clean or fallback_sha[:6]}"
+        safe_name = (base_clean or f"v_{fallback_sha[:8]}")[:60].strip("._-")
+        if not safe_name or not VOICE_NAME_RE.match(safe_name):
+            safe_name = f"v_{fallback_sha[:8]}"
+        if repo.is_voice_owned_by_other_character(safe_name, exclude_character_id=char["id"]):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Voice name {safe_name!r} is already owned by another character",
+            )
+        return safe_name
 
     def _match_tts_model_from_cache(voice_mode: str) -> str | None:
         if not isinstance(llm, HeylookMessagesClient):
@@ -541,6 +608,12 @@ def create_orchestrator_app(
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "same-origin")
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
+            "connect-src 'self' ws: wss:; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "object-src 'none'; frame-ancestors 'self'",
+        )
         if path == "/" or path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache"
         return response
@@ -731,15 +804,19 @@ def create_orchestrator_app(
         return report.to_dict()
 
     @app.post("/api/webrtc/offer")
-    async def webrtc_offer(req: WebRTCOfferRequest) -> dict[str, str]:
+    async def webrtc_offer(request: Request, req: WebRTCOfferRequest) -> dict[str, str]:
+        sess = active_sessions.get(req.session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail=f"Unknown session_id: {req.session_id}")
+        if config.auth.mode == "trusted_proxy":
+            caller = _request_profile(request)
+            if not _is_admin_profile(caller) and sess.get("profile_id") != str(caller["id"]):
+                raise HTTPException(status_code=403, detail="Cannot access another caller's WebRTC session")
         if not (config.orchestrator.prefer_webrtc and webrtc.available):
             raise HTTPException(
                 status_code=503,
                 detail="WebRTC unavailable on server (install with `uv sync --extra webrtc`)",
             )
-        sess = active_sessions.get(req.session_id)
-        if sess is None:
-            raise HTTPException(status_code=404, detail=f"Unknown session_id: {req.session_id}")
 
         bridge: MediaSyncBridge = sess["bridge"]
         manager: TurnManager = sess["manager"]
@@ -772,8 +849,14 @@ def create_orchestrator_app(
         return answer
 
     @app.delete("/api/webrtc/{session_id}")
-    async def webrtc_close(session_id: str) -> dict[str, str]:
+    async def webrtc_close(session_id: str, request: Request) -> dict[str, str]:
         sess = active_sessions.get(session_id)
+        if config.auth.mode == "trusted_proxy":
+            caller = _request_profile(request)
+            if sess is not None and not _is_admin_profile(caller) and sess.get("profile_id") != str(caller["id"]):
+                raise HTTPException(status_code=403, detail="Cannot close another caller's WebRTC session")
+            if sess is None and not _is_admin_profile(caller):
+                return {"status": "not_active", "session_id": session_id}
         if sess is not None:
             sess["manager"].set_media_bridge(None)
         await webrtc.close_session(session_id)
@@ -813,7 +896,8 @@ def create_orchestrator_app(
         return {"profiles": repo.list_profiles(), "auth_mode": config.auth.mode}
 
     @app.post("/api/profiles")
-    async def create_profile(req: ProfileCreateRequest) -> dict[str, Any]:
+    async def create_profile(request: Request, req: ProfileCreateRequest) -> dict[str, Any]:
+        _require_admin(request, "Creating caller profiles requires admin role")
         role = req.role if req.role in ("admin", "member", "kid") else "member"
         return repo.create_profile(display_name=req.display_name, role=role)
 
@@ -825,7 +909,11 @@ def create_orchestrator_app(
     async def create_character(req: CharacterCreateRequest) -> dict[str, Any]:
         portrait_sha: str | None = req.primary_portrait_sha256
         if req.portrait_b64:
-            raw, mime = _decode_data_url(req.portrait_b64)
+            try:
+                raw, mime = _decode_data_url(req.portrait_b64)
+            except ValueError as exc:
+                status = 413 if "exceeds maximum" in str(exc) else 400
+                raise HTTPException(status_code=status, detail=str(exc)) from exc
             portrait_sha = blobs.put_bytes(
                 raw, kind="portrait", mime_type=mime, ext=_ext_for_mime(mime)
             )
@@ -879,7 +967,11 @@ def create_orchestrator_app(
             exclude={"row_version", "change_note", "portrait_b64", "full_frame_sha256", "portrait_crop"},
         )
         if req.portrait_b64:
-            raw, mime = _decode_data_url(req.portrait_b64)
+            try:
+                raw, mime = _decode_data_url(req.portrait_b64)
+            except ValueError as exc:
+                status = 413 if "exceeds maximum" in str(exc) else 400
+                raise HTTPException(status_code=status, detail=str(exc)) from exc
             updates["primary_portrait_sha256"] = blobs.put_bytes(
                 raw, kind="portrait", mime_type=mime, ext=_ext_for_mime(mime)
             )
@@ -971,12 +1063,11 @@ def create_orchestrator_app(
             if total_bytes == 0:
                 raise HTTPException(status_code=400, detail="Empty media upload")
 
-            raw_bytes = tmp_path.read_bytes()
             src_kind = "video_mp4" if safe_ext in (".mp4", ".mov", ".webm", ".mkv", ".avi") else (
                 "audio_raw" if safe_ext in (".wav", ".m4a", ".mp3", ".aac", ".flac") else "portrait"
             )
-            source_sha = blobs.put_bytes(
-                raw_bytes,
+            source_sha = blobs.put_file(
+                tmp_path,
                 kind=src_kind,
                 mime_type="application/octet-stream",
                 ext=safe_ext.lstrip("."),
@@ -1090,8 +1181,11 @@ def create_orchestrator_app(
         voice_sha = (req.voice_ref_sha256 or "").strip() or None
         wav_bytes: bytes | None = None
         if req.wav_b64:
-            raw_b64 = req.wav_b64.split(",", 1)[-1]
-            wav_bytes = base64.b64decode(raw_b64)
+            try:
+                wav_bytes = _decode_wav_b64(req.wav_b64)
+            except ValueError as exc:
+                status = 413 if "exceeds maximum" in str(exc) else 400
+                raise HTTPException(status_code=status, detail=str(exc)) from exc
             voice_sha = blobs.put_bytes(
                 wav_bytes, kind="audio_isolated", mime_type="audio/wav", ext="wav"
             )
@@ -1100,10 +1194,9 @@ def create_orchestrator_app(
         if not voice_sha or not wav_bytes:
             raise HTTPException(status_code=400, detail="Provide voice_ref_sha256 or wav_b64")
 
+        caller = _request_profile(request)
         raw_name = req.voice_name.strip() or f"{char['slug']}_{voice_sha[:6]}"
-        safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_name)[:60].strip("._-") or f"voice_{voice_sha[:8]}"
-        if not VOICE_NAME_RE.match(safe_name):
-            safe_name = f"voice_{voice_sha[:8]}"
+        safe_name = _scope_voice_name(char, raw_name, voice_sha, caller)
 
         reg_model: str | None = None
         if req.register_on_heylook and isinstance(llm, HeylookMessagesClient):
@@ -1191,13 +1284,9 @@ def create_orchestrator_app(
         voice_sha = blobs.put_bytes(
             wav_bytes, kind="audio_isolated", mime_type="audio/wav", ext="wav"
         )
+        caller = _request_profile(request)
         raw_name = req.voice_name.strip() or f"{char['slug']}_vd_{voice_sha[:6]}"
-        safe_name = (
-            re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_name)[:60].strip("._-")
-            or f"vd_{voice_sha[:8]}"
-        )
-        if not VOICE_NAME_RE.match(safe_name):
-            safe_name = f"vd_{voice_sha[:8]}"
+        safe_name = _scope_voice_name(char, raw_name, voice_sha, caller)
 
         reg_model = await _resolve_tts_model_for_mode("cloned_voice")
         if isinstance(llm, HeylookMessagesClient):
@@ -1324,28 +1413,38 @@ def create_orchestrator_app(
         return Response(content=wav_bytes, media_type="audio/wav")
 
     @app.post("/api/characters/{character_id}/export")
-    async def export_character(character_id: str) -> dict[str, Any]:
+    async def export_character(character_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request, "Exporting character bundles requires admin role")
         try:
             char = repo.get_character(character_id)
             if char is None:
                 raise NotFoundError(character_id)
             dest = resolved_data_dir / "exports" / char["slug"]
             out_dir = repo.export_character_bundle(character_id, dest)
-            return {"exported_dir": str(out_dir), "slug": char["slug"]}
+            exported_ref = (
+                f"exports/{char['slug']}" if config.auth.mode == "trusted_proxy" else str(out_dir)
+            )
+            return {"exported_dir": exported_ref, "slug": char["slug"]}
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/characters/{character_id}/memories")
-    async def list_character_memories(character_id: str, profile_id: str = "family") -> dict[str, Any]:
-        return {"memories": repo.list_memories(character_id, profile_id=profile_id)}
+    async def list_character_memories(
+        character_id: str, request: Request, profile_id: str = "family"
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, profile_id)
+        return {"memories": repo.list_memories(character_id, profile_id=target_profile)}
 
     @app.post("/api/characters/{character_id}/memories")
-    async def create_character_memory(character_id: str, req: MemoryCreateRequest) -> dict[str, Any]:
+    async def create_character_memory(
+        character_id: str, request: Request, req: MemoryCreateRequest
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, req.profile_id)
         try:
             return repo.add_memory(
                 character_id,
                 fact_text=req.fact_text,
-                profile_id=req.profile_id,
+                profile_id=target_profile,
                 category=req.category,
                 pinned=req.pinned,
             )
@@ -1353,7 +1452,16 @@ def create_orchestrator_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.patch("/api/memories/{memory_id}")
-    async def patch_memory(memory_id: str, req: MemoryPatchRequest) -> dict[str, Any]:
+    async def patch_memory(
+        memory_id: str, request: Request, req: MemoryPatchRequest
+    ) -> dict[str, Any]:
+        existing_mem = repo.get_memory(memory_id)
+        if existing_mem is None:
+            raise HTTPException(status_code=404, detail=f"Memory not found: {memory_id}")
+        if config.auth.mode == "trusted_proxy":
+            caller = _request_profile(request)
+            if not _is_admin_profile(caller) and str(existing_mem["profile_id"]) != str(caller["id"]):
+                raise HTTPException(status_code=403, detail="Cannot edit another caller's memory")
         try:
             return repo.update_memory(
                 memory_id,
@@ -1369,15 +1477,19 @@ def create_orchestrator_app(
 
     @app.get("/api/telemetry/turns")
     async def list_telemetry_turns(
+        request: Request,
         limit: int = 50,
         session_id: str | None = None,
         q: str | None = None,
         trigger_kind: str | None = None,
     ) -> dict[str, Any]:
         capped = max(1, min(200, limit))
+        caller = _request_profile(request)
+        scoped_profile = None if _is_admin_profile(caller) else str(caller["id"])
         rows = repo.list_recent_turns(
             limit=capped,
             session_id=session_id,
+            profile_id=scoped_profile,
             query=q,
             trigger_kind=trigger_kind,
         )
@@ -1684,6 +1796,7 @@ def create_orchestrator_app(
                     await manager.start_audio_turn(vad_ev.pcm16, sample_rate=16000)
 
         active_sessions[session_id] = {
+            "profile_id": str(profile["id"]),
             "manager": manager,
             "bridge": bridge,
             "on_mic_pcm16": process_mic_pcm16,
@@ -1838,18 +1951,19 @@ def create_orchestrator_app(
                             manager.tts_model = host_tts_model
                             manager.tts_voice = host_tts_voice
                             manager.set_persona(host_persona)
-                            await renderer.configure(
-                                persona_id=host_persona.id,
-                                portrait_b64=host_portrait_b64,
-                            )
-                            await emit(
-                                {
-                                    "type": "banter_complete",
-                                    "restored_character_id": host_id,
-                                    "restored_persona": host_persona.id,
-                                }
-                            )
-                            await _emit_config_updated()
+                            if not disconnected:
+                                await renderer.configure(
+                                    persona_id=host_persona.id,
+                                    portrait_b64=host_portrait_b64,
+                                )
+                                await emit(
+                                    {
+                                        "type": "banter_complete",
+                                        "restored_character_id": host_id,
+                                        "restored_persona": host_persona.id,
+                                    }
+                                )
+                                await _emit_config_updated()
 
                     banter_task = asyncio.create_task(_run_banter_relay())
 
@@ -1917,7 +2031,11 @@ def create_orchestrator_app(
                 elif mtype == "webcam_frame":
                     b64 = msg.get("jpeg_b64") or ""
                     manager.update_webcam_frame(b64)
-                    if not manager.is_busy and not manager.is_speaking_playback():
+                    if (
+                        not manager.is_busy
+                        and not manager.is_speaking_playback()
+                        and (banter_task is None or banter_task.done())
+                    ):
                         should_trigger, _diff, v_reason = vision_observer.observe_frame(
                             b64, mode=manager.vision_mode
                         )
@@ -2123,101 +2241,117 @@ def create_orchestrator_app(
                             and isinstance(msg["tts_model"], str)
                             and msg["tts_model"].strip()
                         ):
-                            new_tts = msg["tts_model"].strip()
-                            manager.tts_model = new_tts
-                            repo.update_session(session_id, active_tts_model=new_tts)
-                            if (
-                                isinstance(llm, HeylookMessagesClient)
-                                and config.tts.backend == "heylook_audio"
-                            ):
+                            if not _is_admin_profile(profile):
                                 await emit(
-                                    {"type": "model_loading", "model": new_tts, "kind": "tts"}
+                                    {
+                                        "type": "error",
+                                        "message": "Switching TTS models requires admin role",
+                                    }
                                 )
-                                try:
-                                    _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(
-                                        new_tts, warm=True
-                                    )
-                                    await emit(
-                                        {
-                                            "type": "model_ready",
-                                            "model": new_tts,
-                                            "kind": "tts",
-                                            "loaded_now": loaded_now,
-                                            "elapsed_ms": round(elapsed_ms, 1),
-                                        }
-                                    )
-                                except Exception as exc:
-                                    await emit(
-                                        {
-                                            "type": "error",
-                                            "message": f"Failed to load TTS model {new_tts}: {exc}",
-                                        }
-                                    )
-                                tts_info = llm.get_cached_model_info(new_tts)
-                                if tts_info is None:
-                                    try:
-                                        await llm.list_model_info()
-                                        tts_info = llm.get_cached_model_info(new_tts)
-                                    except Exception:
-                                        tts_info = None
+                            else:
+                                new_tts = msg["tts_model"].strip()
+                                manager.tts_model = new_tts
+                                repo.update_session(session_id, active_tts_model=new_tts)
                                 if (
-                                    tts_info is not None
-                                    and manager.tts_voice
-                                    and manager.tts_voice != "default"
-                                    and manager.tts_voice not in tts_info.audio_voices
+                                    isinstance(llm, HeylookMessagesClient)
+                                    and config.tts.backend == "heylook_audio"
                                 ):
-                                    manager.tts_voice = "default"
-                        if "portrait_b64" in msg:
-                            await renderer.configure(portrait_b64=msg["portrait_b64"])
+                                    await emit(
+                                        {"type": "model_loading", "model": new_tts, "kind": "tts"}
+                                    )
+                                    try:
+                                        _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(
+                                            new_tts, warm=True
+                                        )
+                                        await emit(
+                                            {
+                                                "type": "model_ready",
+                                                "model": new_tts,
+                                                "kind": "tts",
+                                                "loaded_now": loaded_now,
+                                                "elapsed_ms": round(elapsed_ms, 1),
+                                            }
+                                        )
+                                    except Exception as exc:
+                                        await emit(
+                                            {
+                                                "type": "error",
+                                                "message": f"Failed to load TTS model {new_tts}: {exc}",
+                                            }
+                                        )
+                                    tts_info = llm.get_cached_model_info(new_tts)
+                                    if tts_info is None:
+                                        try:
+                                            await llm.list_model_info()
+                                            tts_info = llm.get_cached_model_info(new_tts)
+                                        except Exception:
+                                            tts_info = None
+                                    if (
+                                        tts_info is not None
+                                        and manager.tts_voice
+                                        and manager.tts_voice != "default"
+                                        and manager.tts_voice not in tts_info.audio_voices
+                                    ):
+                                        manager.tts_voice = "default"
+                        if "portrait_b64" in msg and isinstance(msg["portrait_b64"], str) and msg["portrait_b64"].strip():
+                            raw_p, _ = _decode_data_url(msg["portrait_b64"])
+                            await renderer.configure(
+                                portrait_b64=base64.b64encode(raw_p).decode("ascii")
+                            )
                         if (
                             "model" in msg
                             and isinstance(msg["model"], str)
                             and msg["model"].strip()
                         ):
-                            new_model = msg["model"].strip()
-                            manager.model = new_model
-                            repo.update_session(session_id, active_llm_model=new_model)
-                            if isinstance(llm, HeylookMessagesClient):
+                            if not _is_admin_profile(profile):
                                 await emit(
-                                    {"type": "model_loading", "model": new_model, "kind": "llm"}
+                                    {
+                                        "type": "error",
+                                        "message": "Switching LLM models requires admin role",
+                                    }
                                 )
-                                try:
-                                    _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(
-                                        new_model, warm=True, warm_vision=_supports_vision_model(new_model)
-                                    )
-                                    sw_prof = await resolve_runtime_profile(
-                                        config, llm=llm, model_override=new_model
-                                    )
-                                    runtime_state["profile"] = sw_prof
-                                    if not config.is_explicit("heylook", "reasoning_effort"):
-                                        manager.reasoning_effort = (
-                                            sw_prof.recommended_reasoning_effort
-                                        )
-                                    if not config.is_explicit("orchestrator", "vision_max_edge"):
-                                        config.orchestrator.vision_max_edge = (
-                                            sw_prof.recommended_vision_max_edge
-                                        )
-                                        session_vision_max_edge = (
-                                            sw_prof.recommended_vision_max_edge
-                                        )
+                            else:
+                                new_model = msg["model"].strip()
+                                manager.model = new_model
+                                repo.update_session(session_id, active_llm_model=new_model)
+                                if isinstance(llm, HeylookMessagesClient):
                                     await emit(
-                                        {
-                                            "type": "model_ready",
-                                            "model": new_model,
-                                            "kind": "llm",
-                                            "loaded_now": loaded_now,
-                                            "elapsed_ms": round(elapsed_ms, 1),
-                                            "vision_max_edge": session_vision_max_edge,
-                                            "reasoning_effort": manager.reasoning_effort,
-                                        }
+                                        {"type": "model_loading", "model": new_model, "kind": "llm"}
                                     )
-                                except Exception as exc:
-                                    await emit(
-                                        {
-                                            "type": "error",
-                                            "message": f"Failed to load model {new_model}: {exc}",
-                                        }
-                                    )
+                                    try:
+                                        _, loaded_now, elapsed_ms = await llm.ensure_model_loaded(
+                                            new_model, warm=True, warm_vision=_supports_vision_model(new_model)
+                                        )
+                                        sw_prof = await resolve_runtime_profile(
+                                            config, llm=llm, model_override=new_model
+                                        )
+                                        runtime_state["profile"] = sw_prof
+                                        if not config.is_explicit("heylook", "reasoning_effort"):
+                                            manager.reasoning_effort = (
+                                                sw_prof.recommended_reasoning_effort
+                                            )
+                                        if not config.is_explicit("orchestrator", "vision_max_edge"):
+                                            session_vision_max_edge = (
+                                                sw_prof.recommended_vision_max_edge
+                                            )
+                                        await emit(
+                                            {
+                                                "type": "model_ready",
+                                                "model": new_model,
+                                                "kind": "llm",
+                                                "loaded_now": loaded_now,
+                                                "elapsed_ms": round(elapsed_ms, 1),
+                                                "vision_max_edge": session_vision_max_edge,
+                                                "reasoning_effort": manager.reasoning_effort,
+                                            }
+                                        )
+                                    except Exception as exc:
+                                        await emit(
+                                            {
+                                                "type": "error",
+                                                "message": f"Failed to load model {new_model}: {exc}",
+                                            }
+                                        )
                     except (TypeError, ValueError) as exc:
                         await emit({"type": "error", "message": f"Invalid config value: {exc}"})
                     await _emit_config_updated()

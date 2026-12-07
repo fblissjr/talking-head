@@ -186,7 +186,10 @@ function renderBackendPills(backends) {
   entries.forEach(([k, v]) => {
     const span = document.createElement("span");
     span.className = "pill";
-    span.innerHTML = `${k}: <strong>${v}</strong>`;
+    span.appendChild(document.createTextNode(`${k}: `));
+    const strong = document.createElement("strong");
+    strong.textContent = String(v);
+    span.appendChild(strong);
     els.backendPills.appendChild(span);
   });
 }

@@ -149,6 +149,16 @@
             <span>System Prompt (edit live to steer or break character)</span>
             <textarea id="system-prompt" rows="3"></textarea>
           </label>
+          <label class="field" id="tts-instruct-field" title="Vocal tone & emotion cue sent to CustomVoice / VoiceDesign TTS (blank = neutral speaker default).">
+            <span>TTS Voice Style / Emotion (instruct) <small class="field-hint" id="tts-instruct-hint"></small></span>
+            <input
+              type="text"
+              id="tts-instruct"
+              maxlength="512"
+              placeholder="Optional delivery cue (e.g., Speak in a dry, deadpan bureaucratic tone.)"
+              autocomplete="off"
+            />
+          </label>
 
           <details class="tune-drawer" id="drawer-samplers" open>
             <summary>

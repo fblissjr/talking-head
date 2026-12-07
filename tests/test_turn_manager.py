@@ -210,6 +210,7 @@ async def test_turn_manager_forwards_samplers_tts_voice_and_tts_model() -> None:
         # Regression: Persona.voice="default" must NOT shadow session/config tts_voice="ryan"
         assert tts.last_call["voice"] == "ryan"
         assert tts.last_call["model"] == "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+        assert "deadpan bureaucratic" in tts.last_call["instruct"]
         assert llm.last_call["max_tokens"] == 512
         assert llm.last_call["temperature"] == 0.90
         assert llm.last_call["top_p"] == 0.92
@@ -217,5 +218,11 @@ async def test_turn_manager_forwards_samplers_tts_voice_and_tts_model() -> None:
         assert llm.last_call["min_p"] == 0.05
         assert llm.last_call["presence_penalty"] == 0.55
         assert llm.last_call["layer_contrast"] == 0.65
+
+        # Capability-gated policy: Base / 0.6B checkpoints without tts_instruct receive ""
+        manager._tts_instruct_policy = lambda _m: (False, 512)
+        assert manager.effective_tts_instruct() == ""
+        manager._tts_instruct_policy = lambda _m: (True, 20)
+        assert len(manager.effective_tts_instruct()) == 20
     finally:
         await renderer.aclose()

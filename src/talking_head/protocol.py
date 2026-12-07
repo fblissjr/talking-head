@@ -13,6 +13,7 @@ class Persona(BaseModel):
     tagline: str
     system_prompt: str
     voice: str = "default"
+    tts_instruct: str = ""
     badge: str = "WIDE · 1.00x"
 
 
@@ -32,6 +33,9 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
             "standard office attire."
         ),
         voice="default",
+        tts_instruct=(
+            "Speak in a low, flat, dry deadpan bureaucratic tone, unhurried and mildly disappointed."
+        ),
         badge="DIRK · LIVE",
     ),
     "teacher": Persona(
@@ -45,6 +49,9 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
             "pivot back to an elementary learning objective, and end with a perky check-in question."
         ),
         voice="default",
+        tts_instruct=(
+            "Speak in an overly bright, upbeat, enthusiastic classroom tutor tone with crisp articulation."
+        ),
         badge="AI TUTOR · LIVE",
     ),
     "babushka": Persona(
@@ -58,6 +65,9 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
             "what the caller just said, and occasionally suspect they look thin or tired."
         ),
         voice="default",
+        tts_instruct=(
+            "Speak in a warm yet stern, slightly exasperated grandmotherly tone with unhurried cadence."
+        ),
     ),
     "therapist": Persona(
         id="therapist",
@@ -69,6 +79,9 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
             "intense earnestness and ask one strangely specific follow-up question."
         ),
         voice="default",
+        tts_instruct=(
+            "Speak in a soft, calm, unhurried, deeply earnest and gently validating tone."
+        ),
     ),
     "skeptic": Persona(
         id="skeptic",
@@ -80,6 +93,9 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
             "renderer. Keep answers crisp (1-3 spoken sentences), conversational, no markdown."
         ),
         voice="default",
+        tts_instruct=(
+            "Speak in a relaxed, matter-of-fact, slightly dry conversational engineer tone."
+        ),
     ),
 }
 

@@ -294,6 +294,7 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                             "thinking_depth_values": m.thinking_depth_values,
                             "thinking_depth_default": m.thinking_depth_default,
                             "thinking_depth_off": m.thinking_depth_off,
+                            "off_rejects_depth": m.thinking_depth_off_rejects_depth,
                             "sampler_defaults": m.sampler_defaults,
                             "decoding_mode": m.decoding_mode,
                             "speculative_drafter": m.speculative_drafter,
@@ -312,6 +313,8 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                             "supports_ref_audio": bool(
                                 (m.audio_engine or {}).get("supports_ref_audio")
                             ),
+                            "supports_instruct": m.supports_tts_instruct,
+                            "max_instruct_chars": m.tts_max_instruct_chars,
                             "resident": m.id in resident,
                         }
                     )
@@ -473,7 +476,33 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
 
         default_persona = DEFAULT_PERSONAS.get(
             config.orchestrator.default_persona, DEFAULT_PERSONAS["teacher"]
-        )
+        ).model_copy(deep=True)
+        if config.tts.instruct.strip():
+            default_persona.tts_instruct = config.tts.instruct.strip()
+
+        if (
+            isinstance(llm, HeylookMessagesClient)
+            and config.tts.backend == "heylook_audio"
+            and llm.get_cached_model_info(config.tts.model) is None
+        ):
+            try:
+                await llm.list_model_info()
+            except Exception:
+                pass
+
+        def _tts_instruct_policy(tts_model_id: str | None) -> tuple[bool, int]:
+            if config.tts.backend == "mock":
+                return True, 512
+            if config.tts.backend != "heylook_audio":
+                return False, 512
+            if isinstance(llm, HeylookMessagesClient):
+                mid = tts_model_id or config.tts.model
+                info = llm.get_cached_model_info(mid)
+                if info is None:
+                    return False, 512
+                return info.supports_tts_instruct, info.tts_max_instruct_chars
+            return False, 512
+
         manager = TurnManager(
             llm=llm,
             stt=clients["stt"],
@@ -494,6 +523,7 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
             model=config.heylook.model or None,
             tts_model=config.tts.model or None,
             tts_voice=config.tts.voice or None,
+            tts_instruct_policy=_tts_instruct_policy,
             max_tokens=config.heylook.max_tokens,
             temperature=config.heylook.temperature,
             top_p=config.heylook.top_p,
@@ -511,6 +541,7 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                 "model": manager.model or (prof_now.selected_model if prof_now else ""),
                 "tts_model": manager.tts_model or config.tts.model,
                 "tts_voice": manager.effective_voice(),
+                "tts_instruct": manager.persona.tts_instruct,
                 "thinking_enabled": manager.thinking_enabled,
                 "thinking_budget_tokens": manager.thinking_budget_tokens,
                 "reasoning_effort": manager.reasoning_effort,
@@ -740,6 +771,12 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                         if "system_prompt" in msg and isinstance(msg["system_prompt"], str):
                             updated = manager.persona.model_copy(
                                 update={"system_prompt": msg["system_prompt"]}
+                            )
+                            manager.set_persona(updated)
+                        if "tts_instruct" in msg:
+                            val = msg["tts_instruct"]
+                            updated = manager.persona.model_copy(
+                                update={"tts_instruct": str(val).strip() if val is not None else ""}
                             )
                             manager.set_persona(updated)
                         if "tts_voice" in msg:

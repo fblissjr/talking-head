@@ -253,7 +253,8 @@ body {
 .text-bar input:focus,
 textarea:focus,
 select:focus,
-input[type="number"]:focus {
+input[type="number"]:focus,
+input[type="text"]:focus {
   outline: none;
   border-color: var(--blue);
 }
@@ -439,7 +440,8 @@ input[type="number"]:focus {
 
 select,
 textarea,
-input[type="number"] {
+input[type="number"],
+.field input[type="text"] {
   background: var(--panel-2);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -460,6 +462,7 @@ input[type="number"] {
 }
 
 input[type="number"]:disabled,
+.field input[type="text"]:disabled,
 select:disabled {
   opacity: 0.5;
   cursor: not-allowed;

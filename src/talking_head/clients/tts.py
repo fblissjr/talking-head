@@ -40,6 +40,7 @@ class TTSClient(Protocol):
         *,
         voice: str | None = None,
         model: str | None = None,
+        instruct: str | None = None,
     ) -> AsyncIterator[TTSAudioChunk]: ...
 
     async def abort_active(self) -> list[str]: ...
@@ -118,6 +119,7 @@ class HTTPTTSClient:
         *,
         voice: str | None = None,
         model: str | None = None,
+        instruct: str | None = None,
     ) -> AsyncIterator[TTSAudioChunk]:
         payload: dict[str, Any] = {
             "model": model or self._cfg.model,
@@ -126,6 +128,11 @@ class HTTPTTSClient:
             "response_format": "pcm",
             "stream": True,
         }
+        raw_instruct = self._cfg.instruct if instruct is None else instruct
+        clean_instruct = raw_instruct.strip()
+        # Only attach `instruct` for heylook_audio when non-blank (heylook rejects blank with 422).
+        if clean_instruct and self._cfg.backend == "heylook_audio":
+            payload["instruct"] = clean_instruct[:512]
         ref_audio = self._get_ref_audio()
         if ref_audio is not None:
             payload["ref_audio"] = ref_audio
@@ -216,8 +223,14 @@ class MockTTSClient:
         *,
         voice: str | None = None,
         model: str | None = None,
+        instruct: str | None = None,
     ) -> AsyncIterator[TTSAudioChunk]:
-        self.last_call = {"text": text, "voice": voice, "model": model}
+        self.last_call = {
+            "text": text,
+            "voice": voice,
+            "model": model,
+            "instruct": instruct,
+        }
         req_id = f"mock-tts-{uuid.uuid4().hex[:8]}"
         self._inflight_ids.add(req_id)
         try:

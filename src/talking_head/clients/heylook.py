@@ -66,6 +66,7 @@ class HeylookModelInfo:
     thinking_depth_default: str | None = None
     thinking_depth_off: list[str] = field(default_factory=list)
     thinking_depth_changes_prefix: bool = False
+    thinking_depth_off_rejects_depth: bool = False
     audio_engine: dict[str, Any] | None = None
 
     @classmethod
@@ -126,6 +127,7 @@ class HeylookModelInfo:
             thinking_depth_default=depth_default,
             thinking_depth_off=depth_off,
             thinking_depth_changes_prefix=bool(depth.get("changes_prefix", False)),
+            thinking_depth_off_rejects_depth=bool(depth.get("off_rejects_depth", False)),
             audio_engine=audio_engine,
         )
 
@@ -167,6 +169,18 @@ class HeylookModelInfo:
         return "tts_streaming" in self.capabilities or bool(
             (self.audio_engine or {}).get("supports_streaming_pcm")
         )
+
+    @property
+    def supports_tts_instruct(self) -> bool:
+        return "tts_instruct" in self.capabilities or bool(
+            (self.audio_engine or {}).get("supports_instruct")
+        )
+
+    @property
+    def tts_max_instruct_chars(self) -> int:
+        limits = (self.audio_engine or {}).get("limits")
+        raw = limits.get("max_instruct_chars") if isinstance(limits, dict) else None
+        return int(raw) if isinstance(raw, (int, float)) and raw > 0 else 512
 
     @property
     def audio_voices(self) -> list[str]:
@@ -560,6 +574,9 @@ class HeylookMessagesClient:
         self._warmed_model: str | None = None
         self._model_meta: dict[str, HeylookModelInfo] = {}
 
+    def get_cached_model_info(self, model_id: str | None) -> HeylookModelInfo | None:
+        return self._model_meta.get(model_id) if model_id else None
+
     async def get_capabilities(self) -> dict[str, Any]:
         resp = await self._client.get("/v1/capabilities", timeout=10.0)
         if resp.status_code >= 400:
@@ -912,6 +929,9 @@ class MockHeylookClient:
                 decoding_mode="autoregressive",
             )
         ]
+
+    def get_cached_model_info(self, model_id: str | None) -> HeylookModelInfo | None:
+        return self._model_meta.get(model_id) if model_id else None
 
     async def get_capabilities(self) -> dict[str, Any]:
         return {"server_version": "mock", "endpoints": {"messages": {"endpoint": "/v1/messages"}}}

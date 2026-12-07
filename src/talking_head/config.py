@@ -90,6 +90,8 @@ class TTSConfig(BaseModel):
     api_key: str = ""
     model: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
     voice: str = "default"
+    # Optional TTS voice style/emotion cue (heylook v2.0.317+ CustomVoice/VoiceDesign; capability-gated).
+    instruct: str = ""
     ref_audio_path: str = ""
     ref_text: str = ""
     sample_rate: int = 24000

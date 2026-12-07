@@ -50,6 +50,7 @@ class TurnManager:
         model: str | None = None,
         tts_model: str | None = None,
         tts_voice: str | None = None,
+        tts_instruct_policy: Callable[[str | None], tuple[bool, int]] | None = None,
         max_tokens: int | None = UNSET,
         temperature: float | None = UNSET,
         top_p: float | None = UNSET,
@@ -78,6 +79,7 @@ class TurnManager:
         self.model = model
         self.tts_model = tts_model
         self.tts_voice = tts_voice
+        self._tts_instruct_policy = tts_instruct_policy
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.top_p = top_p
@@ -127,6 +129,18 @@ class TurnManager:
         if self.tts_voice:
             return self.tts_voice
         return self.persona.voice or "default"
+
+    def effective_tts_instruct(self) -> str:
+        """Return capability-gated, trimmed TTS style cue ('' when blank or unsupported)."""
+        raw = (self.persona.tts_instruct or "").strip()
+        if not raw:
+            return ""
+        if self._tts_instruct_policy is not None:
+            supported, max_chars = self._tts_instruct_policy(self.tts_model)
+            if not supported:
+                return ""
+            return raw[: max(1, max_chars)]
+        return raw[:512]
 
     def clear_history(self) -> None:
         self.history.clear()
@@ -352,6 +366,7 @@ class TurnManager:
                         clause_text,
                         voice=self.effective_voice(),
                         model=self.tts_model,
+                        instruct=self.effective_tts_instruct(),
                     ):
                         last_sample_rate = audio.sample_rate
                         if metrics.tts_first_audio_ms is None:

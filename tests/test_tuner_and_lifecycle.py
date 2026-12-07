@@ -767,11 +767,12 @@ def test_orchestrator_models_and_ws_live_set_config() -> None:
             assert ready["type"] == "session_ready"
             assert ready["persona"]["id"] == "dirk"
             assert ready["tts_voice"] == "ryan"
+            assert "deadpan bureaucratic" in ready["tts_instruct"]
             assert ready["temperature"] == 0.90
             assert ready["layer_contrast"] == 0.65
             assert ready["max_tokens"] == 512
 
-            # Live update across LLM samplers, thinking, TTS voice/model, and chunker
+            # Live update across LLM samplers, thinking, TTS voice/model/instruct, and chunker
             ws.send_json(
                 {
                     "type": "set_config",
@@ -786,6 +787,7 @@ def test_orchestrator_models_and_ws_live_set_config() -> None:
                     "thinking_max_wait_seconds": 2.5,
                     "tts_voice": "uncle_fu",
                     "tts_model": "custom-tts-v1",
+                    "tts_instruct": "Speak with clipped, weary precision.",
                     "first_chunk_min_chars": 28,
                     "chunk_min_chars": 44,
                     "chunk_max_chars": 150,
@@ -806,10 +808,19 @@ def test_orchestrator_models_and_ws_live_set_config() -> None:
             assert upd["thinking_max_wait_seconds"] == 2.5
             assert upd["tts_voice"] == "uncle_fu"
             assert upd["tts_model"] == "custom-tts-v1"
+            assert upd["tts_instruct"] == "Speak with clipped, weary precision."
             assert upd["first_chunk_min_chars"] == 28
             assert upd["chunk_min_chars"] == 44
             assert upd["chunk_max_chars"] == 150
             assert upd["vision_max_edge"] == 640
+
+            # Switching persona switches tts_instruct to the new persona's cue
+            ws.send_json({"type": "set_config", "persona_id": "teacher"})
+            upd_p = ws.receive_json()
+            while upd_p["type"] != "config_updated":
+                upd_p = ws.receive_json()
+            assert upd_p["persona"]["id"] == "teacher"
+            assert "classroom tutor" in upd_p["tts_instruct"]
 
             # Clear optional samplers -> heylook defaults
             ws.send_json({"type": "set_config", "reset_samplers": "heylook_defaults"})
@@ -831,3 +842,77 @@ def test_orchestrator_models_and_ws_live_set_config() -> None:
             assert upd3["temperature"] == 0.90
             assert upd3["layer_contrast"] == 0.65
             assert upd3["max_tokens"] == 512
+
+
+@pytest.mark.asyncio
+async def test_tts_instruct_wire_contract_and_model_discovery() -> None:
+    custom = HeylookModelInfo.from_api_dict(
+        {
+            "id": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "capabilities": ["tts", "tts_streaming", "tts_instruct"],
+            "engine": {
+                "audio": {
+                    "kind": "tts",
+                    "tts_model_type": "custom_voice",
+                    "supports_instruct": True,
+                    "limits": {"max_instruct_chars": 512},
+                    "voices": ["aiden", "ryan"],
+                }
+            },
+        }
+    )
+    base = HeylookModelInfo.from_api_dict(
+        {
+            "id": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            "capabilities": ["tts", "tts_streaming", "voice_cloning"],
+            "engine": {
+                "audio": {
+                    "kind": "tts",
+                    "tts_model_type": "base",
+                    "supports_instruct": False,
+                    "limits": {"max_instruct_chars": 512},
+                    "voices": [],
+                }
+            },
+        }
+    )
+    assert custom.supports_tts_instruct is True
+    assert custom.tts_max_instruct_chars == 512
+    assert base.supports_tts_instruct is False
+
+    sent_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=b"\x00\x00" * 64, headers={"x-audio-sample-rate": "24000"})
+
+    tts = HTTPTTSClient(
+        TTSConfig(
+            backend="heylook_audio",
+            base_url="http://heylook.test",
+            model="Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            voice="ryan",
+            instruct="Fallback config tone.",
+        )
+    )
+    await tts.aclose()
+    tts._client = httpx.AsyncClient(
+        base_url="http://heylook.test",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        # Explicit non-blank instruct is attached
+        async for _ in tts.synthesize_stream(
+            "Standard office attire.",
+            voice="ryan",
+            instruct="Speak in a dry, deadpan bureaucratic tone.",
+        ):
+            pass
+        assert sent_payloads[0]["instruct"] == "Speak in a dry, deadpan bureaucratic tone."
+
+        # Explicit blank/whitespace instruct omits field cleanly (never sends blank -> 422)
+        async for _ in tts.synthesize_stream("Standard office attire.", voice="ryan", instruct="   "):
+            pass
+        assert "instruct" not in sent_payloads[1]
+    finally:
+        await tts.aclose()

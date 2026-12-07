@@ -40,6 +40,9 @@
     ttsVoiceHint: $("tts-voice-hint"),
     ttsModelSelect: $("tts-model-select"),
     ttsModelHint: $("tts-model-hint"),
+    ttsInstructField: $("tts-instruct-field"),
+    ttsInstructInput: $("tts-instruct"),
+    ttsInstructHint: $("tts-instruct-hint"),
     controlsStatus: $("controls-status"),
     samplerSummary: $("sampler-summary"),
     ttsChunkSummary: $("tts-chunk-summary"),
@@ -507,6 +510,21 @@
       : "";
     els.ttsVoiceHint.textContent = voices.length > 0 ? `${voices.length} speakers` : "";
 
+    const instructSupported = ttsInfo ? !!ttsInfo.supports_instruct : true;
+    const maxInstruct = (ttsInfo && ttsInfo.max_instruct_chars) || 512;
+    els.ttsInstructInput.maxLength = maxInstruct;
+    els.ttsInstructInput.disabled = !instructSupported;
+    els.ttsInstructField.classList.toggle("is-disabled", !instructSupported);
+    if (!instructSupported && ttsInfo) {
+      els.ttsInstructField.title = `${ttsInfo.id} does not support TTS instruct (omitted automatically).`;
+      els.ttsInstructHint.textContent = `unsupported (${ttsInfo.tts_model_type || "model"})`;
+    } else {
+      els.ttsInstructField.title =
+        "Vocal tone & emotion cue sent to CustomVoice / VoiceDesign TTS (blank = neutral speaker default).";
+      const curLen = (els.ttsInstructInput.value || "").trim().length;
+      els.ttsInstructHint.textContent = curLen > 0 ? `${curLen}/${maxInstruct}` : "off (blank)";
+    }
+
     const activeVoice = currentConfig.tts_voice || "default";
     els.ttsVoiceSelect.innerHTML = "";
     const defOpt = document.createElement("option");
@@ -559,6 +577,11 @@
       els.personaSelect.value = msg.persona.id;
       setInputValueSafe(els.systemPrompt, msg.persona.system_prompt, forceInputs);
       els.frameBadge.textContent = msg.persona.badge || "WIDE · 1.00x";
+    }
+    if (msg.tts_instruct !== undefined) {
+      setInputValueSafe(els.ttsInstructInput, msg.tts_instruct, forceInputs);
+    } else if (msg.persona && msg.persona.tts_instruct !== undefined) {
+      setInputValueSafe(els.ttsInstructInput, msg.persona.tts_instruct, forceInputs);
     }
     if (msg.thinking_enabled != null) {
       els.thinkingToggle.checked = !!msg.thinking_enabled;
@@ -1142,6 +1165,31 @@
     promptDebounce = setTimeout(() => {
       sendJson({ type: "set_config", system_prompt: els.systemPrompt.value });
     }, 350);
+  });
+
+  let instructDebounce = null;
+  const pushInstruct = () => {
+    const val = els.ttsInstructInput.value.trim();
+    const ttsInfo = findActiveTtsInfo();
+    const maxInstruct = (ttsInfo && ttsInfo.max_instruct_chars) || 512;
+    if (!els.ttsInstructInput.disabled) {
+      els.ttsInstructHint.textContent = val.length > 0 ? `${val.length}/${maxInstruct}` : "off (blank)";
+    }
+    sendJson({ type: "set_config", tts_instruct: val });
+  };
+  els.ttsInstructInput.addEventListener("input", () => {
+    const val = els.ttsInstructInput.value.trim();
+    const ttsInfo = findActiveTtsInfo();
+    const maxInstruct = (ttsInfo && ttsInfo.max_instruct_chars) || 512;
+    if (!els.ttsInstructInput.disabled) {
+      els.ttsInstructHint.textContent = val.length > 0 ? `${val.length}/${maxInstruct}` : "off (blank)";
+    }
+    clearTimeout(instructDebounce);
+    instructDebounce = setTimeout(pushInstruct, 280);
+  });
+  els.ttsInstructInput.addEventListener("change", () => {
+    clearTimeout(instructDebounce);
+    pushInstruct();
   });
 
   els.portraitInput.addEventListener("change", () => {

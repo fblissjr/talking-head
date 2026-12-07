@@ -388,7 +388,7 @@ def test_select_best_stt_model_prefers_ane_parakeet_regardless_of_order() -> Non
         {
             "id": "parakeet-tdt-0.6b-v3_float16_static",
             "capabilities": ["stt"],
-            "engine": {"runtime": "coreai-ane", "audio": {"compute": "ane"}},
+            "engine": {"runtime": {"value": "coreai-ane"}, "audio": {"compute": "ane"}},
         }
     )
     nemotron = HeylookModelInfo.from_api_dict(
@@ -400,6 +400,13 @@ def test_select_best_stt_model_prefers_ane_parakeet_regardless_of_order() -> Non
 
     assert select_best_stt_model([mlx_parakeet, ane_parakeet, nemotron]).id == ane_parakeet.id  # type: ignore[union-attr]
     assert select_best_stt_model([ane_parakeet, mlx_parakeet, nemotron]).id == ane_parakeet.id  # type: ignore[union-attr]
+    assert (
+        select_best_stt_model(
+            [mlx_parakeet, ane_parakeet, nemotron],
+            resident=["parakeet-tdt-0.6b-v3"],
+        ).id  # type: ignore[union-attr]
+        == ane_parakeet.id
+    )
 
 
 def test_audio_env_speakers_preserves_explicit_vad_toml_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

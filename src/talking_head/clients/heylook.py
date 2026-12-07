@@ -360,7 +360,7 @@ def select_best_stt_model(
         if "parakeet" in low:
             score += 25.0
         if m.engine_runtime == "coreai-ane" or m.audio_compute == "ane":
-            score += 5.0
+            score += 12.0
         if "nemotron" in low or "streaming" in low:
             score -= 10.0
         if m.id in resident_set:

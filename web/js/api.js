@@ -158,3 +158,67 @@ export function triggerTune(payload) {
     body: JSON.stringify(payload),
   });
 }
+
+export async function ingestMediaFile(file, { framing = "head_shoulders", transcribe = true } = {}) {
+  const qs = new URLSearchParams({
+    filename: file.name || "upload.mp4",
+    framing,
+    transcribe: transcribe ? "true" : "false",
+  });
+  const resp = await fetch(`/api/ingest/media?${qs.toString()}`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      ...profileHeaders(),
+      "Content-Type": file.type || "application/octet-stream",
+    },
+    body: file,
+  });
+  const ctype = resp.headers.get("content-type") || "";
+  if (resp.type === "opaqueredirect" || resp.status === 401 || (resp.redirected && !ctype.includes("application/json"))) {
+    triggerAuthReload();
+    throw new Error("Session expired; reloading...");
+  }
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => "");
+    throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`);
+  }
+  return resp.json();
+}
+
+export function registerCharacterVoice(characterId, payload) {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}/voice`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function draftCharacterIdea(payload) {
+  return reqJson("/api/workshop/draft", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function auditionCharacterVoice(characterId, payload) {
+  const resp = await fetch(`/api/characters/${encodeURIComponent(characterId)}/audition`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      ...profileHeaders(),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload || {}),
+  });
+  if (resp.type === "opaqueredirect" || resp.status === 401) {
+    triggerAuthReload();
+    throw new Error("Session expired; reloading...");
+  }
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => "");
+    throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`);
+  }
+  return resp.blob();
+}

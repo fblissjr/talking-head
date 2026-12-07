@@ -1,20 +1,30 @@
 import {
   activateCharacterVersion,
+  auditionCharacterVoice,
   createCharacter,
   createCharacterMemory,
+  draftCharacterIdea,
   exportCharacterBundle,
   fetchCharacter,
   fetchCharacterMemories,
   fetchCharacters,
   fetchCharacterVersions,
+  ingestMediaFile,
   patchCharacter,
   patchMemory,
+  registerCharacterVoice,
 } from "./api.js";
 
 export function createWorkshopController({ els, sendJson, logEvent, getProfileId, onCastUpdated, onCallCharacter }) {
   let catalog = [];
   let selectedChar = null;
   let pendingPortraitB64 = null;
+  let pendingPortraitSha = null;
+  let pendingFullFrameSha = null;
+  let pendingPortraitCrop = null;
+  let pendingVoiceRefSha = null;
+  let pendingVoiceTranscript = "";
+  let auditionObjectUrl = null;
 
   function setStatus(msg) {
     if (els.wsStatus) els.wsStatus.textContent = msg;
@@ -73,6 +83,15 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     const char = await fetchCharacter(charId);
     selectedChar = char;
     pendingPortraitB64 = null;
+    pendingPortraitSha = null;
+    pendingFullFrameSha = null;
+    pendingPortraitCrop = null;
+    pendingVoiceRefSha = null;
+    pendingVoiceTranscript = "";
+    if (els.wsIngestPanel) els.wsIngestPanel.classList.add("hidden");
+    if (els.wsIngestCandidates) els.wsIngestCandidates.innerHTML = "";
+    if (els.wsIngestVoiceRow) els.wsIngestVoiceRow.classList.add("hidden");
+    if (els.wsAuditionAudio) els.wsAuditionAudio.classList.add("hidden");
     const v = char.active_version || {};
 
     els.wsCharTitle.textContent = v.name || char.display_name;
@@ -179,12 +198,146 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       const reader = new FileReader();
       reader.onload = () => {
         pendingPortraitB64 = reader.result;
+        pendingPortraitSha = null;
+        pendingFullFrameSha = null;
+        pendingPortraitCrop = null;
         els.wsPortraitPreview.src = pendingPortraitB64;
         els.wsPortraitPreview.classList.remove("hidden");
         setStatus("portrait staged (click Save New Version)");
       };
       reader.readAsDataURL(file);
     });
+
+    if (els.wsMediaInput) {
+      els.wsMediaInput.addEventListener("change", async () => {
+        const file = els.wsMediaInput.files?.[0];
+        if (!file) return;
+        const framing = els.wsFramingSelect ? els.wsFramingSelect.value : "head_shoulders";
+        setStatus(`ingesting ${file.name}...`);
+        try {
+          const res = await ingestMediaFile(file, { framing, transcribe: true });
+          const portraits = Array.isArray(res.portraits) ? res.portraits : [];
+          if (els.wsIngestCandidates) els.wsIngestCandidates.innerHTML = "";
+          if (portraits.length > 0 && els.wsIngestPanel && els.wsIngestCandidates) {
+            els.wsIngestPanel.classList.remove("hidden");
+            const selectCandidate = (cand, btnEl) => {
+              pendingPortraitB64 = null;
+              pendingPortraitSha = cand.portrait_sha256;
+              pendingFullFrameSha = cand.full_frame_sha256;
+              pendingPortraitCrop = cand.crop_meta || null;
+              els.wsPortraitPreview.src = cand.portrait_url;
+              els.wsPortraitPreview.classList.remove("hidden");
+              els.wsIngestCandidates.querySelectorAll(".ingest-thumb").forEach((el) => el.classList.remove("active"));
+              if (btnEl) btnEl.classList.add("active");
+            };
+            portraits.forEach((cand, idx) => {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "ingest-thumb" + (idx === 0 ? " active" : "");
+              btn.title = `${cand.timestamp_s}s · sharp=${cand.sharpness}`;
+              const img = document.createElement("img");
+              img.src = cand.portrait_url;
+              img.alt = `Candidate ${idx + 1}`;
+              btn.appendChild(img);
+              btn.addEventListener("click", () => selectCandidate(cand, btn));
+              els.wsIngestCandidates.appendChild(btn);
+              if (idx === 0) selectCandidate(cand, btn);
+            });
+          }
+          if (res.voice_clip && els.wsIngestVoiceRow && els.wsVoiceClipInfo) {
+            pendingVoiceRefSha = res.voice_clip.voice_ref_sha256;
+            pendingVoiceTranscript = res.voice_clip.transcript || "";
+            if (els.wsIngestPanel) els.wsIngestPanel.classList.remove("hidden");
+            els.wsIngestVoiceRow.classList.remove("hidden");
+            els.wsVoiceClipInfo.textContent = `clean clip ${res.voice_clip.duration_s}s${pendingVoiceTranscript ? ` · "${pendingVoiceTranscript}"` : ""}`;
+          } else if (els.wsIngestVoiceRow) {
+            els.wsIngestVoiceRow.classList.add("hidden");
+          }
+          setStatus(`ingest ready (${res.duration_ms} ms) — click Save New Version`);
+          logEvent(`Ingested ${file.name} (${portraits.length} frames${res.voice_clip ? " + voice clip" : ""})`);
+        } catch (err) {
+          setStatus(`ingest failed: ${err.message}`);
+        } finally {
+          els.wsMediaInput.value = "";
+        }
+      });
+    }
+
+    if (els.wsCloneVoiceBtn) {
+      els.wsCloneVoiceBtn.addEventListener("click", async () => {
+        if (!selectedChar || !pendingVoiceRefSha) return;
+        setStatus("registering cloned voice...");
+        try {
+          const updated = await registerCharacterVoice(selectedChar.id, {
+            row_version: selectedChar.row_version,
+            voice_name: `${selectedChar.slug}_${pendingVoiceRefSha.slice(0, 6)}`,
+            voice_ref_sha256: pendingVoiceRefSha,
+            ref_text: pendingVoiceTranscript,
+            register_on_heylook: true,
+          });
+          pendingVoiceRefSha = null;
+          logEvent(`Registered cloned voice ${updated.active_version?.voice_id} (${updated.registered_model || "local"})`);
+          await refreshCatalog(updated.id);
+        } catch (err) {
+          setStatus(`clone failed: ${err.message}`);
+        }
+      });
+    }
+
+    if (els.wsDraftBtn && els.wsIdeaInput) {
+      els.wsDraftBtn.addEventListener("click", async () => {
+        const idea = els.wsIdeaInput.value.trim();
+        if (!idea) return;
+        els.wsDraftBtn.disabled = true;
+        setStatus("drafting with LLM...");
+        try {
+          const res = await draftCharacterIdea({
+            idea,
+            transcript: pendingVoiceTranscript,
+            current_name: els.wsName.value.trim(),
+          });
+          const d = res.draft || {};
+          if (d.name) els.wsName.value = d.name;
+          if (d.tagline) els.wsTagline.value = d.tagline;
+          if (d.badge) els.wsBadge.value = d.badge;
+          if (d.greeting) els.wsGreeting.value = d.greeting;
+          if (d.tts_instruct) els.wsTtsInstruct.value = d.tts_instruct;
+          if (d.system_prompt) els.wsSystemPrompt.value = d.system_prompt;
+          setStatus("draft populated (review & Save New Version)");
+          logEvent(`Drafted character persona from "${idea.slice(0, 48)}"`);
+        } catch (err) {
+          setStatus(`draft failed: ${err.message}`);
+        } finally {
+          els.wsDraftBtn.disabled = false;
+        }
+      });
+    }
+
+    if (els.wsAuditionBtn && els.wsAuditionAudio) {
+      els.wsAuditionBtn.addEventListener("click", async () => {
+        if (!selectedChar) return;
+        els.wsAuditionBtn.disabled = true;
+        setStatus("rendering audition...");
+        try {
+          const blob = await auditionCharacterVoice(selectedChar.id, {
+            text: els.wsGreeting.value.trim(),
+            speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
+            speech_pitch_semitones: els.wsPitch ? (parseFloat(els.wsPitch.value) || 0.0) : 0.0,
+            voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
+          });
+          if (auditionObjectUrl) URL.revokeObjectURL(auditionObjectUrl);
+          auditionObjectUrl = URL.createObjectURL(blob);
+          els.wsAuditionAudio.src = auditionObjectUrl;
+          els.wsAuditionAudio.classList.remove("hidden");
+          await els.wsAuditionAudio.play().catch(() => {});
+          setStatus("audition ready");
+        } catch (err) {
+          setStatus(`audition failed: ${err.message}`);
+        } finally {
+          els.wsAuditionBtn.disabled = false;
+        }
+      });
+    }
 
     els.wsNewBtn.addEventListener("click", async () => {
       const name = prompt("New character name:", "Captain Ember");
@@ -222,8 +375,18 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           change_note: "Workshop save",
         };
         if (pendingPortraitB64) payload.portrait_b64 = pendingPortraitB64;
+        if (pendingPortraitSha) payload.primary_portrait_sha256 = pendingPortraitSha;
+        if (pendingFullFrameSha) payload.full_frame_sha256 = pendingFullFrameSha;
+        if (pendingPortraitCrop) payload.portrait_crop = pendingPortraitCrop;
+        if (pendingVoiceRefSha) {
+          payload.voice_ref_sha256 = pendingVoiceRefSha;
+          payload.voice_ref_text = pendingVoiceTranscript;
+        }
         const updated = await patchCharacter(selectedChar.id, payload);
         pendingPortraitB64 = null;
+        pendingPortraitSha = null;
+        pendingFullFrameSha = null;
+        pendingPortraitCrop = null;
         logEvent(`Saved ${updated.display_name} v${updated.active_version?.version_num}`);
         await refreshCatalog(updated.id);
       } catch (err) {

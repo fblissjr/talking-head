@@ -12,11 +12,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import math
+import re
 import shutil
 import tempfile
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -29,9 +32,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from talking_head.audio_utils import resample_pcm16_bytes
+from talking_head.audio_dsp import AudioDSPConfig, apply_audio_dsp
+from talking_head.audio_utils import pcm16_to_wav_bytes, resample_pcm16_bytes
 from talking_head.auth import AuthError, RequestAuthResolver
-from talking_head.clients.heylook import UNSET, HeylookMessagesClient, create_llm_client
+from talking_head.clients.heylook import UNSET, VOICE_NAME_RE, HeylookMessagesClient, create_llm_client
 from talking_head.clients.renderer_client import (
     InProcessRendererClient,
     RendererClient,
@@ -41,6 +45,14 @@ from talking_head.clients.stt import create_stt_client
 from talking_head.clients.tts import create_tts_client
 from talking_head.config import AppConfig, load_config
 from talking_head.db import BlobStore, ConflictError, Database, NotFoundError, Repository
+from talking_head.ingest import (
+    FRAMING_MODES,
+    MAX_UPLOAD_BYTES,
+    extract_audio_pcm16,
+    extract_portrait_candidates,
+    parse_cocreator_tags,
+    pick_clean_voice_clip,
+)
 from talking_head.logging_setup import configure_logging, normalize_log_level, uvicorn_log_level
 from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.orchestrator.vad import TurnEndpointDetector, calibrate_noise_floor
@@ -105,6 +117,11 @@ class CharacterCreateRequest(BaseModel):
     voice_id: str = "default"
     tts_instruct: str = ""
     portrait_b64: str | None = None
+    primary_portrait_sha256: str | None = None
+    full_frame_sha256: str | None = None
+    portrait_crop: dict[str, Any] | None = None
+    voice_ref_sha256: str | None = None
+    voice_ref_text: str = ""
     speech_speed: float = 1.0
     speech_pitch_semitones: float = 0.0
     voice_fx_preset: str = "none"
@@ -124,12 +141,39 @@ class CharacterPatchRequest(BaseModel):
     voice_id: str | None = None
     tts_instruct: str | None = None
     portrait_b64: str | None = None
+    primary_portrait_sha256: str | None = None
+    full_frame_sha256: str | None = None
+    portrait_crop: dict[str, Any] | None = None
+    voice_ref_sha256: str | None = None
+    voice_ref_text: str | None = None
     speech_speed: float | None = None
     speech_pitch_semitones: float | None = None
     voice_fx_preset: str | None = None
     tags: list[str] | None = None
     memory_enabled: bool | None = None
     change_note: str = "Updated in Workshop"
+
+
+class CharacterVoiceRequest(BaseModel):
+    row_version: int
+    voice_name: str = ""
+    voice_ref_sha256: str | None = None
+    wav_b64: str | None = None
+    ref_text: str = ""
+    register_on_heylook: bool = True
+
+
+class WorkshopDraftRequest(BaseModel):
+    idea: str
+    transcript: str = ""
+    current_name: str = ""
+
+
+class AuditionRequest(BaseModel):
+    text: str = ""
+    speech_speed: float | None = None
+    speech_pitch_semitones: float | None = None
+    voice_fx_preset: str | None = None
 
 
 class ActivateVersionRequest(BaseModel):
@@ -278,6 +322,74 @@ def create_orchestrator_app(
             return False
         info = llm.get_cached_model_info(model_id)
         return bool(info is not None and info.supports_vision)
+
+    def _request_profile(request: Request) -> dict[str, Any]:
+        return getattr(request.state, "profile", None) or auth_resolver.resolve_profile(request)
+
+    def _require_admin(request: Request, detail: str = "Admin role required for this action") -> None:
+        if config.auth.mode != "trusted_proxy":
+            return
+        prof = _request_profile(request)
+        if str(prof.get("role") or "member") != "admin":
+            raise HTTPException(status_code=403, detail=detail)
+
+    def _pick_tts_model_for_mode(voice_mode: str) -> str | None:
+        if not isinstance(llm, HeylookMessagesClient):
+            return config.tts.model or None
+        infos = [info for info in llm._model_meta.values() if info.supports_tts]
+        want_base = voice_mode == "cloned_voice"
+        for info in infos:
+            mt = info.tts_model_type or ""
+            low = info.id.lower()
+            if want_base and (mt == "base" or "-base" in low or "base-" in low):
+                return info.id
+            if not want_base and (mt in ("custom_voice", "customvoice") or "customvoice" in low):
+                return info.id
+        return config.tts.model or (infos[0].id if infos else None)
+
+    async def _sync_persona_voice(persona: Any) -> tuple[str | None, str]:
+        voice_mode = str(getattr(persona, "voice_mode", "custom_voice") or "custom_voice")
+        voice_name = str(getattr(persona, "voice", "default") or "default").strip() or "default"
+        target_tts = _pick_tts_model_for_mode(voice_mode)
+
+        if (
+            voice_mode == "cloned_voice"
+            and getattr(persona, "voice_ref_sha256", None)
+            and isinstance(llm, HeylookMessagesClient)
+            and target_tts
+        ):
+            tts_info = llm.get_cached_model_info(target_tts)
+            if tts_info is None:
+                try:
+                    await llm.list_model_info()
+                    tts_info = llm.get_cached_model_info(target_tts)
+                except Exception:
+                    tts_info = None
+            known_voices = set(tts_info.audio_voices) if tts_info is not None else set()
+            if voice_name not in known_voices:
+                wav_bytes = blobs.read_bytes(str(persona.voice_ref_sha256))
+                if wav_bytes:
+                    safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", voice_name)[:60].strip("._-") or f"v_{str(persona.voice_ref_sha256)[:8]}"
+                    try:
+                        await llm.register_voice(
+                            target_tts,
+                            safe_name,
+                            wav_bytes,
+                            ref_text=str(getattr(persona, "voice_ref_text", "") or ""),
+                            overwrite=True,
+                        )
+                        repo.upsert_derived_cache(
+                            f"voice:{target_tts}:{safe_name}",
+                            source_blob_sha256=str(persona.voice_ref_sha256),
+                            backend_id="heylook_audio",
+                            backend_version=target_tts,
+                            external_ref=safe_name,
+                            meta={"voice_name": safe_name, "auto_synced": True},
+                        )
+                        voice_name = safe_name
+                    except Exception as exc:
+                        logger.warning("Self-healing register_voice failed for %s: %s", safe_name, exc)
+        return target_tts, voice_name
 
     async def _preload_model_bg(model_id: str) -> None:
         if not isinstance(llm, HeylookMessagesClient):
@@ -538,7 +650,8 @@ def create_orchestrator_app(
         }
 
     @app.post("/api/tune")
-    async def trigger_tune(req: TuneRequest) -> dict[str, Any]:
+    async def trigger_tune(request: Request, req: TuneRequest) -> dict[str, Any]:
+        _require_admin(request, "Only admins may re-tune live server models")
         report = await run_empirical_tune(
             config,
             model_override=req.model,
@@ -678,13 +791,13 @@ def create_orchestrator_app(
 
     @app.post("/api/characters")
     async def create_character(req: CharacterCreateRequest) -> dict[str, Any]:
-        portrait_sha: str | None = None
+        portrait_sha: str | None = req.primary_portrait_sha256
         if req.portrait_b64:
             raw, mime = _decode_data_url(req.portrait_b64)
             portrait_sha = blobs.put_bytes(
                 raw, kind="portrait", mime_type=mime, ext=_ext_for_mime(mime)
             )
-        return repo.create_character(
+        created = repo.create_character(
             name=req.name,
             system_prompt=req.system_prompt,
             tagline=req.tagline,
@@ -695,6 +808,8 @@ def create_orchestrator_app(
             voice_mode=req.voice_mode,
             voice_id=req.voice_id,
             tts_instruct=req.tts_instruct,
+            voice_ref_sha256=req.voice_ref_sha256,
+            voice_ref_text=req.voice_ref_text,
             primary_portrait_sha256=portrait_sha,
             speech_speed=req.speech_speed,
             speech_pitch_semitones=req.speech_pitch_semitones,
@@ -703,6 +818,13 @@ def create_orchestrator_app(
             raw_idea_text=req.raw_idea_text,
             change_note=req.change_note,
         )
+        ver_id = created.get("active_version_id")
+        if ver_id:
+            if portrait_sha and req.portrait_crop:
+                repo.upsert_character_pose(ver_id, "default", portrait_sha, crop=req.portrait_crop, sort_order=0)
+            if req.full_frame_sha256:
+                repo.upsert_character_pose(ver_id, "full_frame", req.full_frame_sha256, sort_order=1)
+        return repo.get_character(created["id"]) or created
 
     @app.get("/api/characters/{character_id}")
     async def get_character(character_id: str) -> dict[str, Any]:
@@ -712,27 +834,50 @@ def create_orchestrator_app(
         return char
 
     @app.patch("/api/characters/{character_id}")
-    async def patch_character(character_id: str, req: CharacterPatchRequest) -> dict[str, Any]:
-        updates = req.model_dump(exclude_none=True, exclude={"row_version", "change_note", "portrait_b64"})
+    async def patch_character(
+        character_id: str, request: Request, req: CharacterPatchRequest
+    ) -> dict[str, Any]:
+        existing = repo.get_character(character_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        if existing.get("is_builtin"):
+            _require_admin(request, "Built-in characters can only be edited by admins")
+        updates = req.model_dump(
+            exclude_none=True,
+            exclude={"row_version", "change_note", "portrait_b64", "full_frame_sha256", "portrait_crop"},
+        )
         if req.portrait_b64:
             raw, mime = _decode_data_url(req.portrait_b64)
             updates["primary_portrait_sha256"] = blobs.put_bytes(
                 raw, kind="portrait", mime_type=mime, ext=_ext_for_mime(mime)
             )
         try:
-            return repo.patch_character(
+            updated = repo.patch_character(
                 character_id,
                 row_version=req.row_version,
                 updates=updates,
                 change_note=req.change_note,
             )
+            ver_id = updated.get("active_version_id")
+            if ver_id:
+                p_sha = (updated.get("active_version") or {}).get("primary_portrait_sha256")
+                if p_sha and req.portrait_crop:
+                    repo.upsert_character_pose(ver_id, "default", p_sha, crop=req.portrait_crop, sort_order=0)
+                if req.full_frame_sha256:
+                    repo.upsert_character_pose(ver_id, "full_frame", req.full_frame_sha256, sort_order=1)
+            return repo.get_character(updated["id"]) or updated
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.delete("/api/characters/{character_id}")
-    async def archive_character(character_id: str, row_version: int) -> dict[str, Any]:
+    async def archive_character(character_id: str, row_version: int, request: Request) -> dict[str, Any]:
+        existing = repo.get_character(character_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        if existing.get("is_builtin"):
+            _require_admin(request, "Built-in characters can only be archived by admins")
         try:
             repo.archive_character(character_id, row_version=row_version)
             return {"archived": True, "character_id": character_id}
@@ -750,14 +895,301 @@ def create_orchestrator_app(
 
     @app.post("/api/characters/{character_id}/versions/{version_id}/activate")
     async def activate_character_version(
-        character_id: str, version_id: str, req: ActivateVersionRequest
+        character_id: str, version_id: str, req: ActivateVersionRequest, request: Request
     ) -> dict[str, Any]:
+        existing = repo.get_character(character_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        if existing.get("is_builtin"):
+            _require_admin(request, "Built-in character rollback requires admin role")
         try:
             return repo.activate_version(character_id, version_id, row_version=req.row_version)
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/ingest/media")
+    async def ingest_media(
+        request: Request,
+        filename: str = "upload.mp4",
+        framing: str = "head_shoulders",
+        transcribe: bool = True,
+    ) -> dict[str, Any]:
+        clean_framing = framing if framing in FRAMING_MODES else "head_shoulders"
+        safe_ext = Path(filename).suffix.lower()
+        if not re.match(r"^\.[a-z0-9]{1,8}$", safe_ext):
+            safe_ext = ".mp4"
+        t0 = time.perf_counter()
+        fd, tmp_name = tempfile.mkstemp(prefix="th_ingest_", suffix=safe_ext)
+        tmp_path = Path(tmp_name)
+        total_bytes = 0
+        try:
+            with open(fd, "wb") as out_f:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Upload exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MiB)",
+                        )
+                    out_f.write(chunk)
+            if total_bytes == 0:
+                raise HTTPException(status_code=400, detail="Empty media upload")
+
+            raw_bytes = tmp_path.read_bytes()
+            src_kind = "video_mp4" if safe_ext in (".mp4", ".mov", ".webm", ".mkv", ".avi") else (
+                "audio_raw" if safe_ext in (".wav", ".m4a", ".mp3", ".aac", ".flac") else "portrait"
+            )
+            source_sha = blobs.put_bytes(
+                raw_bytes,
+                kind=src_kind,
+                mime_type="application/octet-stream",
+                ext=safe_ext.lstrip("."),
+                meta={"filename": Path(filename).name},
+            )
+            params_hash = hashlib.sha256(f"{clean_framing}:{transcribe}".encode("utf-8")).hexdigest()[:16]
+
+            def _extract_sync() -> tuple[list[dict[str, Any]], bytes, dict[str, float]]:
+                cands = extract_portrait_candidates(tmp_path, framing=clean_framing, max_candidates=4)
+                pcm24k = extract_audio_pcm16(tmp_path, target_sr=24000)
+                clip_pcm, clip_meta = pick_clean_voice_clip(pcm24k, sample_rate=24000)
+                return cands, clip_pcm, clip_meta
+
+            cands, clip_pcm, clip_meta = await asyncio.to_thread(_extract_sync)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            job_id = repo.record_ingest_job(
+                source_blob_sha256=source_sha,
+                stage="demux",
+                params_hash=params_hash,
+                status="succeeded",
+                duration_ms=elapsed_ms,
+            )
+
+            portrait_rows: list[dict[str, Any]] = []
+            for cand in cands:
+                cropped_sha = blobs.put_bytes(
+                    cand["cropped_jpeg"],
+                    kind="portrait",
+                    mime_type="image/jpeg",
+                    ext="jpg",
+                    meta=cand["crop_meta"],
+                )
+                full_sha = blobs.put_bytes(
+                    cand["full_jpeg"],
+                    kind="portrait",
+                    mime_type="image/jpeg",
+                    ext="jpg",
+                    meta={"framing": "full_frame"},
+                )
+                row = {
+                    "index": cand["index"],
+                    "timestamp_s": cand["timestamp_s"],
+                    "sharpness": cand["sharpness"],
+                    "face_detected": cand["face_detected"],
+                    "portrait_sha256": cropped_sha,
+                    "portrait_url": f"/api/blobs/{cropped_sha}",
+                    "full_frame_sha256": full_sha,
+                    "full_frame_url": f"/api/blobs/{full_sha}",
+                    "crop_meta": cand["crop_meta"],
+                }
+                portrait_rows.append(row)
+                repo.add_ingest_artifact(
+                    job_id, f"portrait_{cand['index']}", blob_sha256=cropped_sha, payload=row
+                )
+
+            voice_info: dict[str, Any] | None = None
+            if clip_pcm:
+                wav_bytes = pcm16_to_wav_bytes(clip_pcm, sample_rate=24000)
+                voice_sha = blobs.put_bytes(
+                    wav_bytes,
+                    kind="audio_isolated",
+                    mime_type="audio/wav",
+                    ext="wav",
+                    sample_rate=24000,
+                    duration_ms=int(round(clip_meta.get("duration_s", 0.0) * 1000)),
+                    meta=clip_meta,
+                )
+                transcript = ""
+                if transcribe:
+                    try:
+                        stt_res = await clients["stt"].transcribe(
+                            clip_pcm,
+                            sample_rate=24000,
+                            request_id=f"th-ing-{job_id[:8]}-stt",
+                        )
+                        transcript = stt_res.text
+                    except Exception as exc:
+                        logger.warning("Ingest STT failed (non-fatal): %s", exc)
+                voice_info = {
+                    "voice_ref_sha256": voice_sha,
+                    "voice_url": f"/api/blobs/{voice_sha}",
+                    "transcript": transcript,
+                    **clip_meta,
+                }
+                repo.add_ingest_artifact(job_id, "voice_clip", blob_sha256=voice_sha, payload=voice_info)
+
+            return {
+                "job_id": job_id,
+                "source_sha256": source_sha,
+                "framing": clean_framing,
+                "duration_ms": elapsed_ms,
+                "portraits": portrait_rows,
+                "voice_clip": voice_info,
+            }
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @app.post("/api/characters/{character_id}/voice")
+    async def register_character_voice(
+        character_id: str, request: Request, req: CharacterVoiceRequest
+    ) -> dict[str, Any]:
+        char = repo.get_character(character_id)
+        if char is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        if char.get("is_builtin"):
+            _require_admin(request, "Built-in character voices require admin role")
+
+        voice_sha = (req.voice_ref_sha256 or "").strip() or None
+        wav_bytes: bytes | None = None
+        if req.wav_b64:
+            raw_b64 = req.wav_b64.split(",", 1)[-1]
+            wav_bytes = base64.b64decode(raw_b64)
+            voice_sha = blobs.put_bytes(
+                wav_bytes, kind="audio_isolated", mime_type="audio/wav", ext="wav"
+            )
+        elif voice_sha:
+            wav_bytes = blobs.read_bytes(voice_sha)
+        if not voice_sha or not wav_bytes:
+            raise HTTPException(status_code=400, detail="Provide voice_ref_sha256 or wav_b64")
+
+        raw_name = req.voice_name.strip() or f"{char['slug']}_{voice_sha[:6]}"
+        safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_name)[:60].strip("._-") or f"voice_{voice_sha[:8]}"
+        if not VOICE_NAME_RE.match(safe_name):
+            safe_name = f"voice_{voice_sha[:8]}"
+
+        reg_model: str | None = None
+        if req.register_on_heylook and isinstance(llm, HeylookMessagesClient):
+            reg_model = _pick_tts_model_for_mode("cloned_voice")
+            if reg_model:
+                await llm.register_voice(
+                    reg_model,
+                    safe_name,
+                    wav_bytes,
+                    ref_text=req.ref_text.strip(),
+                    overwrite=True,
+                )
+                repo.upsert_derived_cache(
+                    f"voice:{reg_model}:{safe_name}",
+                    source_blob_sha256=voice_sha,
+                    backend_id="heylook_audio",
+                    backend_version=reg_model,
+                    external_ref=safe_name,
+                    meta={"voice_name": safe_name, "ref_text": req.ref_text.strip()},
+                )
+
+        try:
+            updated = repo.patch_character(
+                char["id"],
+                row_version=req.row_version,
+                updates={
+                    "voice_mode": "cloned_voice",
+                    "voice_id": safe_name,
+                    "voice_ref_sha256": voice_sha,
+                    "voice_ref_text": req.ref_text.strip(),
+                },
+                change_note=f"Registered cloned voice {safe_name}",
+            )
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        updated["registered_model"] = reg_model
+        return updated
+
+    @app.post("/api/workshop/draft")
+    async def draft_character(req: WorkshopDraftRequest) -> dict[str, Any]:
+        idea = req.idea.strip()
+        if not idea:
+            raise HTTPException(status_code=400, detail="Character idea must not be empty")
+        prompt_parts = [
+            "Create a talking-head video-call character profile from the idea below.",
+            "Output ONLY the tagged sections below (no markdown code fences, keep system_prompt spoken-only and concise 1-3 sentences per turn):",
+            "<name>Display Name</name>",
+            "<tagline>Short witty 1-line subtitle</tagline>",
+            "<badge>SHORT · LIVE</badge>",
+            "<greeting>What they say right when picking up the call</greeting>",
+            "<tts_instruct>Voice tone and speaking style direction (1 short sentence)</tts_instruct>",
+            "<system_prompt>Full character instructions for spoken video calls</system_prompt>",
+            f"\nIdea: {idea}",
+        ]
+        if req.current_name.strip():
+            prompt_parts.append(f"Preferred Name Hint: {req.current_name.strip()}")
+        if req.transcript.strip():
+            prompt_parts.append(f"Sample Speech Cadence From Clip: {req.transcript.strip()}")
+
+        chunks: list[str] = []
+        # Free-form generation (never send response_format)
+        async for ev in llm.stream_turn(
+            system_prompt="You are a character designer for an interactive family video-call app.",
+            messages=[{"role": "user", "content": "\n".join(prompt_parts)}],
+            model=config.heylook.model or None,
+            thinking_enabled=False,
+            max_tokens=480,
+            temperature=0.85,
+            request_id=f"th-draft-{uuid.uuid4().hex[:8]}",
+        ):
+            if ev.kind == "text" and ev.text:
+                chunks.append(ev.text)
+        raw_text = "".join(chunks).strip()
+        return {"draft": parse_cocreator_tags(raw_text), "raw_text": raw_text}
+
+    @app.post("/api/characters/{character_id}/audition")
+    async def audition_character(character_id: str, req: AuditionRequest) -> Response:
+        char = repo.get_character(character_id)
+        if char is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        persona = repo.to_persona(char["id"])
+        if persona is None:
+            raise HTTPException(status_code=404, detail=f"No active version for {character_id}")
+
+        target_tts, target_voice = await _sync_persona_voice(persona)
+        sample_text = (req.text or "").strip() or (char.get("active_version") or {}).get("greeting", "").strip()
+        if not sample_text:
+            sample_text = f"Hey there! It's {persona.name}. Can you hear me loud and clear?"
+
+        pcm_parts: list[bytes] = []
+        sr = config.tts.sample_rate
+        tts_kwargs: dict[str, Any] = {
+            "voice": target_voice,
+            "model": target_tts or config.tts.model or None,
+            "instruct": persona.tts_instruct or None,
+            "request_id": f"th-aud-{uuid.uuid4().hex[:8]}",
+        }
+        for k in ("language", "temperature", "top_p", "repetition_penalty", "streaming_interval"):
+            if k in persona.tts_overrides and persona.tts_overrides[k] is not None:
+                tts_kwargs[k] = persona.tts_overrides[k]
+        async for chunk in clients["tts"].synthesize_stream(sample_text, **tts_kwargs):
+            if chunk.pcm16:
+                sr = chunk.sample_rate
+                pcm_parts.append(chunk.pcm16)
+
+        raw_pcm = b"".join(pcm_parts)
+        dsp_cfg = AudioDSPConfig(
+            speech_speed=req.speech_speed if req.speech_speed is not None else persona.speech_speed,
+            speech_pitch_semitones=(
+                req.speech_pitch_semitones
+                if req.speech_pitch_semitones is not None
+                else persona.speech_pitch_semitones
+            ),
+            voice_fx_preset=req.voice_fx_preset or persona.voice_fx_preset,
+        )
+        processed = apply_audio_dsp(raw_pcm, sr, dsp_cfg)
+        wav_bytes = pcm16_to_wav_bytes(processed, sample_rate=sr)
+        return Response(content=wav_bytes, media_type="audio/wav")
 
     @app.post("/api/characters/{character_id}/export")
     async def export_character(character_id: str) -> dict[str, Any]:
@@ -1297,6 +1729,11 @@ def create_orchestrator_app(
                             if char_row is not None:
                                 next_persona = repo.to_persona(char_row["id"])
                                 if next_persona is not None:
+                                    target_tts, target_voice = await _sync_persona_voice(next_persona)
+                                    if target_tts:
+                                        manager.tts_model = target_tts
+                                    manager.tts_voice = target_voice
+                                    next_persona = next_persona.model_copy(update={"voice": target_voice})
                                     manager.set_persona(next_persona)
                                     session_state["character_id"] = char_row["id"]
                                     session_state["character_version_id"] = char_row["active_version_id"]
@@ -1304,6 +1741,7 @@ def create_orchestrator_app(
                                         session_id,
                                         character_id=char_row["id"],
                                         character_version_id=char_row["active_version_id"],
+                                        active_tts_model=manager.tts_model or "",
                                     )
                                     portrait_b64 = None
                                     p_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")

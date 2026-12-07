@@ -117,12 +117,37 @@
             <div class="ws-portrait-row">
               <img id="ws-portrait-preview" class="ws-portrait-preview hidden" alt="Character portrait preview" />
               <div class="ws-portrait-actions">
-                <label class="btn btn-ghost btn-sm file-btn">
-                  Upload Portrait
-                  <input type="file" id="ws-portrait-input" accept="image/*" hidden />
-                </label>
+                <div class="drawer-actions">
+                  <label class="btn btn-ghost btn-sm file-btn">
+                    Import MP4 / Audio / Photo
+                    <input type="file" id="ws-media-input" accept="video/*,audio/*,image/*" hidden />
+                  </label>
+                  <select id="ws-framing-select" class="env-select" title="Portrait crop framing (original full_frame is always preserved)">
+                    <option value="head_shoulders">Head &amp; Shoulders (FlashHead)</option>
+                    <option value="upper_body">Upper Body (Gestures)</option>
+                    <option value="full_frame">Full Frame (Full Body)</option>
+                  </select>
+                  <label class="btn btn-ghost btn-sm file-btn">
+                    Quick Photo
+                    <input type="file" id="ws-portrait-input" accept="image/*" hidden />
+                  </label>
+                </div>
                 <span class="mono muted" id="ws-status">ready</span>
               </div>
+            </div>
+
+            <div class="wire-block hidden" id="ws-ingest-panel">
+              <div class="wire-title">Extracted Candidates (Framing Non-Destructive)</div>
+              <div class="ingest-strip" id="ws-ingest-candidates"></div>
+              <div class="ingest-voice-row hidden" id="ws-ingest-voice-row">
+                <span class="mono muted" id="ws-voice-clip-info">--</span>
+                <button class="btn btn-primary btn-sm" id="ws-clone-voice-btn" type="button">Register Cloned Voice</button>
+              </div>
+            </div>
+
+            <div class="co-create-row">
+              <input type="text" id="ws-idea-input" placeholder="Co-Create idea (e.g. 'Cheery pirate astrophysicist for bedtime Q&A')..." />
+              <button class="btn btn-ghost btn-sm" id="ws-draft-btn" type="button">Draft with LLM</button>
             </div>
 
             <div class="control-primary-grid">
@@ -183,7 +208,9 @@
 
             <div class="drawer-actions">
               <button class="btn btn-primary" id="ws-save-btn" type="button">Save New Version</button>
+              <button class="btn btn-ghost" id="ws-audition-btn" type="button">Audition Voice</button>
             </div>
+            <audio id="ws-audition-audio" controls playsinline class="audition-audio hidden"></audio>
 
             <div class="wire-block">
               <div class="wire-title">Caller Memories (Injected into Prompt)</div>

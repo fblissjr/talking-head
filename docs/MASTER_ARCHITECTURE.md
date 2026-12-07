@@ -97,7 +97,7 @@ Every `heylook` `/v1/messages` call (live turns, Workshop character drafting, me
   - `H1–H4` (`heylook` Mac): Unified audio/LLM debug logging, `audio_runtime.py` Day-1 MLX overlays, Named Voice Registry, warmups + TTS knobs, `db.py` WAL hardening.
 - **Wave 2 (Parallel Product Tracks):**
   - `P1` (**Completed**): 2-stage Soft-Duck (`soft_duck` / `soft_duck_release` gain ramp) + Room Noise-Floor Calibration (`calibrate_room` + UI button) + PyAV pre-renderer Audio DSP (`audio_dsp.py`: speed `atempo`, pitch semitones `asetrate`/`aresample`/`atempo`, and `warm`/`radio`/`robot`/`phone`/`whisper` FX applied before rendering) + Workshop pitch/FX controls.
-  - `P2`: Character Workshop + MP4 Ingest (`ffmpeg` + pluggable `inworld_voice-isolator` + 3.5–4.5s VAD clip picker + frame scorer + free-form `heylook` Co-Creator + 300 ms Audition).
+  - `P2` (**Completed**): Character Workshop + MP4 Ingest (`ingest.py`: in-process PyAV + OpenCV framing `head_shoulders`/`upper_body`/`full_frame` preserving untouched `full_frame` poses + clean 3.5–4.5 s voice clip picker + `POST /api/ingest/media` + `POST /api/characters/{id}/voice` + dual `CustomVoice`/`Base` routing & self-healing sync + free-form `heylook` Co-Creator + WAV Audition + `admin` vs `member` guardrails).
   - `P3`: Polished Call Stage (family + guests, 2-character banter, Soundboard, highlight clips) + X-Ray SQLite telemetry + `h264_nvenc` WebRTC.
   - `P4`: 4 Vision modes (`Off`, `Show & Tell`, `Smart KV Reuse`, `[PASS]` Proactive Watch) + FlashHead VRAM multi-pose bank (`ref_img_latent_dict`).
 - **Wave 2/3 R&D Tracks:**

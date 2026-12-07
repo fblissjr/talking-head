@@ -632,7 +632,10 @@ class Repository:
             name=v["name"],
             tagline=v["tagline"],
             system_prompt=v["system_prompt"],
+            voice_mode=str(v.get("voice_mode") or "custom_voice"),
             voice=v["voice_id"] or "default",
+            voice_ref_sha256=v.get("voice_ref_sha256"),
+            voice_ref_text=str(v.get("voice_ref_text") or ""),
             tts_instruct=str(qtts.get("instruct") or ""),
             tts_overrides=tts_overrides,
             speech_speed=float(v.get("speech_speed") or 1.0),
@@ -1125,3 +1128,170 @@ class Repository:
                 if txt:
                     self.add_memory(char["id"], fact_text=txt, category=cat)
         return self.get_character(char["id"])  # type: ignore[return-value]
+
+    # ── Multi-Pose, Ingest Jobs & Derived Cache Registry ──────────────────
+
+    def upsert_character_pose(
+        self,
+        version_id: str,
+        pose_key: str,
+        blob_sha256: str,
+        *,
+        crop: dict[str, Any] | None = None,
+        sort_order: int = 0,
+    ) -> None:
+        crop_json = json.dumps(crop or {})
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO character_poses(version_id, pose_key, blob_sha256, crop_json, sort_order)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(version_id, pose_key) DO UPDATE SET
+                    blob_sha256 = excluded.blob_sha256,
+                    crop_json = excluded.crop_json,
+                    sort_order = excluded.sort_order
+                """,
+                (version_id, pose_key.strip(), blob_sha256, crop_json, int(sort_order)),
+            )
+
+    def record_ingest_job(
+        self,
+        *,
+        source_blob_sha256: str,
+        stage: str,
+        params_hash: str,
+        status: str = "succeeded",
+        duration_ms: float | None = None,
+        error_text: str | None = None,
+    ) -> str:
+        now = utc_now_iso()
+        job_id = f"ing-{uuid.uuid4().hex[:10]}"
+        finished = now if status in ("succeeded", "failed") else None
+        with self._db.write_tx() as conn:
+            existing = conn.execute(
+                "SELECT id FROM ingest_jobs WHERE source_blob_sha256 = ? AND stage = ? AND params_hash = ?",
+                (source_blob_sha256, stage, params_hash),
+            ).fetchone()
+            if existing is not None:
+                job_id = str(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE ingest_jobs
+                    SET status = ?, duration_ms = ?, error_text = ?, finished_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, duration_ms, error_text, finished, job_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO ingest_jobs(
+                        id, source_blob_sha256, stage, params_hash, status,
+                        error_text, duration_ms, created_at, finished_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        job_id,
+                        source_blob_sha256,
+                        stage,
+                        params_hash,
+                        status,
+                        error_text,
+                        duration_ms,
+                        now,
+                        finished,
+                    ),
+                )
+        return job_id
+
+    def add_ingest_artifact(
+        self,
+        job_id: str,
+        artifact_key: str,
+        *,
+        blob_sha256: str | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO ingest_artifacts(job_id, artifact_key, blob_sha256, payload_json)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(job_id, artifact_key) DO UPDATE SET
+                    blob_sha256 = excluded.blob_sha256,
+                    payload_json = excluded.payload_json
+                """,
+                (job_id, artifact_key, blob_sha256, json.dumps(payload or {})),
+            )
+
+    def get_ingest_artifacts(self, job_id: str) -> list[dict[str, Any]]:
+        with self._db.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT job_id, artifact_key, blob_sha256, payload_json FROM ingest_artifacts WHERE job_id = ? ORDER BY artifact_key",
+                (job_id,),
+            ).fetchall()
+        return [
+            {
+                "job_id": r["job_id"],
+                "artifact_key": r["artifact_key"],
+                "blob_sha256": r["blob_sha256"],
+                "payload": _json_loads_safe(r["payload_json"], {}),
+            }
+            for r in rows
+        ]
+
+    def upsert_derived_cache(
+        self,
+        cache_key: str,
+        *,
+        source_blob_sha256: str,
+        backend_id: str,
+        backend_version: str,
+        external_ref: str,
+        status: str = "ready",
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO derived_caches(
+                    cache_key, source_blob_sha256, backend_id, backend_version,
+                    external_ref, status, meta_json, created_at, last_used_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    backend_version = excluded.backend_version,
+                    external_ref = excluded.external_ref,
+                    status = excluded.status,
+                    meta_json = excluded.meta_json,
+                    last_used_at = excluded.last_used_at
+                """,
+                (
+                    cache_key,
+                    source_blob_sha256,
+                    backend_id,
+                    backend_version,
+                    external_ref,
+                    status,
+                    json.dumps(meta or {}),
+                    now,
+                    now,
+                ),
+            )
+
+    def get_derived_cache(self, cache_key: str) -> dict[str, Any] | None:
+        with self._db.read_conn() as conn:
+            row = conn.execute("SELECT * FROM derived_caches WHERE cache_key = ?", (cache_key,)).fetchone()
+        if row is None:
+            return None
+        return {
+            "cache_key": row["cache_key"],
+            "source_blob_sha256": row["source_blob_sha256"],
+            "backend_id": row["backend_id"],
+            "backend_version": row["backend_version"],
+            "external_ref": row["external_ref"],
+            "status": row["status"],
+            "meta": _json_loads_safe(row["meta_json"], {}),
+            "created_at": row["created_at"],
+            "last_used_at": row["last_used_at"],
+        }

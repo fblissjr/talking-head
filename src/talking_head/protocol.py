@@ -44,7 +44,10 @@ class Persona(BaseModel):
     name: str
     tagline: str
     system_prompt: str
+    voice_mode: str = "custom_voice"
     voice: str = "default"
+    voice_ref_sha256: str | None = None
+    voice_ref_text: str = ""
     tts_instruct: str = ""
     tts_overrides: dict[str, Any] = Field(default_factory=dict)
     speech_speed: float = 1.0

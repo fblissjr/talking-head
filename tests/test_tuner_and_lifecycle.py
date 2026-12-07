@@ -916,3 +916,101 @@ async def test_tts_instruct_wire_contract_and_model_discovery() -> None:
         assert "instruct" not in sent_payloads[1]
     finally:
         await tts.aclose()
+
+
+def test_ws_tts_model_switch_custom_voice_to_base_resets_voice_to_default() -> None:
+    from fastapi.testclient import TestClient
+
+    from talking_head.orchestrator.app import create_orchestrator_app
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "Qwen4-35B", "provider": "mlx", "capabilities": ["chat"]},
+                        {
+                            "id": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+                            "provider": "mlx",
+                            "capabilities": ["tts", "tts_streaming", "tts_instruct"],
+                            "engine": {
+                                "audio": {
+                                    "kind": "tts",
+                                    "tts_model_type": "custom_voice",
+                                    "supports_instruct": True,
+                                    "voices": ["aiden", "ryan"],
+                                }
+                            },
+                        },
+                        {
+                            "id": "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+                            "provider": "mlx",
+                            "capabilities": ["tts", "tts_streaming", "voice_cloning"],
+                            "engine": {
+                                "audio": {
+                                    "kind": "tts",
+                                    "tts_model_type": "base",
+                                    "supports_instruct": False,
+                                    "voices": [],
+                                }
+                            },
+                        },
+                    ]
+                },
+            )
+        if request.url.path == "/v1/system/metrics":
+            return httpx.Response(
+                200,
+                json={
+                    "models": {
+                        "Qwen4-35B": {},
+                        "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16": {},
+                        "Qwen3-TTS-12Hz-1.7B-Base-bf16": {},
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = AppConfig()
+    cfg.orchestrator.auto_tune_runtime = False
+    cfg.orchestrator.prefer_webrtc = False
+    cfg.heylook.backend = "heylook_messages"
+    cfg.heylook.base_url = "http://heylook.test"
+    cfg.heylook.model = "Qwen4-35B"
+    cfg.heylook.preload_on_start = False
+    cfg.stt.backend = "mock"
+    cfg.tts.backend = "heylook_audio"
+    cfg.tts.base_url = "http://heylook.test"
+    cfg.tts.model = "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+    cfg.tts.voice = "ryan"
+    cfg.renderer.backend = "mock"
+
+    app = create_orchestrator_app(cfg, in_process_renderer=True)
+    # Swap underlying httpx client inside create_orchestrator_app's llm closure via route closure
+    # (cleanly via monkeypatching HeylookMessagesClient.__init__ would also work; direct client swap below)
+    with TestClient(app) as client:
+        # Locate the HeylookMessagesClient on the /api/models endpoint closure
+        models_ep = next(r.endpoint for r in app.routes if getattr(r, "path", None) == "/api/models")
+        hl_client = next(
+            cell.cell_contents
+            for cell in (models_ep.__closure__ or ())
+            if isinstance(cell.cell_contents, HeylookMessagesClient)
+        )
+        hl_client._client = httpx.AsyncClient(
+            base_url="http://heylook.test",
+            transport=httpx.MockTransport(handler),
+        )
+
+        with client.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+            assert ready["tts_voice"] == "ryan"
+
+            # Switching from CustomVoice -> Base (voices=[]) must reset voice="ryan" -> "default"
+            ws.send_json({"type": "set_config", "tts_model": "Qwen3-TTS-12Hz-1.7B-Base-bf16"})
+            ev = ws.receive_json()
+            while ev["type"] != "config_updated":
+                ev = ws.receive_json()
+            assert ev["tts_model"] == "Qwen3-TTS-12Hz-1.7B-Base-bf16"
+            assert ev["tts_voice"] == "default"

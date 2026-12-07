@@ -1038,9 +1038,9 @@
     const nextVoices = nextInfo && Array.isArray(nextInfo.voices) ? nextInfo.voices : [];
     const payload = { type: "set_config", tts_model: ttsModel };
     if (
+      nextInfo &&
       currentConfig.tts_voice &&
       currentConfig.tts_voice !== "default" &&
-      nextVoices.length > 0 &&
       !nextVoices.includes(currentConfig.tts_voice)
     ) {
       currentConfig.tts_voice = "default";

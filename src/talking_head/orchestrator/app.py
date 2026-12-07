@@ -816,6 +816,20 @@ def create_orchestrator_app(config: AppConfig, *, in_process_renderer: bool = Fa
                                             "message": f"Failed to load TTS model {new_tts}: {exc}",
                                         }
                                     )
+                                tts_info = llm.get_cached_model_info(new_tts)
+                                if tts_info is None:
+                                    try:
+                                        await llm.list_model_info()
+                                        tts_info = llm.get_cached_model_info(new_tts)
+                                    except Exception:
+                                        tts_info = None
+                                if (
+                                    tts_info is not None
+                                    and manager.tts_voice
+                                    and manager.tts_voice != "default"
+                                    and manager.tts_voice not in tts_info.audio_voices
+                                ):
+                                    manager.tts_voice = "default"
                         if "portrait_b64" in msg:
                             await renderer.configure(portrait_b64=msg["portrait_b64"])
                         if (

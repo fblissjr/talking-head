@@ -12,12 +12,14 @@ import re
 
 _SENTENCE_END = re.compile(r"([.!?]+)(?:\s+|$)")
 _CLAUSE_END = re.compile(r"([,;:\u2014]+)(?:\s+|$)")
+_STAGE_DIRECTION_LINE = re.compile(r"(?m)^[ \t]*\*(?!\*)([^*\n]{1,80})\*[ \t]*$")
 _MARKDOWN_STRIP = re.compile(r"[*_`#]+")
 
 
 def clean_for_speech(text: str) -> str:
-    """Strip markdown artifacts that make TTS read literal asterisks or backticks."""
-    cleaned = _MARKDOWN_STRIP.sub("", text)
+    """Strip stage-direction lines and markdown artifacts before TTS synthesis."""
+    without_stage = _STAGE_DIRECTION_LINE.sub("", text)
+    cleaned = _MARKDOWN_STRIP.sub("", without_stage)
     return " ".join(cleaned.split())
 
 

@@ -6,6 +6,7 @@ export function createClipRecorder({ els, audioCtrl, webrtcCtrl, logEvent }) {
   let drawTimer = null;
   let autoStopTimer = null;
   let chunks = [];
+  let lastClipUrl = null;
 
   function pickMimeType() {
     if (typeof MediaRecorder === "undefined" || !MediaRecorder.isTypeSupported) {
@@ -124,12 +125,20 @@ export function createClipRecorder({ els, audioCtrl, webrtcCtrl, logEvent }) {
       const ext = finalType.includes("mp4") ? "mp4" : "webm";
       const blob = new Blob(chunks, { type: finalType });
       chunks = [];
+      if (lastClipUrl) URL.revokeObjectURL(lastClipUrl);
       const url = URL.createObjectURL(blob);
+      lastClipUrl = url;
+      const filename = `talking-head-clip-${Date.now()}.${ext}`;
+      if (els.downloadClipLink) {
+        els.downloadClipLink.href = url;
+        els.downloadClipLink.download = filename;
+        els.downloadClipLink.textContent = `Download .${ext}`;
+        els.downloadClipLink.classList.remove("hidden");
+      }
       const a = document.createElement("a");
       a.href = url;
-      a.download = `talking-head-clip-${Date.now()}.${ext}`;
+      a.download = filename;
       a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
       logEvent(`Saved highlight clip (${(blob.size / 1024).toFixed(0)} KiB .${ext})`);
     };
 

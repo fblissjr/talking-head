@@ -290,7 +290,12 @@ class TurnManager:
         )
         return turn_id
 
-    async def start_banter_turn(self, prompt_text: str) -> str:
+    async def start_banter_turn(
+        self,
+        prompt_text: str,
+        *,
+        assistant_history_prefix: str = "",
+    ) -> str:
         """Run a conversational banter turn tagged with trigger_kind='banter'."""
         if self.is_busy:
             await self.abort_active_turn(reason="banter_next_beat")
@@ -304,6 +309,7 @@ class TurnManager:
                 sample_rate=16000,
                 user_text=prompt_text.strip(),
                 trigger_kind_override="banter",
+                assistant_history_prefix=assistant_history_prefix,
             )
         )
         return turn_id
@@ -349,6 +355,7 @@ class TurnManager:
         user_text: str | None,
         proactive_reason: str | None = None,
         trigger_kind_override: str | None = None,
+        assistant_history_prefix: str = "",
     ) -> None:
         self._turn_t0 = time.perf_counter()
         self._frame_times_ms = []
@@ -791,6 +798,11 @@ class TurnManager:
             full_reply = "".join(assistant_chunks).strip()
             if full_reply:
                 self.last_assistant_reply = full_reply
+                history_text = (
+                    f"{assistant_history_prefix}{full_reply}"
+                    if assistant_history_prefix
+                    else full_reply
+                )
                 if is_proactive:
                     self.history.append(
                         {"role": "user", "content": f"[Proactive visual observation: {proactive_reason}]"}
@@ -804,12 +816,12 @@ class TurnManager:
                             "role": "assistant",
                             "content": [
                                 {"type": "thinking", "thinking": full_thinking},
-                                {"type": "text", "text": full_reply},
+                                {"type": "text", "text": history_text},
                             ],
                         }
                     )
                 else:
-                    self.history.append({"role": "assistant", "content": full_reply})
+                    self.history.append({"role": "assistant", "content": history_text})
 
             # Wait for all queued TTS clauses to finish pushing to the renderer
             await tts_queue.put(None)

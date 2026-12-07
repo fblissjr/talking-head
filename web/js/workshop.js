@@ -340,6 +340,36 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       });
     }
 
+    if (els.wsVoicePreviewBtn && els.wsAuditionAudio) {
+      els.wsVoicePreviewBtn.addEventListener("click", async () => {
+        if (!selectedChar) return;
+        const instruct = (els.wsTtsInstruct?.value || "").trim();
+        if (!instruct) {
+          setStatus("enter a TTS Voice Style / Emotion (instruct) first");
+          return;
+        }
+        els.wsVoicePreviewBtn.disabled = true;
+        setStatus("previewing VoiceDesign...");
+        try {
+          const blob = await designCharacterVoice(selectedChar.id, {
+            instruct,
+            sample_text: (els.wsGreeting?.value || "").trim(),
+            lock_to_base: false,
+          });
+          if (auditionObjectUrl) URL.revokeObjectURL(auditionObjectUrl);
+          auditionObjectUrl = URL.createObjectURL(blob);
+          els.wsAuditionAudio.src = auditionObjectUrl;
+          els.wsAuditionAudio.classList.remove("hidden");
+          await els.wsAuditionAudio.play().catch(() => {});
+          setStatus("VoiceDesign preview ready");
+        } catch (err) {
+          setStatus(`voice preview failed: ${err.message}`);
+        } finally {
+          els.wsVoicePreviewBtn.disabled = false;
+        }
+      });
+    }
+
     if (els.wsVoiceDesignBtn && els.wsAuditionAudio) {
       els.wsVoiceDesignBtn.addEventListener("click", async () => {
         if (!selectedChar) return;

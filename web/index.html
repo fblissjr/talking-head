@@ -79,6 +79,7 @@
           <button class="btn btn-ghost" id="record-clip-btn" type="button" title="Record up to 30s highlight clip (video + audio)">
             Record Clip
           </button>
+          <a class="btn btn-ghost btn-sm hidden" id="download-clip-link" download>Download Clip</a>
         </div>
 
         <div class="stage-extras">
@@ -224,6 +225,7 @@
             <div class="drawer-actions">
               <button class="btn btn-primary" id="ws-save-btn" type="button">Save New Version</button>
               <button class="btn btn-ghost" id="ws-audition-btn" type="button">Audition Voice</button>
+              <button class="btn btn-ghost" id="ws-voice-preview-btn" type="button" title="Preview VoiceDesign instruct without changing the saved character">Preview VoiceDesign</button>
               <button class="btn btn-ghost" id="ws-voice-design-btn" type="button" title="Synthesize via VoiceDesign instruct and lock speaker onto Base">Design &amp; Lock Voice</button>
             </div>
             <audio id="ws-audition-audio" controls playsinline class="audition-audio hidden"></audio>

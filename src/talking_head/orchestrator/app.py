@@ -1167,6 +1167,10 @@ def create_orchestrator_app(
             or str(v.get("greeting") or "").strip()
             or f"Hello there! It's {v.get('name') or char['display_name']}, nice and clear over the call."
         )
+        if req.lock_to_base and len(sample_text) < 48:
+            sample_text = (
+                f"{sample_text} Pull up a chair, settle in, and let me tell you what's on my mind today."
+            )
         design_model = await _resolve_tts_model_for_mode("voice_design")
         if isinstance(llm, HeylookMessagesClient) and not design_model:
             raise HTTPException(
@@ -1465,6 +1469,24 @@ def create_orchestrator_app(
             except Exception:
                 pass
 
+        initial_portrait_b64: str | None = None
+        initial_tts_model: str | None = config.tts.model or None
+        initial_tts_voice: str | None = config.tts.voice or None
+        if initial_char is not None:
+            init_sha = (initial_char.get("active_version") or {}).get("primary_portrait_sha256")
+            if init_sha:
+                raw_init_p = blobs.read_bytes(init_sha)
+                if raw_init_p is not None:
+                    initial_portrait_b64 = base64.b64encode(raw_init_p).decode("ascii")
+            init_tts, init_voice = await _sync_persona_voice(default_persona)
+            if default_persona.voice_mode == "cloned_voice":
+                if init_tts:
+                    initial_tts_model = init_tts
+                initial_tts_voice = init_voice
+                default_persona = default_persona.model_copy(update={"voice": init_voice})
+            elif default_persona.voice and default_persona.voice != "default":
+                initial_tts_voice = init_voice
+
         def _tts_instruct_policy(tts_model_id: str | None) -> tuple[bool, int]:
             if config.tts.backend == "mock":
                 return True, 512
@@ -1524,8 +1546,8 @@ def create_orchestrator_app(
             chunk_max_chars=config.orchestrator.chunk_max_chars,
             show_inpaint_box=config.renderer.show_inpaint_box,
             model=config.heylook.model or None,
-            tts_model=config.tts.model or None,
-            tts_voice=config.tts.voice or None,
+            tts_model=initial_tts_model,
+            tts_voice=initial_tts_voice,
             tts_instruct_policy=_tts_instruct_policy,
             max_tokens=config.heylook.max_tokens,
             temperature=config.heylook.temperature,
@@ -1638,6 +1660,7 @@ def create_orchestrator_app(
                     await emit({"type": "soft_duck_release", "rms": vad_ev.rms})
                 elif vad_ev.kind == "speech_start":
                     bridge.set_duck_gain(1.0)
+                    await _cancel_banter()
                     await emit({"type": "vad_speech_start", "rms": vad_ev.rms})
                     if manager.is_busy:
                         await manager.abort_active_turn(reason="vad_barge_in")
@@ -1650,6 +1673,7 @@ def create_orchestrator_app(
                         }
                     )
                 elif vad_ev.kind == "utterance_ready":
+                    await _cancel_banter()
                     await emit(
                         {
                             "type": "vad_utterance_ready",
@@ -1695,6 +1719,7 @@ def create_orchestrator_app(
         )
         await renderer.configure(
             persona_id=manager.persona.id,
+            portrait_b64=initial_portrait_b64,
             show_inpaint_box=manager.show_inpaint_box,
         )
 
@@ -1785,6 +1810,10 @@ def create_orchestrator_app(
                                         cue = f"[Banter on stage with {host_persona.name}. They just said: \"{prev}\". Give a quick playful 1-2 sentence reply!]"
                                     else:
                                         cue = f"[Banter on stage with {host_persona.name}. Say a brief witty opening line in 1-2 sentences!]"
+                                    await manager.start_banter_turn(
+                                        cue,
+                                        assistant_history_prefix=f"[{partner_persona.name}] ",
+                                    )
                                 else:
                                     await _activate_banter_speaker(host_char, host_persona, "host", idx)
                                     prev = manager.last_assistant_reply.strip()
@@ -1793,8 +1822,16 @@ def create_orchestrator_app(
                                         if prev
                                         else f"[Banter on stage with {partner_persona.name}. Riff back in 1-2 short sentences!]"
                                     )
-                                await manager.start_banter_turn(cue)
-                                await manager.wait_active_turn()
+                                    await manager.start_banter_turn(
+                                        cue,
+                                        assistant_history_prefix=f"[{host_persona.name}] ",
+                                    )
+                                turn_metrics = await manager.wait_active_turn()
+                                if turn_metrics is not None and turn_metrics.aborted:
+                                    break
+                        except asyncio.CancelledError:
+                            await manager.abort_active_turn(reason="banter_cancelled")
+                            raise
                         finally:
                             session_state["character_id"] = host_id
                             session_state["character_version_id"] = host_ver_id
@@ -1880,11 +1917,12 @@ def create_orchestrator_app(
                 elif mtype == "webcam_frame":
                     b64 = msg.get("jpeg_b64") or ""
                     manager.update_webcam_frame(b64)
-                    should_trigger, _diff, v_reason = vision_observer.observe_frame(
-                        b64, mode=manager.vision_mode
-                    )
-                    if should_trigger:
-                        await manager.start_proactive_vision_turn(reason=v_reason)
+                    if not manager.is_busy and not manager.is_speaking_playback():
+                        should_trigger, _diff, v_reason = vision_observer.observe_frame(
+                            b64, mode=manager.vision_mode
+                        )
+                        if should_trigger:
+                            await manager.start_proactive_vision_turn(reason=v_reason)
 
                 elif mtype == "abort":
                     await _cancel_banter()
@@ -2018,6 +2056,7 @@ def create_orchestrator_app(
                             logger.info("Updated audio_env=%s session=%s", env_name, session_id)
                         char_lookup = msg.get("character_id") or msg.get("persona_id")
                         if char_lookup:
+                            await _cancel_banter()
                             char_row = repo.get_character(str(char_lookup))
                             vision_observer.reset()
                             if char_row is not None:

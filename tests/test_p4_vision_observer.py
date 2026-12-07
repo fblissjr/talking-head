@@ -309,3 +309,34 @@ def test_ws_set_config_vision_mode_persists_to_sqlite(tmp_path: Path) -> None:
             assert updated3["vision_mode"] == "off"
             assert updated3["vision_enabled"] is False
             assert set(VISION_MODES) == {"off", "show_and_tell", "smart_kv", "proactive"}
+
+
+def test_ws_proactive_does_not_burn_baseline_while_turn_busy(tmp_path: Path) -> None:
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=tmp_path / "data",
+    )
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+
+            ws.send_json({"type": "set_config", "vision_mode": "proactive"})
+            while ws.receive_json()["type"] != "config_updated":
+                pass
+
+            # Send text_turn then immediately push a webcam frame while busy
+            ws.send_json({"type": "text_turn", "text": "Tell me a short greeting."})
+            ev = ws.receive_json()
+            while ev["type"] != "turn_start":
+                ev = ws.receive_json()
+            assert ev["trigger_kind"] == "text"
+
+            ws.send_json({"type": "webcam_frame", "jpeg_b64": _make_jpeg_b64(210, stripe=True)})
+            while True:
+                msg = ws.receive_json()
+                if msg["type"] == "turn_complete":
+                    break
+                # Proactive vision must never interrupt or steal the active turn
+                assert msg["type"] != "vision_passed"

@@ -1006,7 +1006,7 @@ class Repository:
         if clean_q:
             tokens = re.findall(r"[0-9A-Za-z_]+", clean_q)
             if tokens:
-                fts_expr = " ".join(f'"{tok}"' for tok in tokens[:8])
+                fts_expr = " ".join(f'"{tok}"*' for tok in tokens[:8])
                 clauses.append(
                     "t.rowid IN (SELECT rowid FROM turns_fts WHERE turns_fts MATCH ?)"
                 )

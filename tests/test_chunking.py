@@ -5,6 +5,11 @@ def test_clean_for_speech_strips_markdown() -> None:
     assert clean_for_speech("**Hello** `world`   *now*!") == "Hello world now!"
 
 
+def test_clean_for_speech_strips_stage_direction_lines() -> None:
+    raw = "Hey there!\n\n*turns to audience*\n\nCoffee wins.\n*grins*"
+    assert clean_for_speech(raw) == "Hey there! Coffee wins."
+
+
 def test_chunker_emits_eagerly_on_first_sentence() -> None:
     chunker = SpeechChunker()
     emitted: list[str] = []

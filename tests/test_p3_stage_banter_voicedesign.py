@@ -296,7 +296,7 @@ def test_ws_banter_soundboard_and_fts5_telemetry(tmp_path: Path) -> None:
             ).fetchone()[0]
         assert cnt == 2
 
-        tel_banter = client.get("/api/telemetry/turns?trigger_kind=banter&q=pancakes").json()
+        tel_banter = client.get("/api/telemetry/turns?trigger_kind=banter&q=pan").json()
         assert tel_banter["summary"]["banter_count"] >= 2
         assert tel_banter["summary"]["count"] >= 2
         assert all(r["trigger_kind"] == "banter" for r in tel_banter["turns"])
@@ -440,3 +440,83 @@ def test_voice_design_lazily_discovers_models_when_meta_cache_empty(tmp_path: Pa
         assert body["registered_model"] == "Qwen3-TTS-12Hz-1.7B-Base-bf16"
         assert any(r[:2] == ("GET", "/v1/models") for r in requests_log)
         assert ("POST", "/v1/audio/speech", "Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16") in requests_log
+
+
+def test_short_voice_design_padding_initial_session_sync_and_banter_cancel(tmp_path: Path) -> None:
+    import base64
+
+    import cv2
+    import numpy as np
+
+    data_dir = tmp_path / "data"
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=data_dir,
+    )
+    img = np.full((64, 64, 3), 120, dtype=np.uint8)
+    ok, enc = cv2.imencode(".jpg", img)
+    assert ok
+    portrait_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/characters",
+            json={
+                "name": "Brief Host",
+                "greeting": "Hey!",
+                "system_prompt": "Short replies.",
+                "portrait_b64": portrait_b64,
+            },
+        ).json()
+        locked = client.post(
+            f"/api/characters/{created['id']}/voice-design",
+            json={
+                "instruct": "Warm radio narrator",
+                "sample_text": "Hey!",
+                "lock_to_base": True,
+                "row_version": created["row_version"],
+                "voice_name": "brief_custom_v",
+            },
+        )
+        assert locked.status_code == 200
+        v = locked.json()["active_version"]
+        assert len(v["voice_ref_text"]) >= 48
+        assert v["voice_id"] == "brief_custom_v"
+
+    # Re-open app with default_persona = custom slug; verify initial session syncs cloned voice
+    cfg2 = AppConfig().with_mock_mode()
+    cfg2.orchestrator.default_persona = created["slug"]
+    app2 = create_orchestrator_app(cfg2, in_process_renderer=True, data_dir=data_dir)
+    with TestClient(app2) as client2:
+        with client2.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+            assert ready["persona"]["id"] == created["slug"]
+            assert ready["tts_voice"] == "brief_custom_v"
+
+            # Trigger banter then switch character mid-banter; final config must remain 'teacher'
+            ws.send_json(
+                {
+                    "type": "banter_turn",
+                    "partner_character_id": "teacher",
+                    "topic": "rainbows",
+                    "rounds": 2,
+                }
+            )
+            ev = ws.receive_json()
+            while ev["type"] != "banter_speaker":
+                ev = ws.receive_json()
+
+            ws.send_json({"type": "set_config", "character_id": "teacher"})
+            config_events: list[str] = []
+            saw_complete = False
+            while True:
+                msg = ws.receive_json()
+                if msg["type"] == "banter_complete":
+                    saw_complete = True
+                elif msg["type"] == "config_updated":
+                    config_events.append(msg["persona"]["id"])
+                    if msg["persona"]["id"] == "teacher" and saw_complete:
+                        break
+            assert config_events[-1] == "teacher"

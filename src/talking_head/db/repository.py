@@ -62,22 +62,44 @@ def _json_loads_safe(raw: str | None, default: Any) -> Any:
         return default
 
 
+_TOML_SHORT_ESCAPES = {"\\": "\\\\", '"': '\\"', "\r": "\\r", "\n": "\\n", "\t": "\\t"}
+# Everything a TOML basic string may not hold raw: backslash, quote and control characters.
+_TOML_BASIC_UNSAFE = re.compile(r'[\\"\x00-\x1f\x7f]')
+# The same for a multi-line basic string, where newline, tab and lone quotes are allowed raw.
+_TOML_MULTILINE_UNSAFE = re.compile(r'"+|[\\\x00-\x08\x0b-\x1f\x7f]')
+
+
+def _toml_char_escape(ch: str) -> str:
+    return _TOML_SHORT_ESCAPES.get(ch) or f"\\u{ord(ch):04x}"
+
+
 def _toml_escape(text: str) -> str:
-    escaped = (
-        text.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\r", "\\r")
-        .replace("\n", "\\n")
-        .replace("\t", "\\t")
-    )
+    escaped = _TOML_BASIC_UNSAFE.sub(lambda m: _toml_char_escape(m.group(0)), text)
     return f'"{escaped}"'
 
 
 def _toml_multiline(text: str) -> str:
+    """Write `text` so that a TOML reader gets back exactly `text`.
+
+    A backslash starts an escape in a multi-line basic string too, so it is escaped here:
+    left raw, a sheet with a shrug emoticon or a Windows path failed to import, and one
+    with the two characters backslash-n came back with a real line break. Quotes stay
+    readable except where three in a row, or a run at the very end, would close the string.
+    Nothing is added after the text: the closing quotes follow it directly, so a sheet does
+    not gain a trailing newline on every export and import.
+    """
     if "\n" not in text:
         return _toml_escape(text)
-    safe = text.replace('"""', '\\"\\"\\"')
-    return f'"""\n{safe}\n"""'
+
+    def _fix(m: re.Match[str]) -> str:
+        run = m.group(0)
+        if run[0] != '"':
+            return _toml_char_escape(run)
+        if m.end() == len(text):
+            return '\\"' * len(run)
+        return "".join('\\"' if i % 3 == 2 else '"' for i in range(len(run)))
+
+    return f'"""\n{_TOML_MULTILINE_UNSAFE.sub(_fix, text)}"""'
 
 
 class Repository:

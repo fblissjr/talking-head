@@ -1443,9 +1443,23 @@ def create_orchestrator_app(
             # An old version can predate the voice checks. If its voice cannot speak,
             # repair it in a new version rather than leaving a broken one active.
             ver = activated.get("active_version") or {}
-            voice_fields, voice_notice = await _resolve_voice_fields(
-                activated, current=ver, requested={}, caller=_request_profile(request)
-            )
+            try:
+                voice_fields, voice_notice = await _resolve_voice_fields(
+                    activated, current=ver, requested={}, caller=_request_profile(request)
+                )
+            except HTTPException as exc:
+                # The restore is already committed. Failing now would leave the caller with a
+                # stale row version and an active character that cannot speak, so the voice
+                # is set back to the default and the reason is passed on.
+                voice_fields = {
+                    "voice_mode": "custom_voice",
+                    "voice_id": "default",
+                    "voice_ref_sha256": None,
+                }
+                voice_notice = (
+                    f"The voice saved with version {ver.get('version_num')} can no longer be "
+                    f"used ({exc.detail}), so the default voice was set."
+                )
             stored = {
                 "voice_mode": str(ver.get("voice_mode") or "custom_voice"),
                 "voice_id": str(ver.get("voice_id") or "default"),

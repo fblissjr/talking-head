@@ -591,6 +591,50 @@ def test_keeping_a_designed_voice_registers_the_sample_that_was_heard(tmp_path: 
 # ── The external source cannot borrow another character's clone ─────────────
 
 
+def test_restoring_a_version_whose_voice_now_belongs_to_someone_else_still_succeeds(
+    tmp_path: Path,
+) -> None:
+    app = _heylook_app(tmp_path)
+    with TestClient(app) as client:
+        other = _create(client, name="Orion")
+        # Orion uses an outside voice name while nobody owns it, then moves on.
+        ext = client.patch(
+            f"/api/characters/{other['id']}",
+            json={"row_version": other["row_version"], "voice_mode": "external", "voice_id": "nova_v1"},
+        )
+        assert ext.status_code == 200, ext.text
+        old_version_id = ext.json()["active_version_id"]
+        moved = client.patch(
+            f"/api/characters/{other['id']}",
+            json={"row_version": ext.json()["row_version"], "voice_mode": "custom_voice", "voice_id": "default"},
+        )
+        assert moved.status_code == 200, moved.text
+
+        # Nova then clones a voice under that very name.
+        owner = _create(client, name="Nova")
+        cloned = client.post(
+            f"/api/characters/{owner['id']}/voice",
+            json={"row_version": owner["row_version"], "voice_name": "nova_v1", "wav_b64": _wav_b64()},
+        )
+        assert cloned.status_code == 200, cloned.text
+
+        restored = client.post(
+            f"/api/characters/{other['id']}/versions/{old_version_id}/activate",
+            json={"row_version": moved.json()["row_version"]},
+        )
+        # The restore is committed either way, so it must not be reported as a failure.
+        assert restored.status_code == 200, restored.text
+        body = restored.json()
+        assert _voice(body)[:2] == ("custom_voice", "default")
+        assert "nova_v1" in body["voice_notice"]
+        # The row version handed back is current: the next save goes through.
+        again = client.patch(
+            f"/api/characters/{other['id']}",
+            json={"row_version": body["row_version"], "tagline": "Still editable"},
+        )
+        assert again.status_code == 200, again.text
+
+
 def test_external_mode_cannot_name_another_characters_cloned_voice(tmp_path: Path) -> None:
     app = _heylook_app(tmp_path)
     with TestClient(app) as client:

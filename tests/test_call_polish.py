@@ -120,6 +120,16 @@ async def _make_manager(
         ("Oh my [laughs] that is funny (chuckles softly) indeed.", "Oh my that is funny indeed."),
         ("Nice shirt \U0001F60A\U0001F44D!", "Nice shirt!"),
         ("I think (and I may be wrong) it is Tuesday.", "I think (and I may be wrong) it is Tuesday."),
+        # Only a parenthetical that narrates a sound or gesture is a cue; the rest is speech.
+        (
+            "Add spices (perhaps cumin) or serve it cold (always a hit).",
+            "Add spices (perhaps cumin) or serve it cold (always a hit).",
+        ),
+        ("Sure (yes please), take (this one). (kids love it)", "Sure (yes please), take (this one). (kids love it)"),
+        ("Well (sighs) okay. (clears throat) Right. (shaking her head) No.", "Well okay. Right. No."),
+        ("(grinning) Yes. (hums a tune) Hm. (pauses for effect) So.", "Yes. Hm. So."),
+        # Stars around numbers are arithmetic, not narration.
+        ("That is 5 * 3 * 2 in total.", "That is 5 times 3 times 2 in total."),
     ],
 )
 def test_clean_for_speech_drops_narration_cues_and_emoji(raw: str, spoken: str) -> None:
@@ -376,6 +386,153 @@ async def test_voice_failure_without_a_fallback_errors_early_and_keeps_history_c
     assert mgr.history == []
     assert metrics is not None
     assert "Voice synthesis failed" in metrics.heylook_perf["talking_head"]["error"]
+
+
+class FlakyVoiceTTS(MockTTSClient):
+    """Fails the named voice a set number of times, like a busy or restarting speech server."""
+
+    def __init__(self, voice: str, failures: int) -> None:
+        super().__init__(sample_rate=24000, chunk_ms=160)
+        self.voice, self.failures_left = voice, failures
+        self.voices_tried: list[str | None] = []
+
+    async def synthesize_stream(self, text: str, **kwargs: Any):  # type: ignore[override]
+        self.voices_tried.append(kwargs.get("voice"))
+        if kwargs.get("voice") == self.voice and self.failures_left > 0:
+            self.failures_left -= 1
+            raise RuntimeError("TTS /v1/audio/speech failed (503): busy")
+        async for chunk in super().synthesize_stream(text, **kwargs):
+            yield chunk
+
+
+class CancelledRequestTTS(MockTTSClient):
+    """Like the real client: a request cancelled on the server ends in an HTTP error."""
+
+    def __init__(self) -> None:
+        super().__init__(sample_rate=24000, chunk_ms=160)
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+
+    async def synthesize_stream(self, text: str, **kwargs: Any):  # type: ignore[override]
+        self.started.set()
+        await self.cancelled.wait()
+        raise RuntimeError("TTS /v1/audio/speech failed (499): request cancelled")
+        yield  # pragma: no cover
+
+    async def abort_active(self, *, prefix: str | None = None) -> list[str]:
+        self.cancelled.set()
+        for _ in range(5):  # the cancel round trip: the stream fails before the task is cancelled
+            await asyncio.sleep(0)
+        return ["th-test-tts-0"]
+
+
+_OWN_VOICE = {
+    "tts_voice": "dirk_ff5aeb",
+    "tts_model": "custom",
+    "fallback_tts_voice": "ryan",
+    "fallback_tts_model": "custom",
+}
+
+
+async def test_one_failed_speech_request_does_not_cost_the_character_its_voice() -> None:
+    tts = FlakyVoiceTTS("dirk_ff5aeb", failures=1)
+    mgr, events = await _make_manager(ScriptedLLM("Hello there. Nice to see you."), tts=tts, **_OWN_VOICE)
+    await mgr.start_text_turn("Hi")
+    await mgr.wait_active_turn()
+    assert tts.voices_tried == ["dirk_ff5aeb", "ryan", "ryan"]
+
+    tts.voices_tried.clear()
+    events.clear()
+    await mgr.start_text_turn("Again")
+    await mgr.wait_active_turn()
+    # The next turn tries the character's own voice again, and it works.
+    assert tts.voices_tried == ["dirk_ff5aeb", "dirk_ff5aeb"]
+    assert not any(e["type"] == "tts_fallback" for e in events)
+
+
+async def test_a_voice_that_keeps_failing_is_left_alone_after_two_turns() -> None:
+    tts = FlakyVoiceTTS("dirk_ff5aeb", failures=99)
+    mgr, _ = await _make_manager(ScriptedLLM("Hello there. Nice to see you."), tts=tts, **_OWN_VOICE)
+    tried: list[list[str | None]] = []
+    for text in ("one", "two", "three"):
+        tts.voices_tried.clear()
+        await mgr.start_text_turn(text)
+        await mgr.wait_active_turn()
+        tried.append(list(tts.voices_tried))
+    assert tried == [
+        ["dirk_ff5aeb", "ryan", "ryan"],
+        ["dirk_ff5aeb", "ryan", "ryan"],
+        ["ryan", "ryan"],
+    ]
+
+
+async def test_interrupting_a_reply_is_not_counted_as_a_voice_failure() -> None:
+    tts = CancelledRequestTTS()
+    mgr, events = await _make_manager(ScriptedLLM("Hello there. Nice to see you."), tts=tts, **_OWN_VOICE)
+    await mgr.start_text_turn("Hi")
+    await asyncio.wait_for(tts.started.wait(), 5)
+    await mgr.abort_active_turn(reason="vad_barge_in")
+
+    assert any(e["type"] == "turn_aborted" for e in events)
+    assert not any(e["type"] in ("tts_fallback", "error") for e in events)
+    assert mgr._tts_failed_key is None and mgr._tts_failures == {}
+
+
+async def test_a_typed_message_cut_off_by_another_is_answered_with_it() -> None:
+    llm = ScriptedLLM("Okay.", delay_s=0.3)
+    mgr, _ = await _make_manager(llm)
+    await mgr.start_text_turn("My name is Sam")
+    for _ in range(200):
+        await asyncio.sleep(0.005)
+        if llm.calls:
+            break
+    llm.delay_s = 0.0
+    await mgr.start_text_turn("what is two plus two?")
+    await mgr.wait_active_turn()
+
+    assert mgr.history[0] == {"role": "user", "content": "My name is Sam\nwhat is two plus two?"}
+    assert [m["role"] for m in mgr.history] == ["user", "assistant"]
+
+
+async def test_dropping_the_turn_that_held_the_camera_frame_asks_for_a_fresh_one() -> None:
+    from talking_head.interfaces import VisionDecision
+
+    class SendsOnceUntilReset:
+        def __init__(self) -> None:
+            self.sent = False
+            self.resets = 0
+
+        async def inspect_turn(self, **_kw: Any) -> Any:
+            if self.sent:
+                return VisionDecision(attach_image_b64=None, reason="unchanged")
+            self.sent = True
+            return VisionDecision(attach_image_b64="FRAME", reason="first_frame")
+
+        def reset(self) -> None:
+            self.resets += 1
+            self.sent = False
+
+    llm = ScriptedLLM("Okay.", delay_s=0.3)
+    mgr, _ = await _make_manager(llm, vision_enabled=True, vision_mode="smart_kv")
+    observer = SendsOnceUntilReset()
+    mgr.vision_observer = observer  # type: ignore[assignment]
+    mgr.update_webcam_frame("ignored")
+
+    await mgr.start_text_turn("first")
+    for _ in range(200):
+        await asyncio.sleep(0.005)
+        if llm.calls:
+            break
+    assert llm.calls[0]["messages"][-1].get("image_b64") == "FRAME"
+    await mgr.abort_active_turn(reason="user_interrupt")
+    assert mgr.history == []
+    assert observer.resets == 1
+
+    llm.delay_s = 0.0
+    await mgr.start_text_turn("second")
+    await mgr.wait_active_turn()
+    seen = [m.get("image_b64") for m in llm.calls[-1]["messages"] if m["role"] == "user"]
+    assert seen == ["FRAME"], "the conversation must not be left without any camera frame"
 
 
 async def test_utterance_interrupted_before_any_audio_is_merged_into_the_next_one() -> None:

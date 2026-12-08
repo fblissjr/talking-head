@@ -59,8 +59,13 @@ SPOKEN_HARD_CAP_FACTOR = 1.5
 # the caller's next utterance, and the silence inserted between the two when re-transcribing.
 CARRY_MAX_AGE_S = 20.0
 CARRY_GAP_MS = 250
-# Abort reasons that mean "the caller is still talking".
+# Abort reasons that mean "the caller is still talking" (voice) or "still typing" (text).
 _CARRY_ABORT_REASONS = frozenset({"vad_barge_in", "new_utterance"})
+_CARRY_TEXT_ABORT_REASONS = frozenset({"new_text_turn"})
+# A voice that fails is retried on the next turn: one failed request is usually a busy or
+# restarting speech server, not a broken voice. After this many turns in a row it is left
+# alone until the character is switched or saved again.
+TTS_FAILED_VOICE_MAX_TURNS = 2
 # WebRTC caption clock: poll interval, how long to wait for frames that never came once
 # playback has drained, and how long the last caption stays up after the audio ends.
 CAPTION_CLOCK_TICK_S = 0.04
@@ -181,7 +186,9 @@ class TurnManager:
         self._abort_reason: str | None = None
         self._abort_heard: list[str] = []
         self._tts_failed_key: tuple[str | None, str] | None = None
+        self._tts_failures: dict[tuple[str | None, str], int] = {}
         self._carry_text: str = ""
+        self._carry_kind: str = "voice"
         self._carry_pcm: bytes = b""
         self._carry_sample_rate: int = 16000
         self._carry_ts: float = 0.0
@@ -240,6 +247,7 @@ class TurnManager:
         self.persona = persona.model_copy(deep=True)
         # A new or re-saved character gets a fresh chance at its own voice.
         self._tts_failed_key = None
+        self._tts_failures.clear()
 
     def effective_voice(self) -> str:
         """Return the active TTS voice (session/config override wins over generic 'default')."""
@@ -411,13 +419,18 @@ class TurnManager:
         except Exception as exc:
             logger.debug("on_before_turn_start hook failed: %s", exc)
 
-    def _take_carry(self, sample_rate: int) -> tuple[str, bytes]:
-        """Pop the utterance (text and/or audio) left by a reply aborted before it spoke."""
+    def _take_carry(self, sample_rate: int, *, kind: str = "voice") -> tuple[str, bytes]:
+        """Pop the words (text and/or audio) left by a turn of this kind that got no reply.
+
+        Spoken words are only joined to the next spoken turn and typed words to the next
+        typed one; whatever was waiting is cleared either way.
+        """
         text, pcm = self._carry_text, self._carry_pcm
         fresh = (time.monotonic() - self._carry_ts) <= CARRY_MAX_AGE_S
         same_rate = self._carry_sample_rate == sample_rate
+        same_kind = self._carry_kind == kind
         self._carry_text, self._carry_pcm = "", b""
-        if not fresh:
+        if not fresh or not same_kind:
             return "", b""
         return text, (pcm if same_rate else b"")
 
@@ -467,13 +480,16 @@ class TurnManager:
         await self._notify_before_turn_start()
         if self.is_busy:
             await self.abort_active_turn(reason="new_text_turn")
-        self._carry_text, self._carry_pcm = "", b""
+        # A typed message never inherits a half-spoken utterance, but one typed just before
+        # it that got no reply is answered together with it.
+        earlier, _ = self._take_carry(16000, kind="text")
+        user_text = f"{earlier}\n{text.strip()}".strip() if earlier else text.strip()
 
         turn_id = uuid.uuid4().hex[:10]
         self._active_turn_id = turn_id
         self._last_turn_id = turn_id
         self._active_task = asyncio.create_task(
-            self._run_turn(turn_id=turn_id, pcm16=None, sample_rate=16000, user_text=text.strip())
+            self._run_turn(turn_id=turn_id, pcm16=None, sample_rate=16000, user_text=user_text)
         )
         return turn_id
 
@@ -553,6 +569,11 @@ class TurnManager:
         self._active_heylook_req_id = None
         self._abort_reason = None
         self._abort_heard = []
+        if (
+            self._tts_failed_key is not None
+            and self._tts_failures.get(self._tts_failed_key, 0) < TTS_FAILED_VOICE_MAX_TURNS
+        ):
+            self._tts_failed_key = None
         self._turn_audio_start_s = 0.0
         self._turn_cues = []
         self._last_reply_entry = None
@@ -805,9 +826,14 @@ class TurnManager:
                         await speak(
                             clause_idx, clause_text, voice=voice, model=model, instruct=instruct, attempt=0
                         )
+                        self._tts_failures.pop((model, voice), None)  # this voice works
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        if self._abort_reason is not None:
+                            # The turn is being interrupted and its speech request was just
+                            # cancelled on the server. That is not a voice failure.
+                            raise asyncio.CancelledError() from exc
                         fallback = self._tts_fallback_target(model, voice)
                         if fallback is None or clause_has_audio:
                             # No other voice to try, or the clause was already partly spoken
@@ -821,6 +847,7 @@ class TurnManager:
                             turn_id, voice, model, exc, fb_voice, fb_model,
                         )
                         self._tts_failed_key = (model, voice)
+                        self._tts_failures[(model, voice)] = self._tts_failures.get((model, voice), 0) + 1
                         metrics.notes["tts_fallback"] = {
                             "failed_voice": voice,
                             "failed_model": model,
@@ -853,6 +880,8 @@ class TurnManager:
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc2:
+                            if self._abort_reason is not None:
+                                raise asyncio.CancelledError() from exc2
                             raise TTSFailure(
                                 f"Voice synthesis failed (voice={voice!r}, model={model!r}): {exc}; "
                                 f"fallback voice {fb_voice!r} also failed: {exc2}"
@@ -1276,10 +1305,20 @@ class TurnManager:
                     # so the next utterance is answered together with this one.
                     self._carry_ts = time.monotonic()
                     self._carry_sample_rate = sample_rate
+                    self._carry_kind = "voice"
                     if user_text:
                         self._carry_text, self._carry_pcm = user_text, b""
                     elif pcm16:
                         self._carry_text, self._carry_pcm = carry_text, pcm16
+                elif (
+                    trigger_kind == "text"
+                    and self._abort_reason in _CARRY_TEXT_ABORT_REASONS
+                    and user_text
+                ):
+                    # A second typed message arrived before this one was answered.
+                    self._carry_ts = time.monotonic()
+                    self._carry_kind = "text"
+                    self._carry_text, self._carry_pcm = user_text, b""
             raise
         except Exception as exc:
             final_status = "error"
@@ -1366,7 +1405,12 @@ class TurnManager:
     def _drop_unanswered(self, user_entry: dict[str, Any] | None) -> None:
         """Remove this turn's caller message when no reply followed it."""
         if user_entry is not None and self.history and self.history[-1] is user_entry:
-            self.history.pop()
+            dropped = self.history.pop()
+            if dropped.get("image_b64") and hasattr(self.vision_observer, "reset"):
+                # `_attach_image` moved the only camera frame onto this message, so it just
+                # left the conversation: have the next turn send a fresh one.
+                self.vision_observer.reset()
+
 
     @staticmethod
     def _interrupted_text(clauses: list[str], *, complete: bool) -> str:
@@ -1398,7 +1442,7 @@ class TurnManager:
         if self._tts_failed_key == (model, voice):
             fallback = self._tts_fallback_target(model, voice)
             if fallback is not None:
-                # This voice already failed in this session; do not pay for it again per clause.
+                # This voice already failed in this turn; do not pay for it again per clause.
                 return fallback[1], fallback[0], self.effective_tts_instruct(fallback[0], mood=mood)
         return voice, model, self.effective_tts_instruct(mood=mood)
 

@@ -38,6 +38,8 @@ class STTClient(Protocol):
         self, pcm16: bytes, *, sample_rate: int = 16000, request_id: str | None = None
     ) -> STTResult: ...
 
+    async def abort_request(self, request_id: str) -> bool: ...
+
     async def aclose(self) -> None: ...
 
 
@@ -93,6 +95,18 @@ class HTTPSTTClient:
             request_id=req_id,
         )
 
+    async def abort_request(self, request_id: str) -> bool:
+        """Send server-side cancel via DELETE /v1/requests/{id} (supported by heylook)."""
+        if self._cfg.backend != "heylook_audio" or not request_id:
+            return False
+        try:
+            resp = await self._client.delete(f"/v1/requests/{request_id}", timeout=2.0)
+            logger.info("STT abort req=%s status=%d", request_id, resp.status_code)
+            return resp.status_code < 400
+        except httpx.HTTPError as exc:
+            logger.warning("STT abort failed req=%s err=%s", request_id, exc)
+            return False
+
     async def aclose(self) -> None:
         await self._client.aclose()
 
@@ -104,6 +118,7 @@ class MockSTTClient:
         self._canned = canned_text
         self._counter = 0
         self.last_request_id: str | None = None
+        self.aborted_request_ids: list[str] = []
 
     async def transcribe(
         self, pcm16: bytes, *, sample_rate: int = 16000, request_id: str | None = None
@@ -122,6 +137,10 @@ class MockSTTClient:
             model="mock-stt",
             request_id=request_id,
         )
+
+    async def abort_request(self, request_id: str) -> bool:
+        self.aborted_request_ids.append(request_id)
+        return True
 
     async def aclose(self) -> None:
         return None

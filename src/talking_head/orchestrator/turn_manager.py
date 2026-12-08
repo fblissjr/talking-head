@@ -112,6 +112,7 @@ class TurnManager:
         self.last_assistant_reply: str = ""
         self._active_task: asyncio.Task[None] | None = None
         self._active_turn_id: str | None = None
+        self._active_stt_req_id: str | None = None
         self._active_heylook_req_id: str | None = None
         self._active_metrics: TurnMetrics | None = None
         self._turn_seq: int = 0
@@ -217,8 +218,9 @@ class TurnManager:
         await self._emit(frame.model_dump())
 
     async def abort_active_turn(self, reason: str = "barge_in", *, notify: bool = True) -> None:
-        """Immediately cancel any in-flight turn across heylook, TTS, WebRTC, and the 4090 renderer."""
+        """Immediately cancel any in-flight turn across STT, heylook, TTS, WebRTC, and the 4090 renderer."""
         turn_id = self._active_turn_id
+        stt_req_id = self._active_stt_req_id
         req_id = self._active_heylook_req_id
         task = self._active_task
         if turn_id:
@@ -233,7 +235,13 @@ class TurnManager:
         if self._active_metrics is not None and task is not None and not task.done():
             self._active_metrics.aborted = True
 
-        # Signal server-side TTS abort before task cancellation clears in-flight IDs
+        # Signal server-side STT & TTS abort before task cancellation clears in-flight IDs
+        if stt_req_id and hasattr(self._stt, "abort_request"):
+            try:
+                await self._stt.abort_request(stt_req_id)
+            except Exception as exc:
+                logger.warning("STT abort_request failed turn=%s: %s", turn_id, exc)
+
         tts_aborted_ids: list[str] = []
         if hasattr(self._tts, "abort_active"):
             try:
@@ -267,6 +275,7 @@ class TurnManager:
                         "type": "turn_aborted",
                         "turn_id": turn_id,
                         "reason": reason,
+                        "heylook_stt_req_id": stt_req_id,
                         "heylook_request_id": req_id,
                         "tts_aborted_ids": tts_aborted_ids,
                     }
@@ -274,6 +283,7 @@ class TurnManager:
 
         self._active_task = None
         self._active_turn_id = None
+        self._active_stt_req_id = None
         self._active_heylook_req_id = None
 
     async def _notify_before_turn_start(self) -> None:
@@ -460,9 +470,13 @@ class TurnManager:
                 stt_req_id = f"th-{turn_id}-stt"
                 metrics.heylook_stt_req_id = stt_req_id
                 await self._emit({"type": "stage", "turn_id": turn_id, "stage": "stt"})
-                stt_res = await self._stt.transcribe(
-                    pcm16, sample_rate=sample_rate, request_id=stt_req_id
-                )
+                self._active_stt_req_id = stt_req_id
+                try:
+                    stt_res = await self._stt.transcribe(
+                        pcm16, sample_rate=sample_rate, request_id=stt_req_id
+                    )
+                finally:
+                    self._active_stt_req_id = None
                 metrics.stt_ms = round(stt_res.latency_ms, 1)
                 user_text = stt_res.text
                 await self._emit(

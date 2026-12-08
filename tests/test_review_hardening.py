@@ -733,3 +733,82 @@ def test_ws_session_records_resolved_cloned_voice_tts_model_in_db(tmp_path: Path
             row = conn.execute("SELECT active_tts_model FROM sessions WHERE id = ?", (sid,)).fetchone()
         assert row is not None
         assert row["active_tts_model"] == "Qwen3-TTS-12Hz-1.7B-Base-bf16"
+
+
+@pytest.mark.asyncio
+async def test_http_stt_client_abort_request_sends_delete_only_for_heylook_audio() -> None:
+    import httpx
+    from talking_head.clients.stt import HTTPSTTClient
+    from talking_head.config import STTConfig
+
+    seen: list[tuple[str, str]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        return httpx.Response(200, json={"cancelled": True})
+
+    transport = httpx.MockTransport(_handler)
+
+    c_hl = HTTPSTTClient(STTConfig(backend="heylook_audio", base_url="http://mock.local"))
+    await c_hl._client.aclose()
+    c_hl._client = httpx.AsyncClient(base_url="http://mock.local", transport=transport)
+    assert await c_hl.abort_request("th-abc-stt") is True
+    assert seen == [("DELETE", "/v1/requests/th-abc-stt")]
+    await c_hl.aclose()
+
+    seen.clear()
+    c_oa = HTTPSTTClient(STTConfig(backend="openai_compat", base_url="http://mock.local"))
+    await c_oa._client.aclose()
+    c_oa._client = httpx.AsyncClient(base_url="http://mock.local", transport=transport)
+    assert await c_oa.abort_request("th-abc-stt") is False
+    assert seen == []
+    await c_oa.aclose()
+
+
+@pytest.mark.asyncio
+async def test_turn_manager_barge_in_aborts_inflight_stt_request() -> None:
+    from talking_head.clients.heylook import MockHeylookClient
+    from talking_head.clients.stt import STTResult
+
+    stt_started = asyncio.Event()
+    stt_aborted: list[str] = []
+
+    class _SlowSTT:
+        async def transcribe(
+            self, pcm16: bytes, *, sample_rate: int = 16000, request_id: str | None = None
+        ) -> STTResult:
+            stt_started.set()
+            await asyncio.sleep(10.0)
+            return STTResult(text="late", latency_ms=10.0, backend="heylook_audio", model="parakeet")
+
+        async def abort_request(self, request_id: str) -> bool:
+            stt_aborted.append(request_id)
+            return True
+
+        async def aclose(self) -> None:
+            return None
+
+    renderer = InProcessRendererClient(MockAvatarBackend())
+    await renderer.connect(lambda _ev: asyncio.sleep(0))
+    events: list[dict[str, Any]] = []
+
+    async def _emit(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    tm = TurnManager(
+        llm=MockHeylookClient(),
+        stt=_SlowSTT(),
+        tts=MockTTSClient(),
+        renderer=renderer,
+        emit=_emit,
+    )
+
+    turn_id = await tm.start_audio_turn(b"\x00\x00" * 1600, sample_rate=16000)
+    await asyncio.wait_for(stt_started.wait(), timeout=2.0)
+    await tm.abort_active_turn(reason="vad_barge_in")
+    await renderer.aclose()
+
+    assert stt_aborted == [f"th-{turn_id}-stt"]
+    assert tm._active_stt_req_id is None
+    aborted_ev = next(ev for ev in events if ev.get("type") == "turn_aborted")
+    assert aborted_ev["heylook_stt_req_id"] == f"th-{turn_id}-stt"

@@ -193,6 +193,9 @@ class VoiceDesignRequest(BaseModel):
     # Id of a preview this server just generated (X-Voice-Sample-Id header). When it is
     # still held, locking registers that exact audio instead of synthesizing a new take.
     sample_id: str = ""
+    # When True (Studio UI previews), short greetings are extended into an ~8-10 s lively
+    # conversational sample so Base voice cloning inherits rich prosody instead of stiff pacing.
+    expand_short_sample: bool = False
 
 
 class WorkshopDraftRequest(BaseModel):
@@ -1717,6 +1720,17 @@ def create_orchestrator_app(
     voice_design_samples: dict[str, dict[str, Any]] = {}
     voice_design_samples_max = 8
 
+    def _expand_voice_design_sample(text: str, *, name: str) -> str:
+        base = text.strip() or f"Hey there! It's {name} — so glad you called."
+        if len(base) < 120:
+            if base[-1] not in ".!?":
+                base = f"{base}."
+            base = (
+                f"{base} Pull up a chair, settle in, and tell me what you've been up to today — "
+                "I've got plenty of stories to share, and I'd love to hear yours too!"
+            )
+        return base
+
     @app.post("/api/characters/{character_id}/voice-design")
     async def design_character_voice(
         character_id: str, request: Request, req: VoiceDesignRequest
@@ -1749,11 +1763,9 @@ def create_orchestrator_app(
         clean_instruct = clean_instruct[: max(1, max_instruct_chars)]
 
         v = char.get("active_version") or {}
-        sample_text = (
-            req.sample_text.strip()
-            or str(v.get("greeting") or "").strip()
-            or f"Hello there! It's {v.get('name') or char['display_name']}, nice and clear over the call."
-        )
+        explicit_sample = req.sample_text.strip()
+        char_name = str(v.get("name") or char["display_name"] or "your friend").strip()
+        sample_text = explicit_sample or str(v.get("greeting") or "").strip()
         held = voice_design_samples.get(req.sample_id.strip()) if req.sample_id.strip() else None
         if held is not None and held.get("character_id") != char["id"]:
             held = None
@@ -1765,10 +1777,12 @@ def create_orchestrator_app(
             sample_text = held["text"]
             clean_instruct = held["instruct"]
         else:
-            if req.lock_to_base and len(sample_text) < 48:
-                sample_text = (
-                    f"{sample_text} Pull up a chair, settle in, and let me tell you what's on my mind today."
-                )
+            if (
+                (not explicit_sample)
+                or req.expand_short_sample
+                or (req.lock_to_base and len(sample_text) < 48)
+            ):
+                sample_text = _expand_voice_design_sample(sample_text, name=char_name)
             wav_bytes = await clients["tts"].synthesize_wav(
                 sample_text,
                 voice="default",

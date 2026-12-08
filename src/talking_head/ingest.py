@@ -374,10 +374,11 @@ def pick_clean_voice_clip(
     pcm16: bytes,
     *,
     sample_rate: int = 24000,
-    min_s: float = 3.5,
-    max_s: float = 4.5,
+    min_s: float = 6.0,
+    max_s: float = 10.0,
+    target_s: float = 8.5,
 ) -> tuple[bytes, dict[str, float]]:
-    """Select the cleanest `~4.0 s` speech window from mono PCM16 bytes."""
+    """Select the cleanest `~8.5 s` (`[min_s, max_s]`) pause-aligned speech window from mono PCM16."""
     n_even = len(pcm16) - (len(pcm16) % 2)
     if n_even < 200:
         return b"", {"duration_s": 0.0, "rms": 0.0, "speech_ratio": 0.0}
@@ -394,28 +395,34 @@ def pick_clean_voice_clip(
             "speech_ratio": round(active, 3),
         }
 
-    target_s = max(min_s, min(max_s, 4.0))
-    win_samples = int(round(target_s * sample_rate))
-    hop_samples = max(sample_rate // 4, 1600)
     sub_win = max(240, int(round(sample_rate * 0.025)))
 
-    best_score = -1e9
-    best_off = 0
-    best_rms = 0.0
-    best_ratio = 0.0
-
-    for off in range(0, len(samples) - win_samples + 1, hop_samples):
-        seg = samples[off : off + win_samples]
+    def _speech_stats(seg: np.ndarray) -> tuple[float, float, float, float]:
         n_frames = len(seg) // sub_win
+        overall_rms = float(np.sqrt(np.mean(seg * seg)))
+        clip_ratio = float(np.mean(np.abs(seg) > 0.98))
         if n_frames <= 0:
-            continue
+            active = float(np.mean(np.abs(seg) > 0.012))
+            return overall_rms, active, overall_rms, clip_ratio
         frames = seg[: n_frames * sub_win].reshape(n_frames, sub_win)
         frame_rms = np.sqrt(np.mean(frames * frames, axis=1))
         noise_est = float(np.percentile(frame_rms, 15))
         speech_thresh = max(0.012, noise_est * 2.2)
         speech_ratio = float(np.mean(frame_rms >= speech_thresh))
-        overall_rms = float(np.sqrt(np.mean(seg * seg)))
-        clip_ratio = float(np.mean(np.abs(seg) > 0.98))
+        return overall_rms, speech_ratio, noise_est, clip_ratio
+
+    max_samples = min(len(samples), max(sub_win, int(round(max_s * sample_rate))))
+    min_samples = min(max_samples, max(sub_win, int(round(min_s * sample_rate))))
+    win_s = max(min_s, min(max_s, target_s))
+    win_samples = min(max_samples, max(min_samples, int(round(win_s * sample_rate))))
+    hop_samples = max(sample_rate // 4, 1600)
+
+    best_score = -1e9
+    best_off = 0
+
+    for off in range(0, len(samples) - win_samples + 1, hop_samples):
+        seg = samples[off : off + win_samples]
+        overall_rms, speech_ratio, noise_est, clip_ratio = _speech_stats(seg)
         snr_like = math.log1p(overall_rms / max(noise_est, 1e-4))
         # Prefer steady voiced speech (~50–90% active), low noise floor, zero clipping
         score = (
@@ -427,15 +434,46 @@ def pick_clean_voice_clip(
         if score > best_score:
             best_score = score
             best_off = off
-            best_rms = overall_rms
-            best_ratio = speech_ratio
 
-    chosen = pcm16[best_off * 2 : (best_off + win_samples) * 2]
+    snap_samples = int(round(0.6 * sample_rate))
+    valley_win = max(240, int(round(sample_rate * 0.05)))
+    valley_step = max(120, int(round(sample_rate * 0.025)))
+
+    def _snap_to_valley(center: int, lo_bound: int, hi_bound: int, *, edge: str) -> int:
+        lo = max(lo_bound, center - snap_samples)
+        hi = min(hi_bound, center + snap_samples)
+        if lo >= hi:
+            return max(lo_bound, min(hi_bound, center))
+        best_pos = max(lo, min(hi, center))
+        best_val = float("inf")
+        best_dist = snap_samples + 1
+        for pos in range(lo, hi + 1, valley_step):
+            if edge == "start":
+                w_lo, w_hi = pos, min(len(samples), pos + valley_win)
+            else:
+                w_lo, w_hi = max(0, pos - valley_win), pos
+            w = samples[w_lo:w_hi]
+            e = float(np.sqrt(np.mean(w * w))) if w.size > 0 else 0.0
+            dist = abs(pos - center)
+            if e < best_val - 1e-6 or (abs(e - best_val) <= 1e-6 and dist < best_dist):
+                best_val = e
+                best_pos = pos
+                best_dist = dist
+        return max(lo_bound, min(hi_bound, best_pos))
+
+    snapped_start = _snap_to_valley(best_off, 0, len(samples) - min_samples, edge="start")
+    end_lo = min(len(samples), snapped_start + min_samples)
+    end_hi = min(len(samples), snapped_start + max_samples)
+    snapped_end = _snap_to_valley(best_off + win_samples, end_lo, end_hi, edge="end")
+
+    final_seg = samples[snapped_start:snapped_end]
+    final_rms, final_ratio, _, _ = _speech_stats(final_seg)
+    chosen = pcm16[snapped_start * 2 : snapped_end * 2]
     return chosen, {
-        "start_s": round(best_off / float(sample_rate), 2),
-        "duration_s": round(win_samples / float(sample_rate), 2),
-        "rms": round(best_rms, 4),
-        "speech_ratio": round(best_ratio, 3),
+        "start_s": round(snapped_start / float(sample_rate), 2),
+        "duration_s": round((snapped_end - snapped_start) / float(sample_rate), 2),
+        "rms": round(final_rms, 4),
+        "speech_ratio": round(final_ratio, 3),
     }
 
 

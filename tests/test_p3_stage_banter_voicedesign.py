@@ -537,3 +537,76 @@ def test_short_voice_design_padding_initial_session_sync_and_banter_cancel(tmp_p
                     if msg["persona"]["id"] == "teacher" and saw_complete:
                         break
             assert config_events[-1] == "teacher"
+
+
+def test_voice_design_preview_expands_short_greeting_and_locks_preview_wav(tmp_path: Path) -> None:
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=tmp_path / "data",
+    )
+    vd_ep = next(
+        r.endpoint
+        for r in app.routes
+        if getattr(r, "path", None) == "/api/characters/{character_id}/voice-design"
+    )
+    clients = next(
+        cell.cell_contents
+        for cell in (vd_ep.__closure__ or ())
+        if isinstance(cell.cell_contents, dict) and "tts" in cell.cell_contents
+    )
+    seen_texts: list[str] = []
+    orig_synth = clients["tts"].synthesize_wav
+
+    async def _recording_synth(text: str, **kwargs: Any) -> bytes:
+        seen_texts.append(text)
+        return await orig_synth(text, **kwargs)
+
+    clients["tts"].synthesize_wav = _recording_synth
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/characters",
+            json={
+                "name": "Captain Quill",
+                "greeting": "Ahoy!",
+                "system_prompt": "Warm pirate navigator.",
+            },
+        ).json()
+
+        # Short greeting + expand_short_sample=True expands during preview
+        preview = client.post(
+            f"/api/characters/{created['id']}/voice-design",
+            json={
+                "instruct": "Warm gravelly pirate storyteller",
+                "sample_text": "Ahoy!",
+                "expand_short_sample": True,
+                "lock_to_base": False,
+            },
+        )
+        assert preview.status_code == 200
+        sample_id = preview.headers.get("X-Voice-Sample-Id", "")
+        assert sample_id
+        assert len(seen_texts) == 1
+        assert len(seen_texts[0]) >= 120
+        assert seen_texts[0].startswith("Ahoy!")
+
+        # Saving with sample_id locks that exact preview WAV and expanded transcript without re-synthesizing
+        locked = client.post(
+            f"/api/characters/{created['id']}/voice-design",
+            json={
+                "instruct": "Warm gravelly pirate storyteller",
+                "sample_text": "Ahoy!",
+                "expand_short_sample": True,
+                "lock_to_base": True,
+                "row_version": created["row_version"],
+                "sample_id": sample_id,
+            },
+        )
+        assert locked.status_code == 200
+        assert len(seen_texts) == 1
+        body = locked.json()
+        assert body["kept_previewed_sample"] is True
+        v = body["active_version"]
+        assert v["voice_ref_text"] == seen_texts[0]
+        assert client.get(f"/api/blobs/{v['voice_ref_sha256']}").content == preview.content

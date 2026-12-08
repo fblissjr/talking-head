@@ -89,8 +89,8 @@ def test_ingest_helpers_extract_crop_clean_clip_and_parse_tags(tmp_path: Path) -
     pcm24 = extract_audio_pcm16(mp4, target_sr=24000)
     assert len(pcm24) > 24000 * 2 * 3
     clip, clip_meta = pick_clean_voice_clip(pcm24, sample_rate=24000)
-    assert 3.4 <= clip_meta["duration_s"] <= 4.6
-    assert len(clip) >= 24000 * 2 * 3
+    assert 4.5 <= clip_meta["duration_s"] <= 5.2
+    assert len(clip) >= 24000 * 2 * 4
 
     tags = parse_cocreator_tags(
         "<name>Captain Nova</name>\n<tagline>Cosmic buddy</tagline>\n"
@@ -261,3 +261,40 @@ def test_p2_trusted_proxy_role_guardrails_protect_builtins(tmp_path: Path) -> No
             ).status_code
             == 200
         )
+
+
+def test_pick_clean_voice_clip_selects_pause_aligned_8_to_10s_window() -> None:
+    sr = 24000
+    # (a) A 7.5 s voiced clip is preserved whole (under the 10 s cap, no truncation to 4 s)
+    t_short = np.arange(int(7.5 * sr), dtype=np.float32) / sr
+    tone_short = (0.35 * np.sin(2.0 * np.pi * 210.0 * t_short) * 32767.0).astype("<i2").tobytes()
+    kept, kept_meta = pick_clean_voice_clip(tone_short, sample_rate=sr)
+    assert len(kept) == len(tone_short)
+    assert kept_meta["duration_s"] == 7.5
+
+    # (b) A 16 s signal with speech bursts separated by 0.6 s silence valleys:
+    # burst segments [2.0..5.2], [5.8..9.4], [10.0..13.5] with valleys around ~5.5 s, ~9.7 s, ~13.8 s
+    n_total = int(16.0 * sr)
+    sig = np.zeros(n_total, dtype=np.float32)
+
+    def _fill_burst(start_s: float, end_s: float, freq: float = 190.0) -> None:
+        lo = int(start_s * sr)
+        hi = int(end_s * sr)
+        tt = np.arange(hi - lo, dtype=np.float32) / sr
+        sig[lo:hi] = 0.4 * np.sin(2.0 * np.pi * freq * tt)
+
+    _fill_burst(1.2, 4.4, 180.0)
+    _fill_burst(5.0, 9.2, 210.0)
+    _fill_burst(9.8, 14.0, 230.0)
+
+    pcm16 = (sig * 32767.0).astype("<i2").tobytes()
+    chosen, meta = pick_clean_voice_clip(pcm16, sample_rate=sr)
+    assert 6.0 <= meta["duration_s"] <= 10.0
+    assert abs((len(chosen) / (2.0 * sr)) - meta["duration_s"]) <= 0.01
+    # Check boundary RMS (first/last 50 ms) is quiet/valley-aligned relative to active speech (~0.28)
+    chosen_arr = np.frombuffer(chosen, dtype="<i2").astype(np.float32) / 32768.0
+    edge = int(0.05 * sr)
+    start_rms = float(np.sqrt(np.mean(chosen_arr[:edge] ** 2)))
+    end_rms = float(np.sqrt(np.mean(chosen_arr[-edge:] ** 2)))
+    assert start_rms < 0.08
+    assert end_rms < 0.08

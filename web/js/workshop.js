@@ -440,7 +440,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     if (els.wsPitch) els.wsPitch.value = v.speech_pitch_semitones ?? 0.0;
     if (els.wsVoiceFx) els.wsVoiceFx.value = v.voice_fx_preset || "none";
     if (els.wsIdeaInput) els.wsIdeaInput.value = "";
-    if (ui.voiceDesc) ui.voiceDesc.value = referenceKindOf(v) === "design" ? v.tts_instruct || "" : "";
+    if (ui.voiceDesc) ui.voiceDesc.value = v.tts_instruct || "";
 
     if (char.portrait_url) {
       els.wsPortraitPreview.src = char.portrait_url;
@@ -980,7 +980,10 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           if (d.tagline) els.wsTagline.value = d.tagline;
           if (d.badge) els.wsBadge.value = d.badge;
           if (d.greeting) els.wsGreeting.value = d.greeting;
-          if (d.tts_instruct) els.wsTtsInstruct.value = d.tts_instruct;
+          if (d.tts_instruct) {
+            els.wsTtsInstruct.value = d.tts_instruct;
+            if (ui.voiceDesc) ui.voiceDesc.value = d.tts_instruct;
+          }
           if (d.system_prompt) els.wsSystemPrompt.value = d.system_prompt;
           markDirty();
           setStatus("Draft written into the fields above. Read it over, then press Save to keep it.", "ok");
@@ -1044,6 +1047,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           const { blob, sampleId } = await previewDesignedVoice(selectedChar.id, {
             instruct: description,
             sample_text: (els.wsGreeting?.value || "").trim(),
+            expand_short_sample: true,
           });
           designSample = { id: sampleId, description };
           designObjectUrl = await playBlob(ui.designOnFileAudio, blob, designObjectUrl);
@@ -1215,6 +1219,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
                 lock_to_base: true,
                 row_version: updated.row_version,
                 sample_id: designSample.id,
+                expand_short_sample: true,
               });
               keptExactSample = updated.kept_previewed_sample !== false;
               designSample = null;

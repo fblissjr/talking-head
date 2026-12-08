@@ -32,6 +32,7 @@ import hashlib
 import io
 import json
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -88,6 +89,8 @@ _FIRST_CLAUSE_WAIT_NOMINAL_MS = 160.0
 # `_FIRST_CHUNK_STEP` so run-to-run measurement noise does not flip the result.
 _FIRST_CHUNK_MIN_CHARS_FLOOR = 12
 _FIRST_CHUNK_STEP = 4
+# Speech first-audio probes per tune; the median is kept (see `_probe_tts_ttfa`).
+_TTS_PROBE_SAMPLES = 3
 # Extra first-word delay from thinking above which the report advises turning it off.
 _THINKING_PENALTY_ADVISORY_MS = 400.0
 # Reply ceiling for probe turns: long enough for a stable tokens-per-second reading.
@@ -961,21 +964,34 @@ async def _probe_tts_ttfa(
     )
     base = (base_url_override or cfg.tts.base_url).rstrip("/")
     model = model_override or cfg.tts.model
-    try:
-        res = await probe_tts_stream(
-            base_url=base,
-            model=model,
-            voice=cfg.tts.voice,
-            language=(cfg.tts.language or None) if backend == "heylook_audio" else None,
-            headers=headers,
-            timeout_seconds=20.0,
-            read_full_stream=False,
-        )
+    # One probe is not a measurement: it opens a new connection, and the first request after
+    # an idle spell is the slowest. A lone slow sample sits right at the point where
+    # `first_chunk_min_chars` steps down, so the tuned value flipped between runs with nothing
+    # changed. Calls reuse a warm connection, so the median of a few probes is what they see.
+    samples: list[float] = []
+    raw_pcm: bool | None = None
+    for _ in range(_TTS_PROBE_SAMPLES):
+        try:
+            res = await probe_tts_stream(
+                base_url=base,
+                model=model,
+                voice=cfg.tts.voice,
+                language=(cfg.tts.language or None) if backend == "heylook_audio" else None,
+                headers=headers,
+                timeout_seconds=20.0,
+                read_full_stream=False,
+            )
+        except Exception:
+            continue
         if not res.get("ok"):
-            return None, None
-        return res.get("ttfa_ms"), res.get("raw_pcm")
-    except Exception:
-        return None, None
+            continue
+        if res.get("raw_pcm") is not None:
+            raw_pcm = res.get("raw_pcm")
+        if res.get("ttfa_ms") is not None:
+            samples.append(float(res["ttfa_ms"]))
+    if not samples:
+        return None, raw_pcm
+    return round(statistics.median(samples), 1), raw_pcm
 
 
 async def _probe_renderer_health(cfg: AppConfig) -> tuple[str | None, float | None]:

@@ -16,7 +16,7 @@ import pytest
 
 from talking_head import tuner
 from talking_head.clients.heylook import HeylookMessagesClient
-from talking_head.config import HeylookConfig, OrchestratorConfig, load_config
+from talking_head.config import AppConfig, HeylookConfig, OrchestratorConfig, load_config
 from talking_head.tuner import (
     TUNE_SCHEMA,
     EmpiricalMetrics,
@@ -799,3 +799,56 @@ def test_api_tune_reports_live_apply_follows_undiverged_sessions_and_refuses_mid
             synced = ws.receive_json()
         assert synced["first_chunk_min_chars"] == 32, "an untouched knob follows the re-tune"
         assert synced["chunk_min_chars"] == 44, "a knob the user set live survives the re-tune"
+
+
+# ── Speech first-audio is a median, not one sample ──────────────────────
+
+
+def _probe_returning(values: list[Any]):
+    """A stand-in for the speech probe that answers with each value in turn."""
+    calls: list[int] = []
+
+    async def _probe(**_kw: Any) -> dict[str, Any]:
+        value = values[len(calls) % len(values)]
+        calls.append(1)
+        if isinstance(value, Exception):
+            raise value
+        if value is None:
+            return {"ok": False, "status_code": 503, "error": "busy"}
+        return {"ok": True, "ttfa_ms": value, "raw_pcm": True}
+
+    return _probe, calls
+
+
+def _tts_cfg() -> AppConfig:
+    cfg = AppConfig()
+    cfg.tts.backend = "heylook_audio"
+    cfg.tts.base_url = "http://heylook.test"
+    cfg.tts.model = "probe-tts"
+    return cfg
+
+
+@pytest.mark.asyncio
+async def test_speech_first_audio_is_the_median_of_several_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The first request after an idle spell is the slow one. On its own it would size the
+    # first clause smaller than the warm connection a call actually uses.
+    probe, calls = _probe_returning([289.0, 190.0, 200.0])
+    monkeypatch.setattr(tuner, "probe_tts_stream", probe)
+    ms, raw = await tuner._probe_tts_ttfa(_tts_cfg())
+    assert ms == 200.0 and raw is True
+    assert len(calls) == tuner._TTS_PROBE_SAMPLES
+
+    cold_only = tuner.tune_chunker_from_tps(62.0, tts_ttfa_ms=289.0)["first_chunk_min_chars"]
+    from_median = tuner.tune_chunker_from_tps(62.0, tts_ttfa_ms=ms)["first_chunk_min_chars"]
+    assert cold_only < from_median, "the lone cold sample is what made the tuned value flip"
+
+
+@pytest.mark.asyncio
+async def test_speech_probe_tolerates_failed_samples(monkeypatch: pytest.MonkeyPatch) -> None:
+    probe, _ = _probe_returning([RuntimeError("connection reset"), None, 180.0])
+    monkeypatch.setattr(tuner, "probe_tts_stream", probe)
+    assert await tuner._probe_tts_ttfa(_tts_cfg()) == (180.0, True)
+
+    probe, _ = _probe_returning([None])
+    monkeypatch.setattr(tuner, "probe_tts_stream", probe)
+    assert await tuner._probe_tts_ttfa(_tts_cfg()) == (None, None)

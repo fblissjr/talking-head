@@ -49,6 +49,201 @@ export function createCallController({
   let storedAudioEnv = getStored("audio_env", "") || "";
   let audioEnv = storedAudioEnv || "speakers";
 
+  // Call bar and settings panel. Mic states: not started (device closed), on, or off with
+  // the device still open. "Off" only disables the track, so nothing is renegotiated and the
+  // call stays up; that is what makes it a mic switch and not a hang-up.
+  const $ = (id) => document.getElementById(id);
+  const ui = {
+    micLabel: $("mic-btn-label"),
+    micMeterFill: $("mic-meter-fill"),
+    micLevelFill: $("mic-level-fill"),
+    camBtn: $("cam-btn"),
+    camLabel: $("cam-btn-label"),
+    muteLabel: $("mute-btn-label"),
+    settingsBtn: $("call-settings-btn"),
+    settings: $("call-settings"),
+    hint: $("call-hint"),
+    micSelect: $("mic-device-select"),
+    speakerSelect: $("speaker-device-select"),
+    speakerNote: $("speaker-device-note"),
+    speakerVolume: $("speaker-volume"),
+    speakerVolumeRow: $("speaker-volume-row"),
+    speakerTestBtn: $("speaker-test-btn"),
+    camSelect: $("cam-device-select"),
+    envHint: $("audio-env-hint"),
+    calibrateResult: $("calibrate-result"),
+  };
+  let micMuted = false;
+  let micDeviceId = getStored("mic_device_id", "") || "";
+  let camDeviceId = getStored("cam_device_id", "") || "";
+  let speakerDeviceId = getStored("speaker_device_id", "") || "";
+  let hintTimer = null;
+  let levelDecayTimer = null;
+
+  const ENV_HINTS = {
+    speakers:
+      "For a laptop, a webcam mic, or a phone without headphones. The character's own voice is filtered out of what the mic picks up.",
+    headphones: "The mic cannot hear the character, so cutting in is quicker.",
+    noisy: "A sound has to be louder and last longer before it counts as you speaking.",
+    ptt: "The mic only listens while you hold the Hold to Talk button.",
+  };
+
+  function updateHint(message = null, { holdMs = 0 } = {}) {
+    if (!ui.hint) return;
+    clearTimeout(hintTimer);
+    hintTimer = null;
+    if (message != null) {
+      ui.hint.textContent = message;
+      ui.hint.classList.add("attention");
+      if (holdMs > 0) hintTimer = setTimeout(() => updateHint(), holdMs);
+      return;
+    }
+    ui.hint.classList.remove("attention");
+    let text;
+    if (!micActive) {
+      text = "Turn the mic on to talk, or type a message below.";
+    } else if (micMuted) {
+      text = "Your mic is off, so the character cannot hear you. The call is still open.";
+    } else if (audioEnv === "ptt") {
+      text = "Hold the Hold to Talk button while you speak.";
+    } else if (webrtcCtrl.isActive() || audioEnv === "headphones") {
+      text = "Listening. Just talk, and talk over the character to cut in.";
+    } else {
+      text = "Listening. Just talk. To cut in while the character is speaking, press Stop talking.";
+    }
+    ui.hint.textContent = text;
+  }
+
+  function setMicUi() {
+    const on = micActive && !micMuted;
+    els.micBtn.classList.toggle("on", on);
+    els.micBtn.classList.toggle("active", on);
+    els.micBtn.classList.toggle("warn", micActive && micMuted);
+    els.micBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    if (ui.micLabel) ui.micLabel.textContent = on ? "Mic on" : "Mic off";
+    if (!on) setMicLevel(0);
+    updateHint();
+  }
+
+  function setCamUi(on) {
+    if (ui.camBtn) {
+      ui.camBtn.classList.toggle("on", !!on);
+      ui.camBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    if (ui.camLabel) ui.camLabel.textContent = on ? "Camera on" : "Camera off";
+  }
+
+  function setSoundUi(muted) {
+    els.muteBtn.classList.toggle("on", !muted);
+    els.muteBtn.classList.toggle("warn", !!muted);
+    els.muteBtn.setAttribute("aria-pressed", muted ? "false" : "true");
+    if (ui.muteLabel) ui.muteLabel.textContent = muted ? "Sound off" : "Sound on";
+  }
+
+  function setMicLevel(pct) {
+    const w = `${Math.max(0, Math.min(100, pct)).toFixed(0)}%`;
+    if (ui.micMeterFill) ui.micMeterFill.style.width = w;
+    if (ui.micLevelFill) ui.micLevelFill.style.width = w;
+  }
+
+  // Level of the audio the server is receiving (its `vad_rms` events), so the bar confirms
+  // the whole path from the mic to the app, on either transport.
+  function onMicLevel(rms) {
+    if (!micActive || micMuted) return;
+    const db = 20 * Math.log10(Math.max(Number(rms) || 0, 1e-6));
+    setMicLevel(((db + 60) / 45) * 100);
+    clearTimeout(levelDecayTimer);
+    levelDecayTimer = setTimeout(() => setMicLevel(0), 450);
+  }
+
+  function mediaUnavailableReason() {
+    if (!window.isSecureContext) {
+      return "The microphone and camera only work on a secure page. Open this app with https:// (or on this computer as localhost).";
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return "This browser does not give web pages access to the microphone or camera.";
+    }
+    return "";
+  }
+
+  function explainMediaError(err, kind) {
+    const name = (err && err.name) || "";
+    if (name === "InsecureContext") return err.message;
+    if (name === "NotAllowedError" || name === "SecurityError") {
+      return `Access to the ${kind} was blocked. Allow it for this site in the browser settings, then try again.`;
+    }
+    if (name === "NotFoundError" || name === "DevicesNotFoundError") return `No ${kind} was found.`;
+    if (name === "NotReadableError" || name === "AbortError") {
+      return `The ${kind} is in use by another app or could not be started.`;
+    }
+    return `The ${kind} could not be started (${(err && err.message) || name || "unknown error"}).`;
+  }
+
+  // Open a mic or camera, preferring the remembered device and falling back to the default
+  // when that device is gone (unplugged, or the browser reset its ids).
+  async function getMedia(kind, baseConstraints, deviceId) {
+    const blocked = mediaUnavailableReason();
+    if (blocked) throw Object.assign(new Error(blocked), { name: "InsecureContext" });
+    const key = kind === "microphone" ? "audio" : "video";
+    if (deviceId) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          [key]: { ...baseConstraints, deviceId: { exact: deviceId } },
+        });
+      } catch (err) {
+        if (err.name !== "OverconstrainedError" && err.name !== "NotFoundError") throw err;
+      }
+    }
+    return navigator.mediaDevices.getUserMedia({ [key]: baseConstraints });
+  }
+
+  async function refreshDevices() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    let devices = [];
+    try {
+      devices = await navigator.mediaDevices.enumerateDevices();
+    } catch (_) {
+      return;
+    }
+    const fill = (select, kind, chosen, fallbackLabel) => {
+      if (!select) return;
+      // Ids and labels stay blank until the page has been granted access once.
+      const list = devices.filter(
+        (d) => d.kind === kind && d.deviceId && d.deviceId !== "default" && d.deviceId !== "communications"
+      );
+      select.innerHTML = "";
+      const def = document.createElement("option");
+      def.value = "";
+      def.textContent = "System default";
+      select.appendChild(def);
+      list.forEach((d, i) => {
+        const opt = document.createElement("option");
+        opt.value = d.deviceId;
+        opt.textContent = d.label || `${fallbackLabel} ${i + 1}`;
+        select.appendChild(opt);
+      });
+      select.value = list.some((d) => d.deviceId === chosen) ? chosen : "";
+    };
+    fill(ui.micSelect, "audioinput", micDeviceId, "Microphone");
+    fill(ui.camSelect, "videoinput", camDeviceId, "Camera");
+    const canPick = audioCtrl.canChooseOutput() && devices.some((d) => d.kind === "audiooutput");
+    if (ui.speakerSelect) ui.speakerSelect.classList.toggle("hidden", !canPick);
+    if (ui.speakerNote) ui.speakerNote.classList.toggle("hidden", canPick && volumeAdjustable);
+    if (canPick) fill(ui.speakerSelect, "audiooutput", speakerDeviceId, "Speaker");
+  }
+
+  // iOS fixes a media element's volume at 1 (loudness is the hardware buttons), so a slider
+  // there would do nothing for a WebRTC call.
+  const volumeAdjustable = (() => {
+    try {
+      const probe = document.createElement("video");
+      probe.volume = 0.5;
+      return probe.volume === 0.5;
+    } catch (_) {
+      return false;
+    }
+  })();
+
   function applyAudioEnvUi(env, { persist = false } = {}) {
     audioEnv = env || "speakers";
     if (persist) {
@@ -61,6 +256,8 @@ export function createCallController({
     if (els.pttBtn) {
       els.pttBtn.classList.toggle("hidden", audioEnv !== "ptt");
     }
+    if (ui.envHint) ui.envHint.textContent = ENV_HINTS[audioEnv] || "";
+    updateHint();
   }
   applyAudioEnvUi(audioEnv, { persist: false });
 
@@ -75,38 +272,72 @@ export function createCallController({
   }
   applyDumbModeUi(false);
 
-  async function toggleMic() {
-    if (micActive) {
-      micActive = false;
-      els.micBtn.textContent = "Start Mic (VAD)";
-      els.micBtn.classList.remove("active");
-      const wasWebrtc = webrtcCtrl.isActive();
-      if (micNode) micNode.disconnect();
-      if (micSink) micSink.disconnect();
-      if (micStream) micStream.getTracks().forEach((t) => t.stop());
-      micNode = null;
-      micSink = null;
-      micStream = null;
-      els.rmsFill.style.width = "0%";
-      const sid = getSessionId();
-      if (wasWebrtc && sid) {
-        webrtcCtrl.startWebRTC(sid, { userInteracted: true });
-      }
-      logEvent("Mic stopped");
+  // Close the microphone device entirely. Only needed to switch devices; the Mic button
+  // itself just disables the track (see setMicMuted).
+  function releaseMic({ restartWebrtc = true } = {}) {
+    if (!micActive) return;
+    micActive = false;
+    micMuted = false;
+    const wasWebrtc = webrtcCtrl.isActive();
+    if (micNode) micNode.disconnect();
+    if (micSink) micSink.disconnect();
+    if (micStream) micStream.getTracks().forEach((t) => t.stop());
+    micNode = null;
+    micSink = null;
+    micStream = null;
+    els.rmsFill.style.width = "0%";
+    const sid = getSessionId();
+    if (restartWebrtc && wasWebrtc && sid) {
+      webrtcCtrl.startWebRTC(sid, { userInteracted: true });
+    }
+    setMicUi();
+    logEvent("Mic released");
+  }
+
+  function setMicMuted(muted) {
+    micMuted = !!muted;
+    // A disabled track keeps sending silence, so the server still hears the pause that
+    // ends whatever the caller was saying.
+    if (micStream) {
+      micStream.getAudioTracks().forEach((t) => {
+        t.enabled = !micMuted;
+      });
+    }
+    setMicUi();
+    logEvent(micMuted ? "Mic off (call stays open)" : "Mic on");
+  }
+
+  async function onMicButton() {
+    if (!micActive) {
+      await startMic();
       return;
     }
+    setMicMuted(!micMuted);
+  }
 
+  async function switchMic() {
+    if (!micActive) return;
+    const wasMuted = micMuted;
+    releaseMic({ restartWebrtc: false });
+    await startMic();
+    if (wasMuted && micActive) setMicMuted(true);
+  }
+
+  async function startMic() {
+    if (micActive) return;
     try {
       onUserInteracted();
       const useAgc = audioEnv !== "headphones";
-      micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
+      micStream = await getMedia(
+        "microphone",
+        {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: useAgc,
           channelCount: 1,
         },
-      });
+        micDeviceId
+      );
 
       const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent);
       const sid = getSessionId();
@@ -122,8 +353,9 @@ export function createCallController({
           els.avatarVideo.muted = audioCtrl.isMuted();
           await els.avatarVideo.play().catch(() => {});
           micActive = true;
-          els.micBtn.textContent = "Mic Live (WebRTC AEC)";
-          els.micBtn.classList.add("active");
+          micMuted = false;
+          setMicUi();
+          refreshDevices();
           logEvent("Mic started over WebRTC Opus (browser AEC active)");
           return;
         }
@@ -176,10 +408,14 @@ export function createCallController({
         logEvent(`Mic started via ScriptProcessor (env=${audioEnv})`);
       }
       micActive = true;
-      els.micBtn.textContent = "Mic Live (VAD)";
-      els.micBtn.classList.add("active");
+      micMuted = false;
+      setMicUi();
+      refreshDevices();
     } catch (err) {
-      logEvent(`Mic permission failed: ${err.message}`);
+      if (micStream) micStream.getTracks().forEach((t) => t.stop());
+      micStream = null;
+      updateHint(explainMediaError(err, "microphone"));
+      logEvent(`Mic failed: ${err.name || ""} ${err.message}`);
     }
   }
 
@@ -206,6 +442,7 @@ export function createCallController({
       lastMotionGray = null;
       lastMotionSentAt = 0;
       visionMode = "off";
+      setCamUi(false);
       els.webcamVideo.classList.add("hidden");
       els.wireVisionImg.classList.add("hidden");
       if (els.visionToggle) els.visionToggle.checked = false;
@@ -224,9 +461,7 @@ export function createCallController({
     if (els.visionModeSelect) els.visionModeSelect.value = visionMode;
 
     try {
-      webcamStream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 640 }, height: { ideal: 480 } },
-      });
+      webcamStream = await openCamera();
       els.webcamVideo.srcObject = webcamStream;
       els.webcamVideo.classList.remove("hidden");
       const canvas = document.createElement("canvas");
@@ -287,12 +522,40 @@ export function createCallController({
       pushFrame({ force: true });
       configureWebcamTimer();
       sendJson({ type: "set_config", vision_enabled: true, vision_mode: visionMode });
+      setCamUi(true);
+      refreshDevices();
       logEvent(`Webcam vision enabled (${visionMode})`);
     } catch (err) {
       visionMode = "off";
-      els.visionToggle.checked = false;
+      if (els.visionToggle) els.visionToggle.checked = false;
       if (els.visionModeSelect) els.visionModeSelect.value = "off";
-      logEvent(`Webcam failed: ${err.message}`);
+      setCamUi(false);
+      updateHint(explainMediaError(err, "camera"));
+      logEvent(`Webcam failed: ${err.name || ""} ${err.message}`);
+    }
+  }
+
+  function openCamera() {
+    // Without a chosen device, ask for the one facing the caller (the front camera on a phone).
+    const base = { width: { ideal: 640 }, height: { ideal: 480 } };
+    return getMedia("camera", camDeviceId ? base : { ...base, facingMode: "user" }, camDeviceId);
+  }
+
+  // Swap the camera device while it is on. The old one is closed first: phones refuse to
+  // open a second camera while one is running.
+  async function switchCamera() {
+    if (!webcamStream) return;
+    webcamStream.getTracks().forEach((t) => t.stop());
+    try {
+      webcamStream = await openCamera();
+      els.webcamVideo.srcObject = webcamStream;
+      lastMotionGray = null;
+      lastMotionSentAt = 0;
+      refreshDevices();
+    } catch (err) {
+      webcamStream = null;
+      await toggleWebcam(false);
+      updateHint(explainMediaError(err, "camera"));
     }
   }
 
@@ -362,14 +625,83 @@ export function createCallController({
   }
 
   function bindEvents() {
-    els.micBtn.addEventListener("click", toggleMic);
+    els.micBtn.addEventListener("click", onMicButton);
+    if (ui.camBtn) {
+      ui.camBtn.addEventListener("click", () => {
+        onUserInteracted();
+        toggleWebcam(!webcamStream);
+      });
+    }
+    if (ui.settingsBtn && ui.settings) {
+      ui.settingsBtn.addEventListener("click", () => {
+        const open = !ui.settings.classList.toggle("hidden");
+        ui.settingsBtn.classList.toggle("open", open);
+        ui.settingsBtn.setAttribute("aria-expanded", open ? "true" : "false");
+        if (open) refreshDevices();
+      });
+    }
+    if (ui.micSelect) {
+      ui.micSelect.addEventListener("change", () => {
+        micDeviceId = ui.micSelect.value;
+        setStored("mic_device_id", micDeviceId);
+        switchMic();
+      });
+    }
+    if (ui.camSelect) {
+      ui.camSelect.addEventListener("change", () => {
+        camDeviceId = ui.camSelect.value;
+        setStored("cam_device_id", camDeviceId);
+        switchCamera();
+      });
+    }
+    if (ui.speakerSelect) {
+      ui.speakerSelect.addEventListener("change", async () => {
+        speakerDeviceId = ui.speakerSelect.value;
+        setStored("speaker_device_id", speakerDeviceId);
+        onUserInteracted();
+        audioCtrl.ensureAudioContext();
+        await audioCtrl.setOutputDevice(speakerDeviceId);
+      });
+    }
+    if (ui.speakerVolume) {
+      ui.speakerVolume.addEventListener("input", () => {
+        const pct = Number(ui.speakerVolume.value);
+        audioCtrl.setVolume(pct / 100);
+        setStored("speaker_volume", String(pct));
+      });
+    }
+    if (ui.speakerTestBtn) {
+      ui.speakerTestBtn.addEventListener("click", () => {
+        onUserInteracted();
+        audioCtrl.playTestTone();
+      });
+    }
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener("devicechange", refreshDevices);
+    }
+
+    // Remembered speaker settings.
+    const storedVolume = Number(getStored("speaker_volume", "100"));
+    const volumePct = Number.isFinite(storedVolume) ? Math.max(0, Math.min(100, storedVolume)) : 100;
+    audioCtrl.setVolume(volumePct / 100);
+    if (ui.speakerVolume) ui.speakerVolume.value = String(volumePct);
+    if (ui.speakerVolumeRow) ui.speakerVolumeRow.classList.toggle("hidden", !volumeAdjustable);
+    if (ui.speakerNote && !volumeAdjustable) {
+      ui.speakerNote.textContent =
+        "On this device, pick the output in Control Centre and set loudness with the volume buttons.";
+    }
+    if (speakerDeviceId) audioCtrl.setOutputDevice(speakerDeviceId);
+    setSoundUi(audioCtrl.isMuted());
+    setCamUi(false);
+    setMicUi();
+    refreshDevices();
     els.interruptBtn.addEventListener("click", () => {
       audioCtrl.resetAudioQueue();
       sendJson({ type: "abort" });
     });
     els.muteBtn.addEventListener("click", () => {
-      const muted = audioCtrl.setMuted(!audioCtrl.isMuted());
-      els.muteBtn.textContent = `Audio: ${muted ? "MUTED" : "ON"}`;
+      onUserInteracted();
+      setSoundUi(audioCtrl.setMuted(!audioCtrl.isMuted()));
     });
     if (els.dumbModeBtn) {
       els.dumbModeBtn.addEventListener("click", () => {
@@ -440,7 +772,8 @@ export function createCallController({
         if (els.calibrateBtn.disabled) return;
         const origLabel = els.calibrateBtn.textContent;
         els.calibrateBtn.disabled = true;
-        els.calibrateBtn.textContent = "Calibrating (1.5s)...";
+        els.calibrateBtn.textContent = "Listening...";
+        if (ui.calibrateResult) ui.calibrateResult.textContent = "Listening to the room. Stay quiet for a moment.";
         try {
           if (micActive) {
             // Reuses live WebRTC or AudioWorklet mic stream cleanly (safe for iOS AVAudioSession)
@@ -448,7 +781,7 @@ export function createCallController({
             await new Promise((r) => setTimeout(r, 1700));
             logEvent("Calibrating room noise floor via live mic stream...");
           } else {
-            const tempStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, channelCount: 1 } });
+            const tempStream = await getMedia("microphone", { echoCancellation: false, noiseSuppression: false, channelCount: 1 }, micDeviceId);
             const ctx = audioCtrl.ensureAudioContext();
             if (ctx.state === "suspended") await ctx.resume();
             const src = ctx.createMediaStreamSource(tempStream);
@@ -500,6 +833,7 @@ export function createCallController({
             logEvent("Sent 1.5s room silence sample for VAD calibration");
           }
         } catch (err) {
+          if (ui.calibrateResult) ui.calibrateResult.textContent = explainMediaError(err, "microphone");
           logEvent(`Room calibration failed: ${err.message}`);
         } finally {
           els.calibrateBtn.disabled = false;
@@ -518,7 +852,8 @@ export function createCallController({
           if (ev?.pointerId != null) els.pttBtn.setPointerCapture?.(ev.pointerId);
         } catch (_) {}
         onUserInteracted();
-        if (!micActive) await toggleMic();
+        if (!micActive) await startMic();
+        else if (micMuted) setMicMuted(false);
         if (!pttHeld || !micActive) return;
         pttRecording = true;
         sendJson({ type: "ptt_start" });
@@ -581,6 +916,23 @@ export function createCallController({
     applyAudioEnvUi,
     applyDumbModeUi,
     hasMicNode: () => !!micNode,
+    onMicLevel,
+    refreshCallHint: () => updateHint(),
+    onRoomCalibrated: (msg) => {
+      if (!ui.calibrateResult) return;
+      const db = Number(msg && msg.ambient_db);
+      const room = !Number.isFinite(db)
+        ? ""
+        : db <= -50
+          ? "The room is quiet. "
+          : db <= -38
+            ? "There is some background noise. "
+            : "The room is noisy. ";
+      ui.calibrateResult.textContent = `${room}Listening has been adjusted to match. Measure again if you move somewhere else.`;
+    },
+    onHistoryCleared: () => {
+      updateHint("New conversation started. Memories saved in the Workshop are kept.", { holdMs: 6000 });
+    },
     getAudioEnv: () => audioEnv,
     hasStoredAudioEnv: () => !!storedAudioEnv,
   };

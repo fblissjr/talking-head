@@ -153,7 +153,7 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
       await avatarVideoEl.play().catch(async () => {
         avatarVideoEl.muted = true;
         await avatarVideoEl.play().catch(() => {});
-        logEvent("Tap anywhere or Start Mic to unmute WebRTC speaker audio");
+        logEvent("Tap anywhere or turn the mic on to unmute WebRTC speaker audio");
       });
       revealVideoIfReady();
 

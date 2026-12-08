@@ -32,10 +32,10 @@ TORCHINDUCTOR_FX_GRAPH_CACHE=1 .venv/bin/talking-head-renderer --config talking-
 ```
 
 Open the UI (`http://127.0.0.1:8765` locally, or `https://<your-subdomain>` over LAN):
-- Use the **Call** view to switch characters via the Cast Strip, choose an audio environment preset (`Speakers (AEC)`, `Headphones (Fast Interrupt)`, `Noisy Room`, or `Walkie-Talkie (PTT)`), click **Start Mic (VAD)** (requires `localhost` or HTTPS), or click **Quick Portrait** to swap a photo live
+- Use the **Call** view to switch characters via the Cast Strip. The call bar under the portrait has **Mic**, **Camera**, **Sound**, **Stop talking** and **Settings**. Mic and Camera need `localhost` or HTTPS; switching the mic off keeps the call open. **Settings** holds the microphone, speaker and camera pickers (speaker choice only where the browser allows it; Safari and iOS use the system output), a volume slider, the listening setup (speakers, headphones, noisy room, hold-to-talk) and **Measure room noise**. **New conversation** makes the character forget the current chat; memories saved in the Workshop are kept
 - Open **Workshop** to create/edit SQLite-persisted versioned characters, upload portraits, roll back snapshots, and export `character.toml` bundles
 - Toggle **X-Ray Lab** to inspect live latency waterfalls, correlated `th-<turn_id>-*` traces, KV cache telemetry, and SQLite Turn History
-- Click **Interrupt** (or speak over the avatar) to test instant full-pipeline barge-in abort
+- Click **Stop talking** (or speak over the avatar) to cut the character off mid-sentence
 
 ### When You Switch Models or Upgrade `heylook`
 

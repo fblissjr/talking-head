@@ -160,7 +160,10 @@ let latestBackends = {};
 let activeTurnId = null;
 let proactivePendingText = false;
 let clauseCount = 0;
-let xrayOn = getStored("xray_open", "true") !== "false";
+// The X-Ray pane is a developer view. On a phone-sized screen it starts closed (it would
+// sit below the call and make the page several screens long) unless it was opened before.
+const xrayDefault = window.matchMedia && window.matchMedia("(max-width: 920px)").matches ? "false" : "true";
+let xrayOn = getStored("xray_open", xrayDefault) !== "false";
 let activeView = getStored("active_view", "call") || "call";
 let latestCharacters = [];
 let activeCharacterSlug = "";
@@ -316,6 +319,7 @@ const wsClient = createWsClient({
       case "vad_rms": {
         const pct = Math.min(100, (msg.rms / 0.08) * 100);
         els.rmsFill.style.width = `${pct.toFixed(1)}%`;
+        callCtrl.onMicLevel(msg.rms);
         break;
       }
 
@@ -339,6 +343,7 @@ const wsClient = createWsClient({
         xrayCtrl.logEvent(
           `Room calibrated: ${msg.ambient_db} dB · rms_thresh=${msg.rms_threshold} · barge_mult=${msg.barge_in_rms_multiplier}`
         );
+        callCtrl.onRoomCalibrated(msg);
         break;
 
       case "vad_turn_incomplete":
@@ -474,7 +479,8 @@ const wsClient = createWsClient({
         break;
 
       case "history_cleared":
-        xrayCtrl.logEvent("Conversation memory cleared");
+        xrayCtrl.logEvent("Conversation cleared (saved memories are kept)");
+        callCtrl.onHistoryCleared();
         break;
 
       case "banter_speaker":

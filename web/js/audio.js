@@ -4,6 +4,16 @@ const CAPTION_LINGER_SEC = 0.6;
 export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl, onCaption }) {
   let audioCtx = null;
   let masterGainNode = null;
+  // Listener volume (0..1) and the momentary duck applied while the caller may be cutting in.
+  // The gain node carries their product; the <video> used by WebRTC carries the volume only
+  // (its ducking happens on the server).
+  let outputVolume = 1.0;
+  let duckGain = 1.0;
+  let outputDeviceId = "";
+
+  function targetGain() {
+    return audioMuted ? 0.0 : outputVolume * duckGain;
+  }
   let recordDestNode = null;
   let pcmPlayerNode = null;
   let pcmPlayerLoading = false;
@@ -86,8 +96,11 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
       const prevNow = performance.now() / 1000.0;
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       masterGainNode = audioCtx.createGain();
-      masterGainNode.gain.value = audioMuted ? 0.0 : 1.0;
+      masterGainNode.gain.value = targetGain();
       masterGainNode.connect(audioCtx.destination);
+      if (outputDeviceId && typeof audioCtx.setSinkId === "function") {
+        audioCtx.setSinkId(outputDeviceId).catch(() => {});
+      }
       const delta = audioCtx.currentTime - prevNow;
       nextAudioTime = audioCtx.currentTime;
       if (turnClockOrigin != null) turnClockOrigin += delta;
@@ -119,14 +132,16 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     wsTurnAudioStarted = false;
     clearCaptions();
     nextAudioTime = mediaClockSec() - 1.0;
+    duckGain = 1.0;
     if (audioCtx && masterGainNode) {
       masterGainNode.gain.cancelScheduledValues(audioCtx.currentTime);
-      masterGainNode.gain.setValueAtTime(audioMuted ? 0.0 : 1.0, audioCtx.currentTime);
+      masterGainNode.gain.setValueAtTime(targetGain(), audioCtx.currentTime);
     }
   }
 
   function setDuckGain(gain) {
-    const target = audioMuted ? 0.0 : Math.max(0.05, Math.min(1.0, Number(gain) || 1.0));
+    duckGain = Math.max(0.05, Math.min(1.0, Number(gain) || 1.0));
+    const target = targetGain();
     if (audioCtx && masterGainNode) {
       const t = audioCtx.currentTime;
       masterGainNode.gain.cancelScheduledValues(t);
@@ -321,9 +336,61 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
       if (audioCtx && masterGainNode) {
         const t = audioCtx.currentTime;
         masterGainNode.gain.cancelScheduledValues(t);
-        masterGainNode.gain.setValueAtTime(audioMuted ? 0.0 : 1.0, t);
+        masterGainNode.gain.setValueAtTime(targetGain(), t);
       }
       return audioMuted;
+    },
+    getVolume: () => outputVolume,
+    setVolume: (value) => {
+      outputVolume = Math.max(0.0, Math.min(1.0, Number(value)));
+      if (!Number.isFinite(outputVolume)) outputVolume = 1.0;
+      try {
+        // iOS ignores this (volume there is the hardware buttons); harmless elsewhere.
+        avatarVideoEl.volume = outputVolume;
+      } catch (_) {}
+      if (audioCtx && masterGainNode) {
+        const t = audioCtx.currentTime;
+        masterGainNode.gain.cancelScheduledValues(t);
+        masterGainNode.gain.setValueAtTime(targetGain(), t);
+      }
+      return outputVolume;
+    },
+    // Whether this browser lets a page pick the output device at all (Safari does not).
+    canChooseOutput: () =>
+      typeof HTMLMediaElement !== "undefined" && "setSinkId" in HTMLMediaElement.prototype,
+    setOutputDevice: async (deviceId) => {
+      outputDeviceId = deviceId || "";
+      let applied = false;
+      try {
+        if (typeof avatarVideoEl.setSinkId === "function") {
+          await avatarVideoEl.setSinkId(outputDeviceId);
+          applied = true;
+        }
+      } catch (_) {}
+      try {
+        if (audioCtx && typeof audioCtx.setSinkId === "function") {
+          await audioCtx.setSinkId(outputDeviceId);
+          applied = true;
+        }
+      } catch (_) {}
+      return applied;
+    },
+    // A short tone through the same volume and output device the character's voice uses.
+    playTestTone: () => {
+      const ctx = ensureAudioContext();
+      const osc = ctx.createOscillator();
+      const env = ctx.createGain();
+      const t = ctx.currentTime;
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(587.33, t);
+      osc.frequency.setValueAtTime(783.99, t + 0.22);
+      env.gain.setValueAtTime(0.0001, t);
+      env.gain.exponentialRampToValueAtTime(0.25, t + 0.03);
+      env.gain.exponentialRampToValueAtTime(0.0001, t + 0.6);
+      osc.connect(env);
+      env.connect(masterGainNode || ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.65);
     },
     suspendIfIdle: (micNodeActive) => {
       if (audioCtx && !micNodeActive && audioCtx.state === "running") {

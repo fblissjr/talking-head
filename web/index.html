@@ -47,37 +47,97 @@
           <video id="webcam-video" autoplay playsinline muted class="webcam-pip hidden"></video>
         </div>
 
-        <div class="call-controls">
-          <button class="btn btn-primary" id="mic-btn" type="button">
-            Start Mic (VAD)
+        <!-- Call bar: the five things a caller needs, always in the same place. -->
+        <div class="call-bar" role="group" aria-label="Call controls">
+          <button class="call-btn" id="mic-btn" type="button" aria-pressed="false" title="Turn your microphone on or off. The call stays open either way.">
+            <svg class="call-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12h-2z"/></svg>
+            <span class="call-btn-label" id="mic-btn-label">Mic off</span>
+            <span class="call-btn-meter" aria-hidden="true"><span id="mic-meter-fill"></span></span>
           </button>
-          <button class="btn btn-primary hidden" id="ptt-btn" type="button">
-            Hold to Talk
+          <button class="call-btn" id="cam-btn" type="button" aria-pressed="false" title="Let the character see you through your camera">
+            <svg class="call-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10a2 2 0 0 1 2 2v1.6l4-2.4v9.6l-4-2.4V16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/></svg>
+            <span class="call-btn-label" id="cam-btn-label">Camera off</span>
           </button>
-          <button class="btn btn-danger" id="interrupt-btn" type="button" title="Simulate barge-in abort">
-            Interrupt
+          <button class="call-btn on" id="mute-btn" type="button" aria-pressed="true" title="Turn the character's voice on or off">
+            <svg class="call-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 4V5L7 9H3zm12.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM13 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg>
+            <span class="call-btn-label" id="mute-btn-label">Sound on</span>
           </button>
-          <select id="audio-env-select" class="env-select" title="Adjust interrupt &amp; echo behavior for your room">
-            <option value="speakers">Speakers (AEC)</option>
-            <option value="headphones">Headphones (Fast Interrupt)</option>
-            <option value="noisy">Noisy Room</option>
-            <option value="ptt">Walkie-Talkie (PTT)</option>
-          </select>
-          <button class="btn btn-ghost" id="calibrate-btn" type="button" title="Sample 1.5s of room silence to tune VAD">
-            Calibrate
+          <button class="call-btn call-btn-stop" id="interrupt-btn" type="button" title="Cut the character off mid-sentence">
+            <svg class="call-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+            <span class="call-btn-label">Stop talking</span>
           </button>
-          <label class="btn btn-ghost file-btn">
-            Quick Portrait
+          <button class="call-btn" id="call-settings-btn" type="button" aria-expanded="false" aria-controls="call-settings" title="Choose microphone, speaker and camera">
+            <svg class="call-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9.2a3 3 0 0 0 5.6 0H20V5h-1.2a3 3 0 0 0-5.6 0H4v2zm0 6h1.2a3 3 0 0 0 5.6 0H20v-2h-9.2a3 3 0 0 0-5.6 0H4v2zm0 6h9.2a3 3 0 0 0 5.6 0H20v-2h-1.2a3 3 0 0 0-5.6 0H4v2z"/></svg>
+            <span class="call-btn-label">Settings</span>
+          </button>
+        </div>
+        <button class="btn btn-primary hidden" id="ptt-btn" type="button">
+          Hold to Talk
+        </button>
+        <p class="call-hint" id="call-hint" aria-live="polite">Turn the mic on to talk, or type a message below.</p>
+
+        <form class="text-bar" id="text-form">
+          <input
+            id="text-input"
+            type="text"
+            placeholder="Or type a message..."
+            autocomplete="off"
+          />
+          <button class="btn btn-primary" type="submit">Send</button>
+        </form>
+
+        <div class="call-settings hidden" id="call-settings">
+          <div class="cs-group">
+            <h3>Microphone</h3>
+            <select id="mic-device-select" aria-label="Microphone">
+              <option value="">System default</option>
+            </select>
+            <div class="level-meter" aria-hidden="true"><div id="mic-level-fill"></div></div>
+            <p class="cs-hint">Turn the mic on and speak: the bar shows what the app is hearing. Loudness is adjusted automatically.</p>
+          </div>
+          <div class="cs-group">
+            <h3>Speaker</h3>
+            <select id="speaker-device-select" aria-label="Speaker">
+              <option value="">System default</option>
+            </select>
+            <p class="cs-hint hidden" id="speaker-device-note">This browser plays through whatever output the device is using. Change it in the system sound settings (on iPhone: Control Centre).</p>
+            <label class="cs-row" id="speaker-volume-row">
+              <span>Volume</span>
+              <input type="range" id="speaker-volume" min="0" max="100" step="1" value="100" />
+            </label>
+            <button class="btn btn-ghost btn-sm" id="speaker-test-btn" type="button">Play a test sound</button>
+          </div>
+          <div class="cs-group">
+            <h3>Camera</h3>
+            <select id="cam-device-select" aria-label="Camera">
+              <option value="">System default</option>
+            </select>
+            <p class="cs-hint">With the camera on, the character is shown a still picture whenever the view changes.</p>
+          </div>
+          <div class="cs-group">
+            <h3>Listening setup</h3>
+            <select id="audio-env-select" class="env-select" aria-label="Listening setup">
+              <option value="speakers">Speakers and mic (default)</option>
+              <option value="headphones">Headphones</option>
+              <option value="noisy">Noisy room</option>
+              <option value="ptt">Hold a button to talk</option>
+            </select>
+            <p class="cs-hint" id="audio-env-hint"></p>
+            <button class="btn btn-ghost btn-sm" id="calibrate-btn" type="button">Measure room noise</button>
+            <p class="cs-hint" id="calibrate-result">Stay quiet for two seconds while it listens. Worth doing if the character reacts to background noise or does not notice you speaking.</p>
+          </div>
+        </div>
+
+        <div class="call-more">
+          <button class="btn btn-ghost" id="clear-btn" type="button" title="The character forgets this conversation and starts fresh. Memories saved in the Workshop are kept.">
+            New conversation
+          </button>
+          <label class="btn btn-ghost file-btn" title="Use a different picture for this character during this call">
+            Change picture
             <input type="file" id="portrait-input" accept="image/*" hidden />
           </label>
-          <button class="btn btn-ghost" id="mute-btn" type="button">
-            Audio: ON
-          </button>
           <button class="btn btn-ghost" id="dumb-mode-btn" type="button" title="Make any character play a clueless, gullible HuskIRL-style comedy AI">
             Dumb AI: OFF
-          </button>
-          <button class="btn btn-ghost" id="clear-btn" type="button">
-            Clear Memory
           </button>
           <button class="btn btn-ghost" id="record-clip-btn" type="button" title="Record up to 30s highlight clip (video + audio)">
             Record Clip
@@ -96,16 +156,6 @@
             <span>React to SFX</span>
           </label>
         </div>
-
-        <form class="text-bar" id="text-form">
-          <input
-            id="text-input"
-            type="text"
-            placeholder="Or type a message to test LLM → TTS → Renderer without a mic..."
-            autocomplete="off"
-          />
-          <button class="btn btn-primary" type="submit">Send</button>
-        </form>
       </section>
 
       <!-- View 2: Character Workshop -->

@@ -232,23 +232,19 @@
                 <img id="ws-portrait-preview" class="ws-portrait-preview hidden" alt="Character portrait preview" />
                 <div class="ws-portrait-actions">
                   <div class="ws-inline-actions">
-                    <label class="btn btn-ghost btn-sm file-btn" title="Use this exact image as the portrait">
-                      Upload a photo
-                      <input type="file" id="ws-portrait-input" accept="image/*" hidden />
-                    </label>
                     <label
                       class="btn btn-ghost btn-sm file-btn"
-                      title="Finds the clearest face frames in a video or photo. A video with speech also yields a recording you can clone the voice from."
+                      title="A photo is cropped around the face. From a video, the clearest face frames are offered to choose from."
                     >
-                      Import from a video
-                      <input type="file" id="ws-media-input" accept="video/*,image/*" hidden />
+                      Upload a photo or video
+                      <input type="file" id="ws-portrait-input" accept="image/*,video/*" hidden />
                     </label>
                     <label class="ws-inline-field">
                       <span>Crop</span>
                       <select
                         id="ws-framing-select"
                         class="env-select"
-                        title="How tightly imported frames are cropped. The uncropped frame is always kept too."
+                        title="How tightly the picture is cropped around the face. Choose Whole frame to use a photo exactly as it is."
                       >
                         <option value="head_shoulders">Head and shoulders</option>
                         <option value="upper_body">Upper body</option>
@@ -256,13 +252,17 @@
                       </select>
                     </label>
                   </div>
-                  <span class="ws-hint">A new portrait is kept when you press Save.</span>
+                  <span class="ws-hint">A new portrait is kept when you press Save. Changing the crop re-crops the last file you uploaded.</span>
                 </div>
               </div>
               <div class="wire-block hidden" id="ws-ingest-panel">
                 <div class="wire-title">Portraits found in your file: pick one</div>
                 <div class="ingest-strip" id="ws-ingest-candidates"></div>
               </div>
+              <label class="toggle hidden" id="ws-clip-offer">
+                <input type="checkbox" id="ws-clip-use" />
+                <span id="ws-clip-offer-text">This video has clear speech in it. Use it as this character's voice too.</span>
+              </label>
             </div>
 
             <!-- Personality -->
@@ -314,7 +314,7 @@
             <div class="ws-section" id="ws-voice-section">
               <div class="ws-section-head">
                 <h3>Voice</h3>
-                <span class="ws-hint">How they sound. There are three ways to set it; pick one.</span>
+                <span class="ws-hint">How they sound. Pick one of the three; like everything else here, it is kept when you press Save.</span>
               </div>
 
               <div class="ws-voice-current">
@@ -388,39 +388,23 @@
                 <div class="ws-voice-onfile hidden" id="ws-clone-onfile">
                   <span id="ws-clone-onfile-text"></span>
                   <audio id="ws-clone-onfile-audio" controls playsinline preload="none" class="audition-audio"></audio>
-                  <button class="btn btn-primary btn-sm hidden" id="ws-clone-switch-btn" type="button">
-                    Use this recorded voice
-                  </button>
                 </div>
                 <div class="ws-inline-actions">
                   <label class="btn btn-ghost btn-sm file-btn" id="ws-clone-file-label">
-                    Choose a recording
+                    <span id="ws-clone-file-text">Choose a recording</span>
                     <input type="file" id="ws-clone-file-input" accept="audio/*,video/*" hidden />
                   </label>
                   <span class="ws-hint">An audio file, or a video with speech in it.</span>
                 </div>
-                <div class="ingest-voice-row hidden" id="ws-ingest-voice-row">
-                  <span class="ws-hint" id="ws-voice-clip-info">--</span>
-                  <audio id="ws-clone-pending-audio" controls playsinline preload="none" class="audition-audio"></audio>
-                  <button class="btn btn-primary btn-sm" id="ws-clone-voice-btn" type="button">
-                    Use this recording as the voice
-                  </button>
-                </div>
               </div>
+
 
               <div class="wire-block ws-voice-panel hidden" id="ws-voice-panel-design">
                 <p class="ws-hint">
                   Describe the voice you want and the speech model invents one. Generate a sample and listen; each
-                  new sample is a different take. Keeping a sample makes it this character's voice.
+                  new sample is a different take. Save keeps the sample in the player.
                 </p>
                 <p class="ws-hint ws-warn hidden" id="ws-design-unavailable"></p>
-                <div class="ws-voice-onfile hidden" id="ws-design-onfile">
-                  <span id="ws-design-onfile-text"></span>
-                  <audio id="ws-design-onfile-audio" controls playsinline preload="none" class="audition-audio"></audio>
-                  <button class="btn btn-primary btn-sm hidden" id="ws-design-switch-btn" type="button">
-                    Use this designed voice
-                  </button>
-                </div>
                 <label class="field">
                   <span>Voice description</span>
                   <input
@@ -432,13 +416,14 @@
                 </label>
                 <div class="ws-inline-actions">
                   <button class="btn btn-ghost btn-sm" id="ws-voice-preview-btn" type="button">Generate a sample</button>
-                  <button class="btn btn-primary btn-sm" id="ws-voice-design-btn" type="button" disabled>
-                    Keep this voice
-                  </button>
-                  <span class="ws-hint" id="ws-design-hint">Generate a sample first.</span>
+                  <span class="ws-hint" id="ws-design-hint"></span>
                 </div>
-                <audio id="ws-design-audio" controls playsinline class="audition-audio hidden"></audio>
+                <div class="ws-voice-onfile hidden" id="ws-design-onfile">
+                  <span id="ws-design-onfile-text"></span>
+                  <audio id="ws-design-onfile-audio" controls playsinline preload="none" class="audition-audio"></audio>
+                </div>
               </div>
+
 
               <details class="tune-drawer">
                 <summary>

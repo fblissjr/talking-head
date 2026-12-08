@@ -1081,7 +1081,6 @@ select:disabled {
   display: block;
 }
 
-.ingest-voice-row,
 .co-create-row {
   display: flex;
   flex-wrap: wrap;
@@ -1399,8 +1398,7 @@ select:disabled {
   margin-top: 0;
 }
 
-.ws-voice-onfile,
-.ws-voice-panel .ingest-voice-row {
+.ws-voice-onfile {
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -1416,13 +1414,9 @@ select:disabled {
   border: 1px dashed var(--border);
 }
 
-.ws-voice-panel .ingest-voice-row {
+/* New audio that Save will turn into the voice. */
+.ws-voice-onfile.is-pending {
   border: 1px solid rgba(110, 231, 183, 0.45);
-}
-
-.ws-voice-onfile .btn,
-.ws-voice-panel .ingest-voice-row .btn {
-  align-self: flex-start;
 }
 
 .ws-save-bar {

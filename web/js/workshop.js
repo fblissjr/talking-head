@@ -30,10 +30,10 @@ import {
  *   clone    voice_mode "cloned_voice", backed by a recording (extras.voice_source "recording")
  *   design   voice_mode "cloned_voice", backed by a generated sample (extras.voice_source "description")
  *
- * Choosing a built-in speaker is an ordinary form field: it is kept by Save. Cloning and
- * designing register audio with the speech server, so each is its own explicit action that
- * takes effect immediately and leaves unsaved text edits in the form untouched.
- * Save never sends a voice source the user did not pick here.
+ * The selected source is part of the form like any other field: nothing about the voice
+ * changes until Save. Save writes the text fields and portrait, then applies the selected
+ * source: a built-in speaker, a clone of the recording chosen here, the generated sample in
+ * the player, or a switch back to the recording or sample already on file.
  */
 
 const FALLBACK_CATALOG = {
@@ -139,18 +139,18 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     cloneOnFile: byId("ws-clone-onfile"),
     cloneOnFileText: byId("ws-clone-onfile-text"),
     cloneOnFileAudio: byId("ws-clone-onfile-audio"),
-    cloneSwitchBtn: byId("ws-clone-switch-btn"),
     cloneFileLabel: byId("ws-clone-file-label"),
     cloneFileInput: byId("ws-clone-file-input"),
-    clonePendingAudio: byId("ws-clone-pending-audio"),
+    cloneFileText: byId("ws-clone-file-text"),
     designUnavailable: byId("ws-design-unavailable"),
     designOnFile: byId("ws-design-onfile"),
     designOnFileText: byId("ws-design-onfile-text"),
     designOnFileAudio: byId("ws-design-onfile-audio"),
-    designSwitchBtn: byId("ws-design-switch-btn"),
     voiceDesc: byId("ws-voice-desc"),
     designHint: byId("ws-design-hint"),
-    designAudio: byId("ws-design-audio"),
+    clipOffer: byId("ws-clip-offer"),
+    clipUse: byId("ws-clip-use"),
+    clipOfferText: byId("ws-clip-offer-text"),
     deliverySummary: byId("ws-delivery-summary"),
   };
 
@@ -166,6 +166,9 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
   let pendingVoiceRefSha = null;
   let pendingVoiceUrl = null;
   let pendingVoiceTranscript = "";
+  let pendingVoiceInfo = ""; // where the pending recording came from, for display
+  let pendingVoiceFromLook = false; // found in a video uploaded for the portrait
+  let lastLookFile = null; // the last file uploaded under Look, so a crop change can redo it
   let designSample = null; // { id, description } for the sample currently in the player
   let auditionObjectUrl = null;
   let designObjectUrl = null;
@@ -198,8 +201,50 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     return String((ui.speaker && ui.speaker.value) || "default").toLowerCase() !== savedId;
   }
 
+  /**
+   * What pressing Save would do to the voice, given the selected source.
+   * kind: "none" | "builtin" | "clone" | "design" | "switch" (back to audio on file) |
+   *       "missing" (the source is selected but there is nothing to make a voice from).
+   */
+  function plannedVoiceChange() {
+    if (!selectedChar) return { kind: "none" };
+    const v = activeVersion();
+    if (selectedSource === "builtin") {
+      return builtinChoiceIsPending()
+        ? { kind: "builtin", note: `switches to the built-in speaker ${speakerLabel(ui.speaker.value)}` }
+        : { kind: "none" };
+    }
+    const cloneOk = voiceCatalog.clone.available !== false;
+    if (selectedSource === "clone") {
+      if (pendingVoiceRefSha) {
+        return cloneOk
+          ? { kind: "clone", note: "clones the voice from the new recording" }
+          : { kind: "missing", note: "Voice cloning is not available right now, so the voice stays as it is." };
+      }
+      if (savedSourceOf(v) === "clone") return { kind: "none" };
+      if (referenceKindOf(v) === "clone" && v.voice_ref_sha256) {
+        return { kind: "switch", label: "recorded", note: "switches back to the recorded voice" };
+      }
+      return { kind: "missing", note: "Choose a recording to clone. Until then the voice stays as it is." };
+    }
+    if (designSample) {
+      return cloneOk
+        ? { kind: "design", note: "keeps the sample in the player as the voice" }
+        : { kind: "missing", note: "Voice cloning is not available right now, so a designed voice cannot be kept." };
+    }
+    if (savedSourceOf(v) === "design") return { kind: "none" };
+    if (referenceKindOf(v) === "design" && v.voice_ref_sha256) {
+      return { kind: "switch", label: "designed", note: "switches back to the designed voice" };
+    }
+    return { kind: "missing", note: "Generate a sample to design a voice. Until then the voice stays as it is." };
+  }
+
+  function voiceChangeIsPending() {
+    return ["builtin", "clone", "design", "switch"].includes(plannedVoiceChange().kind);
+  }
+
   function isDirty() {
-    return fieldsDirty || builtinChoiceIsPending();
+    return fieldsDirty || voiceChangeIsPending();
   }
 
   function renderDirty() {
@@ -358,15 +403,17 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     if (els.wsIngestCandidates) els.wsIngestCandidates.innerHTML = "";
   }
 
-  function clearPendingVoice() {
+  function clearPendingRecording() {
     pendingVoiceRefSha = null;
     pendingVoiceUrl = null;
     pendingVoiceTranscript = "";
+    pendingVoiceInfo = "";
+    pendingVoiceFromLook = false;
+  }
+
+  function clearPendingVoice() {
+    clearPendingRecording();
     designSample = null;
-    if (ui.designAudio) {
-      ui.designAudio.pause();
-      ui.designAudio.classList.add("hidden");
-    }
   }
 
   async function selectCharacter(charId) {
@@ -375,6 +422,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     fieldsDirty = false;
     clearPendingMedia();
     clearPendingVoice();
+    lastLookFile = null;
     if (els.wsAuditionAudio) {
       els.wsAuditionAudio.pause();
       els.wsAuditionAudio.classList.add("hidden");
@@ -471,21 +519,30 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     }
   }
 
-  function renderOnFile({ kind, box, textEl, audioEl, switchBtn, inUseText, onFileText }) {
+  /** One box per source: the new audio waiting for Save if there is any, else what is on file. */
+  function renderSourceAudio({ kind, box, textEl, audioEl, pendingUrl, pendingText, inUseText, onFileText }) {
     if (!box) return;
     const v = activeVersion();
-    const refKind = referenceKindOf(v);
     const inUse = savedSourceOf(v) === kind;
-    const onFile = !inUse && refKind === kind && !!v.voice_ref_sha256;
-    box.classList.toggle("hidden", !(inUse || onFile));
-    if (!(inUse || onFile)) return;
+    const onFile = !inUse && referenceKindOf(v) === kind && !!v.voice_ref_sha256;
+    const show = !!pendingUrl || inUse || onFile;
+    box.classList.toggle("hidden", !show);
+    box.classList.toggle("is-pending", !!pendingUrl);
+    if (!show) {
+      setAudioSource(audioEl, null);
+      return;
+    }
+    if (pendingUrl) {
+      textEl.textContent = pendingText;
+      setAudioSource(audioEl, pendingUrl);
+      return;
+    }
     textEl.textContent = inUse
       ? v.voice_ref_sha256
         ? inUseText
         : "In use. This voice is registered on the speech server; no audio for it is stored here."
       : onFileText;
     setAudioSource(audioEl, v.voice_ref_sha256 ? `/api/blobs/${v.voice_ref_sha256}` : null);
-    switchBtn.classList.toggle("hidden", !onFile);
   }
 
   function renderVoice({ resetSpeaker = false } = {}) {
@@ -544,21 +601,25 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         : `${voiceCatalog.clone.reason || "Voice cloning is not available."} Cloning needs it, so this option cannot be used right now.`;
       ui.cloneUnavailable.classList.toggle("hidden", cloneOk);
     }
-    renderOnFile({
+    renderSourceAudio({
       kind: "clone",
       box: ui.cloneOnFile,
       textEl: ui.cloneOnFileText,
       audioEl: ui.cloneOnFileAudio,
-      switchBtn: ui.cloneSwitchBtn,
+      pendingUrl: pendingVoiceRefSha ? pendingVoiceUrl : null,
+      pendingText: `New recording${pendingVoiceInfo ? ` (${pendingVoiceInfo})` : ""}. Listen, then press Save to clone the voice from it.`,
       inUseText: "In use. This is the recording the voice was cloned from:",
-      onFileText: "A recording is already on file for this character, but it is not the voice in use:",
+      onFileText: "On file, but not the voice in use. Press Save to switch back to it, or choose a different recording.",
     });
-    if (ui.cloneSwitchBtn) ui.cloneSwitchBtn.disabled = !cloneOk;
+    const hasRecording = !!pendingVoiceRefSha || (referenceKindOf(v) === "clone" && !!v.voice_ref_sha256);
+    if (ui.cloneFileText) ui.cloneFileText.textContent = hasRecording ? "Choose a different recording" : "Choose a recording";
     if (ui.cloneFileInput) ui.cloneFileInput.disabled = !cloneOk;
     if (ui.cloneFileLabel) ui.cloneFileLabel.classList.toggle("is-disabled", !cloneOk);
-    if (els.wsIngestVoiceRow) els.wsIngestVoiceRow.classList.toggle("hidden", !pendingVoiceRefSha);
-    if (pendingVoiceRefSha) setAudioSource(ui.clonePendingAudio, pendingVoiceUrl);
-    if (els.wsCloneVoiceBtn) els.wsCloneVoiceBtn.disabled = !cloneOk || !pendingVoiceRefSha;
+    if (ui.clipOffer) {
+      const offer = !!pendingVoiceRefSha && pendingVoiceFromLook && cloneOk;
+      ui.clipOffer.classList.toggle("hidden", !offer);
+      if (ui.clipUse) ui.clipUse.checked = offer && selectedSource === "clone";
+    }
 
     // Design panel.
     const designOk = voiceCatalog.design.available !== false;
@@ -568,34 +629,32 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         : `${voiceCatalog.design.reason || "Voice design is not available."} Designing needs it, so this option cannot be used right now.`;
       ui.designUnavailable.classList.toggle("hidden", designOk);
     }
-    renderOnFile({
+    renderSourceAudio({
       kind: "design",
       box: ui.designOnFile,
       textEl: ui.designOnFileText,
       audioEl: ui.designOnFileAudio,
-      switchBtn: ui.designSwitchBtn,
+      pendingUrl: designSample ? designObjectUrl : null,
+      pendingText: "New sample. Press Save to keep it as the voice, or generate again for a different take.",
       inUseText: "In use. This is the sample the voice was made from:",
-      onFileText: "A designed voice is already on file for this character, but it is not the voice in use:",
+      onFileText: "On file, but not the voice in use. Press Save to switch back to it, or generate a new sample.",
     });
-    if (ui.designSwitchBtn) ui.designSwitchBtn.disabled = !(cloneOk && designOk);
     if (ui.voiceDesc) ui.voiceDesc.maxLength = voiceCatalog.design.max_description_chars || 512;
-    if (els.wsVoicePreviewBtn) els.wsVoicePreviewBtn.disabled = !designOk;
-    if (els.wsVoiceDesignBtn) els.wsVoiceDesignBtn.disabled = !designOk || !cloneOk || !designSample;
-    if (ui.designHint) {
-      ui.designHint.textContent = designSample
-        ? "Like it? Keep it. Otherwise generate again for a different take."
-        : "Generate a sample first.";
+    if (els.wsVoicePreviewBtn) {
+      els.wsVoicePreviewBtn.disabled = !designOk;
+      els.wsVoicePreviewBtn.textContent = designSample ? "Generate another take" : "Generate a sample";
     }
+    if (ui.designHint) ui.designHint.textContent = designSample ? "" : "Uses the greeting as the line to speak.";
 
     renderPendingVoice();
   }
 
   function renderPendingVoice() {
     if (!ui.voicePending) return;
+    const plan = plannedVoiceChange();
     let msg = "";
-    if (selectedChar && builtinChoiceIsPending()) {
-      msg = `Not saved yet: switches to the built-in speaker ${speakerLabel(ui.speaker.value)} when you press Save.`;
-    }
+    if (plan.kind === "missing") msg = plan.note;
+    else if (plan.kind !== "none") msg = `Not saved yet: ${plan.note} when you press Save.`;
     ui.voicePending.textContent = msg;
     ui.voicePending.classList.toggle("hidden", !msg);
     renderDirty();
@@ -613,37 +672,41 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     ui.deliverySummary.textContent = parts.length ? parts.join(" · ") : "no adjustments";
   }
 
-  /** A voice action changed the saved character: adopt it without resetting unsaved text fields. */
-  async function adoptVoiceChange(updated, message, kind = "ok") {
-    selectedChar = { ...updated, memory_count: selectedChar ? selectedChar.memory_count : updated.memory_count };
-    selectedSource = savedSourceOf(activeVersion());
-    renderHeader();
-    renderVoice({ resetSpeaker: true });
-    setStatus(updated.voice_notice || message, updated.voice_notice ? "warn" : kind);
-    await Promise.all([reloadCastList(), loadVersions(updated.id)]).catch(() => {});
-  }
-
-  async function runIngest(file, { forVoice }) {
+  /**
+   * Send a photo, video or recording to the server and stage what comes back.
+   * forVoice: the file was chosen under Voice, so only its speech matters.
+   * recrop: the same Look file again with a different crop; its speech is already staged.
+   */
+  async function runIngest(file, { forVoice, recrop = false }) {
     const framing = els.wsFramingSelect ? els.wsFramingSelect.value : "head_shoulders";
+    const isImage = (file.type || "").startsWith("image/");
     setStatus(`Reading ${file.name}...`, "busy");
-    const res = await ingestMediaFile(file, { framing, transcribe: true });
+    const res = await ingestMediaFile(file, { framing, transcribe: !recrop && !isImage });
     const portraits = Array.isArray(res.portraits) ? res.portraits : [];
 
     if (!forVoice) {
       if (els.wsIngestCandidates) els.wsIngestCandidates.innerHTML = "";
-      if (portraits.length > 0 && els.wsIngestPanel && els.wsIngestCandidates) {
-        els.wsIngestPanel.classList.remove("hidden");
-        const selectCandidate = (cand, btnEl) => {
-          pendingPortraitB64 = null;
-          pendingPortraitSha = cand.portrait_sha256;
-          pendingFullFrameSha = cand.full_frame_sha256;
-          pendingPortraitCrop = cand.crop_meta || null;
-          els.wsPortraitPreview.src = cand.portrait_url;
-          els.wsPortraitPreview.classList.remove("hidden");
+      const selectCandidate = (cand, btnEl) => {
+        // A crop is only as good as the face it was centred on. With no face found in a
+        // photo, the crop is a guess at the middle, so the photo is used whole instead.
+        const whole = isImage && cand.face_detected === false && !!cand.full_frame_sha256;
+        pendingPortraitB64 = null;
+        pendingPortraitSha = whole ? cand.full_frame_sha256 : cand.portrait_sha256;
+        pendingFullFrameSha = cand.full_frame_sha256;
+        pendingPortraitCrop = whole ? null : cand.crop_meta || null;
+        els.wsPortraitPreview.src = whole ? cand.full_frame_url : cand.portrait_url;
+        els.wsPortraitPreview.classList.remove("hidden");
+        if (els.wsIngestCandidates) {
           els.wsIngestCandidates.querySelectorAll(".ingest-thumb").forEach((el) => el.classList.remove("active"));
-          if (btnEl) btnEl.classList.add("active");
-          markDirty();
-        };
+        }
+        if (btnEl) btnEl.classList.add("active");
+        markDirty();
+      };
+      if (portraits.length > 0) selectCandidate(portraits[0], null);
+      // A photo gives one portrait, so there is nothing to choose between.
+      const showStrip = portraits.length > 1 && els.wsIngestPanel && els.wsIngestCandidates;
+      if (els.wsIngestPanel) els.wsIngestPanel.classList.toggle("hidden", !showStrip);
+      if (showStrip) {
         portraits.forEach((cand, idx) => {
           const btn = document.createElement("button");
           btn.type = "button";
@@ -655,39 +718,48 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           btn.appendChild(img);
           btn.addEventListener("click", () => selectCandidate(cand, btn));
           els.wsIngestCandidates.appendChild(btn);
-          if (idx === 0) selectCandidate(cand, btn);
         });
-      } else if (els.wsIngestPanel) {
-        els.wsIngestPanel.classList.add("hidden");
       }
     }
 
-    if (res.voice_clip) {
+    if (res.voice_clip && !recrop) {
       pendingVoiceRefSha = res.voice_clip.voice_ref_sha256;
       pendingVoiceUrl = res.voice_clip.voice_url || `/api/blobs/${res.voice_clip.voice_ref_sha256}`;
       pendingVoiceTranscript = res.voice_clip.transcript || "";
-      if (els.wsVoiceClipInfo) {
-        const heard = pendingVoiceTranscript ? ` It says: "${pendingVoiceTranscript}"` : "";
-        els.wsVoiceClipInfo.textContent = `Found ${res.voice_clip.duration_s} s of clear speech in ${file.name}.${heard} Listen, then use it:`;
-      }
+      pendingVoiceInfo = `${res.voice_clip.duration_s} s of speech from ${file.name}`;
+      pendingVoiceFromLook = !forVoice;
+      if (forVoice) selectedSource = "clone";
     } else if (forVoice) {
-      pendingVoiceRefSha = null;
-      pendingVoiceUrl = null;
-      pendingVoiceTranscript = "";
+      clearPendingRecording();
     }
     renderVoice();
 
     if (forVoice) {
       if (res.voice_clip) {
-        setStatus('Recording ready. Listen to it under "Clone from a recording", then press "Use this recording as the voice".', "ok");
+        setStatus("Recording ready. Listen to it, then press Save to clone the voice from it.", "ok");
       } else {
         setStatus(`No clear speech was found in ${file.name}. Try a clip with one person talking and no music.`, "error");
       }
+    } else if (portraits.length === 0) {
+      setStatus(
+        res.voice_clip && !recrop
+          ? `No usable picture was found in ${file.name}, but it has clear speech you can clone under Voice.`
+          : `Nothing usable was found in ${file.name}.`,
+        res.voice_clip && !recrop ? "warn" : "error"
+      );
     } else {
-      const bits = [];
-      if (portraits.length) bits.push(`${portraits.length} portrait option${portraits.length === 1 ? "" : "s"} found; pick one and press Save`);
-      if (res.voice_clip) bits.push('a voice recording was found too (see Voice, "Clone from a recording")');
-      setStatus(bits.length ? `${bits.join(". Also, ")}.`.replace(/^./, (ch) => ch.toUpperCase()) : "Nothing usable was found in that file.", bits.length ? "ok" : "error");
+      const noFace = portraits[0].face_detected === false;
+      const bits = [
+        portraits.length > 1
+          ? `${portraits.length} portraits found: pick one, then press Save`
+          : noFace && isImage
+            ? "New portrait ready. No face was found to crop around, so the whole picture is used. Press Save to keep it"
+            : noFace
+              ? "No face was found, so the middle of the frame was used. Press Save to keep it, or try another file or crop"
+              : "New portrait ready. Press Save to keep it",
+      ];
+      if (res.voice_clip && !recrop) bits.push("The video also has clear speech: tick the box under the portraits to use it as the voice");
+      setStatus(`${bits.join(". ")}.`, noFace && !isImage ? "warn" : "ok");
     }
     logEvent(`Imported ${file.name} (${portraits.length} frames${res.voice_clip ? " + voice clip" : ""})`);
   }
@@ -820,9 +892,8 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       });
     });
 
-    els.wsPortraitInput.addEventListener("change", () => {
-      const file = els.wsPortraitInput.files?.[0];
-      if (!file) return;
+    /** The picture exactly as uploaded, for when the server cannot crop it. */
+    const useImageAsIs = (file) => {
       const reader = new FileReader();
       reader.onload = () => {
         pendingPortraitB64 = reader.result;
@@ -831,25 +902,41 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         pendingPortraitCrop = null;
         els.wsPortraitPreview.src = pendingPortraitB64;
         els.wsPortraitPreview.classList.remove("hidden");
+        if (els.wsIngestPanel) els.wsIngestPanel.classList.add("hidden");
         markDirty();
-        setStatus("New portrait ready. Press Save to keep it.", "ok");
+        setStatus("New portrait ready, used as it is because it could not be cropped. Press Save to keep it.", "warn");
       };
       reader.onerror = () => setStatus("That image could not be read. Try another file.", "error");
       reader.readAsDataURL(file);
+    };
+
+    const importLookFile = async (file, { recrop = false } = {}) => {
+      try {
+        await runIngest(file, { forVoice: false, recrop });
+      } catch (err) {
+        if ((file.type || "").startsWith("image/")) useImageAsIs(file);
+        else setStatus(`Could not import ${file.name}: ${explain(err)}`, "error");
+      }
+    };
+
+    els.wsPortraitInput.addEventListener("change", async () => {
+      const file = els.wsPortraitInput.files?.[0];
       els.wsPortraitInput.value = "";
+      if (!file) return;
+      lastLookFile = file;
+      await importLookFile(file);
     });
 
-    if (els.wsMediaInput) {
-      els.wsMediaInput.addEventListener("change", async () => {
-        const file = els.wsMediaInput.files?.[0];
-        if (!file) return;
-        try {
-          await runIngest(file, { forVoice: false });
-        } catch (err) {
-          setStatus(`Could not import ${file.name}: ${explain(err)}`, "error");
-        } finally {
-          els.wsMediaInput.value = "";
-        }
+    if (els.wsFramingSelect) {
+      els.wsFramingSelect.addEventListener("change", () => {
+        if (lastLookFile) importLookFile(lastLookFile, { recrop: true });
+      });
+    }
+
+    if (ui.clipUse) {
+      ui.clipUse.addEventListener("change", () => {
+        selectedSource = ui.clipUse.checked ? "clone" : savedSourceOf(activeVersion());
+        renderVoice();
       });
     }
 
@@ -866,53 +953,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         }
       });
     }
-
-    if (els.wsCloneVoiceBtn) {
-      els.wsCloneVoiceBtn.addEventListener("click", async () => {
-        if (!selectedChar || !pendingVoiceRefSha) return;
-        els.wsCloneVoiceBtn.disabled = true;
-        setStatus("Cloning the voice from your recording...", "busy");
-        try {
-          const updated = await registerCharacterVoice(selectedChar.id, {
-            row_version: selectedChar.row_version,
-            voice_name: `${selectedChar.slug}_${pendingVoiceRefSha.slice(0, 6)}`,
-            voice_ref_sha256: pendingVoiceRefSha,
-            ref_text: pendingVoiceTranscript,
-            register_on_heylook: true,
-          });
-          pendingVoiceRefSha = null;
-          pendingVoiceUrl = null;
-          pendingVoiceTranscript = "";
-          logEvent(`Cloned voice ${updated.active_version?.voice_id} for ${updated.display_name}`);
-          await adoptVoiceChange(updated, 'Done. This character now speaks in the cloned voice. Press "Test voice" to hear it.');
-        } catch (err) {
-          setStatus(`Cloning failed, so the voice was not changed: ${explain(err)}`, "error");
-          renderVoice();
-        }
-      });
-    }
-
-    const bindSwitchBack = (btn, label) => {
-      if (!btn) return;
-      btn.addEventListener("click", async () => {
-        if (!selectedChar) return;
-        btn.disabled = true;
-        setStatus(`Switching to the ${label} voice...`, "busy");
-        try {
-          const updated = await patchCharacter(selectedChar.id, {
-            row_version: selectedChar.row_version,
-            voice_mode: "cloned_voice",
-            change_note: `Switched to the ${label} voice`,
-          });
-          await adoptVoiceChange(updated, `Done. This character now speaks in the ${label} voice.`);
-        } catch (err) {
-          setStatus(`Could not switch voices: ${explain(err)}`, "error");
-          renderVoice();
-        }
-      });
-    };
-    bindSwitchBack(ui.cloneSwitchBtn, "recorded");
-    bindSwitchBack(ui.designSwitchBtn, "designed");
 
     if (els.wsDraftBtn && els.wsIdeaInput) {
       els.wsDraftBtn.addEventListener("click", async () => {
@@ -960,6 +1000,10 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         // Test what the form shows for a built-in voice (so speakers can be tried before
         // saving); otherwise the saved voice, resolved by the server exactly as a call does.
         let what = describeSavedVoice(activeVersion()).text;
+        if (selectedSource !== "builtin" && voiceChangeIsPending()) {
+          setStatus("Press Save first: the test speaks in the saved voice, and this one is not saved yet.", "warn");
+          return;
+        }
         if (selectedSource === "builtin") {
           payload.voice_mode = "custom_voice";
           payload.voice_id = ui.speaker.value || "default";
@@ -980,7 +1024,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       });
     }
 
-    if (els.wsVoicePreviewBtn && ui.designAudio) {
+    if (els.wsVoicePreviewBtn && ui.designOnFileAudio) {
       els.wsVoicePreviewBtn.addEventListener("click", async () => {
         if (!selectedChar) return;
         const description = (ui.voiceDesc?.value || "").trim();
@@ -997,42 +1041,11 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
             sample_text: (els.wsGreeting?.value || "").trim(),
           });
           designSample = { id: sampleId, description };
-          designObjectUrl = await playBlob(ui.designAudio, blob, designObjectUrl);
-          setStatus('Sample ready. Press "Keep this voice" to use it, or generate another take.', "ok");
+          designObjectUrl = await playBlob(ui.designOnFileAudio, blob, designObjectUrl);
+          setStatus("Sample ready. Press Save to keep it as the voice, or generate another take.", "ok");
         } catch (err) {
           setStatus(`Could not generate a sample: ${explain(err)}`, "error");
         } finally {
-          renderVoice();
-        }
-      });
-    }
-
-    if (els.wsVoiceDesignBtn) {
-      els.wsVoiceDesignBtn.addEventListener("click", async () => {
-        if (!selectedChar || !designSample) return;
-        els.wsVoiceDesignBtn.disabled = true;
-        setStatus("Saving the designed voice...", "busy");
-        try {
-          const updated = await designCharacterVoice(selectedChar.id, {
-            instruct: designSample.description,
-            sample_text: (els.wsGreeting?.value || "").trim(),
-            lock_to_base: true,
-            row_version: selectedChar.row_version,
-            sample_id: designSample.id,
-          });
-          designSample = null;
-          if (ui.designAudio) ui.designAudio.classList.add("hidden");
-          logEvent(`Designed voice ${updated.active_version?.voice_id} for ${updated.display_name}`);
-          const exact = updated.kept_previewed_sample !== false;
-          await adoptVoiceChange(
-            updated,
-            exact
-              ? 'Done. This character now speaks in the voice you just heard. Press "Test voice" to hear a line.'
-              : 'The sample had expired on the server, so a new take was generated and kept. Press "Test voice" to hear it; design again if you prefer a different one.',
-            exact ? "ok" : "warn"
-          );
-        } catch (err) {
-          setStatus(`Could not keep the designed voice, so nothing was changed: ${explain(err)}`, "error");
           renderVoice();
         }
       });
@@ -1137,38 +1150,110 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
           change_note: "Workshop save",
         };
-        // The voice source is sent only when the built-in source is the one selected.
-        // Cloned and designed voices are set by their own actions and are never touched here.
+        const plan = plannedVoiceChange();
         if (selectedSource === "builtin") {
           payload.voice_mode = "custom_voice";
           payload.voice_id = (ui.speaker && ui.speaker.value) || "default";
           payload.tts_instruct = els.wsTtsInstruct.value.trim();
+        } else if (plan.kind === "switch") {
+          payload.voice_mode = "cloned_voice";
+          payload.change_note = `Workshop save, switched to the ${plan.label} voice`;
         }
         if (pendingPortraitB64) payload.portrait_b64 = pendingPortraitB64;
         if (pendingPortraitSha) payload.primary_portrait_sha256 = pendingPortraitSha;
         if (pendingFullFrameSha) payload.full_frame_sha256 = pendingFullFrameSha;
         if (pendingPortraitCrop) payload.portrait_crop = pendingPortraitCrop;
 
-        const updated = await patchCharacter(selectedChar.id, payload);
-        // A recording that was imported but not yet used stays offered after the reload.
-        const keepVoice = { sha: pendingVoiceRefSha, url: pendingVoiceUrl, transcript: pendingVoiceTranscript };
-        const clipInfo = els.wsVoiceClipInfo ? els.wsVoiceClipInfo.textContent : "";
-        const viewedSource = selectedSource;
-        fieldsDirty = false;
-        logEvent(`Saved ${updated.display_name} v${updated.active_version?.version_num}`);
-        await refreshCatalog(updated.id);
-        if (keepVoice.sha) {
-          pendingVoiceRefSha = keepVoice.sha;
-          pendingVoiceUrl = keepVoice.url;
-          pendingVoiceTranscript = keepVoice.transcript;
-          if (els.wsVoiceClipInfo) els.wsVoiceClipInfo.textContent = clipInfo;
+        // Cloning and keeping a designed sample register audio with the speech server, so
+        // each is its own request after the form is saved. When only the voice changed, the
+        // form is not saved again, which would add an empty version.
+        const needsVoiceStep = plan.kind === "clone" || plan.kind === "design";
+        const hasPortrait = !!(pendingPortraitB64 || pendingPortraitSha);
+        let updated = selectedChar;
+        let savedFields = false;
+        if (!needsVoiceStep || fieldsDirty || hasPortrait) {
+          updated = await patchCharacter(selectedChar.id, payload);
+          savedFields = true;
+          fieldsDirty = false;
+          clearPendingMedia();
+          lastLookFile = null;
+          logEvent(`Saved ${updated.display_name} v${updated.active_version?.version_num}`);
         }
-        if (viewedSource !== "builtin") selectedSource = viewedSource;
+
+        let voiceError = "";
+        let keptExactSample = true;
+        if (needsVoiceStep) {
+          setStatus(plan.kind === "clone" ? "Cloning the voice from your recording..." : "Keeping the designed voice...", "busy");
+          try {
+            if (plan.kind === "clone") {
+              updated = await registerCharacterVoice(selectedChar.id, {
+                row_version: updated.row_version,
+                voice_name: `${selectedChar.slug}_${pendingVoiceRefSha.slice(0, 6)}`,
+                voice_ref_sha256: pendingVoiceRefSha,
+                ref_text: pendingVoiceTranscript,
+                register_on_heylook: true,
+              });
+              clearPendingRecording();
+            } else {
+              updated = await designCharacterVoice(selectedChar.id, {
+                instruct: designSample.description,
+                sample_text: (els.wsGreeting?.value || "").trim(),
+                lock_to_base: true,
+                row_version: updated.row_version,
+                sample_id: designSample.id,
+              });
+              keptExactSample = updated.kept_previewed_sample !== false;
+              designSample = null;
+            }
+            logEvent(`Voice set to ${updated.active_version?.voice_id} for ${updated.display_name}`);
+          } catch (err) {
+            voiceError = explain(err);
+          }
+        }
+
+        // Audio that was staged but not used by this save stays offered after the reload.
+        const keep = {
+          sha: pendingVoiceRefSha,
+          url: pendingVoiceUrl,
+          transcript: pendingVoiceTranscript,
+          info: pendingVoiceInfo,
+          fromLook: pendingVoiceFromLook,
+          sample: designSample,
+        };
+        const viewedSource = selectedSource;
+        await refreshCatalog(updated.id);
+        if (keep.sha) {
+          pendingVoiceRefSha = keep.sha;
+          pendingVoiceUrl = keep.url;
+          pendingVoiceTranscript = keep.transcript;
+          pendingVoiceInfo = keep.info;
+          pendingVoiceFromLook = keep.fromLook;
+        }
+        if (keep.sample) designSample = keep.sample;
+        // Stay on the source the user was working in when it still needs something from them.
+        if (voiceError || plan.kind === "missing") selectedSource = viewedSource;
         renderVoice();
-        setStatus(
-          updated.voice_notice || `Saved as version ${updated.active_version?.version_num}.`,
-          updated.voice_notice ? "warn" : "ok"
-        );
+
+        const version = `version ${updated.active_version?.version_num}`;
+        if (voiceError) {
+          setStatus(
+            `${savedFields ? `Your edits were saved as ${version}, but the` : "The"} voice was not changed: ${voiceError}`,
+            "error"
+          );
+        } else if (updated.voice_notice) {
+          setStatus(updated.voice_notice, "warn");
+        } else if (!keptExactSample) {
+          setStatus(
+            `Saved as ${version}. The sample had expired on the server, so a new take was generated and kept. Press "Test voice" to hear it.`,
+            "warn"
+          );
+        } else if (plan.kind === "missing") {
+          setStatus(`Saved as ${version}. ${plan.note}`, "warn");
+        } else if (plan.kind !== "none") {
+          setStatus(`Saved as ${version}. Press "Test voice" to hear the new voice.`, "ok");
+        } else {
+          setStatus(`Saved as ${version}.`, "ok");
+        }
       } catch (err) {
         setStatus(`Not saved: ${explain(err)}`, "error");
       } finally {

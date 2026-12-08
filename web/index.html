@@ -164,7 +164,12 @@
           <div class="card">
             <div class="card-head">
               <h2>Characters</h2>
-              <button class="btn btn-primary btn-sm" id="ws-new-btn" type="button">New character</button>
+              <div class="drawer-actions">
+                <button class="btn btn-ghost btn-sm" id="ws-export-all-btn" type="button" title="Download all characters and memories as a .zip backup">Export all</button>
+                <button class="btn btn-ghost btn-sm" id="ws-import-btn" type="button" title="Import characters from a .zip backup">Import</button>
+                <input type="file" id="ws-import-input" class="hidden" accept=".zip,application/zip" />
+                <button class="btn btn-primary btn-sm" id="ws-new-btn" type="button">New character</button>
+              </div>
             </div>
             <form class="ws-new-form hidden" id="ws-new-form" autocomplete="off">
               <label class="field">
@@ -207,7 +212,7 @@
                   class="btn btn-ghost btn-sm"
                   id="ws-export-btn"
                   type="button"
-                  title="Write this character to a folder you can copy to another machine"
+                  title="Download this character as a portable .zip backup"
                 >
                   Export
                 </button>

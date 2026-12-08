@@ -117,6 +117,9 @@ const els = {
   telemetryHistoryBody: $("telemetry-history-body"),
   // Workshop
   wsGrid: $("ws-grid"),
+  wsExportAllBtn: $("ws-export-all-btn"),
+  wsImportBtn: $("ws-import-btn"),
+  wsImportInput: $("ws-import-input"),
   wsNewBtn: $("ws-new-btn"),
   wsCharTitle: $("ws-char-title"),
   wsCharMeta: $("ws-char-meta"),

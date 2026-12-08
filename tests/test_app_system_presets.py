@@ -353,6 +353,12 @@ def test_studio_hides_system_presets_and_refuses_link_or_create(
         )
         assert create_bad.status_code == 400
 
+        create_bad_lower = client.post(
+            "/api/characters/dirk/preset/create",
+            json={"row_version": 1, "name": "talking head system: hijack"},
+        )
+        assert create_bad_lower.status_code == 400
+
 
 def test_draft_and_dream_apply_custom_system_prompt_and_allowlisted_params(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture

@@ -44,6 +44,13 @@ from typing import Iterable
 # Upper bound on remembered facts appended to the system prompt.
 MAX_MEMORY_FACTS = 12
 
+APP_PRESET_PREFIX = "Talking Head System: "
+
+
+def is_app_system_preset_name(name: str | None) -> bool:
+    """True when `name` uses the reserved prefix for app-level system presets."""
+    return str(name or "").strip().lower().startswith(APP_PRESET_PREFIX.lower())
+
 # Per-reply vocal mood palette for Qwen3-TTS CustomVoice `instruct` steering.
 MOOD_INSTRUCT_MAP: dict[str, str] = {
     "neutral": "",

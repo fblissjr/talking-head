@@ -6,15 +6,17 @@ import {
   createCharacterMemory,
   createCharacterPreset,
   designCharacterVoice,
+  downloadAllCharactersZip,
+  downloadCharacterZip,
   draftCharacterIdea,
   dreamCharacterMemories,
-  exportCharacterBundle,
   fetchCharacter,
   fetchCharacterMemories,
   fetchCharacters,
   fetchCharacterVersions,
   fetchHeylookPresets,
   fetchVoiceCatalog,
+  importCharactersZip,
   ingestMediaFile,
   linkCharacterPreset,
   patchCharacter,
@@ -942,6 +944,17 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     return url;
   }
 
+  function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   // ── Memories and history ──────────────────────────────────────────────
 
   async function loadMemories(charId) {
@@ -1682,14 +1695,73 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
 
     els.wsExportBtn.addEventListener("click", async () => {
       if (!selectedChar) return;
+      els.wsExportBtn.disabled = true;
+      setStatus("Preparing backup archive...", "busy");
       try {
-        const res = await exportCharacterBundle(selectedChar.id);
-        setStatus(`Exported the saved version to ${res.exported_dir}.`, "ok");
-        logEvent(`Exported ${selectedChar.display_name} bundle to ${res.exported_dir}`);
+        const { blob, filename } = await downloadCharacterZip(selectedChar.id);
+        triggerBlobDownload(blob, filename);
+        setStatus(`Downloaded ${filename}.`, "ok");
+        logEvent(`Exported ${selectedChar.display_name} zip (${filename})`);
       } catch (err) {
         setStatus(`Export failed: ${explain(err)}`, "error");
+      } finally {
+        els.wsExportBtn.disabled = false;
       }
     });
+
+    if (els.wsExportAllBtn) {
+      els.wsExportAllBtn.addEventListener("click", async () => {
+        els.wsExportAllBtn.disabled = true;
+        setStatus("Preparing full character backup...", "busy");
+        try {
+          const { blob, filename } = await downloadAllCharactersZip();
+          triggerBlobDownload(blob, filename);
+          setStatus(`Downloaded ${filename}.`, "ok");
+          logEvent(`Exported all characters (${filename})`);
+        } catch (err) {
+          setStatus(`Bulk export failed: ${explain(err)}`, "error");
+        } finally {
+          els.wsExportAllBtn.disabled = false;
+        }
+      });
+    }
+
+    if (els.wsImportBtn && els.wsImportInput) {
+      els.wsImportBtn.addEventListener("click", () => {
+        if (!confirmDiscard("Import characters from a backup")) return;
+        els.wsImportInput.click();
+      });
+      els.wsImportInput.addEventListener("change", async () => {
+        const file = els.wsImportInput.files?.[0];
+        els.wsImportInput.value = "";
+        if (!file) return;
+        els.wsImportBtn.disabled = true;
+        setStatus(`Importing ${file.name}...`, "busy");
+        try {
+          const res = await importCharactersZip(file, { onConflict: "update", includeMemories: true });
+          fieldsDirty = false;
+          const importedList = Array.isArray(res.characters) ? res.characters : [];
+          const nextSelect =
+            importedList.length === 1 && importedList[0].id
+              ? importedList[0].id
+              : (selectedChar && selectedChar.id) || (importedList[0] && importedList[0].id) || null;
+          await refreshCatalog(nextSelect);
+          const parts = [];
+          if (res.created) parts.push(`${res.created} created`);
+          if (res.updated) parts.push(`${res.updated} updated`);
+          if (res.skipped) parts.push(`${res.skipped} skipped`);
+          const errCount = Array.isArray(res.errors) ? res.errors.length : 0;
+          if (errCount) parts.push(`${errCount} failed`);
+          const summary = parts.length ? parts.join(", ") : "no changes";
+          setStatus(`Import complete: ${summary}.`, errCount ? "warn" : "ok");
+          logEvent(`Imported ${file.name}: ${summary}`);
+        } catch (err) {
+          setStatus(`Import failed: ${explain(err)}`, "error");
+        } finally {
+          els.wsImportBtn.disabled = false;
+        }
+      });
+    }
 
     if (els.wsDeleteBtn) {
       els.wsDeleteBtn.addEventListener("click", async () => {

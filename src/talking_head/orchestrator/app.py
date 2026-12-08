@@ -53,6 +53,12 @@ from talking_head.clients.stt import create_stt_client
 from talking_head.clients.tts import create_tts_client
 from talking_head.config import AppConfig, StorageConfig, load_config
 from talking_head.db import BlobStore, ConflictError, Database, NotFoundError, Repository
+from talking_head.db.bundles import (
+    BundleError,
+    MAX_IMPORT_ZIP_BYTES,
+    safe_extract_zip,
+    zip_directory_bytes,
+)
 from talking_head.ingest import (
     FRAMING_MODES,
     MAX_UPLOAD_BYTES,
@@ -1660,6 +1666,89 @@ def create_orchestrator_app(
         out["voice_notice"] = voice_notice
         return out
 
+    @app.get("/api/characters/export-all.zip")
+    async def export_all_characters_zip(
+        request: Request,
+        include_builtins: bool = True,
+        include_memories: bool = True,
+    ) -> Response:
+        _require_admin(request, "Exporting character bundles requires admin role")
+        caller_pid = str(_request_profile(request)["id"])
+        with tempfile.TemporaryDirectory(prefix="th_export_all_") as tmpdir:
+            repo.export_all_characters_bundle(
+                tmpdir,
+                include_builtins=include_builtins,
+                include_memories=include_memories,
+                profile_id=caller_pid,
+                all_profiles=True,
+            )
+            payload = zip_directory_bytes(Path(tmpdir))
+        return Response(
+            content=payload,
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="talking-head-characters.zip"'},
+        )
+
+    @app.post("/api/characters/import")
+    async def import_characters_archive(
+        request: Request,
+        on_conflict: str = "update",
+        include_memories: bool = True,
+    ) -> dict[str, Any]:
+        _require_admin(request, "Importing character bundles requires admin role")
+        mode = on_conflict.strip().lower()
+        if mode not in ("update", "create", "skip"):
+            raise HTTPException(
+                status_code=400, detail="on_conflict must be 'update', 'create', or 'skip'"
+            )
+        caller_pid = str(_request_profile(request)["id"])
+
+        chunks: list[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total_bytes += len(chunk)
+            if total_bytes > MAX_IMPORT_ZIP_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Bundle exceeds maximum size ({MAX_IMPORT_ZIP_BYTES // (1024 * 1024)} MiB)",
+                )
+            chunks.append(chunk)
+        raw_zip = b"".join(chunks)
+        if not raw_zip:
+            raise HTTPException(status_code=400, detail="Empty bundle upload")
+
+        with tempfile.TemporaryDirectory(prefix="th_import_") as tmpdir:
+            try:
+                bundle_root = safe_extract_zip(raw_zip, Path(tmpdir))
+                summary = repo.import_characters_bundle(
+                    bundle_root,
+                    on_conflict=mode,
+                    profile_id=caller_pid,
+                    include_memories=include_memories,
+                    allow_builtin_overwrite=True,
+                )
+            except BundleError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        for item in summary.get("characters") or []:
+            if item.get("action") in ("created", "updated"):
+                char_id = str(item["id"])
+                char_row = repo.get_character(char_id)
+                active_ver = (char_row or {}).get("active_version") or {}
+                if active_ver.get("voice_mode") == "cloned_voice" and active_ver.get("voice_ref_sha256"):
+                    try:
+                        persona = repo.to_persona(char_id)
+                        if persona is not None:
+                            await _sync_persona_voice(persona)
+                    except Exception as exc:
+                        logger.warning("Post-import voice registration failed for %s: %s", char_id, exc)
+                await _sync_live_sessions_for_character(char_id)
+        return summary
+
     @app.get("/api/heylook/presets")
     async def list_heylook_presets() -> dict[str, Any]:
         if not isinstance(llm, HeylookMessagesClient):
@@ -2701,6 +2790,33 @@ def create_orchestrator_app(
         processed = apply_audio_dsp(raw_pcm, sr, dsp_cfg)
         wav_bytes = pcm16_to_wav_bytes(processed, sample_rate=sr)
         return Response(content=wav_bytes, media_type="audio/wav")
+
+    @app.get("/api/characters/{character_id}/export.zip")
+    async def export_character_zip(
+        character_id: str,
+        request: Request,
+        include_memories: bool = True,
+    ) -> Response:
+        _require_admin(request, "Exporting character bundles requires admin role")
+        char = repo.get_character(character_id)
+        if char is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        caller_pid = str(_request_profile(request)["id"])
+        safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(char["slug"])).strip("-") or "character"
+        with tempfile.TemporaryDirectory(prefix="th_export_one_") as tmpdir:
+            repo.export_character_bundle(
+                character_id,
+                tmpdir,
+                profile_id=caller_pid,
+                all_profiles=True,
+                include_memories=include_memories,
+            )
+            payload = zip_directory_bytes(Path(tmpdir))
+        return Response(
+            content=payload,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{safe_slug}.talking-head.zip"'},
+        )
 
     @app.post("/api/characters/{character_id}/export")
     async def export_character(character_id: str, request: Request) -> dict[str, Any]:

@@ -17,7 +17,9 @@ except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib  # type: ignore[import-not-found,no-redef]
 
 from talking_head.db.blobs import BlobStore
+from talking_head.db.bundles import safe_bundle_path
 from talking_head.db.database import Database, utc_now_iso
+from talking_head.prompts import is_app_system_preset_name
 from talking_head.protocol import DEFAULT_PERSONAS, Persona, TurnMetrics
 
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
@@ -61,7 +63,13 @@ def _json_loads_safe(raw: str | None, default: Any) -> Any:
 
 
 def _toml_escape(text: str) -> str:
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
     return f'"{escaped}"'
 
 
@@ -393,6 +401,7 @@ class Repository:
         heylook_preset_id: str | None = None,
         heylook_preset_name: str | None = None,
         heylook_preset_synced_sha256: str | None = None,
+        memory_enabled: bool = True,
     ) -> dict[str, Any]:
         char_id = character_id or uuid.uuid4().hex[:12]
         chosen_slug = _slugify(slug or name)
@@ -417,7 +426,7 @@ class Repository:
                     heylook_preset_id, heylook_preset_name, heylook_preset_synced_sha256,
                     tags_json, memory_enabled, row_version,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 1, 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     char_id,
@@ -428,6 +437,7 @@ class Repository:
                     clean_preset_name,
                     clean_synced_sha,
                     json.dumps(tags or []),
+                    int(bool(memory_enabled)),
                     now,
                     now,
                 ),
@@ -1406,8 +1416,31 @@ class Repository:
 
     # ── Portable character.toml Bundle Export / Import ────────────────────
 
+    def _list_all_active_memories(self, character_id: str) -> list[dict[str, Any]]:
+        char = self.get_character(character_id)
+        if char is None:
+            return []
+        with self._db.read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.*, p.display_name AS profile_name
+                FROM character_memories m
+                LEFT JOIN profiles p ON p.id = m.profile_id
+                WHERE m.character_id = ? AND m.active = 1
+                ORDER BY m.profile_id ASC, m.pinned DESC, m.updated_at DESC
+                """,
+                (char["id"],),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def export_character_bundle(
-        self, character_id: str, dest_dir: str | Path, *, profile_id: str = "family"
+        self,
+        character_id: str,
+        dest_dir: str | Path,
+        *,
+        profile_id: str = "family",
+        all_profiles: bool = False,
+        include_memories: bool = True,
     ) -> Path:
         char = self.get_character(character_id)
         if char is None or not char.get("active_version"):
@@ -1441,10 +1474,40 @@ class Repository:
                 poses_dir.mkdir(parents=True, exist_ok=True)
                 (poses_dir / f"{pose['pose_key']}.{meta['ext']}").write_bytes(raw)
 
-        memories = self.list_memories(char["id"], profile_id=profile_id, active_only=True)
-        if memories:
-            lines = [f"- [{m['category']}] {m['fact_text']}" for m in memories]
-            (out_dir / "memory.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if include_memories:
+            memories = self.list_memories(char["id"], profile_id=profile_id, active_only=True)
+            if memories:
+                lines = [f"- [{m['category']}] {m['fact_text']}" for m in memories]
+                (out_dir / "memory.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            if all_profiles:
+                all_mem = self._list_all_active_memories(char["id"])
+                if all_mem:
+                    prof_seen: dict[str, str] = {}
+                    mem_items: list[dict[str, Any]] = []
+                    for m in all_mem:
+                        pid = str(m["profile_id"] or "family")
+                        prof_seen.setdefault(pid, str(m.get("profile_name") or pid))
+                        mem_items.append(
+                            {
+                                "profile_id": pid,
+                                "category": str(m.get("category") or "fact"),
+                                "fact_text": str(m.get("fact_text") or ""),
+                                "pinned": bool(m.get("pinned")),
+                            }
+                        )
+                    payload = {
+                        "profiles": [{"id": pid, "display_name": name} for pid, name in prof_seen.items()],
+                        "memories": mem_items,
+                    }
+                    (out_dir / "memories.json").write_text(
+                        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+
+        extras = v.get("extras") or {}
+        tags = [str(t) for t in (char.get("tags") or []) if str(t).strip()]
+        dumb_val = "true" if extras.get("dumb_mode") else "false"
+        mem_enabled_val = "true" if char.get("memory_enabled", True) else "false"
 
         toml_lines = [
             f"slug = {_toml_escape(char['slug'])}",
@@ -1454,6 +1517,9 @@ class Repository:
             f"greeting = {_toml_escape(v.get('greeting', ''))}",
             f"system_prompt = {_toml_multiline(v.get('system_prompt', ''))}",
             f"portrait = {_toml_escape(portrait_rel)}",
+            f"memory_enabled = {mem_enabled_val}",
+            f"dumb_mode = {dumb_val}",
+            f"tags = [{', '.join(_toml_escape(t) for t in tags)}]",
         ]
         if char.get("heylook_preset_id"):
             toml_lines.append(f"heylook_preset_id = {_toml_escape(str(char['heylook_preset_id']))}")
@@ -1471,57 +1537,77 @@ class Repository:
             f"pitch_semitones = {float(v.get('speech_pitch_semitones', 0.0))}",
             f"fx_preset = {_toml_escape(v.get('voice_fx_preset', 'none'))}",
         ]
+        if extras.get("voice_source") in ("recording", "description"):
+            toml_lines.append(f"source = {_toml_escape(str(extras['voice_source']))}")
         (out_dir / "character.toml").write_text("\n".join(toml_lines) + "\n", encoding="utf-8")
         return out_dir
 
-    def import_character_bundle(self, src_dir: str | Path) -> dict[str, Any]:
-        root = Path(src_dir)
-        manifest_path = root / "character.toml"
-        if not manifest_path.is_file():
-            raise FileNotFoundError(f"Missing character.toml in {root}")
-        raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-        voice_sec = raw.get("voice") if isinstance(raw.get("voice"), dict) else {}
+    def _restore_bundle_memories(
+        self, char_id: str, root: Path, *, default_profile_id: str
+    ) -> int:
+        added = 0
+        norm_cache: dict[str, set[str]] = {}
 
-        portrait_sha: str | None = None
-        portrait_rel = str(raw.get("portrait") or "").strip()
-        if portrait_rel and (root / portrait_rel).is_file():
-            pfile = root / portrait_rel
-            ext = pfile.suffix.lstrip(".").lower() or "png"
-            mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
-            portrait_sha = self._blobs.put_bytes(pfile.read_bytes(), kind="portrait", mime_type=mime, ext=ext)
+        def _seen_for(pid: str) -> set[str]:
+            if pid not in norm_cache:
+                existing = self.list_memories(char_id, profile_id=pid, active_only=True)
+                norm_cache[pid] = {
+                    " ".join(str(m.get("fact_text") or "").strip().lower().split())
+                    for m in existing
+                }
+            return norm_cache[pid]
 
-        voice_sha: str | None = None
-        voice_rel = str(voice_sec.get("ref_audio") or "").strip()
-        if voice_rel and (root / voice_rel).is_file():
-            vfile = root / voice_rel
-            voice_sha = self._blobs.put_bytes(
-                vfile.read_bytes(), kind="audio_isolated", mime_type="audio/wav", ext="wav"
-            )
+        def _ensure_profile(pid: str, display_name: str = "") -> str:
+            clean = _slugify(pid) if pid != "family" else "family"
+            if self.get_profile(clean) is None:
+                self.create_profile(
+                    display_name=(display_name or clean).strip(),
+                    role="member",
+                    profile_id=clean,
+                )
+            return clean
 
-        char = self.create_character(
-            name=str(raw.get("name") or root.name),
-            slug=str(raw.get("slug") or root.name),
-            tagline=str(raw.get("tagline") or ""),
-            badge=str(raw.get("badge") or "CUSTOM · LIVE"),
-            greeting=str(raw.get("greeting") or ""),
-            system_prompt=str(raw.get("system_prompt") or ""),
-            primary_portrait_sha256=portrait_sha,
-            voice_mode=str(voice_sec.get("mode") or "custom_voice"),
-            voice_id=str(voice_sec.get("voice_id") or "default"),
-            tts_instruct=str(voice_sec.get("tts_instruct") or ""),
-            voice_ref_sha256=voice_sha,
-            voice_ref_text=str(voice_sec.get("ref_text") or ""),
-            speech_speed=float(voice_sec.get("speed") or 1.0),
-            speech_pitch_semitones=float(voice_sec.get("pitch_semitones") or 0.0),
-            voice_fx_preset=str(voice_sec.get("fx_preset") or "none"),
-            heylook_preset_id=(str(raw.get("heylook_preset_id") or "").strip() or None),
-            heylook_preset_name=(str(raw.get("heylook_preset_name") or "").strip() or None),
-            input_kind="toml_import",
-            change_note=f"Imported from {root.name}",
-        )
+        mem_json_file = safe_bundle_path(root, "memories.json")
+        if mem_json_file is not None:
+            try:
+                parsed = json.loads(mem_json_file.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                parsed = {}
+            prof_names = {
+                str(p.get("id") or ""): str(p.get("display_name") or "")
+                for p in (parsed.get("profiles") or [])
+                if isinstance(p, dict) and p.get("id")
+            }
+            for item in parsed.get("memories") or []:
+                if not isinstance(item, dict):
+                    continue
+                fact = str(item.get("fact_text") or "").strip()
+                if not fact:
+                    continue
+                raw_pid = str(item.get("profile_id") or default_profile_id).strip() or "family"
+                pid = _ensure_profile(raw_pid, prof_names.get(raw_pid, ""))
+                cat = str(item.get("category") or "fact").strip()
+                if cat not in ("fact", "preference", "event", "inside_joke", "relationship"):
+                    cat = "fact"
+                norm = " ".join(fact.lower().split())
+                seen = _seen_for(pid)
+                if norm in seen:
+                    continue
+                self.add_memory(
+                    char_id,
+                    fact_text=fact,
+                    profile_id=pid,
+                    category=cat,
+                    pinned=bool(item.get("pinned", False)),
+                )
+                seen.add(norm)
+                added += 1
+            return added
 
-        mem_file = root / "memory.md"
-        if mem_file.is_file():
+        mem_file = safe_bundle_path(root, "memory.md")
+        if mem_file is not None:
+            pid = _ensure_profile(default_profile_id)
+            seen = _seen_for(pid)
             for line in mem_file.read_text(encoding="utf-8").splitlines():
                 txt = line.strip().lstrip("-").strip()
                 if not txt:
@@ -1532,9 +1618,298 @@ class Repository:
                     if tag.strip() in ("fact", "preference", "event", "inside_joke", "relationship"):
                         cat = tag.strip()
                         txt = rest.strip()
-                if txt:
-                    self.add_memory(char["id"], fact_text=txt, category=cat)
-        return self.get_character(char["id"])  # type: ignore[return-value]
+                if not txt:
+                    continue
+                norm = " ".join(txt.lower().split())
+                if norm in seen:
+                    continue
+                self.add_memory(char_id, fact_text=txt, profile_id=pid, category=cat)
+                seen.add(norm)
+                added += 1
+        return added
+
+    def import_character_bundle(
+        self,
+        src_dir: str | Path,
+        *,
+        on_conflict: str = "create",
+        profile_id: str = "family",
+        include_memories: bool = True,
+        allow_builtin_overwrite: bool = True,
+    ) -> dict[str, Any]:
+        if on_conflict not in ("create", "update", "skip"):
+            raise ValueError(f"Unsupported on_conflict policy: {on_conflict!r}")
+
+        root = Path(src_dir)
+        manifest_path = root / "character.toml"
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Missing character.toml in {root}")
+        raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        voice_sec = raw.get("voice") if isinstance(raw.get("voice"), dict) else {}
+
+        slug = str(raw.get("slug") or root.name).strip() or root.name
+        name = str(raw.get("name") or root.name).strip() or root.name
+        tagline = str(raw.get("tagline") or "")
+        badge = str(raw.get("badge") or "CUSTOM · LIVE")
+        greeting = str(raw.get("greeting") or "")
+        system_prompt = str(raw.get("system_prompt") or "")
+        memory_enabled = bool(raw.get("memory_enabled", True))
+        raw_tags = raw.get("tags")
+        tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+
+        portrait_sha: str | None = None
+        portrait_rel = str(raw.get("portrait") or "").strip()
+        pfile = safe_bundle_path(root, portrait_rel) if portrait_rel else None
+        if pfile is not None:
+            ext = pfile.suffix.lstrip(".").lower() or "png"
+            mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+            portrait_sha = self._blobs.put_bytes(pfile.read_bytes(), kind="portrait", mime_type=mime, ext=ext)
+
+        voice_sha: str | None = None
+        voice_rel = str(voice_sec.get("ref_audio") or "").strip()
+        vfile = safe_bundle_path(root, voice_rel) if voice_rel else None
+        if vfile is not None:
+            voice_sha = self._blobs.put_bytes(
+                vfile.read_bytes(), kind="audio_isolated", mime_type="audio/wav", ext="wav"
+            )
+
+        voice_mode = str(voice_sec.get("mode") or "custom_voice").strip()
+        if voice_mode not in ("custom_voice", "cloned_voice", "external"):
+            voice_mode = "custom_voice"
+        voice_id = str(voice_sec.get("voice_id") or "default").strip() or "default"
+        tts_instruct = str(voice_sec.get("tts_instruct") or "")
+        voice_ref_text = str(voice_sec.get("ref_text") or "")
+        speech_speed = float(voice_sec.get("speed") or 1.0)
+        speech_pitch = float(voice_sec.get("pitch_semitones") or 0.0)
+        voice_fx = str(voice_sec.get("fx_preset") or "none")
+
+        extras: dict[str, Any] = {}
+        if "dumb_mode" in raw:
+            extras["dumb_mode"] = bool(raw["dumb_mode"])
+        raw_vsrc = str(voice_sec.get("source") or "").strip()
+        if raw_vsrc in ("recording", "description"):
+            extras["voice_source"] = raw_vsrc
+
+        raw_preset_id = str(raw.get("heylook_preset_id") or "").strip() or None
+        raw_preset_name = str(raw.get("heylook_preset_name") or "").strip() or None
+        if is_app_system_preset_name(raw_preset_name):
+            raw_preset_id = None
+            raw_preset_name = None
+
+        existing = self.get_character(slug)
+        active_existing = existing if (existing is not None and existing.get("archived_at") is None) else None
+
+        if on_conflict == "skip" and active_existing is not None:
+            return {**active_existing, "import_action": "skipped"}
+
+        if on_conflict == "update" and active_existing is not None:
+            if active_existing.get("is_builtin") and not allow_builtin_overwrite:
+                return {**active_existing, "import_action": "skipped", "skip_reason": "builtin_requires_admin"}
+            updates: dict[str, Any] = {
+                "name": name,
+                "tagline": tagline,
+                "badge": badge,
+                "greeting": greeting,
+                "system_prompt": system_prompt,
+                "primary_portrait_sha256": portrait_sha,
+                "voice_mode": voice_mode,
+                "voice_id": voice_id,
+                "tts_instruct": tts_instruct,
+                "voice_ref_sha256": voice_sha,
+                "voice_ref_text": voice_ref_text,
+                "speech_speed": speech_speed,
+                "speech_pitch_semitones": speech_pitch,
+                "voice_fx_preset": voice_fx,
+                "tags": tags,
+                "memory_enabled": memory_enabled,
+                "heylook_preset_id": raw_preset_id,
+                "heylook_preset_name": raw_preset_name,
+                "heylook_preset_synced_sha256": None,
+            }
+            if extras:
+                updates["extras"] = extras
+            char = self.patch_character(
+                active_existing["id"],
+                row_version=int(active_existing["row_version"]),
+                updates=updates,
+                change_note=f"Imported from {root.name}",
+            )
+            action = "updated"
+        else:
+            char = self.create_character(
+                name=name,
+                slug=slug,
+                tagline=tagline,
+                badge=badge,
+                greeting=greeting,
+                system_prompt=system_prompt,
+                tags=tags,
+                primary_portrait_sha256=portrait_sha,
+                voice_mode=voice_mode,
+                voice_id=voice_id,
+                tts_instruct=tts_instruct,
+                voice_ref_sha256=voice_sha,
+                voice_ref_text=voice_ref_text,
+                speech_speed=speech_speed,
+                speech_pitch_semitones=speech_pitch,
+                voice_fx_preset=voice_fx,
+                extras=extras,
+                heylook_preset_id=raw_preset_id,
+                heylook_preset_name=raw_preset_name,
+                heylook_preset_synced_sha256=None,
+                memory_enabled=memory_enabled,
+                input_kind="toml_import",
+                change_note=f"Imported from {root.name}",
+            )
+            action = "created"
+
+        poses_dir = root / "poses"
+        ver_id = char.get("active_version_id")
+        if ver_id and poses_dir.is_dir() and not poses_dir.is_symlink():
+            for idx, pose_cand in enumerate(sorted(poses_dir.iterdir()), start=1):
+                if pose_cand.stem == "default":
+                    continue
+                if pose_cand.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+                    continue
+                safe_pose = safe_bundle_path(root, f"poses/{pose_cand.name}")
+                if safe_pose is None:
+                    continue
+                ext = safe_pose.suffix.lstrip(".").lower() or "png"
+                mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+                pose_sha = self._blobs.put_bytes(
+                    safe_pose.read_bytes(), kind="pose", mime_type=mime, ext=ext
+                )
+                self.upsert_character_pose(ver_id, safe_pose.stem, pose_sha, sort_order=idx)
+
+        if include_memories:
+            self._restore_bundle_memories(char["id"], root, default_profile_id=profile_id)
+
+        refreshed = self.get_character(char["id"]) or char
+        return {**refreshed, "import_action": action}
+
+    def export_all_characters_bundle(
+        self,
+        dest_dir: str | Path,
+        *,
+        include_builtins: bool = True,
+        include_memories: bool = True,
+        profile_id: str = "family",
+        all_profiles: bool = True,
+    ) -> dict[str, Any]:
+        """Export active characters into `<dest_dir>/characters/<slug>/` + `bundle.json`."""
+        out_dir = Path(dest_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        chars_root = out_dir / "characters"
+        chars_root.mkdir(parents=True, exist_ok=True)
+
+        rows = self.list_characters(include_archived=False)
+        if not include_builtins:
+            rows = [r for r in rows if not r.get("is_builtin")]
+        rows.sort(key=lambda r: (0 if r.get("is_builtin") else 1, str(r.get("slug") or "")))
+
+        manifest_items: list[dict[str, Any]] = []
+        slugs: list[str] = []
+        for row in rows:
+            slug = str(row["slug"])
+            self.export_character_bundle(
+                row["id"],
+                chars_root / slug,
+                profile_id=profile_id,
+                all_profiles=all_profiles,
+                include_memories=include_memories,
+            )
+            slugs.append(slug)
+            manifest_items.append(
+                {
+                    "slug": slug,
+                    "display_name": str(row.get("display_name") or slug),
+                    "is_builtin": bool(row.get("is_builtin")),
+                    "path": f"characters/{slug}",
+                }
+            )
+
+        manifest = {
+            "format": "talking-head-characters-v1",
+            "exported_at": utc_now_iso(),
+            "count": len(manifest_items),
+            "characters": manifest_items,
+        }
+        (out_dir / "bundle.json").write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return {"exported_dir": str(out_dir), "count": len(slugs), "slugs": slugs}
+
+    def import_characters_bundle(
+        self,
+        src_dir: str | Path,
+        *,
+        on_conflict: str = "update",
+        profile_id: str = "family",
+        include_memories: bool = True,
+        allow_builtin_overwrite: bool = True,
+    ) -> dict[str, Any]:
+        """Import one character bundle or a bulk directory of character bundles."""
+        root = Path(src_dir)
+        if (root / "character.toml").is_file():
+            bundle_dirs = [root]
+        elif (root / "characters").is_dir():
+            bundle_dirs = sorted(
+                d
+                for d in (root / "characters").iterdir()
+                if d.is_dir() and not d.is_symlink() and (d / "character.toml").is_file()
+            )
+        else:
+            bundle_dirs = sorted(
+                d
+                for d in root.iterdir()
+                if d.is_dir() and not d.is_symlink() and (d / "character.toml").is_file()
+            )
+
+        if not bundle_dirs:
+            raise FileNotFoundError(f"No character.toml bundles found in {root}")
+
+        created = 0
+        updated = 0
+        skipped = 0
+        characters: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+
+        for bdir in bundle_dirs:
+            try:
+                res = self.import_character_bundle(
+                    bdir,
+                    on_conflict=on_conflict,
+                    profile_id=profile_id,
+                    include_memories=include_memories,
+                    allow_builtin_overwrite=allow_builtin_overwrite,
+                )
+            except Exception as exc:
+                errors.append({"dir": bdir.name, "error": str(exc)})
+                continue
+            action = str(res.get("import_action") or "created")
+            if action == "created":
+                created += 1
+            elif action == "updated":
+                updated += 1
+            else:
+                skipped += 1
+            characters.append(
+                {
+                    "id": res["id"],
+                    "slug": res["slug"],
+                    "display_name": res["display_name"],
+                    "action": action,
+                }
+            )
+
+        return {
+            "created": created,
+            "updated": updated,
+            "skipped": skipped,
+            "errors": errors,
+            "characters": characters,
+        }
 
     # ── Multi-Pose, Ingest Jobs & Derived Cache Registry ──────────────────
 

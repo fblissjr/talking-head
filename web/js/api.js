@@ -157,6 +157,87 @@ export function exportCharacterBundle(characterId) {
   });
 }
 
+function filenameFromDisposition(resp, fallback) {
+  const raw = resp.headers.get("Content-Disposition") || "";
+  const m = raw.match(/filename="([^"]+)"/i);
+  return m ? m[1] : fallback;
+}
+
+export async function downloadCharacterZip(characterId) {
+  const resp = await fetch(`/api/characters/${encodeURIComponent(characterId)}/export.zip`, {
+    method: "GET",
+    redirect: "manual",
+    headers: { ...profileHeaders() },
+  });
+  if (resp.type === "opaqueredirect" || resp.status === 401) {
+    triggerAuthReload();
+    throw new Error("Session expired; reloading...");
+  }
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => "");
+    throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`);
+  }
+  return {
+    blob: await resp.blob(),
+    filename: filenameFromDisposition(resp, `${characterId}.talking-head.zip`),
+  };
+}
+
+export async function downloadAllCharactersZip({ includeBuiltins = true, includeMemories = true } = {}) {
+  const qs = new URLSearchParams({
+    include_builtins: includeBuiltins ? "true" : "false",
+    include_memories: includeMemories ? "true" : "false",
+  });
+  const resp = await fetch(`/api/characters/export-all.zip?${qs.toString()}`, {
+    method: "GET",
+    redirect: "manual",
+    headers: { ...profileHeaders() },
+  });
+  if (resp.type === "opaqueredirect" || resp.status === 401) {
+    triggerAuthReload();
+    throw new Error("Session expired; reloading...");
+  }
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => "");
+    throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`);
+  }
+  return {
+    blob: await resp.blob(),
+    filename: filenameFromDisposition(resp, "talking-head-characters.zip"),
+  };
+}
+
+export async function importCharactersZip(file, { onConflict = "update", includeMemories = true } = {}) {
+  const qs = new URLSearchParams({
+    on_conflict: onConflict,
+    include_memories: includeMemories ? "true" : "false",
+  });
+  const resp = await fetch(`/api/characters/import?${qs.toString()}`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      ...profileHeaders(),
+      "Content-Type": "application/zip",
+    },
+    body: file,
+  });
+  const ctype = resp.headers.get("content-type") || "";
+  if (resp.type === "opaqueredirect" || resp.status === 401 || (resp.redirected && !ctype.includes("application/json"))) {
+    triggerAuthReload();
+    throw new Error("Session expired; reloading...");
+  }
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => "");
+    let msg = txt.slice(0, 200);
+    try {
+      const parsed = JSON.parse(txt);
+      if (parsed && parsed.detail) msg = String(parsed.detail);
+    } catch (_) {}
+    throw new Error(`HTTP ${resp.status}: ${msg}`);
+  }
+  return resp.json();
+}
+
 export function fetchCharacterMemories(characterId, profileId = "family") {
   return reqJson(
     `/api/characters/${encodeURIComponent(characterId)}/memories?profile_id=${encodeURIComponent(profileId)}`

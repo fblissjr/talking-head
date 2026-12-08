@@ -21,11 +21,15 @@ from typing import Any
 
 from talking_head.clients.heylook import HeylookHTTPStatusError, HeylookMessagesClient
 from talking_head.db.repository import Repository
-from talking_head.prompts import CHARACTER_DRAFT_SYSTEM, MEMORY_DREAM_SYSTEM
+from talking_head.prompts import (
+    APP_PRESET_PREFIX,
+    CHARACTER_DRAFT_SYSTEM,
+    MEMORY_DREAM_SYSTEM,
+    is_app_system_preset_name,
+)
 
 logger = logging.getLogger(__name__)
 
-APP_PRESET_PREFIX = "Talking Head System: "
 MAX_APP_PRESET_CHARS = 16_000
 
 _FLOAT_ALLOWLIST_KEYS = ("top_p", "min_p", "presence_penalty", "layer_contrast")
@@ -40,11 +44,6 @@ _ALLOWED_PRESET_PARAM_KEYS = frozenset(
         *_FLOAT_ALLOWLIST_KEYS,
     }
 )
-
-
-def is_app_system_preset_name(name: str | None) -> bool:
-    """True when `name` uses the reserved prefix for app-level system presets."""
-    return str(name or "").strip().startswith(APP_PRESET_PREFIX)
 
 
 def normalize_preset_prompt(text: str | None) -> str:

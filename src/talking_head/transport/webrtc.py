@@ -218,7 +218,7 @@ class MediaSyncBridge:
     def queued_video_frames(self) -> int:
         return len(self._video_queue)
 
-    def is_playing(self, *, grace_ms: int = 350) -> bool:
+    def is_playing(self, *, grace_ms: int = 750) -> bool:
         """True while speaker audio is queued or within `grace_ms` of the last played packet."""
         if self._audio_queue:
             return True
@@ -365,8 +365,9 @@ class MediaSyncBridge:
 
     def abort(self, turn_id: str | None = None) -> None:
         """Flush queued audio & video immediately so WebRTC silences within 20 ms."""
-        if turn_id:
-            self._aborted_turns.add(turn_id)
+        effective_turn_id = turn_id or self._active_turn_id
+        if effective_turn_id:
+            self._aborted_turns.add(effective_turn_id)
         self._audio_queue.clear()
         self._audio_remainder = np.zeros(0, dtype=np.int16)
         self._video_queue.clear()

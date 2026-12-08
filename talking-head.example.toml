@@ -98,16 +98,16 @@ silence_ms = 650
 min_speech_ms = 260
 # Circular pre-roll buffer kept before speech_start so initial consonants are not clipped.
 pre_roll_ms = 250
-rms_threshold = 0.028
+rms_threshold = 0.022
 # Open-speaker echo/barge-in guards while avatar audio plays back.
 barge_in_rms_multiplier = 2.4
-barge_in_min_speech_ms = 220
+barge_in_min_speech_ms = 280
 # Optional Silero VAD v5/v6 ONNX path (run `bash scripts/setup_vad.sh`; falls back to RMS if empty)
 silero_onnx_path = ""
 # e.g. "models/vad/silero_vad.onnx"
 silero_threshold = 0.5
-silero_barge_in_threshold = 0.78
-barge_in_grace_ms = 350
+silero_barge_in_threshold = 0.85
+barge_in_grace_ms = 750
 # Pipecat Smart Turn v3.2 ONNX path (downloaded by `bash scripts/setup_vad.sh`)
 smart_turn_onnx_path = ""
 # e.g. "models/vad/smart-turn-v3.2-cpu.onnx"

@@ -141,6 +141,7 @@ const els = {
   wsTtsInstruct: $("ws-tts-instruct"),
   wsSystemPrompt: $("ws-system-prompt"),
   wsSaveBtn: $("ws-save-btn"),
+  wsDeleteBtn: $("ws-delete-btn"),
   wsExportBtn: $("ws-export-btn"),
   wsCallNowBtn: $("ws-call-now-btn"),
   wsVersionsList: $("ws-versions-list"),
@@ -494,6 +495,13 @@ const workshopCtrl = createWorkshopController({
   getProfileId: () => getStored("profile_id", "family"),
   onCastUpdated: (chars) => {
     latestCharacters = chars;
+    if (
+      chars.length > 0 &&
+      activeCharacterSlug &&
+      !chars.some((c) => c.slug === activeCharacterSlug || c.id === activeCharacterSlug)
+    ) {
+      wsClient.sendJson({ type: "set_config", character_id: chars[0].id });
+    }
     callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
     loadPersonasDropdown();
   },

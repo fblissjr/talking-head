@@ -100,6 +100,13 @@ export function patchCharacter(characterId, payload) {
   });
 }
 
+export function archiveCharacter(characterId, rowVersion) {
+  return reqJson(
+    `/api/characters/${encodeURIComponent(characterId)}?row_version=${encodeURIComponent(rowVersion)}`,
+    { method: "DELETE" }
+  );
+}
+
 export function fetchCharacterVersions(characterId) {
   return reqJson(`/api/characters/${encodeURIComponent(characterId)}/versions`);
 }

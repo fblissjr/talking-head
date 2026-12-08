@@ -86,22 +86,22 @@ _AUDIO_ENV_PRESETS: dict[str, dict[str, Any]] = {
     },
     "speakers": {
         "barge_in_rms_multiplier": 2.4,
-        "barge_in_min_speech_ms": 220,
-        "barge_in_grace_ms": 350,
-        "silero_barge_in_threshold": 0.78,
+        "barge_in_min_speech_ms": 280,
+        "barge_in_grace_ms": 750,
+        "silero_barge_in_threshold": 0.85,
         "silence_ms": 650,
     },
     "noisy": {
         "barge_in_rms_multiplier": 3.2,
-        "barge_in_min_speech_ms": 360,
-        "barge_in_grace_ms": 450,
-        "silero_barge_in_threshold": 0.85,
+        "barge_in_min_speech_ms": 380,
+        "barge_in_grace_ms": 900,
+        "silero_barge_in_threshold": 0.90,
         "silence_ms": 950,
     },
     "ptt": {
         "barge_in_rms_multiplier": 99.0,
         "barge_in_min_speech_ms": 1000,
-        "barge_in_grace_ms": 500,
+        "barge_in_grace_ms": 750,
         "silero_barge_in_threshold": 0.99,
         "silence_ms": 650,
     },
@@ -1956,6 +1956,8 @@ def create_orchestrator_app(
                     if len(samples):
                         await emit({"type": "vad_rms", "rms": round(float(np.sqrt(np.mean(samples * samples))), 5), "speaking": True})
                 return
+            if session_state.get("audio_env") == "ptt":
+                return
 
             playing = manager.is_speaking_playback(grace_ms=vad_cfg.barge_in_grace_ms)
             for vad_ev in vad.push_pcm16(pcm, speaking_playback=playing):
@@ -1971,7 +1973,7 @@ def create_orchestrator_app(
                     bridge.set_duck_gain(1.0)
                     await _cancel_banter()
                     await emit({"type": "vad_speech_start", "rms": vad_ev.rms})
-                    if manager.is_busy:
+                    if manager.is_busy or manager.is_speaking_playback(grace_ms=0):
                         await manager.abort_active_turn(reason="vad_barge_in")
                 elif vad_ev.kind == "turn_incomplete":
                     await emit(
@@ -2220,7 +2222,7 @@ def create_orchestrator_app(
                     ptt_active = True
                     ptt_buf.clear()
                     vad.reset()
-                    if manager.is_busy:
+                    if manager.is_busy or manager.is_speaking_playback(grace_ms=0):
                         await manager.abort_active_turn(reason="ptt_barge_in")
 
                 elif mtype == "ptt_end":

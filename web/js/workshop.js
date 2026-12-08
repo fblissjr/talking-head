@@ -1,5 +1,6 @@
 import {
   activateCharacterVersion,
+  archiveCharacter,
   auditionCharacterVoice,
   createCharacter,
   createCharacterMemory,
@@ -75,9 +76,15 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     catalog = Array.isArray(data.characters) ? data.characters : [];
     renderGrid();
     onCastUpdated?.(catalog);
-    const targetId = selectId || (selectedChar && selectedChar.id) || (catalog[0] && catalog[0].id);
+    const hasSelected = selectedChar && catalog.some((c) => c.id === selectedChar.id);
+    const targetId = selectId || (hasSelected ? selectedChar.id : null) || (catalog[0] && catalog[0].id);
     if (targetId) {
       await selectCharacter(targetId);
+    } else {
+      selectedChar = null;
+      els.wsCharTitle.textContent = "Character Workshop";
+      els.wsCharMeta.textContent = "No characters";
+      if (els.wsDeleteBtn) els.wsDeleteBtn.classList.add("hidden");
     }
   }
 
@@ -98,6 +105,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
 
     els.wsCharTitle.textContent = v.name || char.display_name;
     els.wsCharMeta.textContent = `id=${char.id} · slug=${char.slug} · v${v.version_num || 1} · rev=${char.row_version} · memories=${char.memory_count || 0}`;
+    if (els.wsDeleteBtn) els.wsDeleteBtn.classList.toggle("hidden", !!char.is_builtin);
     els.wsName.value = v.name || "";
     els.wsTagline.value = v.tagline || "";
     els.wsGreeting.value = v.greeting || "";
@@ -484,6 +492,32 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         setStatus(`export failed: ${err.message}`);
       }
     });
+
+    if (els.wsDeleteBtn) {
+      els.wsDeleteBtn.addEventListener("click", async () => {
+        if (!selectedChar || selectedChar.is_builtin) return;
+        const label =
+          (selectedChar.active_version && selectedChar.active_version.name) ||
+          selectedChar.display_name ||
+          selectedChar.slug;
+        if (!window.confirm(`Delete character "${label}"? This removes it from your cast library.`)) {
+          return;
+        }
+        els.wsDeleteBtn.disabled = true;
+        setStatus("deleting...");
+        try {
+          await archiveCharacter(selectedChar.id, selectedChar.row_version);
+          selectedChar = null;
+          logEvent(`Deleted character ${label}`);
+          await refreshCatalog();
+          setStatus("deleted");
+        } catch (err) {
+          setStatus(`delete failed: ${err.message}`);
+        } finally {
+          els.wsDeleteBtn.disabled = false;
+        }
+      });
+    }
 
     if (els.wsMemoryAddBtn && els.wsMemoryInput) {
       els.wsMemoryAddBtn.addEventListener("click", async () => {

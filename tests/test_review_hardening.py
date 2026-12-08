@@ -816,3 +816,154 @@ async def test_turn_manager_barge_in_aborts_inflight_stt_request() -> None:
     assert not any(ev.get("type") == "error" for ev in events)
     aborted_ev = next(ev for ev in events if ev.get("type") == "turn_aborted")
     assert aborted_ev["heylook_stt_req_id"] == f"th-{turn_id}-stt"
+
+
+def test_silero_vad_enforces_rms_barge_in_gate_and_delays_soft_duck() -> None:
+    from talking_head.config import VADConfig
+    from talking_head.orchestrator.vad import SileroVADOnnx, TurnEndpointDetector
+
+    class _AlwaysSpeechSilero:
+        def run(self, _outputs, inputs):
+            state = inputs["state"]
+            return np.array([[0.96]], dtype=np.float32), state
+
+    cfg = VADConfig(
+        backend="energy",
+        rms_threshold=0.022,
+        barge_in_rms_multiplier=2.4,  # 0.0528 RMS gate during playback
+        barge_in_min_speech_ms=280,
+        silero_threshold=0.5,
+        silero_barge_in_threshold=0.85,
+        silence_ms=100,
+        min_speech_ms=100,
+    )
+    vad = TurnEndpointDetector(
+        cfg,
+        sample_rate=16000,
+        silero_runner=SileroVADOnnx(_AlwaysSpeechSilero()),
+    )
+
+    faint_echo_40ms = (np.ones(640, dtype="<i2") * 500).tobytes()  # RMS ~0.015 < 0.0528
+    loud_40ms = (np.ones(640, dtype="<i2") * 4000).tobytes()  # RMS ~0.122 >= 0.0528
+    silence_80ms = np.zeros(1280, dtype="<i2").tobytes()
+    ghost_40ms = (np.ones(640, dtype="<i2") * 33).tobytes()  # RMS ~0.001 < 0.0055 idle floor
+    normal_40ms = (np.ones(640, dtype="<i2") * 2600).tobytes()  # RMS ~0.079
+
+    # 400 ms of amplitude-invariant Silero hits at faint AEC residual echo RMS -> ignored
+    for _ in range(10):
+        evs = vad.push_pcm16(faint_echo_40ms, speaking_playback=True)
+        assert not any(e.kind in ("soft_duck", "speech_start") for e in evs)
+        assert vad.is_speaking is False
+
+    # Short 40 ms loud click during playback -> does NOT prematurely soft_duck or barge in
+    evs_click = vad.push_pcm16(loud_40ms, speaking_playback=True)
+    assert not any(e.kind in ("soft_duck", "speech_start") for e in evs_click)
+    vad.push_pcm16(silence_80ms, speaking_playback=True)
+
+    # Sustained 320 ms loud speech -> soft_duck after >= 80 ms, then speech_start at 280 ms
+    saw_duck = False
+    saw_start = False
+    for idx in range(8):
+        evs = vad.push_pcm16(loud_40ms, speaking_playback=True)
+        if idx == 0:
+            assert not any(e.kind == "soft_duck" for e in evs)
+        if any(e.kind == "soft_duck" for e in evs):
+            saw_duck = True
+        if any(e.kind == "speech_start" for e in evs):
+            saw_start = True
+            assert saw_duck is True
+    assert saw_duck is True
+    assert saw_start is True
+    assert vad.is_speaking is True
+
+    # Idle: faint echo ghost is blocked, normal speech triggers immediately
+    vad.reset()
+    evs_ghost = vad.push_pcm16(ghost_40ms, speaking_playback=False)
+    assert not any(e.kind == "speech_start" for e in evs_ghost)
+    evs_norm = vad.push_pcm16(normal_40ms, speaking_playback=False)
+    assert any(e.kind == "speech_start" for e in evs_norm)
+
+
+def test_ptt_audio_env_drops_unheld_mic_frames(tmp_path: Path) -> None:
+    cfg = AppConfig().with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    loud_200ms = base64.b64encode((np.ones(3200, dtype="<i2") * 5000).tobytes()).decode("ascii")
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+
+            ws.send_json({"type": "set_config", "audio_env": "ptt"})
+            for _ in range(30):
+                if ws.receive_json().get("type") == "config_updated":
+                    break
+
+            # Continuous WebRTC/WS mic frames while PTT is NOT held must never trigger VAD or turn_start
+            for _ in range(5):
+                ws.send_json({"type": "audio_pcm", "pcm16_b64": loud_200ms})
+            ws.send_json({"type": "reset_history"})
+            while True:
+                ev = ws.receive_json()
+                assert ev.get("type") not in ("vad_speech_start", "vad_utterance_ready", "turn_start")
+                if ev.get("type") == "history_cleared":
+                    break
+
+            # Holding PTT buffers and submits the turn cleanly on ptt_end
+            ws.send_json({"type": "ptt_start"})
+            ws.send_json({"type": "audio_pcm", "pcm16_b64": loud_200ms})
+            ws.send_json({"type": "ptt_end"})
+
+            seen_types: list[str] = []
+            for _ in range(2500):
+                ev = ws.receive_json()
+                t = str(ev.get("type") or "")
+                seen_types.append(t)
+                if t == "turn_complete":
+                    break
+            assert "turn_start" in seen_types
+            assert "turn_complete" in seen_types
+
+
+def test_media_sync_bridge_abort_without_turn_id_blocks_trailing_frames() -> None:
+    from talking_head.protocol import RenderedFrameEvent
+
+    bridge = webrtc_mod.MediaSyncBridge(target_fps=25, default_size=(32, 32))
+    pcm40 = base64.b64encode((np.ones(960, dtype="<i2") * 8000).tobytes()).decode("ascii")
+    bridge.push_frame(
+        RenderedFrameEvent(
+            turn_id="t-tail",
+            chunk_index=0,
+            frame_index=0,
+            pts_ms=0.0,
+            duration_ms=40.0,
+            jpeg_b64="",
+            pcm16_b64=pcm40,
+            sample_rate=24000,
+            render_ms=1.0,
+            fps=25.0,
+            is_idle=False,
+        )
+    )
+    assert bridge.queued_audio_packets > 0
+
+    bridge.abort(None)
+    assert bridge.queued_audio_packets == 0
+
+    # Trailing chunk for the aborted turn arriving after turn_complete must remain blocked
+    bridge.push_frame(
+        RenderedFrameEvent(
+            turn_id="t-tail",
+            chunk_index=1,
+            frame_index=1,
+            pts_ms=40.0,
+            duration_ms=40.0,
+            jpeg_b64="",
+            pcm16_b64=pcm40,
+            sample_rate=24000,
+            render_ms=1.0,
+            fps=25.0,
+            is_idle=False,
+        )
+    )
+    assert bridge.queued_audio_packets == 0

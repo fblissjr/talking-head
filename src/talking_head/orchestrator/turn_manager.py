@@ -112,6 +112,7 @@ class TurnManager:
         self.last_assistant_reply: str = ""
         self._active_task: asyncio.Task[None] | None = None
         self._active_turn_id: str | None = None
+        self._last_turn_id: str | None = None
         self._active_stt_req_id: str | None = None
         self._active_heylook_req_id: str | None = None
         self._active_metrics: TurnMetrics | None = None
@@ -131,7 +132,7 @@ class TurnManager:
         if bridge is not None and self._last_idle_frame is not None:
             bridge.push_frame(self._last_idle_frame)
 
-    def is_speaking_playback(self, *, grace_ms: int = 350) -> bool:
+    def is_speaking_playback(self, *, grace_ms: int = 750) -> bool:
         """True while a turn is active or speaker audio is playing / within `grace_ms` echo tail."""
         if self._media_bridge is not None:
             return self.is_busy or bool(self._media_bridge.is_playing(grace_ms=grace_ms))
@@ -223,12 +224,18 @@ class TurnManager:
         stt_req_id = self._active_stt_req_id
         req_id = self._active_heylook_req_id
         task = self._active_task
+        was_playing = (
+            self._media_bridge is not None and bool(self._media_bridge.is_playing(grace_ms=0))
+        ) or (self._ws_playback_end_s > time.monotonic())
+        abort_target_id = turn_id or (self._last_turn_id if was_playing else None)
         if turn_id:
             logger.info("Aborting turn=%s reason=%s req=%s", turn_id, reason, req_id)
             self._abort_reason = reason
+        elif abort_target_id:
+            logger.info("Flushing tail playback turn=%s reason=%s", abort_target_id, reason)
 
         if self._media_bridge is not None:
-            self._media_bridge.abort(turn_id)
+            self._media_bridge.abort(abort_target_id)
         self._ws_playback_end_s = 0.0
         self._last_spoken_frame_s = 0.0
 
@@ -266,13 +273,13 @@ class TurnManager:
                 logger.warning("STT abort_request failed turn=%s: %s", turn_id, exc)
         if req_id:
             await self._llm.abort_request(req_id)
-        if turn_id:
-            await self._renderer.abort(turn_id)
+        if abort_target_id:
+            await self._renderer.abort(abort_target_id)
             if notify:
                 await self._emit(
                     {
                         "type": "turn_aborted",
-                        "turn_id": turn_id,
+                        "turn_id": abort_target_id,
                         "reason": reason,
                         "heylook_stt_req_id": stt_req_id,
                         "heylook_request_id": req_id,
@@ -301,6 +308,7 @@ class TurnManager:
 
         turn_id = uuid.uuid4().hex[:10]
         self._active_turn_id = turn_id
+        self._last_turn_id = turn_id
         self._active_task = asyncio.create_task(
             self._run_turn(turn_id=turn_id, pcm16=pcm16, sample_rate=sample_rate, user_text=None)
         )
@@ -314,6 +322,7 @@ class TurnManager:
 
         turn_id = uuid.uuid4().hex[:10]
         self._active_turn_id = turn_id
+        self._last_turn_id = turn_id
         self._active_task = asyncio.create_task(
             self._run_turn(turn_id=turn_id, pcm16=None, sample_rate=16000, user_text=text.strip())
         )
@@ -332,6 +341,7 @@ class TurnManager:
 
         turn_id = uuid.uuid4().hex[:10]
         self._active_turn_id = turn_id
+        self._last_turn_id = turn_id
         self._active_task = asyncio.create_task(
             self._run_turn(
                 turn_id=turn_id,
@@ -357,6 +367,7 @@ class TurnManager:
 
         turn_id = uuid.uuid4().hex[:10]
         self._active_turn_id = turn_id
+        self._last_turn_id = turn_id
         self._active_task = asyncio.create_task(
             self._run_turn(
                 turn_id=turn_id,

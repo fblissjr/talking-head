@@ -120,6 +120,7 @@ const els = {
   wsCharMeta: $("ws-char-meta"),
   wsStatus: $("ws-status"),
   wsPortraitPreview: $("ws-portrait-preview"),
+  wsPortraitEmpty: $("ws-portrait-empty"),
   wsPortraitInput: $("ws-portrait-input"),
   wsFramingSelect: $("ws-framing-select"),
   wsIngestPanel: $("ws-ingest-panel"),
@@ -175,6 +176,8 @@ function setView(view) {
   els.tabWorkshopBtn.classList.toggle("active", activeView === "workshop");
   if (activeView === "workshop") {
     workshopCtrl.refreshCatalog().catch(() => {});
+  } else {
+    noteMissingPortrait();
   }
 }
 
@@ -207,6 +210,7 @@ function renderBackendPills(backends) {
 }
 
 let callNoticeTimer = null;
+const portraitNoticeShown = new Set();
 
 function setCaption(text) {
   const clean = (text || "").trim();
@@ -229,6 +233,21 @@ function showCallNotice(text, holdMs = 7000) {
   callNoticeTimer = setTimeout(() => {
     els.caption.classList.remove("visible", "notice");
   }, holdMs);
+}
+
+// A character without a portrait is drawn with the renderer's default face, which looks like
+// the wrong character. Say so once per character, on the call screen.
+function noteMissingPortrait() {
+  const c = latestCharacters.find(
+    (x) => x.slug === activeCharacterSlug || x.id === activeCharacterSlug
+  );
+  // Only while the call screen is showing: a notice spent behind the Workshop is never seen.
+  if (!c || c.portrait_url || portraitNoticeShown.has(c.id) || activeView !== "call") return;
+  portraitNoticeShown.add(c.id);
+  const name = (c.active_version || {}).name || c.display_name || "This character";
+  showCallNotice(
+    `${name} has no portrait yet, so the default face is shown. Add one in Character Studio.`
+  );
 }
 
 const audioCtrl = createAudioController({
@@ -262,6 +281,7 @@ const wsClient = createWsClient({
         renderBackendPills(msg.backends);
         xrayCtrl.applyConfigToControls(msg, { forceInputs: true });
         callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
+        noteMissingPortrait();
         els.controlsStatus.textContent = msg.loading_model
           ? `loading ${msg.loading_model}...`
           : "changes apply next turn";
@@ -299,6 +319,7 @@ const wsClient = createWsClient({
         activeCharacterSlug = msg.persona?.id || activeCharacterSlug;
         xrayCtrl.applyConfigToControls(msg);
         callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
+        noteMissingPortrait();
         xrayCtrl.logEvent(
           `Config updated: persona=${msg.persona.id}, voice=${msg.tts_voice || "default"}, env=${msg.audio_env || "speakers"}`
         );
@@ -579,6 +600,7 @@ const workshopCtrl = createWorkshopController({
       wsClient.sendJson({ type: "set_config", character_id: chars[0].id });
     }
     callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
+    noteMissingPortrait();
     loadPersonasDropdown();
   },
   onCallCharacter: () => setView("call"),

@@ -1236,6 +1236,13 @@ select:disabled {
   color: var(--muted);
 }
 
+.ws-portrait-empty {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--amber);
+}
+
 .ws-warn {
   color: var(--amber);
 }

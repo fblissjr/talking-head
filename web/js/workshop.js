@@ -449,6 +449,9 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       els.wsPortraitPreview.removeAttribute("src");
       els.wsPortraitPreview.classList.add("hidden");
     }
+    // Without a portrait the renderer draws its default face, which reads as the wrong
+    // character in a call. Say so here, where it can be fixed.
+    if (els.wsPortraitEmpty) els.wsPortraitEmpty.classList.toggle("hidden", !!char.portrait_url);
 
     showEditor(true);
     renderHeader();
@@ -696,6 +699,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         pendingPortraitCrop = whole ? null : cand.crop_meta || null;
         els.wsPortraitPreview.src = whole ? cand.full_frame_url : cand.portrait_url;
         els.wsPortraitPreview.classList.remove("hidden");
+        if (els.wsPortraitEmpty) els.wsPortraitEmpty.classList.add("hidden");
         if (els.wsIngestCandidates) {
           els.wsIngestCandidates.querySelectorAll(".ingest-thumb").forEach((el) => el.classList.remove("active"));
         }
@@ -902,6 +906,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         pendingPortraitCrop = null;
         els.wsPortraitPreview.src = pendingPortraitB64;
         els.wsPortraitPreview.classList.remove("hidden");
+        if (els.wsPortraitEmpty) els.wsPortraitEmpty.classList.add("hidden");
         if (els.wsIngestPanel) els.wsIngestPanel.classList.add("hidden");
         markDirty();
         setStatus("New portrait ready, used as it is because it could not be cropped. Press Save to keep it.", "warn");

@@ -769,7 +769,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       els.wsVoicePreviewBtn.disabled = !designOk;
       els.wsVoicePreviewBtn.textContent = designSample ? "Generate another take" : "Generate a sample";
     }
-    if (ui.designHint) ui.designHint.textContent = designSample ? "" : "Uses the greeting as the line to speak.";
+    if (ui.designHint) ui.designHint.textContent = designSample ? "" : "The sample opens with the greeting, then a line of small talk.";
 
     renderPendingVoice();
   }

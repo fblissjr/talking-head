@@ -771,6 +771,7 @@ async def test_turn_manager_barge_in_aborts_inflight_stt_request() -> None:
     from talking_head.clients.stt import STTResult
 
     stt_started = asyncio.Event()
+    stt_499 = asyncio.Event()
     stt_aborted: list[str] = []
 
     class _SlowSTT:
@@ -778,11 +779,12 @@ async def test_turn_manager_barge_in_aborts_inflight_stt_request() -> None:
             self, pcm16: bytes, *, sample_rate: int = 16000, request_id: str | None = None
         ) -> STTResult:
             stt_started.set()
-            await asyncio.sleep(10.0)
-            return STTResult(text="late", latency_ms=10.0, backend="heylook_audio", model="parakeet")
+            await stt_499.wait()
+            raise RuntimeError("STT failed (499): cancelled on server")
 
         async def abort_request(self, request_id: str) -> bool:
             stt_aborted.append(request_id)
+            stt_499.set()
             return True
 
         async def aclose(self) -> None:
@@ -810,5 +812,6 @@ async def test_turn_manager_barge_in_aborts_inflight_stt_request() -> None:
 
     assert stt_aborted == [f"th-{turn_id}-stt"]
     assert tm._active_stt_req_id is None
+    assert not any(ev.get("type") == "error" for ev in events)
     aborted_ev = next(ev for ev in events if ev.get("type") == "turn_aborted")
     assert aborted_ev["heylook_stt_req_id"] == f"th-{turn_id}-stt"

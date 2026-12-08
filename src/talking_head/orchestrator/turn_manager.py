@@ -235,13 +235,7 @@ class TurnManager:
         if self._active_metrics is not None and task is not None and not task.done():
             self._active_metrics.aborted = True
 
-        # Signal server-side STT & TTS abort before task cancellation clears in-flight IDs
-        if stt_req_id and hasattr(self._stt, "abort_request"):
-            try:
-                await self._stt.abort_request(stt_req_id)
-            except Exception as exc:
-                logger.warning("STT abort_request failed turn=%s: %s", turn_id, exc)
-
+        # Signal server-side TTS abort before task cancellation clears in-flight IDs
         tts_aborted_ids: list[str] = []
         if hasattr(self._tts, "abort_active"):
             try:
@@ -265,6 +259,11 @@ class TurnManager:
             except asyncio.CancelledError:
                 pass
 
+        if stt_req_id and hasattr(self._stt, "abort_request"):
+            try:
+                await self._stt.abort_request(stt_req_id)
+            except Exception as exc:
+                logger.warning("STT abort_request failed turn=%s: %s", turn_id, exc)
         if req_id:
             await self._llm.abort_request(req_id)
         if turn_id:

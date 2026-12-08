@@ -1138,6 +1138,23 @@ def create_orchestrator_app(
             "voice_ref_sha256": ref,
         }
         if mode == "external":
+            # An external voice is a name some other speech backend understands. It must not
+            # become a way around the ownership rules the other sources enforce: a cloned
+            # voice that belongs to a different character cannot be borrowed by naming it.
+            if (
+                vid
+                and repo.find_character_clone(str(char["id"]), vid) is None
+                and (
+                    repo.is_known_clone_name(vid)
+                    or repo.is_voice_owned_by_other_character(
+                        vid, exclude_character_id=char["id"]
+                    )
+                )
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Voice name {vid!r} belongs to another character.",
+                )
             return out, None
 
         notice: str | None = None

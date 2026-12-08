@@ -586,3 +586,38 @@ def test_keeping_a_designed_voice_registers_the_sample_that_was_heard(tmp_path: 
         assert fresh.status_code == 200, fresh.text
         assert fresh.json()["kept_previewed_sample"] is False
         assert len(takes) == 2
+
+
+# ── The external source cannot borrow another character's clone ─────────────
+
+
+def test_external_mode_cannot_name_another_characters_cloned_voice(tmp_path: Path) -> None:
+    app = _heylook_app(tmp_path)
+    with TestClient(app) as client:
+        owner = _create(client, name="Nova")
+        cloned = client.post(
+            f"/api/characters/{owner['id']}/voice",
+            json={"row_version": owner["row_version"], "voice_name": "nova_v1", "wav_b64": _wav_b64()},
+        )
+        assert cloned.status_code == 200, cloned.text
+        owner_now = cloned.json()
+
+        other = _create(client, name="Orion")
+        borrowed = client.patch(
+            f"/api/characters/{other['id']}",
+            json={"row_version": other["row_version"], "voice_mode": "external", "voice_id": "nova_v1"},
+        )
+        assert borrowed.status_code == 409, borrowed.text
+        assert _voice(client.get(f"/api/characters/{other['id']}").json())[1] != "nova_v1"
+
+        # A name nobody has cloned is still accepted, and the owner may use its own clone.
+        plain = client.patch(
+            f"/api/characters/{other['id']}",
+            json={"row_version": other["row_version"], "voice_mode": "external", "voice_id": "studio_voice_7"},
+        )
+        assert plain.status_code == 200, plain.text
+        own = client.patch(
+            f"/api/characters/{owner['id']}",
+            json={"row_version": owner_now["row_version"], "voice_mode": "external", "voice_id": "nova_v1"},
+        )
+        assert own.status_code == 200, own.text

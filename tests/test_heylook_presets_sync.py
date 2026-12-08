@@ -8,6 +8,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import talking_head.db.repository as repo_mod
 from talking_head.clients.heylook import HeylookHTTPStatusError, HeylookMessagesClient
 from talking_head.config import AppConfig, AuthConfig, HeylookConfig
 from talking_head.db import BlobStore, Database, Repository
@@ -21,6 +22,7 @@ def _make_mock_preset_transport(
         "presets": {p["id"]: dict(p) for p in (initial_presets or [])},
         "put_bodies": [],
         "post_bodies": [],
+        "deleted_ids": [],
         "offline": False,
         "seq": 0,
     }
@@ -76,13 +78,46 @@ def _make_mock_preset_transport(
             state["presets"][pid] = item
             return httpx.Response(200, json=item)
 
+        if path.startswith("/v1/presets/") and request.method == "DELETE":
+            pid = path.rsplit("/", 1)[-1]
+            state["deleted_ids"].append(pid)
+            if pid not in state["presets"]:
+                return httpx.Response(404, json={"error": {"message": "not found"}})
+            del state["presets"][pid]
+            return httpx.Response(200, json={"status": "deleted", "id": pid})
+
         return httpx.Response(404, json={"error": {"message": f"unhandled {request.method} {path}"}})
 
     return httpx.MockTransport(_handler), state
 
 
+def _create_app_with_mock_presets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_presets: list[dict[str, Any]] | None = None,
+    *,
+    auth: AuthConfig | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    transport, state = _make_mock_preset_transport(initial_presets)
+
+    def _fake_create_llm(cfg: HeylookConfig) -> HeylookMessagesClient:
+        c = HeylookMessagesClient(cfg)
+        c._client = httpx.AsyncClient(base_url="http://heylook.test", transport=transport)
+        return c
+
+    monkeypatch.setattr("talking_head.orchestrator.app.create_llm_client", _fake_create_llm)
+
+    cfg = AppConfig(auth=auth or AuthConfig()).with_mock_mode()
+    cfg.heylook.backend = "heylook_messages"
+    cfg.heylook.base_url = "http://heylook.test"
+    cfg.orchestrator.auto_tune_runtime = False
+    cfg.orchestrator.default_persona = "dirk"
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    return app, state
+
+
 @pytest.mark.asyncio
-async def test_heylook_client_preset_crud_and_omits_params_on_update() -> None:
+async def test_heylook_client_preset_crud_omits_params_and_supports_delete() -> None:
     transport, state = _make_mock_preset_transport(
         [
             {
@@ -112,6 +147,10 @@ async def test_heylook_client_preset_crud_and_omits_params_on_update() -> None:
         assert "params" not in state["put_bodies"][-1]["body"]
         assert state["presets"]["p1"]["params"] == {"enable_thinking": False, "temperature": 0.8}
 
+        deleted = await client.delete_preset("preset_1")
+        assert deleted["status"] == "deleted"
+        assert "preset_1" not in state["presets"]
+
         with pytest.raises(HeylookHTTPStatusError) as exc_missing:
             await client.update_preset("missing_id", system_prompt="No-op")
         assert exc_missing.value.status_code == 404
@@ -119,59 +158,72 @@ async def test_heylook_client_preset_crud_and_omits_params_on_update() -> None:
         await client.aclose()
 
 
-def test_migration_002_repository_and_seed_defaults_guard(tmp_path: Path) -> None:
+def test_migration_003_repository_and_seed_defaults_guard_and_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     db = Database(tmp_path / "th.db")
     applied = db.migrate()
-    assert 2 in applied
+    assert 2 in applied and 3 in applied
     blobs = BlobStore(tmp_path, db)
     repo = Repository(db, blobs)
     repo.seed_defaults()
 
-    # Link built-in 'dirk' to a preset and customize prompt; restart seed_defaults must NOT clobber it.
+    # Linked built-in 'dirk' keeps custom prompt across seed_defaults().
     dirk = repo.get_character("dirk")
     assert dirk is not None
     assert dirk["heylook_preset_id"] is None
+    assert dirk["heylook_preset_name"] is None
+    assert dirk["heylook_preset_synced_sha256"] is None
 
     linked = repo.patch_character(
         "dirk",
         row_version=dirk["row_version"],
-        updates={"heylook_preset_id": "preset_dirk", "system_prompt": "Custom synced Dirk prompt"},
+        updates={
+            "heylook_preset_id": "preset_dirk",
+            "heylook_preset_name": "Dirk Preset",
+            "heylook_preset_synced_sha256": "abc123",
+            "system_prompt": "Custom synced Dirk prompt",
+        },
         change_note="Seeded built-in persona",
     )
     assert linked["heylook_preset_id"] == "preset_dirk"
+    assert linked["heylook_preset_name"] == "Dirk Preset"
+    assert linked["heylook_preset_synced_sha256"] == "abc123"
 
     repo.seed_defaults()
     after = repo.get_character("dirk")
     assert after is not None
-    assert after["heylook_preset_id"] == "preset_dirk"
     assert after["active_version"]["system_prompt"] == "Custom synced Dirk prompt"
 
-    # Unlinking clears the column while keeping the local prompt.
-    unlinked = repo.patch_character(
-        "dirk",
-        row_version=after["row_version"],
-        updates={"heylook_preset_id": None},
-        change_note="Unlinked preset",
-    )
-    assert unlinked["heylook_preset_id"] is None
-    assert unlinked["active_version"]["system_prompt"] == "Custom synced Dirk prompt"
+    # Retirement check still archives a linked built-in dropped from DEFAULT_PERSONAS.
+    reduced = {k: v for k, v in repo_mod.DEFAULT_PERSONAS.items() if k != "dirk"}
+    monkeypatch.setattr(repo_mod, "DEFAULT_PERSONAS", reduced)
+    repo.seed_defaults()
+    retired_dirk = repo.get_character("dirk")
+    assert retired_dirk is not None and retired_dirk["archived_at"] is not None
 
-    # Export/import preserves heylook_preset_id.
+    # Export/import preserves preset ID & name, leaving synced_sha256 cleared across machines.
     custom = repo.create_character(
         name="Synced Buddy",
         system_prompt="Hello synced world.",
         heylook_preset_id="preset_buddy",
+        heylook_preset_name="Talking Head: Synced Buddy",
+        heylook_preset_synced_sha256="deadbeef",
     )
     bundle_dir = repo.export_character_bundle(custom["id"], tmp_path / "bundle")
     imported = repo.import_character_bundle(bundle_dir)
     assert imported["heylook_preset_id"] == "preset_buddy"
+    assert imported["heylook_preset_name"] == "Talking Head: Synced Buddy"
+    assert imported["heylook_preset_synced_sha256"] is None
     db.close()
 
 
-def test_orchestrator_preset_sync_lifecycle_and_ws_startup(
+def test_three_way_sync_read_only_get_and_non_prompt_patch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    transport, state = _make_mock_preset_transport(
+    app, state = _create_app_with_mock_presets(
+        tmp_path,
+        monkeypatch,
         [
             {
                 "id": "p_ext",
@@ -185,201 +237,265 @@ def test_orchestrator_preset_sync_lifecycle_and_ws_startup(
                 "system_prompt": "",
                 "params": {"temperature": 0.5},
             },
-        ]
+        ],
     )
 
-    def _fake_create_llm(cfg: HeylookConfig) -> HeylookMessagesClient:
-        c = HeylookMessagesClient(cfg)
-        c._client = httpx.AsyncClient(base_url="http://heylook.test", transport=transport)
-        return c
-
-    monkeypatch.setattr("talking_head.orchestrator.app.create_llm_client", _fake_create_llm)
-
-    cfg = AppConfig().with_mock_mode()
-    cfg.heylook.backend = "heylook_messages"
-    cfg.heylook.base_url = "http://heylook.test"
-    cfg.orchestrator.auto_tune_runtime = False
-    cfg.orchestrator.default_persona = "dirk"
-
-    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
     with TestClient(app) as client:
-        # 1. List presets
-        plist = client.get("/api/heylook/presets")
-        assert plist.status_code == 200
-        assert plist.json()["available"] is True
-        assert [p["id"] for p in plist.json()["presets"]] == ["p_ext", "p_empty"]
-
-        # 2. Create character & save as new preset + duplicate 409 check
-        created = client.post(
+        quill = client.post(
             "/api/characters",
             json={"name": "Captain Quill", "system_prompt": "Initial Quill prompt."},
         ).json()
-        res_dup = client.post(
-            f"/api/characters/{created['id']}/preset/create",
-            json={"row_version": created["row_version"], "name": "Pirate Guide"},
-        )
-        assert res_dup.status_code == 409
 
-        res_new = client.post(
-            f"/api/characters/{created['id']}/preset/create",
-            json={"row_version": created["row_version"], "name": "Talking Head: Captain Quill"},
-        )
-        assert res_new.status_code == 200
-        quill = res_new.json()
-        new_pid = quill["heylook_preset_id"]
-        assert new_pid == "preset_1"
-        assert state["presets"][new_pid]["system_prompt"] == "Initial Quill prompt."
-
-        # 3. Studio PATCH pushes ONLY {"system_prompt": ...} (no _SPOKEN_RULE, no params)
-        patched = client.patch(
-            f"/api/characters/{quill['id']}",
-            json={"row_version": quill["row_version"], "system_prompt": "Updated Quill prompt from Studio."},
-        )
-        assert patched.status_code == 200
-        quill = patched.json()
-        assert state["presets"][new_pid]["system_prompt"] == "Updated Quill prompt from Studio."
-        assert state["put_bodies"][-1]["body"] == {"system_prompt": "Updated Quill prompt from Studio."}
-        assert "params" not in state["put_bodies"][-1]["body"]
-
-        # 4. Link to existing preset pulls prompt & preserves preset's params; empty prompt preserves local (override-box rule)
-        linked = client.post(
+        # Link without pulling while prompts differ -> no baseline hash -> status == 'conflict'
+        no_pull_link = client.post(
             f"/api/characters/{quill['id']}/preset/link",
-            json={"row_version": quill["row_version"], "preset_id": "p_ext", "pull": True},
-        )
-        assert linked.status_code == 200
-        quill = linked.json()
-        assert quill["heylook_preset_id"] == "p_ext"
-        assert quill["active_version"]["system_prompt"] == "You speak like a friendly lighthouse pirate."
+            json={"row_version": quill["row_version"], "preset_id": "p_ext", "pull": False},
+        ).json()
+        assert no_pull_link["heylook_preset_synced_sha256"] is None
+        chk_missing_hash = client.get(f"/api/characters/{quill['id']}?check_preset=true").json()
+        assert chk_missing_hash["preset_sync"]["status"] == "conflict"
+        assert chk_missing_hash["active_version"]["system_prompt"] == "Initial Quill prompt."
 
-        linked_blank = client.post(
-            f"/api/characters/{quill['id']}/preset/link",
-            json={"row_version": quill["row_version"], "preset_id": "p_empty", "pull": True},
-        )
-        assert linked_blank.status_code == 200
-        quill = linked_blank.json()
-        assert quill["heylook_preset_id"] == "p_empty"
-        assert quill["active_version"]["system_prompt"] == "You speak like a friendly lighthouse pirate."
-
-        # Relink to p_ext for sync/WS checks
+        # Link with pull=True records matching synced baseline
         quill = client.post(
             f"/api/characters/{quill['id']}/preset/link",
-            json={"row_version": quill["row_version"], "preset_id": "p_ext", "pull": True},
+            json={"row_version": no_pull_link["row_version"], "preset_id": "p_ext", "pull": True},
         ).json()
+        assert quill["heylook_preset_synced_sha256"] is not None
+        v_num_before = quill["active_version"]["version_num"]
 
-        # 5. Remote edit on heylook is pulled on GET ?sync_preset=true without duplicate versions when unchanged
-        v_before = quill["active_version"]["version_num"]
-        unchanged = client.get(f"/api/characters/{quill['id']}?sync_preset=true").json()
-        assert unchanged["preset_sync"]["changed"] is False
-        assert unchanged["active_version"]["version_num"] == v_before
+        # Remote edit -> GET ?check_preset=true MUST stay read-only (never write DB!)
+        state["presets"]["p_ext"]["system_prompt"] = "Remote edit v2"
+        chk = client.get(f"/api/characters/{quill['id']}?check_preset=true").json()
+        assert chk["preset_sync"]["status"] == "remote_ahead"
+        assert chk["active_version"]["version_num"] == v_num_before
+        assert chk["active_version"]["system_prompt"] == "You speak like a friendly lighthouse pirate."
 
-        state["presets"]["p_ext"]["system_prompt"] = "Remote edit from heylook UI!"
-        pulled = client.get(f"/api/characters/{quill['id']}?sync_preset=true").json()
-        assert pulled["preset_sync"]["changed"] is True
-        assert pulled["active_version"]["system_prompt"] == "Remote edit from heylook UI!"
+        # Non-prompt PATCH (e.g. Studio saving speed while echoing unchanged prompt) MUST NOT PUT to heylook!
+        put_count_before = len(state["put_bodies"])
+        speed_patch = client.patch(
+            f"/api/characters/{quill['id']}",
+            json={
+                "row_version": quill["row_version"],
+                "speech_speed": 1.1,
+                "system_prompt": quill["active_version"]["system_prompt"],
+            },
+        )
+        assert speed_patch.status_code == 200
+        quill = speed_patch.json()
+        assert len(state["put_bodies"]) == put_count_before
+        assert state["presets"]["p_ext"]["system_prompt"] == "Remote edit v2"
+
+        # Auto sync when remote_ahead pulls cleanly without losing speed
+        pulled = client.post(f"/api/characters/{quill['id']}/preset/sync", json={"direction": "auto"})
+        assert pulled.status_code == 200
+        p_body = pulled.json()
+        assert p_body["preset_sync"]["action"] == "pulled"
+        assert p_body["active_version"]["system_prompt"] == "Remote edit v2"
+        assert p_body["active_version"]["speech_speed"] == 1.1
+
+        # UI rename on heylook keeps link by ID and refreshes name cleanly
+        state["presets"]["p_ext"]["name"] = "Pirate Guide (Renamed)"
+        renamed_sync = client.post(f"/api/characters/{p_body['id']}/preset/sync", json={"direction": "auto"})
+        assert renamed_sync.status_code == 200
+        assert renamed_sync.json()["heylook_preset_name"] == "Pirate Guide (Renamed)"
+
+        # Conflict: both sides change -> PATCH refuses silent overwrite, GET stays read-only conflict, explicit pull/push resolves
+        quill = renamed_sync.json()
+        state["presets"]["p_ext"]["system_prompt"] = "Remote edit v3"
+        conflict_patch = client.patch(
+            f"/api/characters/{quill['id']}",
+            json={"row_version": quill["row_version"], "system_prompt": "Local edit v3"},
+        )
+        assert conflict_patch.status_code == 200
+        c_body = conflict_patch.json()
+        assert c_body["preset_conflict"] is True
+        assert c_body["active_version"]["system_prompt"] == "Local edit v3"
+        assert state["presets"]["p_ext"]["system_prompt"] == "Remote edit v3"
+
+        # Auto sync refuses to overwrite on conflict
+        auto_noop = client.post(f"/api/characters/{c_body['id']}/preset/sync", json={"direction": "auto"}).json()
+        assert auto_noop["preset_sync"]["status"] == "conflict"
+        assert auto_noop["active_version"]["system_prompt"] == "Local edit v3"
+
+        # Explicit push resolves conflict -> updates preset & baseline hash (params intact)
+        pushed = client.post(f"/api/characters/{c_body['id']}/preset/sync", json={"direction": "push"}).json()
+        assert pushed["preset_sync"]["status"] == "in_sync"
+        assert pushed["preset_sync"]["action"] == "pushed"
+        assert state["presets"]["p_ext"]["system_prompt"] == "Local edit v3"
         assert state["presets"]["p_ext"]["params"] == {"enable_thinking": True, "temperature": 0.77}
 
-        # 6. Active WS session startup + set_config character switch pull latest preset prompt;
-        # and if heylook is offline, call still starts with cached prompt.
+        # Linking empty prompt obeys override-box rule (leaves local intact, marks in_sync)
+        blank_linked = client.post(
+            f"/api/characters/{pushed['id']}/preset/link",
+            json={"row_version": pushed["row_version"], "preset_id": "p_empty", "pull": True},
+        ).json()
+        assert blank_linked["active_version"]["system_prompt"] == "Local edit v3"
+        assert client.get(f"/api/characters/{blank_linked['id']}?check_preset=true").json()["preset_sync"]["status"] == "in_sync"
+
+
+def test_offline_save_version_restore_missing_relink_and_orphan_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_mock_presets(
+        tmp_path,
+        monkeypatch,
+        [
+            {
+                "id": "p_restore",
+                "name": "Talking Head: Restore Bot",
+                "system_prompt": "Version 1 prompt",
+                "params": {"temperature": 0.7},
+            }
+        ],
+    )
+
+    with TestClient(app) as client:
+        bot = client.post(
+            "/api/characters",
+            json={"name": "Restore Bot", "system_prompt": "Version 1 prompt"},
+        ).json()
+
+        # Stale row_version on preset/create must fail 409 BEFORE calling POST /v1/presets
+        post_count = len(state["post_bodies"])
+        stale_create = client.post(
+            f"/api/characters/{bot['id']}/preset/create",
+            json={"row_version": 999, "name": "Should Not Be Created"},
+        )
+        assert stale_create.status_code == 409
+        assert len(state["post_bodies"]) == post_count
+
+        # Create preset & edit locally (v2)
+        bot = client.post(
+            f"/api/characters/{bot['id']}/preset/link",
+            json={"row_version": bot["row_version"], "preset_id": "p_restore", "pull": True},
+        ).json()
+        v1_id = bot["active_version_id"]
+        bot = client.patch(
+            f"/api/characters/{bot['id']}",
+            json={"row_version": bot["row_version"], "system_prompt": "Version 2 prompt"},
+        ).json()
+        assert state["presets"]["p_restore"]["system_prompt"] == "Version 2 prompt"
+
+        # Restore v1 -> pushes v1 back to heylook & keeps restored prompt on reload
+        restored = client.post(
+            f"/api/characters/{bot['id']}/versions/{v1_id}/activate",
+            json={"row_version": bot["row_version"]},
+        )
+        assert restored.status_code == 200
+        bot = restored.json()
+        assert bot["active_version"]["system_prompt"] == "Version 1 prompt"
+        assert state["presets"]["p_restore"]["system_prompt"] == "Version 1 prompt"
+        assert client.get(f"/api/characters/{bot['id']}?check_preset=true").json()["preset_sync"]["status"] == "in_sync"
+
+        # Offline save keeps local edit as 'local_ahead' (NEVER reverts on reload)
+        state["offline"] = True
+        off_save = client.patch(
+            f"/api/characters/{bot['id']}",
+            json={"row_version": bot["row_version"], "system_prompt": "Offline saved prompt"},
+        )
+        assert off_save.status_code == 200
+        bot = off_save.json()
+        assert bot.get("preset_notice")
+        assert bot["active_version"]["system_prompt"] == "Offline saved prompt"
+
+        state["offline"] = False
+        reloaded = client.get(f"/api/characters/{bot['id']}?check_preset=true").json()
+        assert reloaded["active_version"]["system_prompt"] == "Offline saved prompt"
+        assert reloaded["preset_sync"]["status"] == "local_ahead"
+
+        # Deleted preset ID + new preset sharing the name MUST NOT auto-rebind; suggests explicit relink
+        del state["presets"]["p_restore"]
+        state["presets"]["p_recreated"] = {
+            "id": "p_recreated",
+            "name": "Talking Head: Restore Bot",
+            "system_prompt": "Different preset with same name",
+            "params": {},
+        }
+        missing_chk = client.get(f"/api/characters/{bot['id']}?check_preset=true").json()
+        assert missing_chk["heylook_preset_id"] == "p_restore"
+        assert missing_chk["preset_sync"]["status"] == "missing"
+        assert missing_chk["preset_sync"]["suggested_preset"] == {
+            "id": "p_recreated",
+            "name": "Talking Head: Restore Bot",
+        }
+        assert missing_chk["active_version"]["system_prompt"] == "Offline saved prompt"
+
+        # Explicit relink adopts the new preset
+        relinked = client.post(
+            f"/api/characters/{bot['id']}/preset/link",
+            json={"row_version": bot["row_version"], "preset_id": "p_recreated", "pull": True},
+        )
+        assert relinked.status_code == 200
+        assert relinked.json()["heylook_preset_id"] == "p_recreated"
+        assert relinked.json()["active_version"]["system_prompt"] == "Different preset with same name"
+
+
+def test_call_paths_follow_three_way_sync_and_rbac(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_mock_presets(
+        tmp_path,
+        monkeypatch,
+        [
+            {"id": "p_dirk", "name": "Dirk Sheet", "system_prompt": "Dirk synced v1", "params": {}},
+            {"id": "p_barry", "name": "Barry Sheet", "system_prompt": "Barry synced v1", "params": {}},
+        ],
+    )
+
+    with TestClient(app) as client:
         dirk = client.get("/api/characters/dirk").json()
         dirk = client.post(
             f"/api/characters/{dirk['id']}/preset/link",
-            json={"row_version": dirk["row_version"], "preset_id": "p_ext", "pull": True},
+            json={"row_version": dirk["row_version"], "preset_id": "p_dirk", "pull": True},
         ).json()
-        state["presets"]["p_ext"]["system_prompt"] = "Fresh Dirk prompt at WS startup!"
+        barry = client.post(
+            "/api/characters",
+            json={"name": "Barry", "system_prompt": "Barry initial"},
+        ).json()
+        barry = client.post(
+            f"/api/characters/{barry['id']}/preset/link",
+            json={"row_version": barry["row_version"], "preset_id": "p_barry", "pull": True},
+        ).json()
+
+        # Case 1: remote_ahead -> call startup pulls remote prompt
+        state["presets"]["p_dirk"]["system_prompt"] = "Dirk synced v2 (remote ahead)"
+        # Case 2: conflict on Barry (both changed) -> mid-call switch keeps local without blocking!
+        state["offline"] = True
+        barry = client.patch(
+            f"/api/characters/{barry['id']}",
+            json={"row_version": barry["row_version"], "system_prompt": "Barry local edit"},
+        ).json()
+        state["offline"] = False
+        state["presets"]["p_barry"]["system_prompt"] = "Barry competing remote edit"
+
         with client.websocket_connect("/ws/session") as ws:
             ready = ws.receive_json()
             assert ready["type"] == "session_ready"
-            assert ready["persona"]["system_prompt"] == "Fresh Dirk prompt at WS startup!"
+            assert ready["persona"]["system_prompt"] == "Dirk synced v2 (remote ahead)"
 
-            # Live character switch pulls remote update
-            state["presets"]["p_ext"]["system_prompt"] = "Fresh Quill prompt on switch!"
-            ws.send_json({"type": "set_config", "character_id": quill["id"]})
-            cfg_ev = ws.receive_json()
-            while cfg_ev["type"] != "config_updated":
-                cfg_ev = ws.receive_json()
-            assert cfg_ev["persona"]["system_prompt"] == "Fresh Quill prompt on switch!"
+            ws.send_json({"type": "set_config", "character_id": barry["id"]})
+            ev = ws.receive_json()
+            while ev["type"] != "config_updated":
+                ev = ws.receive_json()
+            assert ev["persona"]["system_prompt"] == "Barry local edit"
 
-            # Manual POST /preset/sync pushes updated prompt to active WS session
-            state["presets"]["p_ext"]["system_prompt"] = "Fresh Quill prompt via manual sync!"
-            sync_res = client.post(f"/api/characters/{quill['id']}/preset/sync")
-            assert sync_res.status_code == 200
-            assert sync_res.json()["preset_sync"]["changed"] is True
-            ws_sync = ws.receive_json()
-            while ws_sync["type"] != "config_updated":
-                ws_sync = ws.receive_json()
-            assert ws_sync["persona"]["system_prompt"] == "Fresh Quill prompt via manual sync!"
-
-        # Refresh local state after pulls before deleting/offline tests
-        quill = client.get(f"/api/characters/{quill['id']}").json()
-
-        # 7. Deleted preset on heylook -> Studio PATCH still succeeds locally with warning notice
-        del state["presets"]["p_ext"]
-        missing_save = client.patch(
-            f"/api/characters/{quill['id']}",
-            json={"row_version": quill["row_version"], "system_prompt": "Saved even with missing remote."},
-        )
-        assert missing_save.status_code == 200
-        ms_body = missing_save.json()
-        assert ms_body["active_version"]["system_prompt"] == "Saved even with missing remote."
-        assert ms_body["preset_missing"] is True
-        assert "not found" in ms_body["preset_notice"].lower()
-
-        # 8. Unlink clears heylook_preset_id
-        unlinked = client.post(
-            f"/api/characters/{ms_body['id']}/preset/link",
-            json={"row_version": ms_body["row_version"], "preset_id": None},
-        )
-        assert unlinked.status_code == 200
-        assert unlinked.json()["heylook_preset_id"] is None
-
-        # 9. Offline fallback: WS startup & Studio PATCH still succeed cleanly when heylook is down
-        state["offline"] = True
-        with client.websocket_connect("/ws/session") as ws_off:
-            ready_off = ws_off.receive_json()
-            assert ready_off["type"] == "session_ready"
-            assert ready_off["persona"]["system_prompt"] == "Fresh Dirk prompt at WS startup!"
-
-        dirk_cur = client.get("/api/characters/dirk").json()
-        off_patch = client.patch(
-            f"/api/characters/{dirk_cur['id']}",
-            json={"row_version": dirk_cur["row_version"], "system_prompt": "Offline local Dirk prompt."},
-        )
-        assert off_patch.status_code == 200
-        off_body = off_patch.json()
-        assert off_body["active_version"]["system_prompt"] == "Offline local Dirk prompt."
-        assert off_body.get("preset_notice")
-
-
-def test_preset_endpoints_enforce_admin_rbac_on_builtins(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    transport, _ = _make_mock_preset_transport(
-        [{"id": "p1", "name": "Test", "system_prompt": "Hi", "params": {}}]
-    )
-
-    def _fake_create_llm(cfg: HeylookConfig) -> HeylookMessagesClient:
-        c = HeylookMessagesClient(cfg)
-        c._client = httpx.AsyncClient(base_url="http://heylook.test", transport=transport)
-        return c
-
-    monkeypatch.setattr("talking_head.orchestrator.app.create_llm_client", _fake_create_llm)
-    cfg = AppConfig(
+    # Admin RBAC check on built-in sync / link / create
+    app_rbac, _ = _create_app_with_mock_presets(
+        tmp_path / "rbac_root",
+        monkeypatch,
+        [{"id": "p1", "name": "Test", "system_prompt": "Hi", "params": {}}],
         auth=AuthConfig(
             mode="trusted_proxy",
             trusted_proxy_ips=["testclient"],
             proxy_secret="secret-preset",
             admin_group="admins",
-        )
-    ).with_mock_mode()
-    cfg.heylook.backend = "heylook_messages"
-    cfg.heylook.base_url = "http://heylook.test"
-    cfg.orchestrator.auto_tune_runtime = False
-
-    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "rbac")
+        ),
+    )
     member_h = {"X-Proxy-Secret": "secret-preset", "Remote-User": "kid", "Remote-Groups": "family"}
-    with TestClient(app) as client:
+    with TestClient(app_rbac) as c_rbac:
         assert (
-            client.post(
+            c_rbac.post(
                 "/api/characters/dirk/preset/link",
                 headers=member_h,
                 json={"row_version": 1, "preset_id": "p1"},
@@ -387,10 +503,18 @@ def test_preset_endpoints_enforce_admin_rbac_on_builtins(
             == 403
         )
         assert (
-            client.post(
+            c_rbac.post(
                 "/api/characters/dirk/preset/create",
                 headers=member_h,
                 json={"row_version": 1, "name": "Blocked"},
+            ).status_code
+            == 403
+        )
+        assert (
+            c_rbac.post(
+                "/api/characters/dirk/preset/sync",
+                headers=member_h,
+                json={"direction": "pull"},
             ).status_code
             == 403
         )

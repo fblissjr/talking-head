@@ -10,6 +10,30 @@ A live turn's system prompt is assembled in layers by `build_system_prompt`:
 Character sheets describe identity and voice only. Reply length and spoken formatting live in
 the shared layer so that one edit changes every character, including ones written in the
 Workshop, and so that a character sheet cannot accidentally opt out of them.
+
+Syncing sheets via `heylook presets sync --insert-md`
+-----------------------------------------------------
+When managing character sheets in Markdown and pushing them to `heylook` with
+`heylook presets sync --insert-md ...`, split shared blocks cleanly:
+
+- Good for `--insert-md` (persona, shared cast lore, and house style):
+  - House/family tone: "Callers may be kids or adults at home; keep humor warm,
+    playful, and family-friendly."
+  - Shared cast lore (helps Banter mode): "You live in the same quirky neighborhood
+    as Dirk, Barry, Babushka Olga, and Ms. Sterling."
+  - Conversational craft: "Never open with AI filler like 'Great question!' or
+    'Certainly!'; react directly like a real person."
+
+- Leave OUT of `--insert-md` (injected dynamically at call time by `build_system_prompt`):
+  - Spoken length / format ("Reply in 1-2 sentences, no lists, emoji, or `*asterisks*`")
+    — `VOICE_CALL_RULES` already adds this; duplicating it wastes tokens and makes the
+    preset awkward in `heylook`'s text chat UI.
+  - Opening mood tags ("Start every reply with `[warm]`, `[amused]`, `[whisper]`...")
+    — contradicts `VOICE_CALL_RULES` ("no brackets") whenever `dynamic_emotion_instruct`
+    is off or the character uses a cloned/designed voice, risking TTS speaking tags aloud.
+  - Webcam instructions ("You can see the caller on camera...") — `CAMERA_RULES` is
+    attached only while the camera is active.
+  - Per-caller memories — stored per profile in `character_memories` (`MEMORY_HEADER`).
 """
 
 from __future__ import annotations

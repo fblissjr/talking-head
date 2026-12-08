@@ -307,7 +307,7 @@
               <div class="wire-block ws-preset-box" id="ws-preset-box">
                 <div class="ws-preset-head">
                   <div class="wire-title">heylook preset</div>
-                  <span class="ws-hint">Sync this character's instructions with a heylook preset.</span>
+                  <span class="ws-hint">Sync this character's instructions with a heylook preset. Keep presets to who they are (call length, spoken format, mood, and camera rules are added automatically).</span>
                 </div>
                 <div class="ws-preset-row">
                   <select id="ws-preset-select" class="env-select"></select>
@@ -315,6 +315,11 @@
                   <button class="btn btn-ghost btn-sm hidden" id="ws-preset-sync-btn" type="button">Sync</button>
                   <button class="btn btn-ghost btn-sm hidden" id="ws-preset-unlink-btn" type="button">Unlink</button>
                   <button class="btn btn-ghost btn-sm" id="ws-preset-create-btn" type="button">Save as new preset</button>
+                </div>
+                <div class="ws-preset-row hidden" id="ws-preset-resolve-row">
+                  <button class="btn btn-ghost btn-sm hidden" id="ws-preset-pull-btn" type="button">Pull from heylook</button>
+                  <button class="btn btn-ghost btn-sm hidden" id="ws-preset-push-btn" type="button">Push local to heylook</button>
+                  <button class="btn btn-primary btn-sm hidden" id="ws-preset-relink-btn" type="button">Relink to preset</button>
                 </div>
                 <div class="ws-preset-row hidden" id="ws-preset-create-row">
                   <input type="text" id="ws-preset-new-name" placeholder="Talking Head: Name" />

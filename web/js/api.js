@@ -80,8 +80,8 @@ export function fetchCharacters() {
   return reqJson("/api/characters");
 }
 
-export function fetchCharacter(characterId, { syncPreset = false } = {}) {
-  const qs = syncPreset ? "?sync_preset=true" : "";
+export function fetchCharacter(characterId, { checkPreset = false } = {}) {
+  const qs = checkPreset ? "?check_preset=true" : "";
   return reqJson(`/api/characters/${encodeURIComponent(characterId)}${qs}`);
 }
 
@@ -105,9 +105,11 @@ export function createCharacterPreset(characterId, payload) {
   });
 }
 
-export function syncCharacterPreset(characterId) {
+export function syncCharacterPreset(characterId, payload = {}) {
   return reqJson(`/api/characters/${encodeURIComponent(characterId)}/preset/sync`, {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
   });
 }
 

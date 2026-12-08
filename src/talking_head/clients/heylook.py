@@ -911,6 +911,20 @@ class HeylookMessagesClient:
         body = resp.json() if resp.content else {}
         return body if isinstance(body, dict) else {"result": body}
 
+    async def delete_preset(
+        self, preset_id: str, *, timeout_seconds: float = 10.0
+    ) -> dict[str, Any]:
+        """Delete a preset via DELETE /v1/presets/{id}."""
+        clean_id = preset_id.strip()
+        if not clean_id:
+            raise ValueError("Preset ID must not be empty")
+        path = f"/v1/presets/{quote(clean_id, safe='')}"
+        resp = await self._client.delete(path, timeout=float(timeout_seconds))
+        if resp.status_code >= 400:
+            raise self._format_http_error(path, resp.status_code, resp.text)
+        body = resp.json() if resp.content else {"status": "deleted", "id": clean_id}
+        return body if isinstance(body, dict) else {"result": body}
+
     async def plan_image_sizes(
         self,
         model_id: str,

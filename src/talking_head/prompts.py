@@ -14,10 +14,40 @@ Workshop, and so that a character sheet cannot accidentally opt out of them.
 
 from __future__ import annotations
 
+import re
 from typing import Iterable
 
 # Upper bound on remembered facts appended to the system prompt.
 MAX_MEMORY_FACTS = 12
+
+# Per-reply vocal mood palette for Qwen3-TTS CustomVoice `instruct` steering.
+MOOD_INSTRUCT_MAP: dict[str, str] = {
+    "neutral": "",
+    "warm": "warm, upbeat, smiling gently",
+    "amused": "amused, with a light chuckle and playful warmth",
+    "laughing": "laughing warmly with bright, delighted energy",
+    "excited": "excited, lively, enthusiastic, with a slightly brisk pace",
+    "surprised": "genuinely surprised with a bright reactive lift",
+    "curious": "curious and engaged, with a warm upward inflection",
+    "whisper": "in a hushed, soft conspiratorial whisper, close to the mic",
+    "sympathetic": "gentle, soft, empathetic, unhurried and caring",
+    "serious": "calm, steady, grounded, with lower energy",
+    "confused": "puzzled, hesitating slightly, earnestly trying to figure it out",
+}
+MOOD_TAGS: tuple[str, ...] = tuple(MOOD_INSTRUCT_MAP.keys())
+_MOOD_TAG_CANDIDATE_RE = re.compile(r"[a-z_-]{1,20}")
+
+_PLAIN_SPOKEN_RULE = (
+    "- Use plain spoken words only. No lists, headings, asterisks, emoji, stage directions or "
+    "bracketed sound effects: the synthesiser would read them out or stumble. Show a feeling "
+    "through what you say, not by describing an action."
+)
+_EXPRESSIVE_SPOKEN_RULE = (
+    "- Start every reply with one mood tag in square brackets from this list: "
+    + ", ".join(f"[{t}]" for t in MOOD_TAGS)
+    + ". After that opening tag, use plain spoken words only — no other brackets, lists, "
+    "headings, asterisks, emoji, or stage directions: the synthesiser would read them out or stumble."
+)
 
 VOICE_CALL_RULES = """\
 How to talk on this call
@@ -55,12 +85,127 @@ MEMORY_HEADER = (
 )
 
 
+def build_voice_call_rules(*, expressive_voice: bool = False) -> str:
+    """Return shared live-call rules, optionally carving out the opening mood tag."""
+    if not expressive_voice:
+        return VOICE_CALL_RULES
+    return VOICE_CALL_RULES.replace(_PLAIN_SPOKEN_RULE, _EXPRESSIVE_SPOKEN_RULE, 1)
+
+
+def compose_tts_instruct(base_instruct: str, mood: str | None, *, max_chars: int = 512) -> str:
+    """Blend a per-turn vocal mood onto a character's base CustomVoice `tts_instruct`."""
+    limit = max(1, int(max_chars))
+    key = (mood or "").strip().lower()
+    phrase = MOOD_INSTRUCT_MAP.get(key, "")
+    base = (base_instruct or "").strip()
+    if not phrase:
+        return base[:limit] if base else ""
+    if base:
+        composed = f"{base.rstrip('. ')}. Deliver this line {phrase}."
+    else:
+        composed = f"Deliver this line {phrase}."
+    return composed[:limit]
+
+
+class MoodPrefixParser:
+    """Zero-stall streaming parser for a single opening `[mood]` tag at reply start.
+
+    Buffer only while leading whitespace or `[...` is incomplete (capped at `max_prefix_chars`).
+    Any reply not opening with `[` passes through immediately on token 1 (0 ms added latency).
+    """
+
+    def __init__(self, *, max_prefix_chars: int = 24) -> None:
+        self.max_prefix_chars = max_prefix_chars
+        self.resolved: bool = False
+        self.mood: str = "neutral"
+        self.raw_tag: str | None = None
+        self.tag_present: bool = False
+        self._buf: str = ""
+        self._strip_next_ws: bool = False
+
+    def push(self, delta: str) -> str:
+        """Consume one LLM text delta and return spoken text with any opening mood tag stripped."""
+        if not delta:
+            return ""
+        if self.resolved:
+            if self._strip_next_ws:
+                trimmed = delta.lstrip(" \t")
+                if trimmed:
+                    self._strip_next_ws = False
+                return trimmed
+            return delta
+
+        self._buf += delta
+        stripped = self._buf.lstrip()
+        if not stripped:
+            if len(self._buf) >= self.max_prefix_chars:
+                self.resolved = True
+                out = self._buf
+                self._buf = ""
+                return out
+            return ""
+
+        if not stripped.startswith("["):
+            self.resolved = True
+            self.mood = "neutral"
+            self.tag_present = False
+            out = self._buf
+            self._buf = ""
+            return out
+
+        if "]" in stripped:
+            close_idx = stripped.index("]")
+            inside = stripped[1:close_idx].strip().lower()
+            if inside in MOOD_INSTRUCT_MAP or _MOOD_TAG_CANDIDATE_RE.fullmatch(inside):
+                self.resolved = True
+                self.tag_present = True
+                self.raw_tag = inside
+                self.mood = inside if inside in MOOD_INSTRUCT_MAP else "neutral"
+                rest = stripped[close_idx + 1 :]
+                self._buf = ""
+                if rest:
+                    rest = rest.lstrip(" \t")
+                    self._strip_next_ws = rest == ""
+                else:
+                    self._strip_next_ws = True
+                return rest
+            self.resolved = True
+            self.mood = "neutral"
+            self.tag_present = False
+            out = self._buf
+            self._buf = ""
+            return out
+
+        if "\n" in stripped or len(stripped) >= self.max_prefix_chars:
+            self.resolved = True
+            self.mood = "neutral"
+            self.tag_present = False
+            out = self._buf
+            self._buf = ""
+            return out
+
+        return ""
+
+    def flush(self) -> str:
+        """Release any held prefix if the LLM stream ends before resolving a tag."""
+        if self.resolved or not self._buf:
+            self.resolved = True
+            return ""
+        self.resolved = True
+        self.mood = "neutral"
+        self.tag_present = False
+        out = self._buf
+        self._buf = ""
+        return out
+
+
 def build_system_prompt(
     character_sheet: str,
     *,
     memories: Iterable[str] = (),
     camera_on: bool = False,
     dumb_mode: bool = False,
+    expressive_voice: bool = False,
 ) -> str:
     """Assemble the layered system prompt for one live turn.
 
@@ -70,7 +215,7 @@ def build_system_prompt(
     parts = [character_sheet.strip()]
     if dumb_mode:
         parts.append(DUMB_AI_MODE_RULES)
-    parts.append(VOICE_CALL_RULES)
+    parts.append(build_voice_call_rules(expressive_voice=expressive_voice))
     if camera_on:
         parts.append(CAMERA_RULES)
     facts = [str(f).strip() for f in memories if str(f).strip()][:MAX_MEMORY_FACTS]

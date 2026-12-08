@@ -59,6 +59,7 @@ const els = {
   chipRenderMs: $("chip-render-ms"),
   chipVram: $("chip-vram"),
   chipClauses: $("chip-clauses"),
+  chipMood: $("chip-mood"),
   personaSelect: $("persona-select"),
   llmModelSelect: $("llm-model-select"),
   llmModelHint: $("llm-model-hint"),
@@ -97,6 +98,8 @@ const els = {
   visionModeSelect: $("vision-mode-select"),
   inpaintBoxToggle: $("inpaint-box-toggle"),
   dumbModeToggle: $("dumb-mode-toggle"),
+  moodSteeringToggle: $("mood-steering-toggle"),
+  moodSteeringField: $("mood-steering-field"),
   systemPrompt: $("system-prompt"),
   rmsFill: $("rms-fill"),
   wireStt: $("wire-stt"),
@@ -369,6 +372,7 @@ const wsClient = createWsClient({
           els.wireSpoken.textContent = "";
           els.clauseList.innerHTML = "";
           els.chipClauses.textContent = "0";
+          if (els.chipMood) els.chipMood.textContent = "--";
         }
         if (msg.vision_preview_b64) {
           els.wireVisionImg.src = `data:image/jpeg;base64,${msg.vision_preview_b64}`;
@@ -411,6 +415,7 @@ const wsClient = createWsClient({
           els.wireSpoken.textContent = "";
           els.clauseList.innerHTML = "";
           els.chipClauses.textContent = "0";
+          if (els.chipMood) els.chipMood.textContent = "--";
         }
         // The X-Ray pane shows text as the model writes it. The caption over the portrait is
         // driven by playback instead (caption_cue / caption_show below), so it never runs
@@ -458,6 +463,15 @@ const wsClient = createWsClient({
         pill.className = "clause-pill";
         pill.textContent = `#${msg.clause_index + 1}: ${msg.text}`;
         els.clauseList.appendChild(pill);
+        break;
+      }
+
+      case "vocal_cue": {
+        const mood = msg.mood || "neutral";
+        if (els.chipMood) els.chipMood.textContent = mood;
+        xrayCtrl.logEvent(
+          `Vocal mood: ${mood}${msg.steered ? " (steered)" : ""}${msg.raw_tag && msg.raw_tag !== mood ? ` [tag=${msg.raw_tag}]` : ""}`
+        );
         break;
       }
 

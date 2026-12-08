@@ -97,6 +97,9 @@ class TTSConfig(BaseModel):
     voice: str = "default"
     # Optional TTS voice style/emotion cue (heylook v2.0.317+ CustomVoice/VoiceDesign; capability-gated).
     instruct: str = ""
+    # Let the LLM pick a per-reply vocal mood tag (e.g. [laughing], [whisper]) that steers
+    # Qwen3-TTS CustomVoice `instruct` for that turn. Off by default until A/B-listened.
+    dynamic_emotion_instruct: bool = False
     ref_audio_path: str = ""
     ref_text: str = ""
     sample_rate: int = 24000

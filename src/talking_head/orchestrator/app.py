@@ -2171,6 +2171,7 @@ def create_orchestrator_app(
                 abort_reason=record["abort_reason"],
                 metrics=record["metrics"],
                 vision_blob_sha256=snap_sha,
+                vocal_cues=record.get("vocal_cues"),
             )
 
         def _memories_for_turn() -> list[str]:
@@ -2216,6 +2217,7 @@ def create_orchestrator_app(
             layer_contrast=config.heylook.layer_contrast,
             max_spoken_chars=config.orchestrator.max_spoken_chars,
             dumb_mode=bool(default_persona.dumb_mode),
+            dynamic_emotion_instruct=config.tts.dynamic_emotion_instruct,
             fallback_tts_model=config.tts.model or None,
             fallback_tts_voice=config.tts.voice or None,
             on_turn_finished=_persist_turn,
@@ -2238,6 +2240,7 @@ def create_orchestrator_app(
                 "tts_model": manager.tts_model or config.tts.model,
                 "tts_voice": manager.effective_voice(),
                 "tts_instruct": manager.persona.tts_instruct,
+                "dynamic_emotion_instruct": manager.dynamic_emotion_instruct,
                 "thinking_enabled": manager.thinking_enabled,
                 "thinking_budget_tokens": manager.thinking_budget_tokens,
                 "reasoning_effort": manager.reasoning_effort,
@@ -2794,6 +2797,8 @@ def create_orchestrator_app(
                         if "dumb_mode" in msg:
                             session_dumb_override = bool(msg["dumb_mode"])
                             manager.dumb_mode = session_dumb_override
+                        if "dynamic_emotion_instruct" in msg:
+                            manager.dynamic_emotion_instruct = bool(msg["dynamic_emotion_instruct"])
                         char_lookup = msg.get("character_id") or msg.get("persona_id")
                         if char_lookup:
                             await _cancel_banter()

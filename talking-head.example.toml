@@ -99,6 +99,9 @@ voice = "default"
 # Optional voice style/emotion cue (heylook v2.0.317+ CustomVoice/VoiceDesign; capability-gated).
 # Leave empty to use each persona's built-in tts_instruct cue automatically.
 instruct = ""
+# Let the LLM pick a per-reply vocal mood tag (e.g. [laughing], [whisper]) to steer CustomVoice
+# `instruct` on each turn. Off by default until you have listened with and without it.
+dynamic_emotion_instruct = false
 # Optional path to 3-10s reference wav for zero-shot voice cloning (uploaded inline as base64 on heylook_audio)
 ref_audio_path = ""
 ref_text = ""

@@ -1160,20 +1160,23 @@ class Repository:
         abort_reason: str | None,
         metrics: TurnMetrics,
         vision_blob_sha256: str | None = None,
+        vocal_cues: dict[str, Any] | None = None,
     ) -> None:
         now = utc_now_iso()
+        vocal_cues_json = json.dumps(vocal_cues or {}, ensure_ascii=False)
         with self._db.write_tx() as conn:
             conn.execute(
                 """
                 INSERT INTO turns(
                     id, session_id, seq_num, character_version_id, trigger_kind,
                     user_text, assistant_text, thinking_text, vision_blob_sha256,
-                    status, abort_reason, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    vocal_cues_json, status, abort_reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     assistant_text = excluded.assistant_text,
                     thinking_text = excluded.thinking_text,
                     vision_blob_sha256 = COALESCE(excluded.vision_blob_sha256, turns.vision_blob_sha256),
+                    vocal_cues_json = excluded.vocal_cues_json,
                     status = excluded.status,
                     abort_reason = excluded.abort_reason
                 """,
@@ -1187,6 +1190,7 @@ class Repository:
                     assistant_text,
                     thinking_text,
                     vision_blob_sha256,
+                    vocal_cues_json,
                     status,
                     abort_reason,
                     now,
@@ -1275,7 +1279,7 @@ class Repository:
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"""
             SELECT t.id, t.session_id, t.seq_num, t.trigger_kind, t.user_text,
-                   t.assistant_text, t.status, t.abort_reason, t.created_at,
+                   t.assistant_text, t.vocal_cues_json, t.status, t.abort_reason, t.created_at,
                    m.stt_ms, m.llm_ttft_ms, m.llm_total_ms, m.tts_first_audio_ms,
                    m.tts_chunks, m.renderer_first_frame_ms, m.renderer_avg_frame_ms,
                    m.renderer_fps, m.e2e_first_frame_ms, m.e2e_turn_ms,

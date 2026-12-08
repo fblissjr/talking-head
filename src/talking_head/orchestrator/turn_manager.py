@@ -26,7 +26,13 @@ from talking_head.clients.stt import STTClient
 from talking_head.clients.tts import TTSClient
 from talking_head.interfaces import VisionDecision, VisionObserver
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
-from talking_head.prompts import PROACTIVE_PASS_TOKEN, build_proactive_cue, build_system_prompt
+from talking_head.prompts import (
+    PROACTIVE_PASS_TOKEN,
+    MoodPrefixParser,
+    build_proactive_cue,
+    build_system_prompt,
+    compose_tts_instruct,
+)
 from talking_head.protocol import DEFAULT_PERSONAS, Persona, RenderedFrameEvent, TurnMetrics
 
 EventSink = Callable[[dict[str, Any]], Awaitable[None]]
@@ -94,6 +100,7 @@ class TurnManager:
         layer_contrast: float | None = UNSET,
         max_spoken_chars: int = 0,
         dumb_mode: bool = False,
+        dynamic_emotion_instruct: bool = False,
         fallback_tts_model: str | None = None,
         fallback_tts_voice: str | None = None,
         on_turn_finished: TurnFinishedCallback | None = None,
@@ -108,6 +115,7 @@ class TurnManager:
 
         self.persona: Persona = persona or DEFAULT_PERSONAS["dirk"].model_copy(deep=True)
         self.dumb_mode = dumb_mode
+        self.dynamic_emotion_instruct = dynamic_emotion_instruct
         self.thinking_enabled = thinking_enabled
         self.thinking_budget_tokens = thinking_budget_tokens
         self.reasoning_effort = reasoning_effort
@@ -222,17 +230,31 @@ class TurnManager:
             return self.tts_voice
         return self.persona.voice or "default"
 
-    def effective_tts_instruct(self, tts_model: str | None = None) -> str:
+    def supports_dynamic_emotion(self, tts_model: str | None = None) -> bool:
+        """True when per-reply vocal mood steering is enabled and supported by the active voice."""
+        if not self.dynamic_emotion_instruct:
+            return False
+        if self.persona.voice_mode == "cloned_voice":
+            return False
+        if self._tts_instruct_policy is not None:
+            supported, _ = self._tts_instruct_policy(tts_model or self.tts_model)
+            return bool(supported)
+        return True
+
+    def effective_tts_instruct(
+        self, tts_model: str | None = None, *, mood: str | None = None
+    ) -> str:
         """Return capability-gated, trimmed TTS style cue ('' when blank or unsupported)."""
         raw = (self.persona.tts_instruct or "").strip()
-        if not raw:
-            return ""
+        max_chars = 512
         if self._tts_instruct_policy is not None:
             supported, max_chars = self._tts_instruct_policy(tts_model or self.tts_model)
             if not supported:
                 return ""
-            return raw[: max(1, max_chars)]
-        return raw[:512]
+        limit = max(1, int(max_chars))
+        if mood and self.supports_dynamic_emotion(tts_model):
+            return compose_tts_instruct(raw, mood, max_chars=limit)
+        return raw[:limit] if raw else ""
 
     def clear_history(self) -> None:
         self.history.clear()
@@ -527,9 +549,17 @@ class TurnManager:
         full_thinking = ""
         full_reply = ""
         final_status = "completed"
+        vocal_cues: dict[str, Any] = {}
+        use_mood_steering = self.supports_dynamic_emotion()
+        turn_mood = "neutral"
         # The history entry this turn added for the caller's message, so an unanswered turn
         # can take it back out and leave the conversation alternating.
         user_entry: dict[str, Any] | None = None
+
+        def _history_prefix() -> str:
+            if use_mood_steering and not assistant_history_prefix:
+                return f"[{turn_mood}] "
+            return assistant_history_prefix
 
         if is_proactive:
             vision_decision = VisionDecision(
@@ -578,7 +608,7 @@ class TurnManager:
             }
         )
 
-        tts_queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue()
+        tts_queue: asyncio.Queue[tuple[int, str, str] | None] = asyncio.Queue()
         tts_worker_task: asyncio.Task[None] | None = None
         spoken_clauses: list[str] = []
 
@@ -739,17 +769,20 @@ class TurnManager:
                     item = await tts_queue.get()
                     if item is None:
                         break
-                    clause_idx, clause_text = item
+                    clause_idx, clause_text, clause_mood = item
                     clause_has_audio = False
-                    await self._emit(
-                        {
-                            "type": "tts_clause",
-                            "turn_id": turn_id,
-                            "clause_index": clause_idx,
-                            "text": clause_text,
-                        }
+                    clause_ev: dict[str, Any] = {
+                        "type": "tts_clause",
+                        "turn_id": turn_id,
+                        "clause_index": clause_idx,
+                        "text": clause_text,
+                    }
+                    if use_mood_steering:
+                        clause_ev["mood"] = clause_mood
+                    await self._emit(clause_ev)
+                    voice, model, instruct = self._tts_target(
+                        mood=clause_mood if use_mood_steering else None
                     )
-                    voice, model, instruct = self._tts_target()
                     try:
                         await speak(
                             clause_idx, clause_text, voice=voice, model=model, instruct=instruct, attempt=0
@@ -794,7 +827,9 @@ class TurnManager:
                                 clause_text,
                                 voice=fb_voice,
                                 model=fb_model,
-                                instruct=self.effective_tts_instruct(fb_model),
+                                instruct=self.effective_tts_instruct(
+                                    fb_model, mood=clause_mood if use_mood_steering else None
+                                ),
                                 attempt=1,
                             )
                         except asyncio.CancelledError:
@@ -860,7 +895,7 @@ class TurnManager:
                 nonlocal clause_idx, spoken_chars
                 cap = self.max_spoken_chars
                 for ready in ready_clauses:
-                    await tts_queue.put((clause_idx, ready))
+                    await tts_queue.put((clause_idx, ready, turn_mood))
                     clause_idx += 1
                     spoken_clauses.append(ready)
                     spoken_chars += len(ready)
@@ -882,6 +917,7 @@ class TurnManager:
                 memories=raw_facts,
                 camera_on=self.vision_enabled and self.vision_mode != "off",
                 dumb_mode=self.dumb_mode,
+                expressive_voice=use_mood_steering,
             )
 
             eff_thinking = False if (is_proactive or self.dumb_mode) else self.thinking_enabled
@@ -900,6 +936,45 @@ class TurnManager:
             pass_gate_open = not is_proactive
             pass_prefix_buf = ""
             proactive_passed = False
+            mood_parser = MoodPrefixParser()
+            turn_mood_announced = False
+
+            async def _handle_stream_text(raw_delta: str, *, flush_parser: bool = False) -> bool:
+                nonlocal turn_mood, turn_mood_announced
+                clean_delta = mood_parser.flush() if flush_parser else mood_parser.push(raw_delta)
+                if mood_parser.resolved and not turn_mood_announced:
+                    turn_mood_announced = True
+                    turn_mood = mood_parser.mood if use_mood_steering else "neutral"
+                    mood_instruct = self.effective_tts_instruct(
+                        mood=turn_mood if use_mood_steering else None
+                    )
+                    if use_mood_steering or mood_parser.tag_present:
+                        steered = bool(use_mood_steering and turn_mood != "neutral")
+                        cue_payload = {
+                            "mood": turn_mood,
+                            "raw_tag": mood_parser.raw_tag,
+                            "instruct": mood_instruct,
+                            "steered": steered,
+                        }
+                        vocal_cues.clear()
+                        vocal_cues.update(cue_payload)
+                        metrics.notes["vocal_mood"] = turn_mood
+                        await self._emit(
+                            {
+                                "type": "vocal_cue",
+                                "turn_id": turn_id,
+                                **cue_payload,
+                            }
+                        )
+                if not clean_delta:
+                    return False
+                assistant_chunks.append(clean_delta)
+                await self._emit(
+                    {"type": "llm_text", "turn_id": turn_id, "delta": clean_delta}
+                )
+                if use_chunking and await queue_clauses(chunker.push(clean_delta)):
+                    return True
+                return False
             llm_stream = self._llm.stream_turn(
                 system_prompt=effective_system,
                 messages=llm_messages,
@@ -974,17 +1049,13 @@ class TurnManager:
                                 break
                             if not stripped or PROACTIVE_PASS_TOKEN.startswith(upper):
                                 continue
-                            # Definitely not [PASS]; release buffered prefix into TTS/UI
+                            # Definitely not [PASS]; release buffered prefix into mood gate + TTS/UI
                             pass_gate_open = True
                             emit_delta = pass_prefix_buf
                             pass_prefix_buf = ""
                         else:
                             emit_delta = ev.text
-                        assistant_chunks.append(emit_delta)
-                        await self._emit(
-                            {"type": "llm_text", "turn_id": turn_id, "delta": emit_delta}
-                        )
-                        if use_chunking and await queue_clauses(chunker.push(emit_delta)):
+                        if await _handle_stream_text(emit_delta):
                             reply_truncated = True
                             break
                     elif ev.kind == "usage":
@@ -1031,11 +1102,7 @@ class TurnManager:
                     proactive_passed = True
                 else:
                     pass_gate_open = True
-                    assistant_chunks.append(pass_prefix_buf)
-                    await self._emit(
-                        {"type": "llm_text", "turn_id": turn_id, "delta": pass_prefix_buf}
-                    )
-                    if use_chunking and await queue_clauses(chunker.push(pass_prefix_buf)):
+                    if await _handle_stream_text(pass_prefix_buf):
                         reply_truncated = True
 
             if proactive_passed:
@@ -1058,6 +1125,10 @@ class TurnManager:
                     }
                 )
                 return
+
+            if not reply_truncated and not mood_parser.resolved:
+                if await _handle_stream_text("", flush_parser=True):
+                    reply_truncated = True
 
             if reply_truncated:
                 # The reply ran past the spoken-length cap. Stop generating; what was queued
@@ -1094,9 +1165,10 @@ class TurnManager:
 
             if full_reply:
                 self.last_assistant_reply = full_reply
+                hist_prefix = _history_prefix()
                 history_text = (
-                    f"{assistant_history_prefix}{full_reply}"
-                    if assistant_history_prefix
+                    f"{hist_prefix}{full_reply}"
+                    if hist_prefix
                     else full_reply
                 )
                 if is_proactive:
@@ -1120,7 +1192,7 @@ class TurnManager:
                     reply_entry = {"role": "assistant", "content": history_text}
                 self.history.append(reply_entry)
                 self._last_reply_entry = reply_entry
-                self._last_reply_prefix = assistant_history_prefix
+                self._last_reply_prefix = hist_prefix
                 self._trim_history()
             else:
                 self._drop_unanswered(user_entry)
@@ -1137,14 +1209,15 @@ class TurnManager:
                 metrics.llm_cache_outcome,
             )
 
-            await self._emit(
-                {
-                    "type": "turn_complete",
-                    "turn_id": turn_id,
-                    "reply": full_reply,
-                    "metrics": metrics.model_dump(),
-                }
-            )
+            complete_ev: dict[str, Any] = {
+                "type": "turn_complete",
+                "turn_id": turn_id,
+                "reply": full_reply,
+                "metrics": metrics.model_dump(),
+            }
+            if use_mood_steering:
+                complete_ev["mood"] = turn_mood
+            await self._emit(complete_ev)
         except asyncio.CancelledError:
             final_status = "aborted"
             metrics.aborted = True
@@ -1168,7 +1241,7 @@ class TurnManager:
                         {"role": "user", "content": f"[Camera view changed: {proactive_reason}]"}
                     )
                 self.history.append(
-                    {"role": "assistant", "content": f"{assistant_history_prefix}{full_reply}"}
+                    {"role": "assistant", "content": f"{_history_prefix()}{full_reply}"}
                 )
             else:
                 self._drop_unanswered(user_entry)
@@ -1200,7 +1273,7 @@ class TurnManager:
             elif sent:
                 full_reply = self._interrupted_text(sent, complete=False)
                 self.history.append(
-                    {"role": "assistant", "content": f"{assistant_history_prefix}{full_reply}"}
+                    {"role": "assistant", "content": f"{_history_prefix()}{full_reply}"}
                 )
             else:
                 self._drop_unanswered(user_entry)
@@ -1228,6 +1301,7 @@ class TurnManager:
                             "status": final_status,
                             "abort_reason": self._abort_reason,
                             "vision_b64": image_b64,
+                            "vocal_cues": dict(vocal_cues),
                             "metrics": metrics,
                         }
                     )
@@ -1292,15 +1366,15 @@ class TurnManager:
             return None
         return fb_model, fb_voice
 
-    def _tts_target(self) -> tuple[str, str | None, str]:
+    def _tts_target(self, *, mood: str | None = None) -> tuple[str, str | None, str]:
         """`(voice, model, instruct)` for the next clause."""
         voice, model = self.effective_voice(), self.tts_model
         if self._tts_failed_key == (model, voice):
             fallback = self._tts_fallback_target(model, voice)
             if fallback is not None:
                 # This voice already failed in this session; do not pay for it again per clause.
-                return fallback[1], fallback[0], self.effective_tts_instruct(fallback[0])
-        return voice, model, self.effective_tts_instruct()
+                return fallback[1], fallback[0], self.effective_tts_instruct(fallback[0], mood=mood)
+        return voice, model, self.effective_tts_instruct(mood=mood)
 
     async def _announce_clause(
         self, turn_id: str, clause_idx: int, text: str, start_ms: float

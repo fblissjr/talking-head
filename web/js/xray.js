@@ -168,6 +168,13 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
       const curLen = (els.ttsInstructInput.value || "").trim().length;
       els.ttsInstructHint.textContent = curLen > 0 ? `${curLen}/${maxInstruct}` : "off (blank)";
     }
+    if (els.moodSteeringToggle && els.moodSteeringField) {
+      els.moodSteeringToggle.disabled = !instructSupported;
+      els.moodSteeringField.classList.toggle("is-disabled", !instructSupported);
+      els.moodSteeringField.title = instructSupported
+        ? "Lets CustomVoice speakers pick a per-reply vocal mood (laughing, excited, whispered, etc.)"
+        : `Unsupported on ${ttsInfo?.tts_model_type || "current"} TTS model`;
+    }
 
     const activeVoice = currentConfig.tts_voice || "default";
     els.ttsVoiceSelect.innerHTML = "";
@@ -231,6 +238,9 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     }
     if (els.dumbModeToggle) {
       els.dumbModeToggle.checked = isDumb;
+    }
+    if (els.moodSteeringToggle && msg.dynamic_emotion_instruct != null) {
+      els.moodSteeringToggle.checked = !!msg.dynamic_emotion_instruct;
     }
     if (els.dumbModeBtn) {
       els.dumbModeBtn.textContent = isDumb ? "Dumb AI: ON" : "Dumb AI: OFF";
@@ -472,6 +482,11 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     if (els.dumbModeToggle) {
       els.dumbModeToggle.addEventListener("change", () => {
         sendJson({ type: "set_config", dumb_mode: els.dumbModeToggle.checked });
+      });
+    }
+    if (els.moodSteeringToggle) {
+      els.moodSteeringToggle.addEventListener("change", () => {
+        sendJson({ type: "set_config", dynamic_emotion_instruct: els.moodSteeringToggle.checked });
       });
     }
 

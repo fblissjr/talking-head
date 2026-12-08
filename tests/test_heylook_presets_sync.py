@@ -433,7 +433,7 @@ def test_offline_save_version_restore_missing_relink_and_orphan_guard(
         assert relinked.json()["active_version"]["system_prompt"] == "Different preset with same name"
 
 
-def test_call_paths_follow_three_way_sync_and_rbac(
+def test_call_paths_skip_auto_pull_and_enforce_builtin_rbac(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, state = _create_app_with_mock_presets(
@@ -460,9 +460,8 @@ def test_call_paths_follow_three_way_sync_and_rbac(
             json={"row_version": barry["row_version"], "preset_id": "p_barry", "pull": True},
         ).json()
 
-        # Case 1: remote_ahead -> call startup pulls remote prompt
+        # Remote ahead on Dirk and conflict on Barry -> calls NEVER auto-pull or push; zero preset lookups.
         state["presets"]["p_dirk"]["system_prompt"] = "Dirk synced v2 (remote ahead)"
-        # Case 2: conflict on Barry (both changed) -> mid-call switch keeps local without blocking!
         state["offline"] = True
         barry = client.patch(
             f"/api/characters/{barry['id']}",
@@ -471,18 +470,22 @@ def test_call_paths_follow_three_way_sync_and_rbac(
         state["offline"] = False
         state["presets"]["p_barry"]["system_prompt"] = "Barry competing remote edit"
 
+        state["list_calls"] = 0
+        puts_before = len(state["put_bodies"])
         with client.websocket_connect("/ws/session") as ws:
             ready = ws.receive_json()
             assert ready["type"] == "session_ready"
-            assert ready["persona"]["system_prompt"] == "Dirk synced v2 (remote ahead)"
+            assert ready["persona"]["system_prompt"] == "Dirk synced v1"
 
             ws.send_json({"type": "set_config", "character_id": barry["id"]})
             ev = ws.receive_json()
             while ev["type"] != "config_updated":
                 ev = ws.receive_json()
             assert ev["persona"]["system_prompt"] == "Barry local edit"
+        assert state["list_calls"] == 0
+        assert len(state["put_bodies"]) == puts_before
 
-    # Admin RBAC check on built-in sync / link / create
+    # Admin RBAC check on built-in sync / link / create and unlinked check_preset
     app_rbac, _ = _create_app_with_mock_presets(
         tmp_path / "rbac_root",
         monkeypatch,
@@ -494,6 +497,7 @@ def test_call_paths_follow_three_way_sync_and_rbac(
             admin_group="admins",
         ),
     )
+    admin_h = {"X-Proxy-Secret": "secret-preset", "Remote-User": "dad", "Remote-Groups": "admins"}
     member_h = {"X-Proxy-Secret": "secret-preset", "Remote-User": "kid", "Remote-Groups": "family"}
     with TestClient(app_rbac) as c_rbac:
         assert (
@@ -520,35 +524,21 @@ def test_call_paths_follow_three_way_sync_and_rbac(
             ).status_code
             == 403
         )
-        chk_builtin = c_rbac.get("/api/characters/dirk?check_preset=true", headers=member_h)
-        # Ensure can_sync is False once linked (link via admin first)
-        assert chk_builtin.status_code == 200
+        chk_member = c_rbac.get("/api/characters/dirk?check_preset=true", headers=member_h)
+        assert chk_member.status_code == 200
+        assert chk_member.json()["preset_sync"]["status"] == "unlinked"
+        assert chk_member.json()["preset_sync"]["can_sync"] is False
+        chk_admin = c_rbac.get("/api/characters/dirk?check_preset=true", headers=admin_h)
+        assert chk_admin.status_code == 200
+        assert chk_admin.json()["preset_sync"]["status"] == "unlinked"
+        assert chk_admin.json()["preset_sync"]["can_sync"] is True
 
 
-def test_stale_baseline_restore_conflict_normalization_call_list_count_and_orphan_cleanup(
+def test_create_character_ignores_forged_synced_sha256(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app, state = _create_app_with_mock_presets(
-        tmp_path,
-        monkeypatch,
-        [
-            {
-                "id": "p_conv",
-                "name": "Converge Bot",
-                "system_prompt": "Prompt A",
-                "params": {},
-            },
-            {
-                "id": "p_crlf",
-                "name": "CRLF Bot",
-                "system_prompt": "Line 1\nLine 2",
-                "params": {},
-            },
-        ],
-    )
-
+    app, _ = _create_app_with_mock_presets(tmp_path, monkeypatch, [])
     with TestClient(app) as client:
-        # 1. Client-supplied heylook_preset_synced_sha256 on POST /api/characters is ignored
         created = client.post(
             "/api/characters",
             json={
@@ -559,13 +549,28 @@ def test_stale_baseline_restore_conflict_normalization_call_list_count_and_orpha
         ).json()
         assert created["heylook_preset_synced_sha256"] is None
 
-        # Link to Prompt A (baseline = hash(A)), then manually bring BOTH sides to Prompt B without syncing
+
+def test_stale_baseline_convergence_on_patch_and_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_mock_presets(
+        tmp_path,
+        monkeypatch,
+        [{"id": "p_conv", "name": "Converge Bot", "system_prompt": "Prompt A", "params": {}}],
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/characters",
+            json={"name": "Converge Bot", "system_prompt": "Prompt A"},
+        ).json()
         bot = client.post(
             f"/api/characters/{created['id']}/preset/link",
             json={"row_version": created["row_version"], "preset_id": "p_conv", "pull": True},
         ).json()
         sha_a = bot["heylook_preset_synced_sha256"]
         assert sha_a
+
+        # Bring both sides to Prompt B without syncing, then edit B -> C -> no false conflict
         state["offline"] = True
         bot = client.patch(
             f"/api/characters/{bot['id']}",
@@ -575,7 +580,6 @@ def test_stale_baseline_restore_conflict_normalization_call_list_count_and_orpha
         state["offline"] = False
         state["presets"]["p_conv"]["system_prompt"] = "Prompt B"
 
-        # Editing B -> C MUST succeed without false conflict!
         pushed_c = client.patch(
             f"/api/characters/{bot['id']}",
             json={"row_version": bot["row_version"], "system_prompt": "Prompt C"},
@@ -585,7 +589,7 @@ def test_stale_baseline_restore_conflict_normalization_call_list_count_and_orpha
         sha_c = pushed_c["heylook_preset_synced_sha256"]
         assert sha_c and sha_c != sha_a
 
-        # Manually move both to Prompt D -> POST /preset/sync on in_sync must advance stale baseline to hash(D)
+        # Move both to Prompt D -> POST /preset/sync on in_sync advances stale baseline to hash(D)
         state["offline"] = True
         bot_d = client.patch(
             f"/api/characters/{pushed_c['id']}",
@@ -601,38 +605,117 @@ def test_stale_baseline_restore_conflict_normalization_call_list_count_and_orpha
         assert conv_sync["preset_sync"]["status"] == "in_sync"
         assert conv_sync["heylook_preset_synced_sha256"] != sha_c
 
-        # 2. Stale row_version on POST /preset/sync returns 409
+
+def test_preset_sync_stale_row_version_returns_409(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _ = _create_app_with_mock_presets(
+        tmp_path,
+        monkeypatch,
+        [{"id": "p_rv", "name": "RV Bot", "system_prompt": "Prompt A", "params": {}}],
+    )
+    with TestClient(app) as client:
+        bot = client.post(
+            "/api/characters",
+            json={"name": "RV Bot", "system_prompt": "Prompt A"},
+        ).json()
+        bot = client.post(
+            f"/api/characters/{bot['id']}/preset/link",
+            json={"row_version": bot["row_version"], "preset_id": "p_rv", "pull": True},
+        ).json()
         stale_sync = client.post(
-            f"/api/characters/{conv_sync['id']}/preset/sync",
+            f"/api/characters/{bot['id']}/preset/sync",
             json={"direction": "auto", "row_version": 999},
         )
         assert stale_sync.status_code == 409
 
-        # 3. Restore during conflict: baseline D, local D2, remote R2 -> restore D must stay conflict
-        # and NEVER be auto-pulled back to R2 on GET or WS connect!
-        v_d_id = conv_sync["active_version_id"]
-        state["offline"] = True
-        bot_d2 = client.patch(
-            f"/api/characters/{conv_sync['id']}",
-            json={"row_version": conv_sync["row_version"], "system_prompt": "Prompt D2 local"},
-        ).json()
-        state["offline"] = False
-        state["presets"]["p_conv"]["system_prompt"] = "Prompt R2 remote"
 
+def test_restore_voice_only_preserves_remote_ahead_and_refreshes_preset_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_mock_presets(
+        tmp_path,
+        monkeypatch,
+        [{"id": "p_vo", "name": "Voice Bot", "system_prompt": "Shared prompt", "params": {}}],
+    )
+    with TestClient(app) as client:
+        bot = client.post(
+            "/api/characters",
+            json={"name": "Voice Bot", "system_prompt": "Shared prompt", "speech_speed": 1.0},
+        ).json()
+        bot = client.post(
+            f"/api/characters/{bot['id']}/preset/link",
+            json={"row_version": bot["row_version"], "preset_id": "p_vo", "pull": True},
+        ).json()
+        v1_id = bot["active_version_id"]
+        sha_baseline = bot["heylook_preset_synced_sha256"]
+
+        # Create v2 that only changes speech speed (prompt identical)
+        bot_v2 = client.patch(
+            f"/api/characters/{bot['id']}",
+            json={"row_version": bot["row_version"], "speech_speed": 1.2},
+        ).json()
+
+        # Remote renames preset and moves prompt ahead while v2 is active
+        state["presets"]["p_vo"]["name"] = "Voice Bot (Renamed)"
+        state["presets"]["p_vo"]["system_prompt"] = "Remote ahead prompt"
+
+        # Restore v1 (voice/speed only): keeps baseline + remote_ahead (no false conflict) AND updates preset name
         restored = client.post(
-            f"/api/characters/{bot_d2['id']}/versions/{v_d_id}/activate",
-            json={"row_version": bot_d2["row_version"]},
+            f"/api/characters/{bot_v2['id']}/versions/{v1_id}/activate",
+            json={"row_version": bot_v2["row_version"]},
         )
         assert restored.status_code == 200
         r_body = restored.json()
-        assert r_body["active_version"]["system_prompt"] == "Prompt D"
-        assert r_body["heylook_preset_synced_sha256"] is None
-        assert r_body["preset_sync"]["status"] == "conflict"
-        assert r_body.get("preset_notice")
+        assert r_body["active_version"]["speech_speed"] == pytest.approx(1.0)
+        assert r_body["active_version"]["system_prompt"] == "Shared prompt"
+        assert r_body["heylook_preset_synced_sha256"] == sha_baseline
+        assert r_body["heylook_preset_name"] == "Voice Bot (Renamed)"
+        assert r_body["preset_sync"]["status"] == "remote_ahead"
+        assert state["presets"]["p_vo"]["system_prompt"] == "Remote ahead prompt"
 
-        chk_after_restore = client.get(f"/api/characters/{r_body['id']}?check_preset=true").json()
-        assert chk_after_restore["preset_sync"]["status"] == "conflict"
-        assert chk_after_restore["active_version"]["system_prompt"] == "Prompt D"
+
+def test_restore_while_offline_not_overwritten_on_reconnect_or_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_mock_presets(
+        tmp_path,
+        monkeypatch,
+        [{"id": "p_off", "name": "Offline Restore", "system_prompt": "Version 1 prompt", "params": {}}],
+    )
+    with TestClient(app) as client:
+        bot = client.post(
+            "/api/characters",
+            json={"name": "Offline Restore", "system_prompt": "Version 1 prompt"},
+        ).json()
+        bot = client.post(
+            f"/api/characters/{bot['id']}/preset/link",
+            json={"row_version": bot["row_version"], "preset_id": "p_off", "pull": True},
+        ).json()
+        v1_id = bot["active_version_id"]
+
+        # Create local v2 while offline, and remote moves to v3 in parallel
+        state["offline"] = True
+        bot = client.patch(
+            f"/api/characters/{bot['id']}",
+            json={"row_version": bot["row_version"], "system_prompt": "Version 2 local"},
+        ).json()
+        state["presets"]["p_off"]["system_prompt"] = "Version 3 remote"
+
+        # Restore v1 while heylook is offline -> local matches synced baseline (v1) while remote is v3
+        restored = client.post(
+            f"/api/characters/{bot['id']}/versions/{v1_id}/activate",
+            json={"row_version": bot["row_version"]},
+        )
+        assert restored.status_code == 200
+        r_body = restored.json()
+        assert r_body["active_version"]["system_prompt"] == "Version 1 prompt"
+
+        # Reconnect: status is remote_ahead, yet GET ?check_preset=true and WS call NEVER overwrite restored v1
+        state["offline"] = False
+        chk = client.get(f"/api/characters/{r_body['id']}?check_preset=true").json()
+        assert chk["active_version"]["system_prompt"] == "Version 1 prompt"
+        assert chk["preset_sync"]["status"] == "remote_ahead"
 
         with client.websocket_connect("/ws/session") as ws:
             _ = ws.receive_json()
@@ -640,37 +723,78 @@ def test_stale_baseline_restore_conflict_normalization_call_list_count_and_orpha
             ev = ws.receive_json()
             while ev["type"] != "config_updated":
                 ev = ws.receive_json()
-            assert ev["persona"]["system_prompt"] == "Prompt D"
+            assert ev["persona"]["system_prompt"] == "Version 1 prompt"
 
-        # 4. Call start on remote_ahead does ONLY ONE GET /v1/presets and local_ahead never pushes
-        dirk = client.get("/api/characters/dirk").json()
-        dirk = client.post(
-            f"/api/characters/{dirk['id']}/preset/link",
-            json={"row_version": dirk["row_version"], "preset_id": "p_conv", "pull": True},
+        # Explicit Push updates heylook cleanly to Version 1 prompt
+        pushed = client.post(
+            f"/api/characters/{r_body['id']}/preset/sync",
+            json={"direction": "push", "row_version": r_body["row_version"]},
         ).json()
-        state["presets"]["p_conv"]["system_prompt"] = "Remote Ahead Call Prompt"
-        state["list_calls"] = 0
-        with client.websocket_connect("/ws/session") as ws_call:
-            ready = ws_call.receive_json()
-            assert ready["persona"]["system_prompt"] == "Remote Ahead Call Prompt"
-        assert state["list_calls"] == 1
+        assert pushed["preset_sync"]["status"] == "in_sync"
+        assert state["presets"]["p_off"]["system_prompt"] == "Version 1 prompt"
 
-        # local_ahead on call start must NOT push to heylook
-        dirk_latest = client.get("/api/characters/dirk").json()
+
+def test_call_start_and_switch_skip_preset_lookup_and_never_pull_or_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_mock_presets(
+        tmp_path,
+        monkeypatch,
+        [
+            {"id": "p_dirk", "name": "Dirk", "system_prompt": "Dirk Prompt V1", "params": {}},
+            {"id": "p_local", "name": "Local Ahead", "system_prompt": "Remote Old", "params": {}},
+        ],
+    )
+    with TestClient(app) as client:
+        dirk = client.get("/api/characters/dirk").json()
+        client.post(
+            f"/api/characters/{dirk['id']}/preset/link",
+            json={"row_version": dirk["row_version"], "preset_id": "p_dirk", "pull": True},
+        )
+        state["presets"]["p_dirk"]["system_prompt"] = "Remote Ahead Should Not Pull"
+
+        other = client.post(
+            "/api/characters",
+            json={"name": "Local Ahead", "system_prompt": "Remote Old"},
+        ).json()
+        other = client.post(
+            f"/api/characters/{other['id']}/preset/link",
+            json={"row_version": other["row_version"], "preset_id": "p_local", "pull": True},
+        ).json()
         state["offline"] = True
-        dirk_local = client.patch(
-            f"/api/characters/dirk",
-            json={"row_version": dirk_latest["row_version"], "system_prompt": "Dirk Local Ahead Only"},
+        other = client.patch(
+            f"/api/characters/{other['id']}",
+            json={"row_version": other["row_version"], "system_prompt": "Local Ahead Should Not Push"},
         ).json()
         state["offline"] = False
-        puts_before_call = len(state["put_bodies"])
-        with client.websocket_connect("/ws/session") as ws_local:
-            ready_l = ws_local.receive_json()
-            assert ready_l["persona"]["system_prompt"] == "Dirk Local Ahead Only"
-        assert len(state["put_bodies"]) == puts_before_call
-        assert state["presets"]["p_conv"]["system_prompt"] == "Remote Ahead Call Prompt"
 
-        # 5. CRLF / trailing newline normalization treats normalized-equal prompts as in_sync
+        state["list_calls"] = 0
+        puts_before = len(state["put_bodies"])
+        with client.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["persona"]["system_prompt"] == "Dirk Prompt V1"
+            ws.send_json({"type": "set_config", "character_id": other["id"]})
+            ev = ws.receive_json()
+            while ev["type"] != "config_updated":
+                ev = ws.receive_json()
+            assert ev["persona"]["system_prompt"] == "Local Ahead Should Not Push"
+        assert state["list_calls"] == 0
+        assert len(state["put_bodies"]) == puts_before
+        assert state["presets"]["p_local"]["system_prompt"] == "Remote Old"
+
+
+def test_prompt_crlf_normalization_and_relink_without_pull(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _ = _create_app_with_mock_presets(
+        tmp_path,
+        monkeypatch,
+        [
+            {"id": "p_crlf", "name": "CRLF Bot", "system_prompt": "Line 1\nLine 2", "params": {}},
+            {"id": "p_other", "name": "Other Bot", "system_prompt": "Completely Different", "params": {}},
+        ],
+    )
+    with TestClient(app) as client:
         crlf_bot = client.post(
             "/api/characters",
             json={"name": "CRLF Bot", "system_prompt": "Line 1\r\nLine 2\n\n"},
@@ -688,7 +812,7 @@ def test_stale_baseline_restore_conflict_normalization_call_list_count_and_orpha
         # Relink with pull=False preserves local text and registers conflict when prompts differ
         relink_no_pull = client.post(
             f"/api/characters/{crlf_linked['id']}/preset/link",
-            json={"row_version": crlf_linked["row_version"], "preset_id": "p_conv", "pull": False},
+            json={"row_version": crlf_linked["row_version"], "preset_id": "p_other", "pull": False},
         ).json()
         assert relink_no_pull["active_version"]["system_prompt"] == "Line 1\r\nLine 2\n\n"
         assert (
@@ -696,9 +820,12 @@ def test_stale_baseline_restore_conflict_normalization_call_list_count_and_orpha
             == "conflict"
         )
 
-    # 6. Built-in check_preset reports can_sync=False for non-admin member profile
+
+def test_builtin_check_preset_can_sync_rbac_linked_and_unlinked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     app_rbac, _ = _create_app_with_mock_presets(
-        tmp_path / "rbac_can_sync",
+        tmp_path,
         monkeypatch,
         [{"id": "p_admin", "name": "BuiltIn", "system_prompt": "Remote built-in", "params": {}}],
         auth=AuthConfig(
@@ -711,6 +838,10 @@ def test_stale_baseline_restore_conflict_normalization_call_list_count_and_orpha
     admin_h = {"X-Proxy-Secret": "secret-preset", "Remote-User": "dad", "Remote-Groups": "admins"}
     member_h = {"X-Proxy-Secret": "secret-preset", "Remote-User": "kid", "Remote-Groups": "family"}
     with TestClient(app_rbac) as c_rbac:
+        unlinked_member = c_rbac.get("/api/characters/dirk?check_preset=true", headers=member_h).json()
+        assert unlinked_member["preset_sync"]["status"] == "unlinked"
+        assert unlinked_member["preset_sync"]["can_sync"] is False
+
         d = c_rbac.get("/api/characters/dirk", headers=admin_h).json()
         assert (
             c_rbac.post(
@@ -725,8 +856,11 @@ def test_stale_baseline_restore_conflict_normalization_call_list_count_and_orpha
         admin_chk = c_rbac.get("/api/characters/dirk?check_preset=true", headers=admin_h).json()
         assert admin_chk["preset_sync"]["can_sync"] is True
 
-    # 7. Orphan cleanup on ANY local failure (non-ConflictError) in preset/create
-    app_err, err_state = _create_app_with_mock_presets(tmp_path / "err_create", monkeypatch, [])
+
+def test_preset_create_cleans_up_orphan_on_any_local_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_err, err_state = _create_app_with_mock_presets(tmp_path, monkeypatch, [])
     with TestClient(app_err, raise_server_exceptions=False) as c_err:
         c0 = c_err.post(
             "/api/characters",

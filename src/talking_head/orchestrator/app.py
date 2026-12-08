@@ -596,7 +596,6 @@ def create_orchestrator_app(
         timeout_seconds: float = 5.0,
         notify_sessions: bool = True,
         preinspected: tuple[dict[str, Any] | None, dict[str, Any]] | None = None,
-        pull_only: bool = False,
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         if preinspected is not None:
             char, info = preinspected
@@ -622,9 +621,6 @@ def create_orchestrator_app(
                 )
                 if refreshed is not None:
                     char = refreshed
-            return char, _public_preset_sync(info)
-
-        if pull_only and status != "remote_ahead":
             return char, _public_preset_sync(info)
 
         eff_dir = direction
@@ -726,41 +722,6 @@ def create_orchestrator_app(
             }
 
         return char, _public_preset_sync(info)
-
-    async def _sync_preset_for_call(
-        character_id: str,
-        *,
-        timeout_seconds: float = 3.0,
-    ) -> dict[str, Any] | None:
-        """Strictly pull on remote_ahead during call start/switch (never push; single lookup)."""
-        char, info = await _inspect_linked_preset_for_character(
-            character_id, timeout_seconds=timeout_seconds
-        )
-        if char is None:
-            return None
-        status = info.get("status")
-        if status == "remote_ahead":
-            pulled, _ = await _apply_preset_sync(
-                char["id"],
-                direction="auto",
-                timeout_seconds=timeout_seconds,
-                notify_sessions=False,
-                preinspected=(char, info),
-                pull_only=True,
-            )
-            return pulled or char
-        if status == "in_sync" and (
-            info.get("name_changed")
-            or str(char.get("heylook_preset_synced_sha256") or "").strip() != str(info.get("local_hash") or "")
-        ):
-            refreshed = repo.update_character_preset_link(
-                char["id"],
-                preset_name=str(info.get("preset_name") or ""),
-                synced_sha256=str(info.get("local_hash") or ""),
-            )
-            if refreshed is not None:
-                return refreshed
-        return char
 
     def _supports_vision_model(model_id: str) -> bool:
         if not isinstance(llm, HeylookMessagesClient):
@@ -1694,20 +1655,21 @@ def create_orchestrator_app(
         check_preset: bool = False,
         sync_preset: bool = False,
     ) -> dict[str, Any]:
-        caller_pid = str(_request_profile(request)["id"])
+        caller_prof = _request_profile(request)
+        caller_pid = str(caller_prof["id"])
         char = repo.get_character(character_id, profile_id=caller_pid)
         if char is None:
             raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
-        if (check_preset or sync_preset) and (
-            char.get("heylook_preset_id") or char.get("heylook_preset_name")
-        ):
-            _, sync_info = await _inspect_linked_preset_for_character(
-                char["id"], timeout_seconds=3.0
-            )
-            pub_info = _public_preset_sync(sync_info)
-            pub_info["can_sync"] = (not char.get("is_builtin")) or _is_admin_profile(
-                _request_profile(request)
-            )
+        if check_preset or sync_preset:
+            can_sync = (not char.get("is_builtin")) or _is_admin_profile(caller_prof)
+            if char.get("heylook_preset_id") or char.get("heylook_preset_name"):
+                _, sync_info = await _inspect_linked_preset_for_character(
+                    char["id"], timeout_seconds=3.0
+                )
+                pub_info = _public_preset_sync(sync_info)
+            else:
+                pub_info = {"status": "unlinked", "synced": False, "changed": False}
+            pub_info["can_sync"] = can_sync
             char["preset_sync"] = pub_info
         return char
 
@@ -2101,6 +2063,8 @@ def create_orchestrator_app(
             raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
         if existing.get("is_builtin"):
             _require_admin(request, "Built-in character rollback requires admin role")
+        prev_prompt = str((existing.get("active_version") or {}).get("system_prompt") or "")
+        caller_pid = str(_request_profile(request)["id"])
         try:
             activated = repo.activate_version(character_id, version_id, row_version=req.row_version)
             # An old version can predate the voice checks. If its voice cannot speak,
@@ -2136,6 +2100,8 @@ def create_orchestrator_app(
                     change_note=f"Voice repaired after restoring v{ver.get('version_num')}",
                 )
             activated["voice_notice"] = voice_notice
+            restored_prompt = str((activated.get("active_version") or {}).get("system_prompt") or "")
+            prompt_changed = _normalize_prompt_for_sync(restored_prompt) != _normalize_prompt_for_sync(prev_prompt)
             if (
                 activated.get("heylook_preset_id") or activated.get("heylook_preset_name")
             ) and isinstance(llm, HeylookMessagesClient):
@@ -2143,7 +2109,7 @@ def create_orchestrator_app(
                     activated["id"], timeout_seconds=5.0
                 )
                 status = sync_info.get("status")
-                if status == "local_ahead":
+                if status == "local_ahead" and prompt_changed:
                     synced_char, push_info = await _apply_preset_sync(
                         activated["id"],
                         direction="push",
@@ -2153,7 +2119,7 @@ def create_orchestrator_app(
                     )
                     if synced_char is not None:
                         activated = repo.get_character(
-                            synced_char["id"], profile_id=str(_request_profile(request)["id"])
+                            synced_char["id"], profile_id=caller_pid
                         ) or synced_char
                         activated["voice_notice"] = voice_notice
                     if push_info.get("warning"):
@@ -2169,37 +2135,28 @@ def create_orchestrator_app(
                         )
                         if refreshed is not None:
                             activated = repo.get_character(
-                                refreshed["id"], profile_id=str(_request_profile(request)["id"])
+                                refreshed["id"], profile_id=caller_pid
                             ) or refreshed
                             activated["voice_notice"] = voice_notice
                     activated["preset_sync"] = _public_preset_sync(sync_info)
-                elif status == "remote_ahead":
-                    # Restoring an older version while the remote preset has different text must
-                    # stay a persistent conflict so future opens or live calls never undo the restore.
-                    cleared = repo.update_character_preset_link(
-                        activated["id"], synced_sha256=None
-                    )
-                    if cleared is not None:
-                        activated = repo.get_character(
-                            cleared["id"], profile_id=str(_request_profile(request)["id"])
-                        ) or cleared
-                        activated["voice_notice"] = voice_notice
-                    notice = (
-                        "Restored locally, but the linked heylook preset has different instructions. "
-                        "Use Pull or Push in the preset box to choose which version to keep."
-                    )
-                    activated["preset_notice"] = notice
-                    activated["preset_sync"] = {
-                        "status": "conflict",
-                        "synced": False,
-                        "changed": False,
-                        "preset_id": sync_info.get("preset_id"),
-                        "preset_name": sync_info.get("preset_name"),
-                        "warning": notice,
-                    }
-                elif status in ("conflict", "missing", "offline"):
+                else:
+                    if sync_info.get("name_changed") and sync_info.get("preset_name"):
+                        refreshed = repo.update_character_preset_link(
+                            activated["id"],
+                            preset_name=str(sync_info.get("preset_name") or ""),
+                        )
+                        if refreshed is not None:
+                            activated = repo.get_character(
+                                refreshed["id"], profile_id=caller_pid
+                            ) or refreshed
+                            activated["voice_notice"] = voice_notice
                     if sync_info.get("warning"):
                         activated["preset_notice"] = sync_info["warning"]
+                    elif prompt_changed and status == "remote_ahead":
+                        activated["preset_notice"] = (
+                            "Restored locally; the linked heylook preset has different instructions. "
+                            "Use Pull or Push in the preset box if you want to sync."
+                        )
                     activated["preset_sync"] = _public_preset_sync(sync_info)
             await _sync_live_sessions_for_character(activated["id"])
             return activated
@@ -2852,12 +2809,6 @@ def create_orchestrator_app(
             renderer = WebSocketRendererClient(config.renderer.ws_url)
 
         initial_char = repo.get_character(config.orchestrator.default_persona)
-        if initial_char is not None and (
-            initial_char.get("heylook_preset_id") or initial_char.get("heylook_preset_name")
-        ):
-            synced_init = await _sync_preset_for_call(initial_char["id"], timeout_seconds=3.0)
-            if synced_init is not None:
-                initial_char = synced_init
         default_persona = (
             repo.to_persona(config.orchestrator.default_persona)
             or DEFAULT_PERSONAS.get(
@@ -3746,12 +3697,6 @@ def create_orchestrator_app(
                             session_state["custom_portrait_b64"] = None
                             char_row = repo.get_character(str(char_lookup))
                             vision_observer.reset()
-                            if char_row is not None and (
-                                char_row.get("heylook_preset_id") or char_row.get("heylook_preset_name")
-                            ):
-                                synced_row = await _sync_preset_for_call(char_row["id"], timeout_seconds=3.0)
-                                if synced_row is not None:
-                                    char_row = synced_row
                             if char_row is not None:
                                 next_persona = repo.to_persona(char_row["id"])
                                 if next_persona is not None:

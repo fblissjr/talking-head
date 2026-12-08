@@ -388,6 +388,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     const linkedMatch = presets.find((p) => linkedId && p.id === linkedId) || null;
     const syncStatus = (syncInfo && syncInfo.status) || "";
     const suggested = (syncInfo && syncInfo.suggested_preset) || null;
+    const canSync = !(syncInfo && syncInfo.can_sync === false);
 
     if (ui.presetSelect) {
       const prev = ui.presetSelect.value;
@@ -421,17 +422,16 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       } else {
         ui.presetSelect.value = "";
       }
-      ui.presetSelect.disabled = !avail && !isLinked;
+      ui.presetSelect.disabled = !canSync || (!avail && !isLinked);
     }
 
-    const canSync = !(syncInfo && syncInfo.can_sync === false);
     if (ui.presetLinkBtn) {
       const chosen = ui.presetSelect ? ui.presetSelect.value : "";
       ui.presetLinkBtn.disabled = !avail || !canSync || !selectedChar || !chosen || chosen.startsWith("__name__:");
     }
     if (ui.presetSyncBtn) {
       ui.presetSyncBtn.classList.toggle("hidden", !isLinked);
-      ui.presetSyncBtn.disabled = !avail || !canSync || !isLinked;
+      ui.presetSyncBtn.disabled = !avail || !isLinked;
     }
     if (ui.presetUnlinkBtn) {
       ui.presetUnlinkBtn.classList.toggle("hidden", !isLinked);
@@ -441,8 +441,13 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       ui.presetCreateBtn.disabled = !avail || !canSync || !selectedChar;
     }
 
-    const showPull = avail && canSync && isLinked && (syncStatus === "remote_ahead" || syncStatus === "conflict");
-    const showPush = avail && canSync && isLinked && (syncStatus === "local_ahead" || syncStatus === "conflict");
+    const showBothDirections =
+      avail &&
+      canSync &&
+      isLinked &&
+      (syncStatus === "remote_ahead" || syncStatus === "local_ahead" || syncStatus === "conflict");
+    const showPull = showBothDirections;
+    const showPush = showBothDirections;
     const showRelink = avail && canSync && syncStatus === "missing" && !!(suggested && suggested.id);
     if (ui.presetPullBtn) {
       ui.presetPullBtn.classList.toggle("hidden", !showPull);
@@ -475,7 +480,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         msg = "The heylook preset has newer instructions. Press Pull from heylook to load them.";
       } else if (isLinked) {
         if (linkedMatch) {
-          msg = `Linked to "${linkedMatch.name}". Saves push changed instructions; opening checks for updates.`;
+          msg = `Linked to "${linkedMatch.name}". Saves push changed instructions; use Pull or Push to sync edits from heylook.`;
         } else if (avail) {
           msg = "Linked heylook preset was not found on heylook. Unlink it or save as a new preset.";
           warn = true;
@@ -498,7 +503,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     });
   }
 
-  async function refreshCatalog(selectId = null, { skipAutoPull = false } = {}) {
+  async function refreshCatalog(selectId = null) {
     // The speaker list comes from the speech server and can be slow when that is down.
     // The cast list (which also feeds the Call view) must never wait for it.
     loadVoiceCatalog()
@@ -525,7 +530,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     }
     const targetId = selectId || (hasSelected ? selectedChar.id : null) || (catalog[0] && catalog[0].id);
     if (targetId) {
-      await selectCharacter(targetId, { skipAutoPull });
+      await selectCharacter(targetId);
     } else {
       selectedChar = null;
       fieldsDirty = false;
@@ -569,26 +574,9 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     designSample = null;
   }
 
-  async function selectCharacter(charId, { skipAutoPull = false } = {}) {
-    let char = await fetchCharacter(charId, { checkPreset: true });
+  async function selectCharacter(charId) {
+    const char = await fetchCharacter(charId, { checkPreset: true });
     lastPresetSync = char.preset_sync || null;
-    if (
-      !skipAutoPull &&
-      char.preset_sync &&
-      char.preset_sync.status === "remote_ahead" &&
-      char.preset_sync.can_sync !== false
-    ) {
-      try {
-        const synced = await syncCharacterPreset(char.id, {
-          direction: "auto",
-          row_version: char.row_version,
-        });
-        char = synced;
-        lastPresetSync = synced.preset_sync || null;
-      } catch {
-        // Non-fatal (e.g. non-admin profile or concurrent save): keep read-only check state.
-      }
-    }
     selectedChar = char;
     fieldsDirty = false;
     clearPendingMedia();
@@ -634,9 +622,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     renderDeliverySummary();
     renderDirty();
     await Promise.all([loadVersions(char.id), loadMemories(char.id)]);
-    if (char.preset_sync && char.preset_sync.changed) {
-      setStatus(`Synced instructions from heylook preset "${char.preset_sync.preset_name}".`, "ok");
-    } else if (char.preset_sync && char.preset_sync.warning) {
+    if (char.preset_sync && char.preset_sync.warning) {
       setStatus(char.preset_sync.warning, "warn");
     } else {
       setStatus("Ready");
@@ -1028,12 +1014,12 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           try {
             const updated = await activateCharacterVersion(selectedChar.id, v.id, selectedChar.row_version);
             fieldsDirty = false;
-            await refreshCatalog(updated.id, { skipAutoPull: true });
+            await refreshCatalog(updated.id);
             if (updated.preset_sync) renderPresetBox(updated.preset_sync);
-            const notice = updated.voice_notice || updated.preset_notice;
+            const notices = [updated.voice_notice, updated.preset_notice].filter(Boolean);
             setStatus(
-              notice || `Version ${v.version_num} is current again.`,
-              notice ? "warn" : "ok"
+              notices.length ? notices.join(" ") : `Version ${v.version_num} is current again.`,
+              notices.length ? "warn" : "ok"
             );
             logEvent(`Restored v${v.version_num} of ${updated.display_name}`);
           } catch (err) {
@@ -1144,8 +1130,9 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       ui.presetSelect.addEventListener("change", () => {
         if (ui.presetLinkBtn) {
           const chosen = ui.presetSelect.value;
+          const canSync = !(lastPresetSync && lastPresetSync.can_sync === false);
           ui.presetLinkBtn.disabled =
-            !presetCatalog.available || !selectedChar || !chosen || chosen.startsWith("__name__:");
+            !presetCatalog.available || !canSync || !selectedChar || !chosen || chosen.startsWith("__name__:");
         }
       });
     }
@@ -1155,7 +1142,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       const actionLabel =
         direction === "push"
           ? "Push saved instructions to heylook (unsaved edits will be discarded)"
-          : "Sync instructions with the heylook preset";
+          : "Pull instructions from the heylook preset";
       if (!confirmDiscard(actionLabel)) return;
       if (ui.presetSyncBtn) ui.presetSyncBtn.disabled = true;
       if (ui.presetPullBtn) ui.presetPullBtn.disabled = true;
@@ -1168,7 +1155,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         });
         const syncInfo = res.preset_sync || {};
         if (syncInfo.changed && syncInfo.action === "pulled") fieldsDirty = false;
-        await Promise.all([loadPresetCatalog(), refreshCatalog(res.id, { skipAutoPull: true })]);
+        await Promise.all([loadPresetCatalog(), refreshCatalog(res.id)]);
         renderPresetBox(syncInfo);
         if (syncInfo.warning) {
           setStatus(syncInfo.warning, "warn");
@@ -1181,6 +1168,33 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         }
       } catch (err) {
         setStatus(`Preset sync failed: ${explain(err)}`, "error");
+      } finally {
+        renderPresetBox();
+      }
+    }
+
+    async function checkLinkedPresetStatus() {
+      if (!selectedChar) return;
+      if (ui.presetSyncBtn) ui.presetSyncBtn.disabled = true;
+      setStatus("Checking heylook preset...", "busy");
+      try {
+        const [, checked] = await Promise.all([
+          loadPresetCatalog(),
+          fetchCharacter(selectedChar.id, { checkPreset: true }),
+        ]);
+        const syncInfo = checked.preset_sync || {};
+        renderPresetBox(syncInfo);
+        if (syncInfo.warning) {
+          setStatus(syncInfo.warning, "warn");
+        } else if (syncInfo.status === "remote_ahead") {
+          setStatus("The heylook preset has newer instructions. Press Pull from heylook to load them.", "warn");
+        } else if (syncInfo.status === "local_ahead") {
+          setStatus("Local instructions differ from heylook. Press Save or Push local to update heylook.", "warn");
+        } else {
+          setStatus("Instructions match the heylook preset.", "ok");
+        }
+      } catch (err) {
+        setStatus(`Could not check preset: ${explain(err)}`, "error");
       } finally {
         renderPresetBox();
       }
@@ -1211,7 +1225,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     }
 
     if (ui.presetSyncBtn) {
-      ui.presetSyncBtn.addEventListener("click", () => runExplicitPresetSync("auto"));
+      ui.presetSyncBtn.addEventListener("click", checkLinkedPresetStatus);
     }
     if (ui.presetPullBtn) {
       ui.presetPullBtn.addEventListener("click", () => runExplicitPresetSync("pull"));
@@ -1233,7 +1247,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
             pull: false,
           });
           fieldsDirty = false;
-          await Promise.all([loadPresetCatalog(), refreshCatalog(updated.id, { skipAutoPull: true })]);
+          await Promise.all([loadPresetCatalog(), refreshCatalog(updated.id)]);
           setStatus(
             `Relinked to heylook preset "${updated.preset_name || target.name}" (kept your local instructions; use Pull or Push if they differ).`,
             "ok"
@@ -1645,10 +1659,8 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
             `${savedFields ? `Your edits were saved as ${version}, but the` : "The"} voice was not changed: ${voiceError}`,
             "error"
           );
-        } else if (updated.voice_notice) {
-          setStatus(updated.voice_notice, "warn");
-        } else if (presetNotice) {
-          setStatus(presetNotice, "warn");
+        } else if (updated.voice_notice || presetNotice) {
+          setStatus([updated.voice_notice, presetNotice].filter(Boolean).join(" "), "warn");
         } else if (!keptExactSample) {
           setStatus(
             `Saved as ${version}. The sample had expired on the server, so a new take was generated and kept. Press "Test voice" to hear it.`,

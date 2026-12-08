@@ -100,11 +100,38 @@ def compose_tts_instruct(base_instruct: str, mood: str | None, *, max_chars: int
     base = (base_instruct or "").strip()
     if not phrase:
         return base[:limit] if base else ""
-    if base:
-        composed = f"{base.rstrip('. ')}. Deliver this line {phrase}."
-    else:
-        composed = f"Deliver this line {phrase}."
-    return composed[:limit]
+    cue = f"Deliver this line {phrase}."
+    head = base.rstrip(". ")
+    if not head:
+        return cue[:limit]
+    if len(head) + 2 + len(cue) > limit:
+        # Too long together: shorten the standing direction, never the mood, or a
+        # character with a long style description would silently get no mood at all.
+        room = limit - len(cue) - 2
+        if room < 16:
+            return cue[:limit]
+        head = head[:room].rsplit(" ", 1)[0].rstrip(" .,;:")
+    return f"{head}. {cue}"
+
+
+def text_after_mood_tag(text: str, *, max_prefix_chars: int = 24) -> tuple[str, bool]:
+    """For text that may open with a mood tag: `(what follows the tag, tag_still_arriving)`.
+
+    Text without a complete leading mood tag comes back unchanged. The pass token is not a
+    mood tag. Used to look past the tag when checking an unprompted reply for a pass.
+    """
+    stripped = text.lstrip()
+    if not stripped.startswith("["):
+        return text, False
+    close = stripped.find("]")
+    if close == -1:
+        return text, "\n" not in stripped and len(stripped) < max_prefix_chars
+    inside = stripped[1:close].strip().lower()
+    if f"[{inside.upper()}]" == PROACTIVE_PASS_TOKEN:
+        return text, False
+    if inside not in MOOD_INSTRUCT_MAP and not _MOOD_TAG_CANDIDATE_RE.fullmatch(inside):
+        return text, False
+    return stripped[close + 1 :].lstrip(), False
 
 
 class MoodPrefixParser:

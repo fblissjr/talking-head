@@ -32,6 +32,7 @@ from talking_head.prompts import (
     build_proactive_cue,
     build_system_prompt,
     compose_tts_instruct,
+    text_after_mood_tag,
 )
 from talking_head.protocol import DEFAULT_PERSONAS, Persona, RenderedFrameEvent, TurnMetrics
 
@@ -1043,6 +1044,12 @@ class TurnManager:
                         if not pass_gate_open:
                             pass_prefix_buf += ev.text
                             stripped = pass_prefix_buf.lstrip()
+                            if use_mood_steering:
+                                # The rules ask for a mood tag on every reply, so the pass
+                                # token may sit behind one: look past the tag.
+                                stripped, tag_arriving = text_after_mood_tag(stripped)
+                                if tag_arriving:
+                                    continue
                             upper = stripped.upper()
                             if upper.startswith(PROACTIVE_PASS_TOKEN):
                                 proactive_passed = True
@@ -1098,6 +1105,8 @@ class TurnManager:
 
             if is_proactive and not pass_gate_open and not proactive_passed:
                 leftover = pass_prefix_buf.strip()
+                if use_mood_steering:
+                    leftover = text_after_mood_tag(leftover)[0].strip()
                 if not leftover or leftover.upper().startswith(PROACTIVE_PASS_TOKEN):
                     proactive_passed = True
                 else:

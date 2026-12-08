@@ -79,9 +79,10 @@ preload_on_start = true
 # "mock"          -> instant deterministic echo/transcript for zero-dep pipeline testing
 backend = "heylook_audio"
 # base_url = "http://127.0.0.1:8081"             # only needed for openai_compat
-# Auto-discovery from heylook `/v1/models` prefers ANE Parakeet (`coreai-ane` / `compute=ane`, ~95 ms, 0% GPU)
-# when present, then batch Parakeet MLX over `nemotron-3.5-asr-streaming-0.6b-bf16`.
-# model = "parakeet-tdt-0.6b-v3_float16_static"
+# Auto-discovery from heylook `/v1/models` prefers ANE Cohere (`cohere-transcribe-2.0-nano_q8_ane`,
+# 0% GPU) when present, falling back to ANE Parakeet (`parakeet-tdt-0.6b-v3_float16_static`), then
+# batch Parakeet MLX over `nemotron-3.5-asr-streaming-0.6b-bf16`.
+# model = "cohere-transcribe-2.0-nano_q8_ane"
 language = "en"
 timeout_seconds = 15.0
 

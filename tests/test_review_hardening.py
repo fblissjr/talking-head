@@ -410,6 +410,64 @@ def test_select_best_stt_model_prefers_ane_parakeet_regardless_of_order() -> Non
     )
 
 
+def test_select_best_stt_model_prefers_ane_cohere_with_ane_parakeet_fallback() -> None:
+    mlx_cohere = HeylookModelInfo.from_api_dict(
+        {
+            "id": "CohereLabs_cohere-transcribe-2.0-nano",
+            "capabilities": ["stt"],
+            "engine": {"runtime": "mlx", "audio": {"compute": "gpu"}},
+        }
+    )
+    mlx_parakeet = HeylookModelInfo.from_api_dict(
+        {
+            "id": "parakeet-tdt-0.6b-v3",
+            "capabilities": ["stt"],
+            "engine": {"runtime": "mlx", "audio": {"compute": "gpu"}},
+        }
+    )
+    ane_parakeet = HeylookModelInfo.from_api_dict(
+        {
+            "id": "parakeet-tdt-0.6b-v3_float16_static",
+            "capabilities": ["stt"],
+            "engine": {"runtime": {"value": "coreai-ane"}, "audio": {"compute": "ane"}},
+        }
+    )
+    ane_cohere = HeylookModelInfo.from_api_dict(
+        {
+            "id": "cohere-transcribe-2.0-nano_q8_ane",
+            "capabilities": ["stt"],
+            "engine": {
+                "runtime": {"value": "coreai-ane"},
+                "audio": {"compute": "ane", "architecture": "coreai_cohere_asr_v2"},
+            },
+        }
+    )
+    nemotron = HeylookModelInfo.from_api_dict(
+        {
+            "id": "nemotron-3.5-asr-streaming-0.6b-bf16",
+            "capabilities": ["stt"],
+        }
+    )
+
+    assert select_best_stt_model([mlx_cohere, mlx_parakeet, ane_parakeet, ane_cohere, nemotron]).id == ane_cohere.id  # type: ignore[union-attr]
+    assert select_best_stt_model([ane_cohere, ane_parakeet, mlx_cohere, mlx_parakeet, nemotron]).id == ane_cohere.id  # type: ignore[union-attr]
+    assert (
+        select_best_stt_model(
+            [ane_parakeet, ane_cohere, mlx_cohere, mlx_parakeet, nemotron],
+            resident=[ane_parakeet.id],
+        ).id  # type: ignore[union-attr]
+        == ane_cohere.id
+    )
+    # Without ANE Cohere, ANE Parakeet still beats MLX Cohere (even when resident) and MLX Parakeet
+    assert (
+        select_best_stt_model(
+            [mlx_cohere, mlx_parakeet, ane_parakeet, nemotron],
+            resident=[mlx_cohere.id],
+        ).id  # type: ignore[union-attr]
+        == ane_parakeet.id
+    )
+
+
 def test_audio_env_speakers_preserves_explicit_vad_toml_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     toml_path = tmp_path / "talking-head.toml"
     toml_path.write_text(

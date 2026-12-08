@@ -346,7 +346,7 @@ def select_best_stt_model(
     *,
     resident: list[str] | None = None,
 ) -> HeylookModelInfo | None:
-    """Rank STT models from `/v1/models` preferring batch Parakeet TDT accuracy/latency."""
+    """Rank STT models from `/v1/models`, preferring ANE Cohere over ANE Parakeet, then MLX Parakeet."""
     stt_models = [m for m in infos if m.supports_stt]
     if not stt_models:
         return None
@@ -356,11 +356,20 @@ def select_best_stt_model(
     def _score(idx_model: tuple[int, HeylookModelInfo]) -> tuple[float, int]:
         idx, m = idx_model
         low = m.id.lower()
+        is_ane = m.engine_runtime == "coreai-ane" or m.audio_compute == "ane"
+        arch = str((m.audio_engine or {}).get("architecture") or "").lower()
+        is_cohere = "cohere" in low or "cohere" in arch
+        is_parakeet = "parakeet" in low
+
         score = 0.0
-        if "parakeet" in low:
+        if is_ane:
+            score += 30.0
+        if is_cohere and is_ane:
+            score += 40.0
+        elif is_parakeet:
             score += 25.0
-        if m.engine_runtime == "coreai-ane" or m.audio_compute == "ane":
-            score += 12.0
+        elif is_cohere:
+            score += 20.0
         if "nemotron" in low or "streaming" in low:
             score -= 10.0
         if m.id in resident_set:

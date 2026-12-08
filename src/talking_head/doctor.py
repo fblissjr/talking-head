@@ -136,13 +136,14 @@ async def check_audio_endpoint(
     base_url: str,
     model: str,
     api_key: str,
+    fallback_api_key: str = "",
     probe_tts: bool = False,
     tts_voice: str = "default",
 ) -> CheckResult:
     if backend == "mock":
         return CheckResult(name, "MOCK", "mock backend configured (offline)")
 
-    headers = build_heylook_headers(api_key, backend=backend)
+    headers = build_heylook_headers(api_key, backend=backend, fallback_api_key=fallback_api_key)
 
     base = base_url.rstrip("/")
     try:
@@ -272,6 +273,7 @@ async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckRe
                 base_url=cfg.stt.base_url,
                 model=cfg.stt.model,
                 api_key=cfg.stt.api_key,
+                fallback_api_key=cfg.heylook.api_key,
             ),
             check_audio_endpoint(
                 "TTS",
@@ -279,6 +281,7 @@ async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckRe
                 base_url=cfg.tts.base_url,
                 model=cfg.tts.model,
                 api_key=cfg.tts.api_key,
+                fallback_api_key=cfg.heylook.api_key,
                 probe_tts=probe_tts,
                 tts_voice=cfg.tts.voice,
             ),

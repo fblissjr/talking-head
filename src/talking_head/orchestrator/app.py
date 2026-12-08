@@ -396,8 +396,8 @@ def create_orchestrator_app(
 
     llm = create_llm_client(config.heylook)
     clients: dict[str, Any] = {
-        "stt": create_stt_client(config.stt),
-        "tts": create_tts_client(config.tts),
+        "stt": create_stt_client(config.stt, fallback_api_key=config.heylook.api_key),
+        "tts": create_tts_client(config.tts, fallback_api_key=config.heylook.api_key),
     }
     webrtc = WebRTCManager()
     active_sessions: dict[str, dict[str, Any]] = {}
@@ -668,10 +668,14 @@ def create_orchestrator_app(
                 changed_keys = [*applied, *reverted]
                 if any(k.startswith("stt.") for k in changed_keys):
                     await clients["stt"].aclose()
-                    clients["stt"] = create_stt_client(config.stt)
+                    clients["stt"] = create_stt_client(
+                        config.stt, fallback_api_key=config.heylook.api_key
+                    )
                 if any(k.startswith("tts.") for k in changed_keys):
                     await clients["tts"].aclose()
-                    clients["tts"] = create_tts_client(config.tts)
+                    clients["tts"] = create_tts_client(
+                        config.tts, fallback_api_key=config.heylook.api_key
+                    )
 
                 if config.heylook.preload_on_start and isinstance(llm, HeylookMessagesClient):
                     if (

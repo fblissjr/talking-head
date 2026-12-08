@@ -46,9 +46,11 @@ class STTClient(Protocol):
 class HTTPSTTClient:
     """Calls POST {base_url}/v1/audio/transcriptions (heylook / mlx-audio / OpenAI)."""
 
-    def __init__(self, config: STTConfig) -> None:
+    def __init__(self, config: STTConfig, *, fallback_api_key: str = "") -> None:
         self._cfg = config
-        headers = build_heylook_headers(config.api_key, backend=config.backend)
+        headers = build_heylook_headers(
+            config.api_key, backend=config.backend, fallback_api_key=fallback_api_key
+        )
         self._client = httpx.AsyncClient(
             base_url=config.base_url.rstrip("/"),
             headers=headers,
@@ -146,7 +148,9 @@ class MockSTTClient:
         return None
 
 
-def create_stt_client(config: STTConfig) -> STTClient:
+def create_stt_client(config: STTConfig, *, fallback_api_key: str = "") -> STTClient:
+    """`fallback_api_key` is `[heylook].api_key`: used when `[stt]` has no key of its own
+    and the backend is the heylook server."""
     if config.backend == "mock":
         return MockSTTClient()
-    return HTTPSTTClient(config)
+    return HTTPSTTClient(config, fallback_api_key=fallback_api_key)

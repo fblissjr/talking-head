@@ -107,9 +107,11 @@ def build_ref_audio_payload(ref_audio_path: str, *, backend: str) -> Any:
 class HTTPTTSClient:
     """Streams PCM16 chunks from POST {base_url}/v1/audio/speech with X-Request-ID abort."""
 
-    def __init__(self, config: TTSConfig) -> None:
+    def __init__(self, config: TTSConfig, *, fallback_api_key: str = "") -> None:
         self._cfg = config
-        headers = build_heylook_headers(config.api_key, backend=config.backend)
+        headers = build_heylook_headers(
+            config.api_key, backend=config.backend, fallback_api_key=fallback_api_key
+        )
         self._client = httpx.AsyncClient(
             base_url=config.base_url.rstrip("/"),
             headers=headers,
@@ -490,7 +492,9 @@ async def probe_tts_stream(
     }
 
 
-def create_tts_client(config: TTSConfig) -> TTSClient:
+def create_tts_client(config: TTSConfig, *, fallback_api_key: str = "") -> TTSClient:
+    """`fallback_api_key` is `[heylook].api_key`: used when `[tts]` has no key of its own
+    and the backend is the heylook server."""
     if config.backend == "mock":
         return MockTTSClient(sample_rate=config.sample_rate)
-    return HTTPTTSClient(config)
+    return HTTPTTSClient(config, fallback_api_key=fallback_api_key)

@@ -300,30 +300,53 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     } catch (_) {}
   }
 
-  function renderSystemPresets(presets) {
+  const SYSTEM_PRESET_SOURCE_LABELS = {
+    heylook_seeded: "heylook",
+    heylook_custom: "heylook (edited)",
+    builtin: "built-in",
+    builtin_fallback_empty: "built-in (empty preset)",
+    builtin_fallback_oversized: "built-in (too large)",
+  };
+
+  function renderSystemPresets(presets, lastError = null) {
     if (!els.systemPresetsStatus) return;
     const rows = Array.isArray(presets) ? presets : [];
+    const errText = typeof lastError === "string" && lastError.trim() ? lastError.trim() : "";
+    els.systemPresetsStatus.title = errText || "";
     if (rows.length === 0) {
-      els.systemPresetsStatus.textContent = "System presets: --";
+      els.systemPresetsStatus.textContent = errText ? `System presets: error (${errText.slice(0, 60)})` : "System presets: --";
       return;
     }
     const summary = rows
       .map((r) => {
         const label = r.key === "character_draft" ? "Draft" : r.key === "memory_dream" ? "Dream" : r.key;
-        const tag = r.has_params ? `${r.source}+params` : r.source;
-        return `${label}=${tag}`;
+        const srcLabel = SYSTEM_PRESET_SOURCE_LABELS[r.source] || r.source;
+        const tag = r.has_params ? `${srcLabel} + params` : srcLabel;
+        return `${label}: ${tag}`;
       })
       .join(" · ");
-    els.systemPresetsStatus.textContent = `System presets: ${summary}`;
+    els.systemPresetsStatus.textContent = errText
+      ? `System presets: ${summary} · sync error: ${errText.slice(0, 50)}`
+      : `System presets: ${summary}`;
+  }
+
+  function applyReloadPresetBtnState(data) {
+    if (!els.reloadSystemPresetsBtn) return;
+    const avail = !!(data && data.available);
+    const canReload = !(data && data.can_reload === false);
+    els.reloadSystemPresetsBtn.disabled = !avail || !canReload;
+    els.reloadSystemPresetsBtn.title = !canReload
+      ? "Admin role required to reload system presets"
+      : !avail
+        ? "heylook backend is unavailable"
+        : "Reload Talking Head system presets from heylook";
   }
 
   async function refreshSystemPresets() {
     try {
       const data = await fetchSystemPresets();
-      renderSystemPresets(data.presets);
-      if (els.reloadSystemPresetsBtn) {
-        els.reloadSystemPresetsBtn.disabled = !data.available;
-      }
+      renderSystemPresets(data.presets, data.last_error);
+      applyReloadPresetBtnState(data);
     } catch (_) {}
   }
 
@@ -495,12 +518,16 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
         els.reloadSystemPresetsBtn.disabled = true;
         try {
           const data = await reloadSystemPresets();
-          renderSystemPresets(data.presets);
+          renderSystemPresets(data.presets, data.last_error);
+          applyReloadPresetBtnState(data);
           const summary = (data.presets || []).map((p) => `${p.key}=${p.source}`).join(", ");
-          logEvent(`Reloaded Talking Head system presets (${summary || "none"})`);
+          if (data.last_error) {
+            logEvent(`System preset reload failed (${data.last_error})`);
+          } else {
+            logEvent(`Reloaded Talking Head system presets (${summary || "none"})`);
+          }
         } catch (err) {
           logEvent(`Reload system presets failed: ${err.message}`);
-        } finally {
           els.reloadSystemPresetsBtn.disabled = false;
         }
       });

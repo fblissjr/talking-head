@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from talking_head.clients.heylook import LLMClient
 from talking_head.db.repository import NotFoundError, Repository
@@ -44,6 +44,12 @@ class DreamBusyError(RuntimeError):
 
 def _normalize_fact(text: str) -> str:
     return _NORM_RE.sub(" ", text.strip().lower()).strip()
+
+
+def is_explicit_no_memories(raw_text: str) -> bool:
+    """True only when the model explicitly returned `<none/>` (and no `<memory` entries)."""
+    text = (raw_text or "").strip().lower()
+    return "<none" in text and "<memory" not in text
 
 
 def parse_dream_memories(raw_text: str) -> list[tuple[str, str]]:
@@ -95,12 +101,16 @@ class MemoryDreamer:
         model_getter: Callable[[], str | None],
         is_busy_fn: Callable[[], bool],
         prompt_getter: Callable[[], tuple[str, dict[str, Any]]] | None = None,
+        before_dream_sync: Callable[[], Awaitable[None]] | None = None,
+        default_thinking_budget: int = 0,
     ) -> None:
         self._repo = repo
         self._llm = llm
         self._model_getter = model_getter
         self._is_busy_fn = is_busy_fn
         self._prompt_getter = prompt_getter
+        self._before_dream_sync = before_dream_sync
+        self._default_thinking_budget = int(default_thinking_budget or 0)
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_req_ids: set[str] = set()
         self._aborted_req_ids: set[str] = set()
@@ -212,6 +222,12 @@ class MemoryDreamer:
                 transcript_lines=transcript_lines,
             )
 
+            if self._before_dream_sync is not None:
+                try:
+                    await self._before_dream_sync()
+                except Exception as exc:
+                    logger.debug("Pre-dream system preset sync retry failed: %s", exc)
+
             dream_system = MEMORY_DREAM_SYSTEM
             dream_params: dict[str, Any] = {}
             if self._prompt_getter is not None:
@@ -223,6 +239,7 @@ class MemoryDreamer:
                 dream_params,
                 preset_label="Talking Head System: Memory Dream",
                 default_thinking_enabled=False,
+                default_thinking_budget=self._default_thinking_budget,
                 default_max_tokens=256,
                 min_max_tokens=128,
                 max_max_tokens=2048,
@@ -280,7 +297,28 @@ class MemoryDreamer:
                     "turns_scanned": len(turns),
                 }
 
-            parsed = parse_dream_memories("".join(chunks))
+            raw_reply = "".join(chunks)
+            parsed = parse_dream_memories(raw_reply)
+            if not parsed and not is_explicit_no_memories(raw_reply):
+                finished = self._repo.finish_dream_job(
+                    job["id"],
+                    status="failed",
+                    error_text="unparseable_dream_reply",
+                )
+                logger.warning(
+                    "Dream job %s produced unparseable output (%d chars); keeping cursor.",
+                    job["id"],
+                    len(raw_reply),
+                )
+                return {
+                    "job": finished,
+                    "deferred": False,
+                    "error": "Model reply did not contain <memory> entries or <none/>; turns kept for retry.",
+                    "added": [],
+                    "skipped_duplicates": 0,
+                    "turns_scanned": len(turns),
+                }
+
             last_turn = turns[-1]
             added: list[dict[str, Any]] = []
             skipped_dups = 0

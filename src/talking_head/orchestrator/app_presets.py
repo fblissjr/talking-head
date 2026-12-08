@@ -14,8 +14,10 @@ Tracking `app_preset_seeds(preset_key, seeded_sha256)` ensures:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,7 +34,13 @@ logger = logging.getLogger(__name__)
 
 MAX_APP_PRESET_CHARS = 16_000
 
-_FLOAT_ALLOWLIST_KEYS = ("top_p", "min_p", "presence_penalty", "layer_contrast")
+_FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
+    "top_p": (0.0, 1.0),
+    "min_p": (0.0, 1.0),
+    "presence_penalty": (0.0, 2.0),
+    "layer_contrast": (0.0, 2.0),
+}
+_FLOAT_ALLOWLIST_KEYS = tuple(_FLOAT_BOUNDS.keys())
 _ALLOWED_PRESET_PARAM_KEYS = frozenset(
     {
         "enable_thinking",
@@ -56,11 +64,47 @@ def preset_prompt_sha256(text: str | None) -> str:
     return hashlib.sha256(normalize_preset_prompt(text).encode("utf-8")).hexdigest()
 
 
+def _in_float_bounds(
+    val: Any, lo: float, hi: float, *, key: str, label: str
+) -> float | None:
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return None
+    fval = float(val)
+    if not math.isfinite(fval) or fval < lo or fval > hi:
+        logger.warning(
+            "Ignoring out-of-range preset param %s=%r for %s (expected [%s, %s])",
+            key,
+            val,
+            label or "app preset",
+            lo,
+            hi,
+        )
+        return None
+    return fval
+
+
+def _in_int_bounds(val: Any, lo: int, hi: int, *, key: str, label: str) -> int | None:
+    if not isinstance(val, int) or isinstance(val, bool):
+        return None
+    if val < lo or val > hi:
+        logger.warning(
+            "Ignoring out-of-range preset param %s=%r for %s (expected [%d, %d])",
+            key,
+            val,
+            label or "app preset",
+            lo,
+            hi,
+        )
+        return None
+    return val
+
+
 def translate_preset_params_for_stream_turn(
     params: dict[str, Any] | None,
     *,
     preset_label: str = "",
     default_thinking_enabled: bool = False,
+    default_thinking_budget: int = 0,
     default_max_tokens: int | None = None,
     default_temperature: float | None = None,
     min_max_tokens: int | None = None,
@@ -68,18 +112,19 @@ def translate_preset_params_for_stream_turn(
 ) -> dict[str, Any]:
     """Translate heylook store `preset["params"]` into `LLMClient.stream_turn()` kwargs.
 
-    Uses a strict allowlist so internal preset-store keys (like `enable_thinking`,
-    `seed`, `repetition_penalty`, `repetition_context_size`, or `loop_contrast`) are
-    never forwarded verbatim into `/v1/messages` (which would HTTP 422). All mapped
-    values then pass through `build_messages_payload()` and its capability guards.
+    Uses a strict allowlist + finite range checks so internal or out-of-range
+    preset-store keys never cause HTTP 422 on `/v1/messages`. When `enable_thinking`
+    is True, guarantees `max_tokens` has full output headroom on top of the active
+    thinking budget without triggering `build_messages_payload`'s double-add edge.
     """
     src = params if isinstance(params, dict) else {}
+    label = preset_label or "app preset"
 
     unknown = [k for k in src.keys() if k not in _ALLOWED_PRESET_PARAM_KEYS]
     if unknown:
         logger.info(
             "Ignoring unsupported heylook preset param(s) for %s: %s",
-            preset_label or "app preset",
+            label,
             ", ".join(sorted(str(k) for k in unknown)),
         )
 
@@ -90,8 +135,13 @@ def translate_preset_params_for_stream_turn(
 
     eff_max_tokens = default_max_tokens
     raw_max = src.get("max_tokens")
-    if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0:
-        eff_max_tokens = raw_max
+    if isinstance(raw_max, int) and not isinstance(raw_max, bool):
+        if raw_max > 0:
+            eff_max_tokens = raw_max
+        else:
+            logger.warning(
+                "Ignoring non-positive preset param max_tokens=%r for %s", raw_max, label
+            )
     if eff_max_tokens is not None:
         if min_max_tokens is not None:
             eff_max_tokens = max(min_max_tokens, eff_max_tokens)
@@ -99,9 +149,10 @@ def translate_preset_params_for_stream_turn(
             eff_max_tokens = min(max_max_tokens, eff_max_tokens)
 
     eff_temp = default_temperature
-    raw_temp = src.get("temperature")
-    if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool):
-        eff_temp = float(raw_temp)
+    if "temperature" in src and src.get("temperature") is not None:
+        v_temp = _in_float_bounds(src.get("temperature"), 0.0, 2.0, key="temperature", label=label)
+        if v_temp is not None:
+            eff_temp = v_temp
 
     out: dict[str, Any] = {
         "thinking_enabled": thinking_enabled,
@@ -110,23 +161,43 @@ def translate_preset_params_for_stream_turn(
     }
 
     if thinking_enabled:
-        raw_budget = src.get("thinking_budget_tokens")
-        if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) and raw_budget > 0:
-            out["thinking_budget_tokens"] = raw_budget
+        validated_budget: int | None = None
+        if "thinking_budget_tokens" in src and src.get("thinking_budget_tokens") is not None:
+            validated_budget = _in_int_bounds(
+                src.get("thinking_budget_tokens"),
+                1,
+                8192,
+                key="thinking_budget_tokens",
+                label=label,
+            )
+            if validated_budget is not None:
+                out["thinking_budget_tokens"] = validated_budget
         raw_effort = src.get("reasoning_effort")
         if isinstance(raw_effort, str) and raw_effort.strip():
             out["reasoning_effort"] = raw_effort.strip()
+
+        active_budget = (
+            validated_budget
+            if validated_budget is not None
+            else max(0, int(default_thinking_budget or 0))
+        )
+        if eff_max_tokens is not None and active_budget > 0:
+            output_headroom = max(int(min_max_tokens or 0), int(default_max_tokens or 0), 128)
+            eff_max_tokens = min(16384, max(eff_max_tokens, output_headroom + active_budget))
+            out["max_tokens"] = eff_max_tokens
     else:
         out["reasoning_effort"] = None
 
-    raw_top_k = src.get("top_k")
-    if isinstance(raw_top_k, int) and not isinstance(raw_top_k, bool):
-        out["top_k"] = raw_top_k
+    if "top_k" in src and src.get("top_k") is not None:
+        v_topk = _in_int_bounds(src.get("top_k"), 0, 1000, key="top_k", label=label)
+        if v_topk is not None:
+            out["top_k"] = v_topk
 
-    for key in _FLOAT_ALLOWLIST_KEYS:
-        val = src.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            out[key] = float(val)
+    for key, (lo, hi) in _FLOAT_BOUNDS.items():
+        if key in src and src.get(key) is not None:
+            v_f = _in_float_bounds(src.get(key), lo, hi, key=key, label=label)
+            if v_f is not None:
+                out[key] = v_f
 
     return out
 
@@ -173,7 +244,52 @@ class AppPresetRegistry:
             for s in APP_PRESET_SPECS
         }
         self.available: bool = False
+        self.has_synced: bool = False
         self.last_error: str | None = None
+        self._sync_lock = asyncio.Lock()
+
+    def reserved_preset_ids(self) -> set[str]:
+        """IDs reserved for Talking Head system presets (live cache + DB seeds)."""
+        ids: set[str] = set()
+        for entry in self._state.values():
+            pid = str(entry.get("preset_id") or "").strip()
+            if pid:
+                ids.add(pid)
+        for row in self._repo.list_app_preset_seeds():
+            pid = str(row.get("preset_id") or "").strip()
+            if pid:
+                ids.add(pid)
+        return ids
+
+    def is_reserved_preset(
+        self, *, preset_id: str | None = None, name: str | None = None
+    ) -> bool:
+        """True if preset name uses the reserved prefix OR its ID is tracked as a system preset."""
+        if is_app_system_preset_name(name):
+            return True
+        clean_id = str(preset_id or "").strip()
+        return bool(clean_id and clean_id in self.reserved_preset_ids())
+
+    async def ensure_synced(
+        self,
+        llm: Any,
+        *,
+        seed_missing: bool = True,
+        allow_seed_updates: bool = True,
+        timeout_seconds: float = 3.0,
+    ) -> None:
+        """Retry initial system-preset sync on first Draft/Dream if startup was offline."""
+        if self.has_synced or not isinstance(llm, HeylookMessagesClient):
+            return
+        async with self._sync_lock:
+            if self.has_synced:
+                return
+            await self.sync_all(
+                llm,
+                seed_missing=seed_missing,
+                allow_seed_updates=allow_seed_updates,
+                timeout_seconds=timeout_seconds,
+            )
 
     def get_prompt_and_params(self, key: str) -> tuple[str, dict[str, Any]]:
         entry = self._state.get(key)
@@ -204,6 +320,7 @@ class AppPresetRegistry:
         llm: Any,
         *,
         seed_missing: bool = True,
+        allow_seed_updates: bool = True,
         timeout_seconds: float = 5.0,
     ) -> list[dict[str, Any]]:
         """Synchronize system presets with heylook once (non-fatal when heylook is down)."""
@@ -221,6 +338,7 @@ class AppPresetRegistry:
             return self.status_list()
 
         self.available = True
+        self.has_synced = True
         self.last_error = None
 
         for spec in APP_PRESET_SPECS:
@@ -359,7 +477,8 @@ class AppPresetRegistry:
                     "params": raw_params,
                 }
             elif (
-                stored is not None
+                allow_seed_updates
+                and stored is not None
                 and pid is not None
                 and remote_hash == str(stored.get("seeded_sha256") or "")
                 and code_hash != str(stored.get("seeded_sha256") or "")

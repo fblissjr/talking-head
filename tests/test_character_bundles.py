@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from talking_head.characters_cli import run_cli
-from talking_head.clients.heylook import HeylookMessagesClient
+from talking_head.clients.heylook import VOICE_NAME_RE, HeylookMessagesClient
 from talking_head.config import AppConfig, AuthConfig, HeylookConfig, TTSConfig
 from talking_head.db import BlobStore, Database, Repository
 from talking_head.orchestrator.app import create_orchestrator_app
@@ -451,3 +451,119 @@ def test_cli_export_and_import_zip_and_directory_roundtrip(
     assert chef["active_version"]["system_prompt"] == "You cook soup."
     assert len(repo2.list_memories("cli-chef", profile_id="family")) == 1
     db2.close()
+
+
+def test_import_create_rescopes_colliding_cloned_voice_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, state = _make_mock_heylook_transport(registered_voices=[])
+
+    def _fake_create_llm(cfg: HeylookConfig) -> HeylookMessagesClient:
+        c = HeylookMessagesClient(cfg)
+        c._client = httpx.AsyncClient(base_url="http://heylook.test", transport=transport)
+        return c
+
+    monkeypatch.setattr("talking_head.orchestrator.app.create_llm_client", _fake_create_llm)
+
+    cfg = AppConfig(
+        heylook=HeylookConfig(backend="heylook_messages", base_url="http://heylook.test", model="chat", preload_on_start=False),
+        tts=TTSConfig(backend="heylook_audio", model="Qwen3-TTS-12Hz-1.7B-Base-bf16"),
+    ).with_mock_mode()
+    cfg.heylook.backend = "heylook_messages"
+    cfg.heylook.base_url = "http://heylook.test"
+    cfg.tts.backend = "heylook_audio"
+    cfg.tts.model = "Qwen3-TTS-12Hz-1.7B-Base-bf16"
+    cfg.orchestrator.auto_tune_runtime = False
+    cfg.orchestrator.sync_system_presets = False
+
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "rescope_data")
+    repo = _find_repo(app)
+    with TestClient(app) as client:
+        voice_sha = repo._blobs.put_bytes(_FAKE_WAV, kind="audio_isolated", mime_type="audio/wav", ext="wav")
+        repo.create_character(
+            name="Barry",
+            slug="barry",
+            system_prompt="You are Barry.",
+            voice_mode="cloned_voice",
+            voice_id="barry_clip_1234",
+            voice_ref_sha256=voice_sha,
+            voice_ref_text="Hot pizza.",
+        )
+        barry_zip = client.get("/api/characters/barry/export.zip").content
+
+        imp = client.post("/api/characters/import?on_conflict=create", content=barry_zip)
+        assert imp.status_code == 200
+        body = imp.json()
+        assert body["created"] == 1
+        assert body["errors"] == []
+
+        copied_slug = body["characters"][0]["slug"]
+        assert copied_slug.startswith("barry-")
+        copied = repo.get_character(copied_slug)
+        assert copied is not None
+        copy_voice_id = copied["active_version"]["voice_id"]
+        assert copy_voice_id != "barry_clip_1234"
+        assert VOICE_NAME_RE.match(copy_voice_id)
+        assert not repo.is_voice_owned_by_other_character(copy_voice_id, exclude_character_id=copied["id"])
+
+        original = repo.get_character("barry")
+        assert original is not None
+        assert original["active_version"]["voice_id"] == "barry_clip_1234"
+
+        assert len(state["register_calls"]) == 1
+        form_lines = state["register_calls"][0].splitlines()
+        assert copy_voice_id in form_lines
+        assert "barry_clip_1234" not in form_lines
+
+
+def test_import_strips_reserved_system_preset_by_id(tmp_path: Path) -> None:
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(), in_process_renderer=True, data_dir=tmp_path / "preset_id_data"
+    )
+    repo = _find_repo(app)
+    with TestClient(app) as client:
+        repo.upsert_app_preset_seed(
+            "character_draft",
+            preset_name="Talking Head System: Character Draft",
+            preset_id="sys_renamed_99",
+            seeded_sha256="abc",
+        )
+        renamed_toml = (
+            'slug = "renamed-sys-import"\n'
+            'name = "Renamed Sys Import"\n'
+            'system_prompt = "Safe prompt."\n'
+            'heylook_preset_id = "sys_renamed_99"\n'
+            'heylook_preset_name = "My Renamed Draft"\n'
+            '[voice]\n'
+            'mode = "custom_voice"\n'
+            'voice_id = "default"\n'
+        )
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr("character.toml", renamed_toml)
+        r = client.post("/api/characters/import", content=zbuf.getvalue())
+        assert r.status_code == 200
+        imported = repo.get_character("renamed-sys-import")
+        assert imported is not None
+        assert imported["heylook_preset_id"] is None
+        assert imported["heylook_preset_name"] is None
+
+        # Direct repo import also strips live-only reserved preset IDs passed by caller
+        live_dir = tmp_path / "live_only_bundle"
+        live_dir.mkdir(parents=True, exist_ok=True)
+        (live_dir / "character.toml").write_text(
+            (
+                'slug = "live-sys-import"\n'
+                'name = "Live Sys Import"\n'
+                'system_prompt = "Safe prompt."\n'
+                'heylook_preset_id = "sys_live_only_42"\n'
+                'heylook_preset_name = "Custom Draft Label"\n'
+                '[voice]\n'
+                'mode = "custom_voice"\n'
+                'voice_id = "default"\n'
+            ),
+            encoding="utf-8",
+        )
+        res = repo.import_character_bundle(live_dir, reserved_preset_ids={"sys_live_only_42"})
+        assert res["heylook_preset_id"] is None
+        assert res["heylook_preset_name"] is None

@@ -477,6 +477,13 @@ def test_reload_picks_up_edits_enforces_admin_rbac_and_calls_make_zero_preset_lo
             assert ready["type"] == "session_ready"
         assert state["list_calls"] == 0
 
+        assert (
+            client.get("/api/heylook/system-presets", headers=member_h).json()["can_reload"] is False
+        )
+        assert (
+            client.get("/api/heylook/system-presets", headers=admin_h).json()["can_reload"] is True
+        )
+
         forbidden = client.post("/api/heylook/system-presets/reload", headers=member_h)
         assert forbidden.status_code == 403
 
@@ -509,3 +516,169 @@ def test_offline_heylook_falls_back_cleanly_on_startup_draft_and_dream(
         draft_res = client.post("/api/workshop/draft", json={"idea": "Calm gardener"})
         assert draft_res.status_code == 200
         assert state["messages_bodies"][-1]["system"] == CHARACTER_DRAFT_SYSTEM
+
+
+def test_thinking_budget_headroom_prevents_draft_and_dream_starvation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_system_presets(
+        tmp_path,
+        monkeypatch,
+        [
+            {
+                "id": "p_draft_think",
+                "name": f"{APP_PRESET_PREFIX}Character Draft",
+                "system_prompt": "Custom draft with thinking.",
+                "params": {"enable_thinking": True, "thinking_budget_tokens": 700},
+            },
+            {
+                "id": "p_dream_think",
+                "name": f"{APP_PRESET_PREFIX}Memory Dream",
+                "system_prompt": "Custom dream with thinking.",
+                "params": {"enable_thinking": True, "thinking_budget_tokens": 256},
+            },
+        ],
+    )
+    repo = _find_repo(app)
+    with TestClient(app) as client:
+        r_draft = client.post("/api/workshop/draft", json={"idea": "Clockmaker"})
+        assert r_draft.status_code == 200
+        draft_wire = state["messages_bodies"][-1]
+        assert draft_wire["thinking"] == {"type": "enabled", "budget_tokens": 700}
+        # 900 output floor + 700 thinking budget = 1600 (no starvation, no double-add)
+        assert draft_wire["max_tokens"] == CHARACTER_DRAFT_MIN_TOKENS + 700
+
+        repo.create_session(session_id="sess-think", profile_id="family", character_id="dirk")
+        repo.record_turn(
+            turn_id="turn-think-1",
+            session_id="sess-think",
+            seq_num=1,
+            character_version_id=client.get("/api/characters/dirk").json()["active_version_id"],
+            trigger_kind="text",
+            user_text="I built a telescope last winter.",
+            assistant_text="Amazing!",
+            thinking_text="",
+            status="completed",
+            abort_reason=None,
+            metrics=TurnMetrics(turn_id="turn-think-1", started_at_ms=0.0),
+        )
+        r_dream = client.post("/api/characters/dirk/dream", json={"profile_id": "family"})
+        assert r_dream.status_code == 200
+        dream_wire = state["messages_bodies"][-1]
+        assert dream_wire["thinking"] == {"type": "enabled", "budget_tokens": 256}
+        assert dream_wire["max_tokens"] == 256 + 256
+
+
+def test_renamed_system_preset_remains_hidden_and_refused_on_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_system_presets(
+        tmp_path,
+        monkeypatch,
+        [{"id": "p_char", "name": "Talking Head: Dirk", "system_prompt": "Hi", "params": {}}],
+    )
+    with TestClient(app) as client:
+        draft_id = next(
+            p["preset_id"]
+            for p in client.get("/api/heylook/system-presets").json()["presets"]
+            if p["key"] == "character_draft"
+        )
+        state["presets"][draft_id]["name"] = "My Custom Draft Name"
+
+        listed_ids = [p["id"] for p in client.get("/api/heylook/presets").json()["presets"]]
+        assert draft_id not in listed_ids
+
+        link_res = client.post(
+            "/api/characters/dirk/preset/link",
+            json={"row_version": 1, "preset_id": draft_id, "pull": False},
+        )
+        assert link_res.status_code == 400
+
+
+def test_offline_startup_retries_on_first_draft_and_applies_edited_preset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_system_presets(
+        tmp_path,
+        monkeypatch,
+        [
+            {
+                "id": "p_draft_ed",
+                "name": f"{APP_PRESET_PREFIX}Character Draft",
+                "system_prompt": "Edited Draft Prompt From Server.",
+                "params": {},
+            }
+        ],
+        offline=True,
+    )
+    with TestClient(app) as client:
+        st0 = client.get("/api/heylook/system-presets").json()
+        assert st0["last_error"] is not None
+        assert {p["source"] for p in st0["presets"]} == {"builtin"}
+
+        state["offline"] = False
+        draft_res = client.post("/api/workshop/draft", json={"idea": "Radio operator"})
+        assert draft_res.status_code == 200
+        assert state["messages_bodies"][-1]["system"] == "Edited Draft Prompt From Server."
+
+        st1 = client.get("/api/heylook/system-presets").json()
+        assert st1["last_error"] is None
+        assert {p["key"]: p["source"] for p in st1["presets"]}["character_draft"] == "heylook_custom"
+
+
+def test_reload_respects_sync_system_presets_false_and_clamps_out_of_range_params(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="talking_head.orchestrator.app_presets")
+    transport, state = _make_system_preset_transport(
+        [
+            {
+                "id": "p_bad_bounds",
+                "name": f"{APP_PRESET_PREFIX}Character Draft",
+                "system_prompt": "Bounds check prompt.",
+                "params": {
+                    "temperature": 9.9,
+                    "top_p": -0.5,
+                    "min_p": 2.0,
+                    "presence_penalty": 5.0,
+                    "layer_contrast": -1.0,
+                    "top_k": -3,
+                    "thinking_budget_tokens": 0,
+                    "enable_thinking": True,
+                },
+            }
+        ]
+    )
+
+    def _fake_create_llm(cfg: HeylookConfig) -> HeylookMessagesClient:
+        c = HeylookMessagesClient(cfg)
+        c._client = httpx.AsyncClient(base_url="http://heylook.test", transport=transport)
+        return c
+
+    monkeypatch.setattr("talking_head.orchestrator.app.create_llm_client", _fake_create_llm)
+
+    cfg = AppConfig().with_mock_mode()
+    cfg.heylook.backend = "heylook_messages"
+    cfg.heylook.base_url = "http://heylook.test"
+    cfg.heylook.model = "Qwen4-test"
+    cfg.heylook.temperature = 0.72
+    cfg.heylook.preload_on_start = False
+    cfg.orchestrator.auto_tune_runtime = False
+    cfg.orchestrator.sync_system_presets = False
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "no_seed")
+
+    with TestClient(app) as client:
+        posts_before = len(state["post_bodies"])
+        rel = client.post("/api/heylook/system-presets/reload")
+        assert rel.status_code == 200
+        # sync_system_presets = False must NOT create missing Memory Dream preset on reload
+        assert len(state["post_bodies"]) == posts_before
+        assert f"{APP_PRESET_PREFIX}Memory Dream" not in {p["name"] for p in state["presets"].values()}
+
+        r_draft = client.post("/api/workshop/draft", json={"idea": "Baker"})
+        assert r_draft.status_code == 200
+        wire = state["messages_bodies"][-1]
+        assert wire["temperature"] == pytest.approx(0.72)
+        for dropped in ("top_p", "min_p", "presence_penalty", "layer_contrast", "top_k"):
+            assert dropped not in wire
+        assert "Ignoring out-of-range preset param" in caplog.text

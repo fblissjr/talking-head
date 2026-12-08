@@ -996,6 +996,32 @@ class Repository:
             ).fetchone()
         return row is not None
 
+    def _unique_cloned_voice_id(
+        self,
+        preferred_voice_id: str,
+        *,
+        slug_hint: str,
+        exclude_character_id: str = "",
+    ) -> str:
+        """Ensure imported cloned voice_id never collides with another active character's clone."""
+        if preferred_voice_id == "default" or not self.is_voice_owned_by_other_character(
+            preferred_voice_id, exclude_character_id=exclude_character_id
+        ):
+            return preferred_voice_id
+
+        base = re.sub(r"[^a-zA-Z0-9._-]+", "_", preferred_voice_id).strip("._-")[:48]
+        if not base or not base[0].isalnum():
+            base = re.sub(r"[^a-zA-Z0-9_-]+", "_", slug_hint).strip("._-")[:48] or "voice"
+            if not base[0].isalnum():
+                base = f"v_{base}"[:48]
+
+        while True:
+            candidate = f"{base}_{uuid.uuid4().hex[:6]}"
+            if not self.is_voice_owned_by_other_character(
+                candidate, exclude_character_id=exclude_character_id
+            ) and not self.is_known_clone_name(candidate):
+                return candidate
+
     def find_character_clone(self, character_id: str, voice_id: str) -> dict[str, Any] | None:
         """The cloned voice this character holds under `voice_id`, or None.
 
@@ -1636,6 +1662,7 @@ class Repository:
         profile_id: str = "family",
         include_memories: bool = True,
         allow_builtin_overwrite: bool = True,
+        reserved_preset_ids: set[str] | frozenset[str] | None = None,
     ) -> dict[str, Any]:
         if on_conflict not in ("create", "update", "skip"):
             raise ValueError(f"Unsupported on_conflict policy: {on_conflict!r}")
@@ -1692,7 +1719,18 @@ class Repository:
 
         raw_preset_id = str(raw.get("heylook_preset_id") or "").strip() or None
         raw_preset_name = str(raw.get("heylook_preset_name") or "").strip() or None
-        if is_app_system_preset_name(raw_preset_name):
+        blocked_preset_ids = {
+            str(r.get("preset_id") or "").strip()
+            for r in self.list_app_preset_seeds()
+            if r.get("preset_id")
+        }
+        if reserved_preset_ids:
+            blocked_preset_ids.update(
+                str(pid).strip() for pid in reserved_preset_ids if str(pid or "").strip()
+            )
+        if is_app_system_preset_name(raw_preset_name) or (
+            raw_preset_id is not None and raw_preset_id in blocked_preset_ids
+        ):
             raw_preset_id = None
             raw_preset_name = None
 
@@ -1705,6 +1743,10 @@ class Repository:
         if on_conflict == "update" and active_existing is not None:
             if active_existing.get("is_builtin") and not allow_builtin_overwrite:
                 return {**active_existing, "import_action": "skipped", "skip_reason": "builtin_requires_admin"}
+            if voice_mode == "cloned_voice" and voice_id != "default":
+                voice_id = self._unique_cloned_voice_id(
+                    voice_id, slug_hint=slug, exclude_character_id=str(active_existing["id"])
+                )
             updates: dict[str, Any] = {
                 "name": name,
                 "tagline": tagline,
@@ -1736,6 +1778,10 @@ class Repository:
             )
             action = "updated"
         else:
+            if voice_mode == "cloned_voice" and voice_id != "default":
+                voice_id = self._unique_cloned_voice_id(
+                    voice_id, slug_hint=slug, exclude_character_id=""
+                )
             char = self.create_character(
                 name=name,
                 slug=slug,
@@ -1848,6 +1894,7 @@ class Repository:
         profile_id: str = "family",
         include_memories: bool = True,
         allow_builtin_overwrite: bool = True,
+        reserved_preset_ids: set[str] | frozenset[str] | None = None,
     ) -> dict[str, Any]:
         """Import one character bundle or a bulk directory of character bundles."""
         root = Path(src_dir)
@@ -1883,6 +1930,7 @@ class Repository:
                     profile_id=profile_id,
                     include_memories=include_memories,
                     allow_builtin_overwrite=allow_builtin_overwrite,
+                    reserved_preset_ids=reserved_preset_ids,
                 )
             except Exception as exc:
                 errors.append({"dir": bdir.name, "error": str(exc)})
@@ -2216,6 +2264,12 @@ class Repository:
                 (key,),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def list_app_preset_seeds(self) -> list[dict[str, Any]]:
+        """Return all persisted seed tracking rows for Talking Head system presets."""
+        with self._db.read_conn() as conn:
+            rows = conn.execute("SELECT * FROM app_preset_seeds ORDER BY preset_key ASC").fetchall()
+        return [dict(r) for r in rows]
 
     def upsert_app_preset_seed(
         self,

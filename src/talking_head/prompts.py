@@ -427,13 +427,30 @@ def build_banter_cue(*, other_name: str, previous_line: str = "", topic: str = "
 # Output budget for a character draft: six tagged sections including a two-paragraph sheet.
 CHARACTER_DRAFT_MIN_TOKENS = 900
 
-CHARACTER_DRAFT_SYSTEM = (
-    "You write character sheets for a voice and video calling app. A caller talks out loud "
-    "with the character. The character's replies come from a language model that is given "
-    "your character sheet as its instructions, and they are spoken by a speech synthesiser. "
-    "The app adds its own rules about reply length and spoken formatting, so a character "
-    "sheet covers only who the character is and how they sound."
-)
+CHARACTER_DRAFT_SYSTEM = """\
+You write character sheets for a voice and video calling app. A caller talks out loud with \
+the character. The character's replies come from a language model that is given your \
+character sheet as its instructions, and they are spoken by a speech synthesiser. The app \
+adds its own rules about reply length and spoken formatting, so a character sheet covers \
+only who the character is and how they sound.
+
+Reply with only the six XML sections requested in the user prompt and no extra prose \
+outside those tags:
+- <name>: The display name shown on screen. A few words at most.
+- <tagline>: One short line telling a caller what talking to this character is like.
+- <badge>: Two or three words in capitals for a small on-screen label, e.g. `CHEF · LIVE`.
+- <greeting>: What the character says when the call connects: one short spoken sentence in \
+their own voice inviting the caller to speak.
+- <tts_instruct>: One sentence telling a voice actor how this character sounds (pitch, pace, \
+accent, energy, and mood). Describe the sound, not the personality.
+- <system_prompt>: Addressed to the character and starting "You are". In two short \
+paragraphs of plain prose cover: who they are and why they are on this call; their \
+temperament and how it shows in word choice, rhythm, and verbal habits; what they love to \
+talk about; and how they treat the caller. Then write the line "You sound like this:" \
+followed by three short example lines this character might say, each in double quotes on \
+its own line and each no longer than one sentence. Leave out rules about reply length, \
+spoken formatting, or being an AI, because the app supplies those.\
+"""
 
 
 def build_character_draft_prompt(
@@ -450,41 +467,42 @@ def build_character_draft_prompt(
     if speech_sample.strip():
         parts += [
             "",
-            "This is a transcript of how the real voice behind the character speaks. Match its "
-            "rhythm and vocabulary in the example lines:",
+            "Speech sample from this voice (match its rhythm and vocabulary in the example lines):",
             f"<speech_sample>{speech_sample.strip()}</speech_sample>",
         ]
     parts += [
         "",
-        "Reply with exactly these six tagged sections and nothing else. Replace the "
-        "description inside each tag with your text.",
-        "",
-        "<name>The name shown on screen. A few words at most.</name>",
-        "<tagline>One line telling a caller what talking to this character is like.</tagline>",
-        "<badge>Two or three words in capitals for a small on-screen label, for example "
-        "CHEF · LIVE.</badge>",
-        "<greeting>What the character says when the call connects: one short spoken sentence "
-        "in their own voice that invites the caller to speak.</greeting>",
-        "<tts_instruct>One sentence telling a voice actor how this character sounds: pitch, "
-        "pace, accent, energy and mood. Describe the sound, not the personality.</tts_instruct>",
-        '<system_prompt>The character sheet, addressed to the character and starting "You '
-        'are". In two short paragraphs of plain prose cover: who they are and why they are on '
-        "this call; their temperament and how it shows in the way they speak, meaning word "
-        "choice, rhythm and verbal habits; what they love to talk about; how they treat the "
-        'caller. Then write the line "You sound like this:" followed by three short example '
-        "lines this character might say, each in double quotes on its own line and each no "
-        "longer than one sentence. Leave out rules about reply length, formatting or being an "
-        "AI, because the app supplies those.</system_prompt>",
+        "Required XML output format (replace each placeholder with your text):",
+        "<name>...</name>",
+        "<tagline>...</tagline>",
+        "<badge>...</badge>",
+        "<greeting>...</greeting>",
+        "<tts_instruct>...</tts_instruct>",
+        "<system_prompt>...</system_prompt>",
     ]
     return "\n".join(parts)
 
 
 # ── Memory Dreaming: durable facts about a caller ────────────────────────────
 
-MEMORY_DREAM_SYSTEM = (
-    "You keep a character's long-term memory of one caller. You read a transcript of their "
-    "recent calls and pick out the few things worth remembering the next time they talk."
-)
+MEMORY_DREAM_SYSTEM = """\
+You keep a character's long-term memory of one caller. You read a transcript of their \
+recent calls and pick out the few things worth remembering the next time they talk.
+
+Worth remembering: things the caller said about themselves that will still be true or \
+still matter on a later call — their name, age, family, pets, where they live, school or \
+work; lasting likes and dislikes; plans and events worth asking about later; running jokes \
+between the caller and the character; people the caller talks about.
+
+Not worth remembering: small talk, anything the character said about itself, anything the \
+character guessed or claimed that the caller did not confirm, how the caller looked on \
+camera, teasing or criticism the character directed at the caller, and anything already in \
+the list of known memories.
+
+Write each new memory as one short, self-contained sentence about the caller using only what \
+the transcript states, inside the exact XML tags specified in the user message, or reply \
+with only <none/> when nothing new is worth remembering.\
+"""
 
 
 def build_memory_dream_prompt(
@@ -492,24 +510,10 @@ def build_memory_dream_prompt(
 ) -> str:
     """User message asking for new `<memory category="...">` entries, or `<none/>`."""
     parts = [
-        f"The character is {character_name}. The transcript below is between the caller and "
-        "this character.",
+        f"Character: {character_name}.",
         "",
-        "Worth remembering: things the caller said about themselves that will still be true or "
-        "still matter on a later call. Their name, age, family, pets, where they live, school "
-        "or work; lasting likes and dislikes; plans and events worth asking about later; "
-        "running jokes between the caller and the character; people the caller talks about.",
-        "",
-        "Not worth remembering: small talk, anything the character said about itself, anything "
-        "the character guessed or claimed that the caller did not confirm, how the caller "
-        "looked on camera, teasing or criticism the character directed at the caller, and "
-        "anything already in the list of known memories.",
-        "",
-        "Write each memory as one short, self-contained sentence about the caller, using only "
-        "what the transcript states. Put each on its own line in this form:",
-        '<memory category="fact|preference|event|inside_joke|relationship">The caller has a '
-        "dog called Biscuit.</memory>",
-        "If nothing new is worth remembering, reply with only <none/>.",
+        "Output format — one entry per line (or only `<none/>` if nothing new):",
+        '<memory category="fact|preference|event|inside_joke|relationship">...</memory>',
         "",
         "Known memories:",
         *(existing_lines or ["- (none yet)"]),

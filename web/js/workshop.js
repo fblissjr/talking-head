@@ -477,9 +477,13 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         msg = syncInfo.warning;
         warn = true;
       } else if (isLinked && syncStatus === "local_ahead") {
-        msg = "Local instructions differ from heylook. Press Save or Push local to update heylook.";
+        msg = canSync
+          ? "Local instructions differ from heylook. Press Save or Push local to update heylook."
+          : "Local instructions differ from heylook (admin required to sync).";
       } else if (isLinked && syncStatus === "remote_ahead") {
-        msg = "The heylook preset has newer instructions. Press Pull from heylook to load them.";
+        msg = canSync
+          ? "The heylook preset has newer instructions. Press Pull from heylook to load them."
+          : "The heylook preset has newer instructions (admin required to pull).";
       } else if (isLinked) {
         if (linkedMatch) {
           msg = `Linked to "${linkedMatch.name}". Saves push changed instructions; use Pull or Push to sync edits from heylook.`;
@@ -1188,28 +1192,47 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
 
     async function checkLinkedPresetStatus() {
       if (!selectedChar) return;
+      const targetId = selectedChar.id;
       if (ui.presetSyncBtn) ui.presetSyncBtn.disabled = true;
       setStatus("Checking heylook preset...", "busy");
       try {
         const [, checked] = await Promise.all([
           loadPresetCatalog(),
-          fetchCharacter(selectedChar.id, { checkPreset: true }),
+          fetchCharacter(targetId, { checkPreset: true }),
         ]);
+        if (!selectedChar || selectedChar.id !== targetId) return;
         const syncInfo = checked.preset_sync || {};
+        const canSync = !(syncInfo && syncInfo.can_sync === false);
         renderPresetBox(syncInfo);
         if (syncInfo.warning) {
           setStatus(syncInfo.warning, "warn");
         } else if (syncInfo.status === "remote_ahead") {
-          setStatus("The heylook preset has newer instructions. Press Pull from heylook to load them.", "warn");
+          setStatus(
+            canSync
+              ? "The heylook preset has newer instructions. Press Pull from heylook to load them."
+              : "The heylook preset has newer instructions (admin required to pull).",
+            "warn"
+          );
         } else if (syncInfo.status === "local_ahead") {
-          setStatus("Local instructions differ from heylook. Press Save or Push local to update heylook.", "warn");
+          setStatus(
+            canSync
+              ? "Local instructions differ from heylook. Press Save or Push local to update heylook."
+              : "Local instructions differ from heylook (admin required to sync).",
+            "warn"
+          );
+        } else if (isDirty()) {
+          setStatus("Saved instructions match heylook (you have unsaved edits in the editor).", "warn");
         } else {
           setStatus("Instructions match the heylook preset.", "ok");
         }
       } catch (err) {
-        setStatus(`Could not check preset: ${explain(err)}`, "error");
+        if (selectedChar && selectedChar.id === targetId) {
+          setStatus(`Could not check preset: ${explain(err)}`, "error");
+        }
       } finally {
-        renderPresetBox();
+        if (selectedChar && selectedChar.id === targetId) {
+          renderPresetBox();
+        }
       }
     }
 

@@ -649,3 +649,62 @@ def test_store_vision_snapshots_persists_webcam_snap_blob(tmp_path: Path) -> Non
                 assert brow == ("webcam_snap", "image/jpeg")
             else:
                 assert trow[0] is None
+
+
+def test_dream_unparseable_reply_does_not_advance_cursor(tmp_path: Path) -> None:
+    from talking_head.clients.heylook import MockHeylookClient
+    from talking_head.orchestrator.dreamer import MemoryDreamer
+    from talking_head.protocol import TurnMetrics
+
+    db = Database(tmp_path / "th.db")
+    db.migrate()
+    blobs = BlobStore(tmp_path, db)
+    repo = Repository(db, blobs)
+    prof = repo.ensure_default_profile()
+    repo.seed_defaults()
+    char = repo.get_character("teacher")
+    assert char is not None
+    repo.create_session(session_id="sess-unparse", profile_id=prof["id"], character_id=char["id"])
+    repo.record_turn(
+        turn_id="turn-u1",
+        session_id="sess-unparse",
+        seq_num=1,
+        character_version_id=char["active_version_id"],
+        trigger_kind="text",
+        user_text="My cat is named Miso.",
+        assistant_text="Cute name!",
+        thinking_text="",
+        status="completed",
+        abort_reason=None,
+        metrics=TurnMetrics(turn_id="turn-u1", started_at_ms=0.0),
+    )
+
+    replies = [
+        "Sorry, I am thinking about something else cleanly.",
+        '<memory category="fact">Caller has a cat named Miso.</memory>',
+    ]
+
+    class _SeqDreamLLM(MockHeylookClient):
+        async def stream_turn(self, **kwargs: Any):  # type: ignore[override]
+            reply = replies.pop(0)
+            yield LLMStreamEvent(kind="text", text=reply)
+            yield LLMStreamEvent(kind="done", stop_reason="end_turn")
+
+    dreamer = MemoryDreamer(
+        repo=repo,
+        llm=_SeqDreamLLM(),
+        model_getter=lambda: "mock",
+        is_busy_fn=lambda: False,
+    )
+
+    first = asyncio.run(dreamer.dream(char["id"], profile_id=prof["id"]))
+    assert first["added"] == []
+    assert first["job"]["status"] == "failed"
+    assert first["job"]["error_text"] == "unparseable_dream_reply"
+    assert repo.get_last_dream_cursor(char["id"], prof["id"]) is None
+
+    second = asyncio.run(dreamer.dream(char["id"], profile_id=prof["id"]))
+    assert second["job"]["status"] == "succeeded"
+    assert len(second["added"]) == 1
+    assert repo.get_last_dream_cursor(char["id"], prof["id"]) == "turn-u1"
+    db.close()

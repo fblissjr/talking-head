@@ -452,12 +452,30 @@ def create_orchestrator_app(
     dream_tasks: set[asyncio.Task[Any]] = set()
     shared_vad: dict[str, Any] = {"silero_session": None, "smart_turn": None}
     app_presets = AppPresetRegistry(repo=repo)
+
+    def _want_system_presets_sync() -> bool:
+        return (
+            config.orchestrator.sync_system_presets
+            if config.orchestrator.sync_system_presets is not None
+            else config.orchestrator.auto_tune_runtime
+        )
+
+    async def _ensure_system_presets_synced() -> None:
+        if (
+            config.heylook.backend != "mock"
+            and _want_system_presets_sync()
+            and isinstance(llm, HeylookMessagesClient)
+        ):
+            await app_presets.ensure_synced(llm, seed_missing=True, timeout_seconds=3.0)
+
     dreamer = MemoryDreamer(
         repo=repo,
         llm=llm,
         model_getter=lambda: config.heylook.model or None,
         is_busy_fn=lambda: any(s["manager"].is_busy for s in active_sessions.values()),
         prompt_getter=lambda: app_presets.get_prompt_and_params("memory_dream"),
+        before_dream_sync=_ensure_system_presets_synced,
+        default_thinking_budget=int(config.heylook.thinking_budget_tokens or 0),
     )
 
     async def _broadcast(event: dict[str, Any]) -> None:
@@ -1014,14 +1032,9 @@ def create_orchestrator_app(
                 logger.warning("Runtime profile startup error: %s", exc)
                 runtime_state["profile_error"] = str(exc)
 
-        want_system_presets = (
-            config.orchestrator.sync_system_presets
-            if config.orchestrator.sync_system_presets is not None
-            else config.orchestrator.auto_tune_runtime
-        )
         if (
             config.heylook.backend != "mock"
-            and want_system_presets
+            and _want_system_presets_sync()
             and isinstance(llm, HeylookMessagesClient)
         ):
             try:
@@ -1674,15 +1687,18 @@ def create_orchestrator_app(
     ) -> Response:
         _require_admin(request, "Exporting character bundles requires admin role")
         caller_pid = str(_request_profile(request)["id"])
-        with tempfile.TemporaryDirectory(prefix="th_export_all_") as tmpdir:
-            repo.export_all_characters_bundle(
-                tmpdir,
-                include_builtins=include_builtins,
-                include_memories=include_memories,
-                profile_id=caller_pid,
-                all_profiles=True,
-            )
-            payload = zip_directory_bytes(Path(tmpdir))
+        def _build_all_zip() -> bytes:
+            with tempfile.TemporaryDirectory(prefix="th_export_all_") as tmpdir:
+                repo.export_all_characters_bundle(
+                    tmpdir,
+                    include_builtins=include_builtins,
+                    include_memories=include_memories,
+                    profile_id=caller_pid,
+                    all_profiles=True,
+                )
+                return zip_directory_bytes(Path(tmpdir))
+
+        payload = await asyncio.to_thread(_build_all_zip)
         return Response(
             content=payload,
             media_type="application/zip",
@@ -1719,20 +1735,26 @@ def create_orchestrator_app(
         if not raw_zip:
             raise HTTPException(status_code=400, detail="Empty bundle upload")
 
-        with tempfile.TemporaryDirectory(prefix="th_import_") as tmpdir:
-            try:
+        reserved_ids = app_presets.reserved_preset_ids()
+
+        def _extract_and_import() -> dict[str, Any]:
+            with tempfile.TemporaryDirectory(prefix="th_import_") as tmpdir:
                 bundle_root = safe_extract_zip(raw_zip, Path(tmpdir))
-                summary = repo.import_characters_bundle(
+                return repo.import_characters_bundle(
                     bundle_root,
                     on_conflict=mode,
                     profile_id=caller_pid,
                     include_memories=include_memories,
                     allow_builtin_overwrite=True,
+                    reserved_preset_ids=reserved_ids,
                 )
-            except BundleError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            except FileNotFoundError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            summary = await asyncio.to_thread(_extract_and_import)
+        except BundleError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         for item in summary.get("characters") or []:
             if item.get("action") in ("created", "updated"):
@@ -1755,15 +1777,20 @@ def create_orchestrator_app(
             return {"available": False, "presets": [], "reason": "heylook backend is not active."}
         try:
             presets = await llm.list_presets(timeout_seconds=5.0)
-            visible = [p for p in presets if not is_app_system_preset_name(p.get("name"))]
+            visible = [
+                p
+                for p in presets
+                if not app_presets.is_reserved_preset(preset_id=p.get("id"), name=p.get("name"))
+            ]
             return {"available": True, "presets": visible, "reason": None}
         except Exception as exc:
             return {"available": False, "presets": [], "reason": str(exc)}
 
     @app.get("/api/heylook/system-presets")
-    async def get_system_presets() -> dict[str, Any]:
+    async def get_system_presets(request: Request) -> dict[str, Any]:
         return {
             "available": isinstance(llm, HeylookMessagesClient),
+            "can_reload": _is_admin_profile(_request_profile(request)),
             "presets": app_presets.status_list(),
             "last_error": app_presets.last_error,
         }
@@ -1771,9 +1798,16 @@ def create_orchestrator_app(
     @app.post("/api/heylook/system-presets/reload")
     async def reload_system_presets(request: Request) -> dict[str, Any]:
         _require_admin(request, "Admin role required to reload system presets")
-        await app_presets.sync_all(llm, seed_missing=True, timeout_seconds=5.0)
+        allow_write = config.orchestrator.sync_system_presets is not False
+        await app_presets.sync_all(
+            llm,
+            seed_missing=allow_write,
+            allow_seed_updates=allow_write,
+            timeout_seconds=5.0,
+        )
         return {
             "available": isinstance(llm, HeylookMessagesClient),
+            "can_reload": True,
             "presets": app_presets.status_list(),
             "last_error": app_presets.last_error,
         }
@@ -1843,7 +1877,7 @@ def create_orchestrator_app(
         if preset is None:
             raise HTTPException(status_code=404, detail=f"heylook preset not found: {pid}")
         preset_name = str(preset.get("name") or pid)
-        if is_app_system_preset_name(preset_name):
+        if app_presets.is_reserved_preset(preset_id=pid, name=preset_name):
             raise HTTPException(status_code=400, detail="System presets cannot be linked to characters.")
         cur_prompt = str((existing.get("active_version") or {}).get("system_prompt") or "")
         remote_prompt = preset.get("system_prompt")
@@ -2675,6 +2709,11 @@ def create_orchestrator_app(
             idea, name_hint=req.current_name, speech_sample=req.transcript
         )
 
+        try:
+            await _ensure_system_presets_synced()
+        except Exception as exc:
+            logger.debug("Lazy system preset sync on draft failed: %s", exc)
+
         # A full sheet with example lines needs room; the live-call max_tokens is tuned for
         # short spoken replies and would cut the draft off mid-tag.
         draft_max_tokens = max(CHARACTER_DRAFT_MIN_TOKENS, int(config.heylook.max_tokens or 0))
@@ -2683,6 +2722,7 @@ def create_orchestrator_app(
             draft_params,
             preset_label="Talking Head System: Character Draft",
             default_thinking_enabled=False,
+            default_thinking_budget=int(config.heylook.thinking_budget_tokens or 0),
             default_max_tokens=draft_max_tokens,
             min_max_tokens=CHARACTER_DRAFT_MIN_TOKENS,
             default_temperature=config.heylook.temperature,
@@ -2803,15 +2843,18 @@ def create_orchestrator_app(
             raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
         caller_pid = str(_request_profile(request)["id"])
         safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(char["slug"])).strip("-") or "character"
-        with tempfile.TemporaryDirectory(prefix="th_export_one_") as tmpdir:
-            repo.export_character_bundle(
-                character_id,
-                tmpdir,
-                profile_id=caller_pid,
-                all_profiles=True,
-                include_memories=include_memories,
-            )
-            payload = zip_directory_bytes(Path(tmpdir))
+        def _build_one_zip() -> bytes:
+            with tempfile.TemporaryDirectory(prefix="th_export_one_") as tmpdir:
+                repo.export_character_bundle(
+                    character_id,
+                    tmpdir,
+                    profile_id=caller_pid,
+                    all_profiles=True,
+                    include_memories=include_memories,
+                )
+                return zip_directory_bytes(Path(tmpdir))
+
+        payload = await asyncio.to_thread(_build_one_zip)
         return Response(
             content=payload,
             media_type="application/zip",

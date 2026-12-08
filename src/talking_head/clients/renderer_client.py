@@ -176,6 +176,7 @@ class InProcessRendererClient:
         self._speaking_turns: set[str] = set()
         self._configuring: bool = False
         self._conn_pose_key: str | None = None
+        self._pose_gen: int = 0
         self._sent_idle_clip_key: str = ""
         self._idle_clip_lock = asyncio.Lock()
         self._render_lock = asyncio.Lock()
@@ -223,10 +224,15 @@ class InProcessRendererClient:
                 await asyncio.sleep(0.25)
                 if not self._speaking_turns and not self._configuring:
                     try:
+                        gen_before = self._pose_gen
                         pose_kw = self._pose_kwargs()
                         await self._backend.step_idle_bake(**pose_kw)
+                        if self._pose_gen != gen_before or self._configuring:
+                            continue
                         await self._sync_idle_clip()
                         frame = await self._backend.render_idle_frame(frame_idx, **pose_kw)
+                        if self._pose_gen != gen_before or self._configuring:
+                            continue
                         frame_idx += 1
                         await self._on_frame(frame)
                         last_err_msg = ""
@@ -260,6 +266,7 @@ class InProcessRendererClient:
     ) -> None:
         async with self._render_lock:
             self._configuring = True
+            self._pose_gen += 1
             try:
                 new_key = await self._backend.configure(
                     portrait_b64=portrait_b64,
@@ -271,6 +278,7 @@ class InProcessRendererClient:
                     if self._conn_pose_key is not None:
                         self._backend.unpin_pose_key(self._conn_pose_key)
                     self._conn_pose_key = new_key
+                    self._pose_gen += 1
             finally:
                 self._configuring = False
             if self._on_frame is not None:

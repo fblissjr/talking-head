@@ -2146,6 +2146,7 @@ def create_orchestrator_app(
             "character_id": initial_char["id"] if initial_char else None,
             "character_version_id": initial_char["active_version_id"] if initial_char else None,
             "portrait_sha256": init_sha,
+            "custom_portrait_b64": None,
             "audio_env": "speakers",
         }
 
@@ -2268,6 +2269,35 @@ def create_orchestrator_app(
         )
         session_vision_max_edge = config.orchestrator.vision_max_edge
         session_dumb_override: bool | None = None
+        session_overrides: dict[str, Any] = {}
+
+        def _apply_session_overrides_to_persona(
+            base_persona: Any,
+            *,
+            synced_tts: str | None,
+            synced_voice: str,
+        ) -> tuple[Any, str | None, str]:
+            eff_voice = (
+                str(session_overrides["tts_voice"])
+                if "tts_voice" in session_overrides
+                else synced_voice
+            )
+            eff_tts = (
+                str(session_overrides["tts_model"])
+                if "tts_model" in session_overrides
+                else synced_tts
+            )
+            updates: dict[str, Any] = {"voice": eff_voice}
+            for field_name in (
+                "system_prompt",
+                "tts_instruct",
+                "speech_speed",
+                "speech_pitch_semitones",
+                "voice_fx_preset",
+            ):
+                if field_name in session_overrides:
+                    updates[field_name] = session_overrides[field_name]
+            return base_persona.model_copy(update=updates), eff_tts, eff_voice
 
         def _session_config_fields() -> dict[str, Any]:
             prof_now: RuntimeProfile | None = runtime_state.get("profile")
@@ -2327,10 +2357,14 @@ def create_orchestrator_app(
                 if (next_persona.voice_mode == "cloned_voice" or target_voice != "default")
                 else (config.tts.voice or "default")
             )
-            if target_tts:
-                manager.tts_model = target_tts
+            next_persona, eff_tts, eff_voice = _apply_session_overrides_to_persona(
+                next_persona,
+                synced_tts=target_tts,
+                synced_voice=eff_voice,
+            )
+            if eff_tts:
+                manager.tts_model = eff_tts
             manager.tts_voice = eff_voice
-            next_persona = next_persona.model_copy(update={"voice": eff_voice})
             manager.set_persona(next_persona)
             manager.dumb_mode = bool(next_persona.dumb_mode or session_dumb_override)
             session_state["character_version_id"] = char_row["active_version_id"]
@@ -2342,17 +2376,20 @@ def create_orchestrator_app(
             )
 
             new_p_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
-            if new_p_sha != session_state.get("portrait_sha256"):
+            if (
+                not session_state.get("custom_portrait_b64")
+                and new_p_sha != session_state.get("portrait_sha256")
+            ):
                 portrait_b64 = None
                 if new_p_sha:
                     raw_p = blobs.read_bytes(new_p_sha)
                     if raw_p is not None:
                         portrait_b64 = base64.b64encode(raw_p).decode("ascii")
-                session_state["portrait_sha256"] = new_p_sha
                 await renderer.configure(
                     persona_id=manager.persona.id,
                     portrait_b64=portrait_b64,
                 )
+                session_state["portrait_sha256"] = new_p_sha
 
             await _emit_config_updated()
             return True
@@ -2554,11 +2591,13 @@ def create_orchestrator_app(
                     await _cancel_banter()
                     host_char = repo.get_character(str(host_id)) if host_id else None
                     host_ver_id = session_state.get("character_version_id")
+                    host_portrait_sha = session_state.get("portrait_sha256")
+                    host_custom_portrait_b64 = session_state.get("custom_portrait_b64")
                     host_persona = manager.persona.model_copy(deep=True)
                     host_tts_model = manager.tts_model
                     host_tts_voice = manager.tts_voice
-                    host_portrait_b64: str | None = None
-                    if host_char:
+                    host_portrait_b64: str | None = host_custom_portrait_b64
+                    if host_portrait_b64 is None and host_char:
                         hp_sha = (host_char.get("active_version") or {}).get("primary_portrait_sha256")
                         if hp_sha:
                             raw_hp = blobs.read_bytes(hp_sha)
@@ -2652,50 +2691,90 @@ def create_orchestrator_app(
                             await manager.abort_active_turn(reason="banter_cancelled")
                             raise
                         finally:
-                            if not disconnected and not banter_cancelled:
-                                await _wait_for_playback_drain(manager, max_wait_s=5.0)
-                            refreshed_host = repo.get_character(str(host_id)) if host_id else None
-                            refreshed_persona = repo.to_persona(str(host_id)) if host_id else None
-                            if refreshed_host is not None and refreshed_persona is not None:
-                                r_tts, r_voice = await _sync_persona_voice(refreshed_persona)
-                                r_eff_voice = (
-                                    r_voice
-                                    if (refreshed_persona.voice_mode == "cloned_voice" or r_voice != "default")
-                                    else (config.tts.voice or "default")
-                                )
-                                manager.tts_model = r_tts or host_tts_model
-                                manager.tts_voice = r_eff_voice
-                                restored_persona = refreshed_persona.model_copy(update={"voice": r_eff_voice})
-                                restored_ver_id = refreshed_host["active_version_id"]
-                                restored_p_sha = (refreshed_host.get("active_version") or {}).get(
-                                    "primary_portrait_sha256"
-                                )
-                                restored_portrait_b64 = None
-                                if restored_p_sha:
-                                    raw_rp = blobs.read_bytes(restored_p_sha)
-                                    if raw_rp is not None:
-                                        restored_portrait_b64 = base64.b64encode(raw_rp).decode("ascii")
-                            else:
-                                manager.tts_model = host_tts_model
-                                manager.tts_voice = host_tts_voice
-                                restored_persona = host_persona
-                                restored_ver_id = host_ver_id
-                                restored_p_sha = (
-                                    (host_char.get("active_version") or {}).get("primary_portrait_sha256")
-                                    if host_char
-                                    else None
-                                )
-                                restored_portrait_b64 = host_portrait_b64
-
+                            # Restore in-memory host state synchronously first so a DB/TTS error
+                            # never leaves the session stuck on the banter guest character.
                             session_state["character_id"] = host_id
-                            session_state["character_version_id"] = restored_ver_id
-                            session_state["portrait_sha256"] = restored_p_sha
-                            manager.set_persona(restored_persona)
+                            session_state["character_version_id"] = host_ver_id
+                            session_state["portrait_sha256"] = host_portrait_sha
+                            session_state["custom_portrait_b64"] = host_custom_portrait_b64
+                            manager.tts_model = host_tts_model
+                            manager.tts_voice = host_tts_voice
+                            manager.set_persona(host_persona)
+                            restored_persona = host_persona
+                            restored_portrait_b64 = host_portrait_b64
+                            restored_p_sha = host_portrait_sha
+
+                            if not disconnected and not banter_cancelled:
+                                try:
+                                    await _wait_for_playback_drain(manager, max_wait_s=5.0)
+                                except Exception as exc:
+                                    logger.debug("Banter playback drain error: %s", exc)
+
+                            if host_id:
+                                try:
+                                    refreshed_host = repo.get_character(str(host_id))
+                                    if (
+                                        refreshed_host is not None
+                                        and refreshed_host["active_version_id"] != host_ver_id
+                                    ):
+                                        refreshed_persona = repo.to_persona(str(host_id))
+                                        if refreshed_persona is not None:
+                                            r_tts, r_voice = await _sync_persona_voice(refreshed_persona)
+                                            r_eff_voice = (
+                                                r_voice
+                                                if (
+                                                    refreshed_persona.voice_mode == "cloned_voice"
+                                                    or r_voice != "default"
+                                                )
+                                                else (config.tts.voice or "default")
+                                            )
+                                            restored_persona, eff_tts, eff_voice = (
+                                                _apply_session_overrides_to_persona(
+                                                    refreshed_persona,
+                                                    synced_tts=r_tts,
+                                                    synced_voice=r_eff_voice,
+                                                )
+                                            )
+                                            if eff_tts:
+                                                manager.tts_model = eff_tts
+                                            manager.tts_voice = eff_voice
+                                            manager.set_persona(restored_persona)
+                                            session_state["character_version_id"] = refreshed_host[
+                                                "active_version_id"
+                                            ]
+                                            if not host_custom_portrait_b64:
+                                                cand_sha = (
+                                                    refreshed_host.get("active_version") or {}
+                                                ).get("primary_portrait_sha256")
+                                                if cand_sha != host_portrait_sha:
+                                                    cand_b64 = None
+                                                    if cand_sha:
+                                                        raw_rp = blobs.read_bytes(cand_sha)
+                                                        if raw_rp is not None:
+                                                            cand_b64 = base64.b64encode(raw_rp).decode(
+                                                                "ascii"
+                                                            )
+                                                    restored_p_sha = cand_sha
+                                                    restored_portrait_b64 = cand_b64
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Failed to refresh edited host after banter char=%s: %s",
+                                        host_id,
+                                        exc,
+                                    )
+
                             if not disconnected:
-                                await renderer.configure(
-                                    persona_id=restored_persona.id,
-                                    portrait_b64=restored_portrait_b64,
-                                )
+                                try:
+                                    await renderer.configure(
+                                        persona_id=restored_persona.id,
+                                        portrait_b64=restored_portrait_b64,
+                                    )
+                                    session_state["portrait_sha256"] = restored_p_sha
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Failed to restore host renderer pose after banter: %s",
+                                        exc,
+                                    )
                                 await emit(
                                     {
                                         "type": "banter_complete",
@@ -2933,6 +3012,8 @@ def create_orchestrator_app(
                         char_lookup = msg.get("character_id") or msg.get("persona_id")
                         if char_lookup:
                             await _cancel_banter()
+                            session_overrides.clear()
+                            session_state["custom_portrait_b64"] = None
                             char_row = repo.get_character(str(char_lookup))
                             vision_observer.reset()
                             if char_row is not None:
@@ -2958,6 +3039,7 @@ def create_orchestrator_app(
                                         manager.dumb_mode = bool(next_persona.dumb_mode or session_dumb_override)
                                     session_state["character_id"] = char_row["id"]
                                     session_state["character_version_id"] = char_row["active_version_id"]
+                                    session_state["portrait_sha256"] = None
                                     repo.update_session(
                                         session_id,
                                         character_id=char_row["id"],
@@ -2965,7 +3047,6 @@ def create_orchestrator_app(
                                         active_tts_model=manager.tts_model or "",
                                     )
                                     p_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
-                                    session_state["portrait_sha256"] = p_sha
                                     portrait_b64 = None
                                     if p_sha:
                                         raw_p = blobs.read_bytes(p_sha)
@@ -2975,6 +3056,7 @@ def create_orchestrator_app(
                                         persona_id=manager.persona.id,
                                         portrait_b64=portrait_b64,
                                     )
+                                    session_state["portrait_sha256"] = p_sha
                             elif str(char_lookup) in DEFAULT_PERSONAS:
                                 fallback_p = DEFAULT_PERSONAS[str(char_lookup)]
                                 session_state["character_id"] = fallback_p.id
@@ -2985,31 +3067,42 @@ def create_orchestrator_app(
                                     manager.dumb_mode = bool(fallback_p.dumb_mode or session_dumb_override)
                                 await renderer.configure(persona_id=manager.persona.id)
                         if "system_prompt" in msg and isinstance(msg["system_prompt"], str):
+                            session_overrides["system_prompt"] = msg["system_prompt"]
                             updated = manager.persona.model_copy(
                                 update={"system_prompt": msg["system_prompt"]}
                             )
                             manager.set_persona(updated)
                         if "tts_instruct" in msg:
                             val = msg["tts_instruct"]
+                            clean_inst = str(val).strip() if val is not None else ""
+                            session_overrides["tts_instruct"] = clean_inst
                             updated = manager.persona.model_copy(
-                                update={"tts_instruct": str(val).strip() if val is not None else ""}
+                                update={"tts_instruct": clean_inst}
                             )
                             manager.set_persona(updated)
                         if "tts_voice" in msg:
                             val = msg["tts_voice"]
-                            manager.tts_voice = str(val).strip() if val else None
+                            clean_v = str(val).strip() if val else ""
+                            manager.tts_voice = clean_v or None
+                            if clean_v:
+                                session_overrides["tts_voice"] = clean_v
+                            else:
+                                session_overrides.pop("tts_voice", None)
                         if "speech_speed" in msg:
                             val = _parse_opt_float(msg["speech_speed"], lo=0.75, hi=1.35)
                             if val is not None:
+                                session_overrides["speech_speed"] = val
                                 manager.set_persona(manager.persona.model_copy(update={"speech_speed": val}))
                         if "speech_pitch_semitones" in msg:
                             val = _parse_opt_float(msg["speech_pitch_semitones"], lo=-6.0, hi=6.0)
                             if val is not None:
+                                session_overrides["speech_pitch_semitones"] = val
                                 manager.set_persona(
                                     manager.persona.model_copy(update={"speech_pitch_semitones": val})
                                 )
                         if "voice_fx_preset" in msg:
                             fx_val = str(msg["voice_fx_preset"] or "none").strip().lower()
+                            session_overrides["voice_fx_preset"] = fx_val
                             manager.set_persona(
                                 manager.persona.model_copy(update={"voice_fx_preset": fx_val})
                             )
@@ -3028,6 +3121,7 @@ def create_orchestrator_app(
                             else:
                                 new_tts = msg["tts_model"].strip()
                                 manager.tts_model = new_tts
+                                session_overrides["tts_model"] = new_tts
                                 repo.update_session(session_id, active_tts_model=new_tts)
                                 if (
                                     isinstance(llm, HeylookMessagesClient)
@@ -3070,12 +3164,12 @@ def create_orchestrator_app(
                                         and manager.tts_voice not in tts_info.audio_voices
                                     ):
                                         manager.tts_voice = "default"
+                                        session_overrides.pop("tts_voice", None)
                         if "portrait_b64" in msg and isinstance(msg["portrait_b64"], str) and msg["portrait_b64"].strip():
                             raw_p, _ = _decode_data_url(msg["portrait_b64"])
-                            session_state["portrait_sha256"] = None
-                            await renderer.configure(
-                                portrait_b64=base64.b64encode(raw_p).decode("ascii")
-                            )
+                            custom_b64 = base64.b64encode(raw_p).decode("ascii")
+                            await renderer.configure(portrait_b64=custom_b64)
+                            session_state["custom_portrait_b64"] = custom_b64
                         if (
                             "model" in msg
                             and isinstance(msg["model"], str)

@@ -73,6 +73,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
         configuring = False
         disconnected = False
         conn_pose_key: str | None = None
+        pose_gen = 0
         sent_idle_clip_key = ""
         idle_clip_lock = asyncio.Lock()
 
@@ -125,7 +126,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
 
         async def worker_loop() -> None:
             """Strict FIFO consumer: guarantees in-order frames and zero CUDA races."""
-            nonlocal current_turn_id, current_render_task, configuring, conn_pose_key
+            nonlocal current_turn_id, current_render_task, configuring, conn_pose_key, pose_gen
             try:
                 while True:
                     req = await chunk_queue.get()
@@ -133,6 +134,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                         break
                     if isinstance(req, RenderConfigureRequest):
                         configuring = True
+                        pose_gen += 1
                         try:
                             new_key = await backend.configure(
                                 portrait_b64=req.portrait_b64,
@@ -144,6 +146,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                                 if conn_pose_key is not None:
                                     backend.unpin_pose_key(conn_pose_key)
                                 conn_pose_key = new_key
+                                pose_gen += 1
                             frame = await backend.render_idle_frame(0, **_pose_kwargs())
                             await send_json_safe(frame.model_dump_json())
                             await sync_idle_clip()
@@ -182,10 +185,15 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                     await asyncio.sleep(0.25)
                     if not speaking_turns and chunk_queue.empty() and not configuring:
                         try:
+                            gen_before = pose_gen
                             pose_kw = _pose_kwargs()
                             await backend.step_idle_bake(**pose_kw)
+                            if pose_gen != gen_before or configuring:
+                                continue
                             await sync_idle_clip()
                             idle_frame = await backend.render_idle_frame(frame_idx, **pose_kw)
+                            if pose_gen != gen_before or configuring:
+                                continue
                             frame_idx += 1
                             await send_json_safe(idle_frame.model_dump_json())
                             last_err_msg = ""

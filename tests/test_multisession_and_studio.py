@@ -597,3 +597,345 @@ def test_character_studio_edits_refresh_active_calls_without_crosstalk(
             beta_ev, _ = _recv_until(ws2, lambda e: e.get("type") == "config_updated")
             assert beta_ev["character_id"] == char_b["id"]
             assert beta_ev["persona"]["system_prompt"] == "Prompt B v1"
+
+
+def test_studio_save_preserves_session_overrides_custom_portrait_and_retries_failed_configure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(auto_dream_on_close=False),
+    ).with_mock_mode()
+
+    configure_calls: list[dict[str, Any]] = []
+    fail_next = [False]
+    orig_configure = MockAvatarBackend.configure
+
+    async def _spy_configure(
+        self: MockAvatarBackend,
+        *,
+        portrait_b64: str | None = None,
+        persona_id: str | None = None,
+        show_inpaint_box: bool | None = None,
+    ) -> str | None:
+        configure_calls.append(
+            {
+                "persona_id": persona_id,
+                "has_portrait": portrait_b64 is not None,
+            }
+        )
+        if fail_next[0]:
+            fail_next[0] = False
+            raise RuntimeError("transient renderer failure")
+        return await orig_configure(
+            self,
+            portrait_b64=portrait_b64,
+            persona_id=persona_id,
+            show_inpaint_box=show_inpaint_box,
+        )
+
+    monkeypatch.setattr(MockAvatarBackend, "configure", _spy_configure)
+
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    with TestClient(app) as client:
+        char_a = client.post(
+            "/api/characters",
+            json={
+                "name": "Alpha",
+                "system_prompt": "Prompt A v1",
+                "tts_instruct": "Calm",
+                "portrait_b64": _jpeg_data_url((220, 20, 20)),
+            },
+        ).json()
+        char_b = client.post(
+            "/api/characters",
+            json={
+                "name": "Beta",
+                "system_prompt": "Prompt B v1",
+                "tts_instruct": "Bright",
+                "portrait_b64": _jpeg_data_url((20, 20, 220)),
+            },
+        ).json()
+
+        with client.websocket_connect("/ws/session") as ws1:
+            _ = _recv_until(ws1, lambda e: e.get("type") == "session_ready")
+            ws1.send_json({"type": "set_config", "character_id": char_a["id"]})
+            _ = _recv_until(
+                ws1,
+                lambda e: e.get("type") == "config_updated" and e.get("character_id") == char_a["id"],
+            )
+
+            # Apply in-call tweaks + custom portrait upload
+            ws1.send_json(
+                {
+                    "type": "set_config",
+                    "speech_speed": 1.2,
+                    "system_prompt": "In-call custom prompt",
+                    "tts_voice": "vivian",
+                    "portrait_b64": _jpeg_data_url((240, 240, 10)),
+                }
+            )
+            _ = _recv_until(
+                ws1,
+                lambda e: (
+                    e.get("type") == "config_updated"
+                    and (e.get("persona") or {}).get("speech_speed") == pytest.approx(1.2)
+                ),
+            )
+            configure_calls.clear()
+
+            # Studio PATCH updates non-overridden tts_instruct AND portrait, while call keeps tweaks + custom portrait
+            r_p2 = client.patch(
+                f"/api/characters/{char_a['id']}",
+                json={
+                    "row_version": char_a["row_version"],
+                    "tts_instruct": "Warm studio cue",
+                    "portrait_b64": _jpeg_data_url((10, 240, 240)),
+                },
+            )
+            assert r_p2.status_code == 200, r_p2.text
+            char_a2 = r_p2.json()
+
+            upd, _ = _recv_until(
+                ws1,
+                lambda e: (
+                    e.get("type") == "config_updated"
+                    and e.get("character_version_id") == char_a2["active_version_id"]
+                ),
+            )
+            assert upd["persona"]["speech_speed"] == pytest.approx(1.2)
+            assert upd["persona"]["system_prompt"] == "In-call custom prompt"
+            assert upd["tts_voice"] == "vivian"
+            assert upd["tts_instruct"] == "Warm studio cue"
+            assert configure_calls == []
+
+            # Switch away and back clears session overrides + custom portrait
+            ws1.send_json({"type": "set_config", "character_id": char_b["id"]})
+            _ = _recv_until(
+                ws1,
+                lambda e: e.get("type") == "config_updated" and e.get("character_id") == char_b["id"],
+            )
+            ws1.send_json({"type": "set_config", "character_id": char_a["id"]})
+            back_ev, _ = _recv_until(
+                ws1,
+                lambda e: e.get("type") == "config_updated" and e.get("character_id") == char_a["id"],
+            )
+            assert back_ev["persona"]["speech_speed"] == pytest.approx(1.0)
+
+            # Transient renderer failure during Studio portrait PATCH does NOT mark SHA synced -> retried next save
+            configure_calls.clear()
+            fail_next[0] = True
+            r_fail = client.patch(
+                f"/api/characters/{char_a['id']}",
+                json={
+                    "row_version": char_a2["row_version"],
+                    "portrait_b64": _jpeg_data_url((120, 40, 200)),
+                },
+            )
+            assert r_fail.status_code == 200, r_fail.text
+            char_a3 = r_fail.json()
+            assert len(configure_calls) == 1
+
+            # Next non-portrait Studio save sees pending portrait mismatch and retries renderer.configure
+            r_retry = client.patch(
+                f"/api/characters/{char_a['id']}",
+                json={
+                    "row_version": char_a3["row_version"],
+                    "system_prompt": "Retried prompt",
+                },
+            )
+            assert r_retry.status_code == 200, r_retry.text
+            char_a4 = r_retry.json()
+            _ = _recv_until(
+                ws1,
+                lambda e: (
+                    e.get("type") == "config_updated"
+                    and e.get("character_version_id") == char_a4["active_version_id"]
+                ),
+            )
+            assert len(configure_calls) == 2
+            assert configure_calls[1]["has_portrait"] is True
+
+
+def test_banter_restore_preserves_host_and_session_tweaks_even_on_reload_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from talking_head.db import Repository
+
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(auto_dream_on_close=False),
+    ).with_mock_mode()
+
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    with TestClient(app) as client:
+        char_a = client.post(
+            "/api/characters",
+            json={
+                "name": "Alpha",
+                "system_prompt": "Host base prompt",
+                "tts_instruct": "Calm",
+                "portrait_b64": _jpeg_data_url((220, 20, 20)),
+            },
+        ).json()
+        char_b = client.post(
+            "/api/characters",
+            json={
+                "name": "Beta",
+                "system_prompt": "Guest prompt",
+                "tts_instruct": "Bright",
+                "portrait_b64": _jpeg_data_url((20, 20, 220)),
+            },
+        ).json()
+
+        with client.websocket_connect("/ws/session") as ws1:
+            _ = _recv_until(ws1, lambda e: e.get("type") == "session_ready")
+            ws1.send_json(
+                {
+                    "type": "set_config",
+                    "character_id": char_a["id"],
+                    "speech_speed": 1.15,
+                    "system_prompt": "Tweaked host prompt",
+                    "tts_voice": "aiden",
+                }
+            )
+            _ = _recv_until(
+                ws1,
+                lambda e: (
+                    e.get("type") == "config_updated"
+                    and e.get("character_id") == char_a["id"]
+                    and (e.get("persona") or {}).get("speech_speed") == pytest.approx(1.15)
+                ),
+            )
+
+            # 1. Normal banter preserves in-call host tweaks upon restore
+            ws1.send_json(
+                {
+                    "type": "banter_turn",
+                    "partner_character_id": char_b["id"],
+                    "topic": "rainbows",
+                    "rounds": 1,
+                }
+            )
+            bc, _ = _recv_until(ws1, lambda e: e.get("type") == "banter_complete", max_msgs=400)
+            assert bc["restored_character_id"] == char_a["id"]
+            restored, _ = _recv_until(ws1, lambda e: e.get("type") == "config_updated", max_msgs=20)
+            assert restored["character_id"] == char_a["id"]
+            assert restored["persona"]["speech_speed"] == pytest.approx(1.15)
+            assert restored["persona"]["system_prompt"] == "Tweaked host prompt"
+            assert restored["tts_voice"] == "aiden"
+
+            # 2. Even if repo.get_character raises during restore, host state is NOT stuck on guest
+            orig_get = Repository.get_character
+            seen_after_start = [0]
+
+            def _flaky_get(self: Repository, character_id: str, **kwargs: Any):
+                if character_id == char_a["id"]:
+                    seen_after_start[0] += 1
+                    if seen_after_start[0] >= 2:
+                        raise RuntimeError("transient db error during banter restore")
+                return orig_get(self, character_id, **kwargs)
+
+            monkeypatch.setattr(Repository, "get_character", _flaky_get)
+            ws1.send_json(
+                {
+                    "type": "banter_turn",
+                    "partner_character_id": char_b["id"],
+                    "topic": "clouds",
+                    "rounds": 1,
+                }
+            )
+            bc2, _ = _recv_until(ws1, lambda e: e.get("type") == "banter_complete", max_msgs=400)
+            assert bc2["restored_character_id"] == char_a["id"]
+            restored2, _ = _recv_until(ws1, lambda e: e.get("type") == "config_updated", max_msgs=20)
+            assert restored2["character_id"] == char_a["id"]
+            assert restored2["persona"]["speech_speed"] == pytest.approx(1.15)
+
+
+@pytest.mark.asyncio
+async def test_warmup_pins_default_pose_against_lru_eviction(tmp_path: Path) -> None:
+    backend, _ = _make_color_aware_flashhead(tmp_path, idle_chunks=1, max_pose_bank=2)
+    def_key = await backend.configure(portrait_b64=_jpeg_b64((200, 180, 160)), persona_id="default")
+    assert def_key is not None
+    backend._default_pose_key = def_key
+    backend.pin_pose_key(def_key)
+    backend._default_pose_pinned = True
+    clip = await backend.step_idle_bake(pose_key=def_key)
+    assert clip is not None
+
+    await backend.configure(portrait_b64=_jpeg_b64((220, 20, 20)), persona_id="p1")
+    await backend.configure(portrait_b64=_jpeg_b64((20, 220, 20)), persona_id="p2")
+    await backend.configure(portrait_b64=_jpeg_b64((20, 20, 220)), persona_id="p3")
+
+    assert def_key in backend._pose_bank_order
+    assert def_key in backend._idle_clip_bank
+
+    await backend.aclose()
+    assert not backend._pinned_pose_counts
+
+
+def test_server_drops_stale_idle_frame_after_configure_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _SlowSwitchBackend(AvatarBackend):
+        name = "slow_switch"
+
+        def __init__(self) -> None:
+            self._pose = "a"
+
+        async def warmup(self) -> None:
+            return None
+
+        async def configure(self, **kwargs: Any) -> str | None:
+            pid = kwargs.get("persona_id")
+            if pid:
+                self._pose = str(pid)
+                return f"pose-{self._pose}"
+            return None
+
+        async def render_idle_frame(
+            self, frame_index: int, *, pose_key: str | None = None
+        ) -> RenderedFrameEvent:
+            target = pose_key or f"pose-{self._pose}"
+            if target == "pose-a" and frame_index > 0:
+                await asyncio.sleep(0.4)
+            color = (220, 20, 20) if target == "pose-a" else (20, 220, 20)
+            return RenderedFrameEvent(
+                turn_id="idle",
+                chunk_index=0,
+                frame_index=frame_index,
+                jpeg_b64=_jpeg_b64(color),
+                render_ms=0.5,
+                fps=25.0,
+                is_idle=True,
+                is_chunk_final=True,
+            )
+
+        async def render_audio_chunk(self, **_kwargs: Any):
+            if False:
+                yield  # pragma: no cover
+
+    fake = _SlowSwitchBackend()
+    monkeypatch.setattr("talking_head.renderer.server.create_renderer_backend", lambda _c: fake)
+    app = create_renderer_app(RendererConfig(backend="mock"))
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/render") as ws:
+            _ = ws.receive_json()  # initial frame
+            ws.send_json({"type": "configure", "persona_id": "a"})
+            _ = _recv_until(ws, lambda e: e.get("type") == "frame" and e.get("frame_index") == 0)
+            # Let idle_loop enter the slow 0.4s pose-a render, then immediately configure pose-b
+            time.sleep(0.3)
+            ws.send_json({"type": "configure", "persona_id": "b"})
+
+            # Wait for pose-b configured green frame_index == 0
+            _ = _recv_until(
+                ws,
+                lambda e: (
+                    e.get("type") == "frame"
+                    and e.get("frame_index") == 0
+                    and _decode_b64_mean_rgb(e["jpeg_b64"])[1] > 180
+                ),
+            )
+            # Subsequent idle frames must all be green (pose-b); stale red (pose-a) frame was dropped!
+            next_idle = ws.receive_json()
+            r, g, _ = _decode_b64_mean_rgb(next_idle["jpeg_b64"])
+            assert g > 180 and r < 60

@@ -419,6 +419,7 @@ class FlashHeadLiteBackend(AvatarBackend):
         self._persona_pose_keys: dict[str, str] = {}
         self._active_pose_key: str | None = None
         self._default_pose_key: str | None = None
+        self._default_pose_pinned: bool = False
         self._base_initialized: bool = False
         self._gpu_lock = threading.RLock()
         self._pin_lock = threading.Lock()
@@ -998,6 +999,8 @@ class FlashHeadLiteBackend(AvatarBackend):
                     )
                 # Re-prime initial portrait motion frames after dummy warmup, then bake default idle clip
                 if self._default_pose_key is not None:
+                    self.pin_pose_key(self._default_pose_key)
+                    self._default_pose_pinned = True
                     pipeline.reset_person_name(self._default_pose_key)
                     for _ in range(max(0, int(self._cfg.flashhead_idle_loop_chunks))):
                         self._bake_idle_chunk_sync(self._default_pose_key, force=True)
@@ -1456,6 +1459,9 @@ class FlashHeadLiteBackend(AvatarBackend):
             self._turn_buffers.pop(turn_id, None)
 
     async def aclose(self) -> None:
+        if self._default_pose_pinned and self._default_pose_key is not None:
+            self.unpin_pose_key(self._default_pose_key)
+            self._default_pose_pinned = False
         if self._tmp_portrait_path and self._tmp_portrait_path.exists():
             try:
                 self._tmp_portrait_path.unlink()

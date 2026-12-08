@@ -46,6 +46,8 @@ class OrchestratorConfig(BaseModel):
     # Soft ceiling on characters spoken per reply. Generation stops at the first sentence end
     # past it, so a character cannot monologue however its prompt is written. 0 disables.
     max_spoken_chars: int = 280
+    # Seed/load 1-way Talking Head system presets on heylook at startup; None tracks `auto_tune_runtime`.
+    sync_system_presets: bool | None = None
 
 
 class HeylookConfig(BaseModel):
@@ -237,6 +239,7 @@ class AppConfig(BaseModel):
         copy.stt.backend = "mock"
         copy.tts.backend = "mock"
         copy.renderer.backend = "mock"
+        copy.orchestrator.sync_system_presets = False
         copy._explicit_fields = {k: set(v) for k, v in self._explicit_fields.items()}
         copy._config_path = self._config_path
         copy._tuned_path = self._tuned_path

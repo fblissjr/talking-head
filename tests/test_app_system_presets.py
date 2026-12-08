@@ -1,0 +1,505 @@
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+import talking_head.orchestrator.app_presets as app_presets_mod
+from talking_head.clients.heylook import HeylookMessagesClient
+from talking_head.config import AppConfig, AuthConfig, HeylookConfig
+from talking_head.db import Repository
+from talking_head.orchestrator.app import create_orchestrator_app
+from talking_head.orchestrator.app_presets import (
+    APP_PRESET_PREFIX,
+    MAX_APP_PRESET_CHARS,
+    preset_prompt_sha256,
+)
+from talking_head.prompts import CHARACTER_DRAFT_MIN_TOKENS, CHARACTER_DRAFT_SYSTEM, MEMORY_DREAM_SYSTEM
+from talking_head.protocol import TurnMetrics
+
+
+def _sse_reply(text: str) -> bytes:
+    frames = [
+        ("message_start", {"type": "message_start", "message": {"id": "msg_1", "role": "assistant"}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 12}}),
+        ("message_stop", {"type": "message_stop", "performance": {"generation_tps": 60.0}}),
+    ]
+    out = []
+    for ev, payload in frames:
+        out.append(f"event: {ev}\ndata: {json.dumps(payload)}\n\n".encode("utf-8"))
+    return b"".join(out)
+
+
+def _make_system_preset_transport(
+    initial_presets: list[dict[str, Any]] | None = None,
+) -> tuple[httpx.MockTransport, dict[str, Any]]:
+    state: dict[str, Any] = {
+        "presets": {p["id"]: dict(p) for p in (initial_presets or [])},
+        "put_bodies": [],
+        "post_bodies": [],
+        "messages_bodies": [],
+        "list_calls": 0,
+        "offline": False,
+        "seq": 0,
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if state["offline"]:
+            raise httpx.ConnectError("mock heylook offline", request=request)
+
+        path = request.url.path
+        if path == "/v1/capabilities":
+            return httpx.Response(200, json={"server_version": "2.0.343"})
+        if path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "Qwen4-test",
+                            "provider": "mlx",
+                            "capabilities": [
+                                "chat",
+                                "thinking",
+                                "thinking_budget",
+                                "reasoning_effort",
+                                "layer_contrast",
+                            ],
+                            "engine": {
+                                "thinking": {
+                                    "depth": {
+                                        "values": ["low", "medium", "high"],
+                                        "off": ["none"],
+                                        "off_rejects_depth": True,
+                                    }
+                                }
+                            },
+                        }
+                    ],
+                    "models": [],
+                },
+            )
+
+        if path == "/v1/presets" and request.method == "GET":
+            state["list_calls"] += 1
+            items = list(state["presets"].values())
+            return httpx.Response(200, json={"presets": items, "total": len(items)})
+
+        if path == "/v1/presets" and request.method == "POST":
+            body = json.loads(request.content.decode("utf-8"))
+            state["post_bodies"].append(body)
+            name = str(body.get("name") or "").strip()
+            if not name:
+                return httpx.Response(400, json={"error": {"message": "blank name"}})
+            if any(p["name"] == name for p in state["presets"].values()):
+                return httpx.Response(409, json={"error": {"message": "duplicate name"}})
+            state["seq"] += 1
+            pid = f"sys_preset_{state['seq']}"
+            item = {
+                "id": pid,
+                "name": name,
+                "system_prompt": body.get("system_prompt"),
+                "params": dict(body.get("params") or {}),
+            }
+            state["presets"][pid] = item
+            return httpx.Response(201, json=item)
+
+        if path.startswith("/v1/presets/") and request.method == "PUT":
+            pid = path.rsplit("/", 1)[-1]
+            body = json.loads(request.content.decode("utf-8"))
+            state["put_bodies"].append({"id": pid, "body": body})
+            if pid not in state["presets"]:
+                return httpx.Response(404, json={"error": {"message": "not found"}})
+            item = dict(state["presets"][pid])
+            if "name" in body:
+                item["name"] = body["name"]
+            if "system_prompt" in body:
+                item["system_prompt"] = body["system_prompt"]
+            if "params" in body:
+                item["params"] = body["params"]
+            state["presets"][pid] = item
+            return httpx.Response(200, json=item)
+
+        if path == "/v1/messages" and request.method == "POST":
+            body = json.loads(request.content.decode("utf-8"))
+            state["messages_bodies"].append(body)
+            sys_text = str(body.get("system") or "")
+            if "dream" in sys_text.lower() or "memory" in sys_text.lower() or "<memory" in str(body.get("messages")):
+                reply = '<memory category="preference">Likes dark-roast espresso.</memory>'
+            else:
+                reply = (
+                    "<name>Harbor Jack</name><tagline>Harbor guide</tagline>"
+                    "<badge>HARBOR · LIVE</badge><greeting>Ahoy there!</greeting>"
+                    "<tts_instruct>Warm salty bark.</tts_instruct>"
+                    "<system_prompt>You are Harbor Jack.</system_prompt>"
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_sse_reply(reply),
+            )
+
+        return httpx.Response(404, json={"error": {"message": f"unhandled {request.method} {path}"}})
+
+    return httpx.MockTransport(_handler), state
+
+
+def _create_app_with_system_presets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_presets: list[dict[str, Any]] | None = None,
+    *,
+    auth: AuthConfig | None = None,
+    offline: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    transport, state = _make_system_preset_transport(initial_presets)
+    state["offline"] = offline
+
+    def _fake_create_llm(cfg: HeylookConfig) -> HeylookMessagesClient:
+        c = HeylookMessagesClient(cfg)
+        c._client = httpx.AsyncClient(base_url="http://heylook.test", transport=transport)
+        return c
+
+    monkeypatch.setattr("talking_head.orchestrator.app.create_llm_client", _fake_create_llm)
+
+    cfg = AppConfig(auth=auth or AuthConfig()).with_mock_mode()
+    cfg.heylook.backend = "heylook_messages"
+    cfg.heylook.base_url = "http://heylook.test"
+    cfg.heylook.model = "Qwen4-test"
+    cfg.heylook.preload_on_start = False
+    cfg.orchestrator.auto_tune_runtime = False
+    cfg.orchestrator.sync_system_presets = True
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    return app, state
+
+
+def _find_repo(app: Any) -> Repository:
+    for route in app.routes:
+        if getattr(route, "path", None) == "/api/characters":
+            for cell in route.endpoint.__closure__ or ():
+                if isinstance(cell.cell_contents, Repository):
+                    return cell.cell_contents
+    raise AssertionError("Repository closure not found")
+
+
+def test_startup_seeds_system_presets_and_reports_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_system_presets(tmp_path, monkeypatch, [])
+    repo = _find_repo(app)
+
+    with TestClient(app) as client:
+        names = {p["name"] for p in state["presets"].values()}
+        assert f"{APP_PRESET_PREFIX}Character Draft" in names
+        assert f"{APP_PRESET_PREFIX}Memory Dream" in names
+
+        draft_seed = repo.get_app_preset_seed("character_draft")
+        dream_seed = repo.get_app_preset_seed("memory_dream")
+        assert draft_seed is not None and draft_seed["seeded_sha256"] == preset_prompt_sha256(CHARACTER_DRAFT_SYSTEM)
+        assert dream_seed is not None and dream_seed["seeded_sha256"] == preset_prompt_sha256(MEMORY_DREAM_SYSTEM)
+
+        sys_res = client.get("/api/heylook/system-presets").json()
+        assert sys_res["available"] is True
+        assert {p["source"] for p in sys_res["presets"]} == {"heylook_seeded"}
+
+        st = client.get("/api/status").json()
+        assert len(st["system_presets"]) == 2
+        assert {p["source"] for p in st["system_presets"]} == {"heylook_seeded"}
+
+
+def test_repo_prompt_update_updates_unedited_preset_only_never_user_edited_or_manual(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Pre-seed a manually created custom Character Draft preset with no row in app_preset_seeds
+    # and let Memory Dream be seeded normally first.
+    app, state = _create_app_with_system_presets(
+        tmp_path,
+        monkeypatch,
+        [
+            {
+                "id": "manual_draft",
+                "name": f"{APP_PRESET_PREFIX}Character Draft",
+                "system_prompt": "User manual draft rules.",
+                "params": {"temperature": 0.65},
+            }
+        ],
+    )
+    with TestClient(app) as client:
+        sys_res = client.get("/api/heylook/system-presets").json()
+        by_key = {p["key"]: p for p in sys_res["presets"]}
+        assert by_key["character_draft"]["source"] == "heylook_custom"
+        assert by_key["memory_dream"]["source"] == "heylook_seeded"
+
+        # Attach params to seeded Memory Dream preset, keep its seeded text
+        dream_id = by_key["memory_dream"]["preset_id"]
+        state["presets"][dream_id]["params"] = {"temperature": 0.3}
+
+        # Simulate repo code changing MEMORY_DREAM_SYSTEM and CHARACTER_DRAFT_SYSTEM
+        updated_specs = tuple(
+            app_presets_mod.AppPresetSpec(
+                key=s.key,
+                name=s.name,
+                default_text=(
+                    "Updated repo Memory Dream system v2."
+                    if s.key == "memory_dream"
+                    else "Updated repo Character Draft system v2."
+                ),
+                allow_params=s.allow_params,
+            )
+            for s in app_presets_mod.APP_PRESET_SPECS
+        )
+        monkeypatch.setattr(app_presets_mod, "APP_PRESET_SPECS", updated_specs)
+
+        reloaded = client.post("/api/heylook/system-presets/reload").json()
+        reloaded_by_key = {p["key"]: p for p in reloaded["presets"]}
+        # Unedited seeded preset advances cleanly, omitting params so temperature=0.3 survives
+        assert reloaded_by_key["memory_dream"]["source"] == "heylook_seeded"
+        assert state["presets"][dream_id]["system_prompt"] == "Updated repo Memory Dream system v2."
+        assert state["presets"][dream_id]["params"] == {"temperature": 0.3}
+        assert len(state["put_bodies"]) == 1
+        assert state["put_bodies"][0]["body"] == {"system_prompt": "Updated repo Memory Dream system v2."}
+
+        # Pre-existing manual preset is untouched!
+        assert reloaded_by_key["character_draft"]["source"] == "heylook_custom"
+        assert state["presets"]["manual_draft"]["system_prompt"] == "User manual draft rules."
+
+        # User edits Memory Dream on heylook -> next repo update preserves user edit
+        state["presets"][dream_id]["system_prompt"] = "User customized Memory Dream."
+        reloaded2 = client.post("/api/heylook/system-presets/reload").json()
+        assert {p["key"]: p for p in reloaded2["presets"]}["memory_dream"]["source"] == "heylook_custom"
+
+        updated_specs_v3 = tuple(
+            app_presets_mod.AppPresetSpec(
+                key=s.key,
+                name=s.name,
+                default_text="Updated repo Memory Dream system v3.",
+                allow_params=s.allow_params,
+            )
+            if s.key == "memory_dream"
+            else s
+            for s in updated_specs
+        )
+        monkeypatch.setattr(app_presets_mod, "APP_PRESET_SPECS", updated_specs_v3)
+        reloaded3 = client.post("/api/heylook/system-presets/reload").json()
+        assert {p["key"]: p for p in reloaded3["presets"]}["memory_dream"]["source"] == "heylook_custom"
+        assert state["presets"][dream_id]["system_prompt"] == "User customized Memory Dream."
+
+
+def test_empty_and_oversized_system_presets_fall_back_to_builtin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _ = _create_app_with_system_presets(
+        tmp_path,
+        monkeypatch,
+        [
+            {
+                "id": "p_empty_sys",
+                "name": f"{APP_PRESET_PREFIX}Character Draft",
+                "system_prompt": "",
+                "params": {},
+            },
+            {
+                "id": "p_big_sys",
+                "name": f"{APP_PRESET_PREFIX}Memory Dream",
+                "system_prompt": "x" * (MAX_APP_PRESET_CHARS + 1),
+                "params": {},
+            },
+        ],
+    )
+    with TestClient(app) as client:
+        res = client.get("/api/heylook/system-presets").json()
+        by_key = {p["key"]: p for p in res["presets"]}
+        assert by_key["character_draft"]["source"] == "builtin_fallback_empty"
+        assert by_key["character_draft"]["char_count"] == len(CHARACTER_DRAFT_SYSTEM)
+        assert by_key["memory_dream"]["source"] == "builtin_fallback_oversized"
+        assert by_key["memory_dream"]["char_count"] == len(MEMORY_DREAM_SYSTEM)
+
+
+def test_studio_hides_system_presets_and_refuses_link_or_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _ = _create_app_with_system_presets(
+        tmp_path,
+        monkeypatch,
+        [{"id": "p_char", "name": "Talking Head: Dirk Custom", "system_prompt": "Hi", "params": {}}],
+    )
+    with TestClient(app) as client:
+        listed = client.get("/api/heylook/presets").json()
+        names = [p["name"] for p in listed["presets"]]
+        assert names == ["Talking Head: Dirk Custom"]
+
+        draft_id = next(
+            p["preset_id"]
+            for p in client.get("/api/heylook/system-presets").json()["presets"]
+            if p["key"] == "character_draft"
+        )
+        link_bad = client.post(
+            "/api/characters/dirk/preset/link",
+            json={"row_version": 1, "preset_id": draft_id, "pull": False},
+        )
+        assert link_bad.status_code == 400
+
+        create_bad = client.post(
+            "/api/characters/dirk/preset/create",
+            json={"row_version": 1, "name": f"{APP_PRESET_PREFIX}Hijack"},
+        )
+        assert create_bad.status_code == 400
+
+
+def test_draft_and_dream_apply_custom_system_prompt_and_allowlisted_params(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="talking_head.orchestrator.app_presets")
+    app, state = _create_app_with_system_presets(
+        tmp_path,
+        monkeypatch,
+        [
+            {
+                "id": "p_draft",
+                "name": f"{APP_PRESET_PREFIX}Character Draft",
+                "system_prompt": "Custom Draft Persona Writer Rules.",
+                "params": {
+                    "enable_thinking": True,
+                    "thinking_budget_tokens": 1024,
+                    "reasoning_effort": "medium",
+                    "max_tokens": 300,  # Below CHARACTER_DRAFT_MIN_TOKENS -> clamped up to floor
+                    "temperature": 0.61,
+                    "top_p": 0.91,
+                    "top_k": 35,
+                    "min_p": 0.04,
+                    "presence_penalty": 0.25,
+                    "layer_contrast": 0.35,
+                    # Unsupported keys that must be dropped & logged (never forwarded to /v1/messages)
+                    "seed": 42,
+                    "repetition_penalty": 1.15,
+                    "repetition_context_size": 32,
+                    "loop_contrast": 0.5,
+                },
+            },
+            {
+                "id": "p_dream",
+                "name": f"{APP_PRESET_PREFIX}Memory Dream",
+                "system_prompt": "Custom Dream Curator Rules.",
+                "params": {
+                    "enable_thinking": False,
+                    "temperature": 0.15,
+                    "max_tokens": 512,
+                    "seed": 7,
+                },
+            },
+        ],
+    )
+    repo = _find_repo(app)
+    with TestClient(app) as client:
+        draft_res = client.post("/api/workshop/draft", json={"idea": "Salty harbor guide"})
+        assert draft_res.status_code == 200
+        assert draft_res.json()["draft"]["name"] == "Harbor Jack"
+
+        draft_wire = state["messages_bodies"][-1]
+        assert draft_wire["system"] == "Custom Draft Persona Writer Rules."
+        for bad_key in ("enable_thinking", "seed", "repetition_penalty", "repetition_context_size", "loop_contrast"):
+            assert bad_key not in draft_wire
+        assert draft_wire["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+        assert draft_wire["reasoning_effort"] == "medium"
+        assert draft_wire["max_tokens"] == 1024 + CHARACTER_DRAFT_MIN_TOKENS
+        assert draft_wire["temperature"] == pytest.approx(0.61)
+        assert draft_wire["top_p"] == pytest.approx(0.91)
+        assert draft_wire["top_k"] == 35
+        assert draft_wire["min_p"] == pytest.approx(0.04)
+        assert draft_wire["presence_penalty"] == pytest.approx(0.25)
+        assert draft_wire["layer_contrast"] == pytest.approx(0.35)
+
+        # Record one undreamed turn for dirk and invoke MemoryDreamer endpoint
+        repo.create_session(session_id="sess-dream-preset", profile_id="family", character_id="dirk")
+        repo.record_turn(
+            turn_id="turn-dream-1",
+            session_id="sess-dream-preset",
+            seq_num=1,
+            character_version_id=client.get("/api/characters/dirk").json()["active_version_id"],
+            trigger_kind="text",
+            user_text="I love dark-roast espresso every morning.",
+            assistant_text="Great taste!",
+            thinking_text="",
+            status="completed",
+            abort_reason=None,
+            metrics=TurnMetrics(turn_id="turn-dream-1", started_at_ms=0.0),
+        )
+        dream_res = client.post("/api/characters/dirk/dream", json={"profile_id": "family"})
+        assert dream_res.status_code == 200
+        assert dream_res.json()["added"][0]["fact_text"] == "Likes dark-roast espresso."
+
+        dream_wire = state["messages_bodies"][-1]
+        assert dream_wire["system"] == "Custom Dream Curator Rules."
+        assert "enable_thinking" not in dream_wire
+        assert "seed" not in dream_wire
+        assert dream_wire["thinking"] == {"type": "disabled"}
+        assert dream_wire["max_tokens"] == 512
+        assert dream_wire["temperature"] == pytest.approx(0.15)
+        assert "Ignoring unsupported heylook preset param(s)" in caplog.text
+        for dropped in ("loop_contrast", "repetition_context_size", "repetition_penalty", "seed"):
+            assert dropped in caplog.text
+
+
+def test_reload_picks_up_edits_enforces_admin_rbac_and_calls_make_zero_preset_lookups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_system_presets(
+        tmp_path,
+        monkeypatch,
+        [],
+        auth=AuthConfig(
+            mode="trusted_proxy",
+            trusted_proxy_ips=["testclient"],
+            proxy_secret="sec-sys",
+            admin_group="admins",
+        ),
+    )
+    admin_h = {"X-Proxy-Secret": "sec-sys", "Remote-User": "dad", "Remote-Groups": "admins"}
+    member_h = {"X-Proxy-Secret": "sec-sys", "Remote-User": "kid", "Remote-Groups": "family"}
+    with TestClient(app) as client:
+        state["list_calls"] = 0
+        with client.websocket_connect("/ws/session", headers=admin_h) as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+        assert state["list_calls"] == 0
+
+        forbidden = client.post("/api/heylook/system-presets/reload", headers=member_h)
+        assert forbidden.status_code == 403
+
+        draft_id = next(
+            p["preset_id"]
+            for p in client.get("/api/heylook/system-presets", headers=admin_h).json()["presets"]
+            if p["key"] == "character_draft"
+        )
+        state["presets"][draft_id]["system_prompt"] = "Edited live on heylook."
+        reloaded = client.post("/api/heylook/system-presets/reload", headers=admin_h)
+        assert reloaded.status_code == 200
+        by_key = {p["key"]: p for p in reloaded.json()["presets"]}
+        assert by_key["character_draft"]["source"] == "heylook_custom"
+
+        client.post("/api/workshop/draft", headers=admin_h, json={"idea": "Friendly baker"})
+        assert state["messages_bodies"][-1]["system"] == "Edited live on heylook."
+
+
+def test_offline_heylook_falls_back_cleanly_on_startup_draft_and_dream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, state = _create_app_with_system_presets(tmp_path, monkeypatch, [], offline=True)
+    with TestClient(app) as client:
+        res = client.get("/api/heylook/system-presets").json()
+        assert {p["source"] for p in res["presets"]} == {"builtin"}
+        assert res["last_error"] is not None
+
+        # Come back online for LLM generation -> draft uses built-in CHARACTER_DRAFT_SYSTEM
+        state["offline"] = False
+        draft_res = client.post("/api/workshop/draft", json={"idea": "Calm gardener"})
+        assert draft_res.status_code == 200
+        assert state["messages_bodies"][-1]["system"] == CHARACTER_DRAFT_SYSTEM

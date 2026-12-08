@@ -62,6 +62,11 @@ from talking_head.ingest import (
     pick_clean_voice_clip,
 )
 from talking_head.logging_setup import configure_logging, normalize_log_level, uvicorn_log_level
+from talking_head.orchestrator.app_presets import (
+    AppPresetRegistry,
+    is_app_system_preset_name,
+    translate_preset_params_for_stream_turn,
+)
 from talking_head.orchestrator.dreamer import DreamBusyError, MemoryDreamer
 from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
@@ -73,7 +78,6 @@ from talking_head.orchestrator.vad import (
 )
 from talking_head.prompts import (
     CHARACTER_DRAFT_MIN_TOKENS,
-    CHARACTER_DRAFT_SYSTEM,
     build_banter_cue,
     build_character_draft_prompt,
     build_sfx_cue,
@@ -441,11 +445,13 @@ def create_orchestrator_app(
     }
     dream_tasks: set[asyncio.Task[Any]] = set()
     shared_vad: dict[str, Any] = {"silero_session": None, "smart_turn": None}
+    app_presets = AppPresetRegistry(repo=repo)
     dreamer = MemoryDreamer(
         repo=repo,
         llm=llm,
         model_getter=lambda: config.heylook.model or None,
         is_busy_fn=lambda: any(s["manager"].is_busy for s in active_sessions.values()),
+        prompt_getter=lambda: app_presets.get_prompt_and_params("memory_dream"),
     )
 
     async def _broadcast(event: dict[str, Any]) -> None:
@@ -1002,6 +1008,21 @@ def create_orchestrator_app(
                 logger.warning("Runtime profile startup error: %s", exc)
                 runtime_state["profile_error"] = str(exc)
 
+        want_system_presets = (
+            config.orchestrator.sync_system_presets
+            if config.orchestrator.sync_system_presets is not None
+            else config.orchestrator.auto_tune_runtime
+        )
+        if (
+            config.heylook.backend != "mock"
+            and want_system_presets
+            and isinstance(llm, HeylookMessagesClient)
+        ):
+            try:
+                await app_presets.sync_all(llm, seed_missing=True, timeout_seconds=5.0)
+            except Exception as exc:
+                logger.warning("System presets startup sync error: %s", exc)
+
         yield
 
         runtime_state["shutting_down"] = True
@@ -1082,6 +1103,7 @@ def create_orchestrator_app(
             "loading_model": runtime_state.get("loading_model"),
             "drift_reasons": prof.drift_reasons if prof is not None else [],
             "profile_error": runtime_state.get("profile_error"),
+            "system_presets": app_presets.status_list(),
         }
 
     @app.get("/api/models")
@@ -1644,9 +1666,28 @@ def create_orchestrator_app(
             return {"available": False, "presets": [], "reason": "heylook backend is not active."}
         try:
             presets = await llm.list_presets(timeout_seconds=5.0)
-            return {"available": True, "presets": presets, "reason": None}
+            visible = [p for p in presets if not is_app_system_preset_name(p.get("name"))]
+            return {"available": True, "presets": visible, "reason": None}
         except Exception as exc:
             return {"available": False, "presets": [], "reason": str(exc)}
+
+    @app.get("/api/heylook/system-presets")
+    async def get_system_presets() -> dict[str, Any]:
+        return {
+            "available": isinstance(llm, HeylookMessagesClient),
+            "presets": app_presets.status_list(),
+            "last_error": app_presets.last_error,
+        }
+
+    @app.post("/api/heylook/system-presets/reload")
+    async def reload_system_presets(request: Request) -> dict[str, Any]:
+        _require_admin(request, "Admin role required to reload system presets")
+        await app_presets.sync_all(llm, seed_missing=True, timeout_seconds=5.0)
+        return {
+            "available": isinstance(llm, HeylookMessagesClient),
+            "presets": app_presets.status_list(),
+            "last_error": app_presets.last_error,
+        }
 
     @app.get("/api/characters/{character_id}")
     async def get_character(
@@ -1713,6 +1754,8 @@ def create_orchestrator_app(
         if preset is None:
             raise HTTPException(status_code=404, detail=f"heylook preset not found: {pid}")
         preset_name = str(preset.get("name") or pid)
+        if is_app_system_preset_name(preset_name):
+            raise HTTPException(status_code=400, detail="System presets cannot be linked to characters.")
         cur_prompt = str((existing.get("active_version") or {}).get("system_prompt") or "")
         remote_prompt = preset.get("system_prompt")
         has_remote_prompt = isinstance(remote_prompt, str) and remote_prompt.strip() != ""
@@ -1767,6 +1810,11 @@ def create_orchestrator_app(
         caller = _request_profile(request)
         cur_prompt = str((existing.get("active_version") or {}).get("system_prompt") or "")
         preset_name = req.name.strip() or f"Talking Head: {existing['display_name']}"
+        if is_app_system_preset_name(preset_name):
+            raise HTTPException(
+                status_code=400,
+                detail="Preset names starting with 'Talking Head System: ' are reserved for app prompts.",
+            )
         prompt_to_save = req.system_prompt if req.system_prompt is not None else cur_prompt
         try:
             created = await llm.create_preset(
@@ -2541,16 +2589,23 @@ def create_orchestrator_app(
         # A full sheet with example lines needs room; the live-call max_tokens is tuned for
         # short spoken replies and would cut the draft off mid-tag.
         draft_max_tokens = max(CHARACTER_DRAFT_MIN_TOKENS, int(config.heylook.max_tokens or 0))
+        draft_system, draft_params = app_presets.get_prompt_and_params("character_draft")
+        draft_stream_kwargs = translate_preset_params_for_stream_turn(
+            draft_params,
+            preset_label="Talking Head System: Character Draft",
+            default_thinking_enabled=False,
+            default_max_tokens=draft_max_tokens,
+            min_max_tokens=CHARACTER_DRAFT_MIN_TOKENS,
+            default_temperature=config.heylook.temperature,
+        )
         chunks: list[str] = []
         # Free-form generation (never send response_format)
         async for ev in llm.stream_turn(
-            system_prompt=CHARACTER_DRAFT_SYSTEM,
+            system_prompt=draft_system,
             messages=[{"role": "user", "content": draft_prompt}],
             model=config.heylook.model or None,
-            thinking_enabled=False,
-            max_tokens=draft_max_tokens,
-            temperature=config.heylook.temperature,
             request_id=f"th-draft-{uuid.uuid4().hex[:8]}",
+            **draft_stream_kwargs,
         ):
             if ev.kind == "text" and ev.text:
                 chunks.append(ev.text)

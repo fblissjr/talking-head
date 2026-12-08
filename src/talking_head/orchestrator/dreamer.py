@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from talking_head.clients.heylook import LLMClient
 from talking_head.db.repository import NotFoundError, Repository
+from talking_head.orchestrator.app_presets import translate_preset_params_for_stream_turn
 from talking_head.prompts import MEMORY_DREAM_SYSTEM, build_memory_dream_prompt
 
 logger = logging.getLogger(__name__)
@@ -93,11 +94,13 @@ class MemoryDreamer:
         llm: LLMClient,
         model_getter: Callable[[], str | None],
         is_busy_fn: Callable[[], bool],
+        prompt_getter: Callable[[], tuple[str, dict[str, Any]]] | None = None,
     ) -> None:
         self._repo = repo
         self._llm = llm
         self._model_getter = model_getter
         self._is_busy_fn = is_busy_fn
+        self._prompt_getter = prompt_getter
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_req_ids: set[str] = set()
         self._aborted_req_ids: set[str] = set()
@@ -209,21 +212,35 @@ class MemoryDreamer:
                 transcript_lines=transcript_lines,
             )
 
+            dream_system = MEMORY_DREAM_SYSTEM
+            dream_params: dict[str, Any] = {}
+            if self._prompt_getter is not None:
+                custom_system, custom_params = self._prompt_getter()
+                if custom_system:
+                    dream_system = custom_system
+                dream_params = custom_params or {}
+            dream_stream_kwargs = translate_preset_params_for_stream_turn(
+                dream_params,
+                preset_label="Talking Head System: Memory Dream",
+                default_thinking_enabled=False,
+                default_max_tokens=256,
+                min_max_tokens=128,
+                max_max_tokens=2048,
+                default_temperature=0.2,
+            )
+
             chunks: list[str] = []
             req_id = f"th-dream-{job['id'][:8]}"
             self._active_req_ids.add(req_id)
             was_aborted = False
             try:
-                # Free-form generation (never send response_format) with thinking disabled
+                # Free-form generation (never send response_format) with thinking disabled by default
                 async for ev in self._llm.stream_turn(
-                    system_prompt=MEMORY_DREAM_SYSTEM,
+                    system_prompt=dream_system,
                     messages=[{"role": "user", "content": dream_prompt}],
                     model=model_id,
-                    thinking_enabled=False,
-                    reasoning_effort=None,
-                    max_tokens=256,
-                    temperature=0.2,
                     request_id=req_id,
+                    **dream_stream_kwargs,
                 ):
                     if ev.kind == "text" and ev.text:
                         chunks.append(ev.text)

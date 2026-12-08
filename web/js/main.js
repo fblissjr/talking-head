@@ -92,6 +92,8 @@ const els = {
   resetHeylookBtn: $("reset-heylook-btn"),
   resetConfigBtn: $("reset-config-btn"),
   retuneBtn: $("retune-btn"),
+  systemPresetsStatus: $("system-presets-status"),
+  reloadSystemPresetsBtn: $("reload-system-presets-btn"),
   chunkingToggle: $("chunking-toggle"),
   thinkingToggle: $("thinking-toggle"),
   visionToggle: $("vision-toggle"),
@@ -696,6 +698,7 @@ Promise.all([
   loadProfilesPicker(),
   loadPersonasDropdown(),
   xrayCtrl.refreshModelsCatalog(),
+  xrayCtrl.refreshSystemPresets(),
   xrayCtrl.refreshTelemetryHistory(),
   workshopCtrl.refreshCatalog().catch(() => {}),
 ]).then(() => wsClient.connect());

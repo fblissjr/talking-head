@@ -1829,3 +1829,43 @@ class Repository:
                 (char["id"], profile_id, int(limit)),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_app_preset_seed(self, preset_key: str) -> dict[str, Any] | None:
+        """Return stored seed tracking metadata for a 1-way Talking Head system preset."""
+        key = preset_key.strip()
+        if not key:
+            return None
+        with self._db.read_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM app_preset_seeds WHERE preset_key = ?",
+                (key,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def upsert_app_preset_seed(
+        self,
+        preset_key: str,
+        *,
+        preset_name: str,
+        preset_id: str | None,
+        seeded_sha256: str,
+    ) -> dict[str, Any]:
+        """Insert or update seed baseline tracking for one 1-way system preset."""
+        now = utc_now_iso()
+        clean_id = (preset_id or "").strip() or None
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO app_preset_seeds(
+                    preset_key, preset_name, preset_id, seeded_sha256, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(preset_key) DO UPDATE SET
+                    preset_name   = excluded.preset_name,
+                    preset_id     = excluded.preset_id,
+                    seeded_sha256 = excluded.seeded_sha256,
+                    updated_at    = excluded.updated_at
+                RETURNING *
+                """,
+                (preset_key.strip(), preset_name.strip(), clean_id, seeded_sha256.strip(), now),
+            ).fetchone()
+        return dict(row)

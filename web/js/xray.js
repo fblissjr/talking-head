@@ -1,4 +1,10 @@
-import { fetchModelsCatalog, fetchTelemetryTurns, triggerTune } from "./api.js";
+import {
+  fetchModelsCatalog,
+  fetchSystemPresets,
+  fetchTelemetryTurns,
+  reloadSystemPresets,
+  triggerTune,
+} from "./api.js";
 
 export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisionMode }) {
   let llmModelsCatalog = [];
@@ -294,6 +300,33 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     } catch (_) {}
   }
 
+  function renderSystemPresets(presets) {
+    if (!els.systemPresetsStatus) return;
+    const rows = Array.isArray(presets) ? presets : [];
+    if (rows.length === 0) {
+      els.systemPresetsStatus.textContent = "System presets: --";
+      return;
+    }
+    const summary = rows
+      .map((r) => {
+        const label = r.key === "character_draft" ? "Draft" : r.key === "memory_dream" ? "Dream" : r.key;
+        const tag = r.has_params ? `${r.source}+params` : r.source;
+        return `${label}=${tag}`;
+      })
+      .join(" · ");
+    els.systemPresetsStatus.textContent = `System presets: ${summary}`;
+  }
+
+  async function refreshSystemPresets() {
+    try {
+      const data = await fetchSystemPresets();
+      renderSystemPresets(data.presets);
+      if (els.reloadSystemPresetsBtn) {
+        els.reloadSystemPresetsBtn.disabled = !data.available;
+      }
+    } catch (_) {}
+  }
+
   async function refreshTelemetryHistory() {
     if (!els.telemetryHistoryBody) return;
     try {
@@ -457,6 +490,22 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
       }
     });
 
+    if (els.reloadSystemPresetsBtn) {
+      els.reloadSystemPresetsBtn.addEventListener("click", async () => {
+        els.reloadSystemPresetsBtn.disabled = true;
+        try {
+          const data = await reloadSystemPresets();
+          renderSystemPresets(data.presets);
+          const summary = (data.presets || []).map((p) => `${p.key}=${p.source}`).join(", ");
+          logEvent(`Reloaded Talking Head system presets (${summary || "none"})`);
+        } catch (err) {
+          logEvent(`Reload system presets failed: ${err.message}`);
+        } finally {
+          els.reloadSystemPresetsBtn.disabled = false;
+        }
+      });
+    }
+
     els.thinkingToggle.addEventListener("change", () => {
       sendJson({ type: "set_config", thinking_enabled: els.thinkingToggle.checked });
     });
@@ -552,6 +601,7 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     updateMetrics,
     applyConfigToControls,
     refreshModelsCatalog,
+    refreshSystemPresets,
     refreshTelemetryHistory,
     bindEvents,
     getVisionMaxEdge: () => visionMaxEdge,

@@ -277,6 +277,14 @@ export function draftCharacterIdea(payload) {
   });
 }
 
+export function fetchSystemPresets() {
+  return reqJson("/api/heylook/system-presets");
+}
+
+export function reloadSystemPresets() {
+  return reqJson("/api/heylook/system-presets/reload", { method: "POST" });
+}
+
 export function fetchVoiceCatalog() {
   return reqJson("/api/voices");
 }

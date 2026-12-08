@@ -95,6 +95,9 @@ class TTSConfig(BaseModel):
     api_key: str = ""
     model: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
     voice: str = "default"
+    # Default TTS language sent on `heylook_audio`: avoids Qwen3-TTS `spk_is_dialect`
+    # overrides (e.g. `eric`/`dylan`) and keeps TalkerPrefixCache keys uniform. Set "" to omit.
+    language: str = "english"
     # Optional TTS voice style/emotion cue (heylook v2.0.317+ CustomVoice/VoiceDesign; capability-gated).
     instruct: str = ""
     # Let the LLM pick a per-reply vocal mood tag (e.g. [laughing], [whisper]) that steers

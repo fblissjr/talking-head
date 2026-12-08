@@ -64,6 +64,7 @@ class TTSClient(Protocol):
         voice: str | None = "default",
         model: str | None = None,
         instruct: str | None = None,
+        language: str | None = None,
         request_id: str | None = None,
         include_ref_audio: bool = False,
     ) -> bytes: ...
@@ -153,12 +154,14 @@ class HTTPTTSClient:
         }
         raw_instruct = self._cfg.instruct if instruct is None else instruct
         clean_instruct = raw_instruct.strip()
+        raw_lang = self._cfg.language if language is None else language
+        clean_lang = (raw_lang or "").strip()
         # Only attach `instruct` and extended knobs for heylook_audio (strict extra="forbid").
         if self._cfg.backend == "heylook_audio":
             if clean_instruct:
                 payload["instruct"] = clean_instruct[:512]
-            if language:
-                payload["language"] = language
+            if clean_lang:
+                payload["language"] = clean_lang
             if temperature is not None:
                 payload["temperature"] = temperature
             if top_p is not None:
@@ -282,6 +285,7 @@ class HTTPTTSClient:
         voice: str | None = "default",
         model: str | None = None,
         instruct: str | None = None,
+        language: str | None = None,
         request_id: str | None = None,
         include_ref_audio: bool = False,
     ) -> bytes:
@@ -294,8 +298,13 @@ class HTTPTTSClient:
             "stream": False,
         }
         clean_instruct = (self._cfg.instruct if instruct is None else instruct).strip()
-        if self._cfg.backend == "heylook_audio" and clean_instruct:
-            payload["instruct"] = clean_instruct[:512]
+        raw_lang = self._cfg.language if language is None else language
+        clean_lang = (raw_lang or "").strip()
+        if self._cfg.backend == "heylook_audio":
+            if clean_instruct:
+                payload["instruct"] = clean_instruct[:512]
+            if clean_lang:
+                payload["language"] = clean_lang
         if include_ref_audio:
             ref_audio = self._get_ref_audio()
             if ref_audio is not None:
@@ -409,6 +418,7 @@ class MockTTSClient:
         voice: str | None = "default",
         model: str | None = None,
         instruct: str | None = None,
+        language: str | None = None,
         request_id: str | None = None,
         include_ref_audio: bool = False,
     ) -> bytes:
@@ -417,6 +427,7 @@ class MockTTSClient:
             "voice": voice,
             "model": model,
             "instruct": instruct,
+            "language": language,
             "request_id": request_id,
             "include_ref_audio": include_ref_audio,
         }
@@ -426,6 +437,7 @@ class MockTTSClient:
             voice=voice,
             model=model,
             instruct=instruct,
+            language=language,
             request_id=request_id,
         ):
             if ch.pcm16:
@@ -441,6 +453,7 @@ async def probe_tts_stream(
     base_url: str,
     model: str,
     voice: str = "default",
+    language: str | None = None,
     headers: dict[str, str] | None = None,
     timeout_seconds: float = 20.0,
     read_full_stream: bool = False,
@@ -451,6 +464,16 @@ async def probe_tts_stream(
     total_bytes = 0
     head = b""
     sr_hdr = "(unspecified)"
+    req_body: dict[str, Any] = {
+        "model": model,
+        "input": "Hello there.",
+        "voice": voice,
+        "response_format": "pcm",
+        "stream": True,
+    }
+    clean_lang = (language or "").strip()
+    if clean_lang:
+        req_body["language"] = clean_lang
     async with httpx.AsyncClient(
         base_url=base_url.rstrip("/"),
         headers=headers or {},
@@ -459,13 +482,7 @@ async def probe_tts_stream(
         async with hc.stream(
             "POST",
             "/v1/audio/speech",
-            json={
-                "model": model,
-                "input": "Hello there.",
-                "voice": voice,
-                "response_format": "pcm",
-                "stream": True,
-            },
+            json=req_body,
         ) as resp:
             if resp.status_code >= 400:
                 body = (await resp.aread()).decode("utf-8", errors="replace")[:200]

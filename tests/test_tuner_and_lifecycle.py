@@ -905,7 +905,7 @@ async def test_tts_instruct_wire_contract_and_model_discovery() -> None:
         transport=httpx.MockTransport(handler),
     )
     try:
-        # Explicit non-blank instruct is attached
+        # Explicit non-blank instruct and default english language are attached
         async for _ in tts.synthesize_stream(
             "Standard office attire.",
             voice="ryan",
@@ -913,13 +913,47 @@ async def test_tts_instruct_wire_contract_and_model_discovery() -> None:
         ):
             pass
         assert sent_payloads[0]["instruct"] == "Speak in a dry, deadpan bureaucratic tone."
+        assert sent_payloads[0]["language"] == "english"
 
-        # Explicit blank/whitespace instruct omits field cleanly (never sends blank -> 422)
-        async for _ in tts.synthesize_stream("Standard office attire.", voice="ryan", instruct="   "):
+        # Explicit blank/whitespace instruct & language omit those fields cleanly (never sends blank -> 422)
+        async for _ in tts.synthesize_stream(
+            "Standard office attire.", voice="ryan", instruct="   ", language=""
+        ):
             pass
         assert "instruct" not in sent_payloads[1]
+        assert "language" not in sent_payloads[1]
+
+        # Explicit language override wins over TTSConfig.language
+        async for _ in tts.synthesize_stream(
+            "Ohayo.", voice="ono_anna", language="japanese"
+        ):
+            pass
+        assert sent_payloads[2]["language"] == "japanese"
     finally:
         await tts.aclose()
+
+    # OpenAI-compat backends never receive heylook-only `language` / `instruct` keys
+    compat_payloads: list[dict] = []
+
+    def compat_handler(request: httpx.Request) -> httpx.Response:
+        compat_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=b"\x00\x00" * 64, headers={"x-audio-sample-rate": "24000"})
+
+    compat_tts = HTTPTTSClient(
+        TTSConfig(backend="openai_compat", base_url="http://compat.test", voice="ryan")
+    )
+    await compat_tts.aclose()
+    compat_tts._client = httpx.AsyncClient(
+        base_url="http://compat.test",
+        transport=httpx.MockTransport(compat_handler),
+    )
+    try:
+        async for _ in compat_tts.synthesize_stream("Hi there.", voice="ryan"):
+            pass
+        assert "language" not in compat_payloads[0]
+        assert "instruct" not in compat_payloads[0]
+    finally:
+        await compat_tts.aclose()
 
 
 def test_ws_tts_model_switch_custom_voice_to_base_resets_voice_to_default() -> None:

@@ -97,6 +97,8 @@ backend = "heylook_audio"
 # and VoiceDesign instruct audition + one-click locking onto Base (`PreparedVoiceCache`).
 # model = "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16" # leave unset to auto-discover from heylook /v1/models
 voice = "default"
+# Language hint sent to `heylook_audio` TTS (avoids Qwen3-TTS dialect overrides and keeps prefix cache uniform).
+language = "english"
 # Optional voice style/emotion cue (heylook v2.0.317+ CustomVoice/VoiceDesign; capability-gated).
 # Leave empty to use each persona's built-in tts_instruct cue automatically.
 instruct = ""

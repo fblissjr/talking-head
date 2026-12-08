@@ -162,8 +162,25 @@ async def test_http_tts_synthesize_wav_omits_ref_audio_by_default(tmp_path: Path
         assert body["stream"] is False
         assert body["voice"] == "default"
         assert body["instruct"] == "Warm brisk narrator"
+        assert body["language"] == "english"
         assert "ref_audio" not in body
         assert "ref_text" not in body
+
+        await tts.synthesize_wav(
+            "Konnichiwa.",
+            voice="ono_anna",
+            model="Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            language="japanese",
+        )
+        assert seen_payloads[1]["language"] == "japanese"
+
+        await tts.synthesize_wav(
+            "Auto detect.",
+            voice="ryan",
+            model="Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            language="  ",
+        )
+        assert "language" not in seen_payloads[2]
     finally:
         await tts.aclose()
 

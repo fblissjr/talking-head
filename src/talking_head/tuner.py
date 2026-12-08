@@ -966,6 +966,7 @@ async def _probe_tts_ttfa(
             base_url=base,
             model=model,
             voice=cfg.tts.voice,
+            language=(cfg.tts.language or None) if backend == "heylook_audio" else None,
             headers=headers,
             timeout_seconds=20.0,
             read_full_stream=False,

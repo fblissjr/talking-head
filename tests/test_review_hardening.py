@@ -785,6 +785,7 @@ async def test_turn_manager_barge_in_aborts_inflight_stt_request() -> None:
         async def abort_request(self, request_id: str) -> bool:
             stt_aborted.append(request_id)
             stt_499.set()
+            await asyncio.sleep(0)
             return True
 
         async def aclose(self) -> None:

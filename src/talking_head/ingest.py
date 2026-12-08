@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -18,41 +20,87 @@ MAX_DECODE_SECONDS = 120.0
 FRAMING_MODES: tuple[str, ...] = ("head_shoulders", "upper_body", "full_frame")
 
 _TAG_RE_CACHE: dict[str, re.Pattern[str]] = {}
-_CASCADE_SINGLETON: cv2.CascadeClassifier | None = None
-_CASCADE_TRIED = False
+YUNET_FILENAME = "face_detection_yunet_2023mar.onnx"
+# Faces are looked for in a copy no larger than this on its long edge; YuNet needs no more.
+_DETECT_MAX_EDGE = 640
+
+_FACE_DETECTOR: Any = None
+_FACE_DETECTOR_TRIED = False
+_FACE_DETECTOR_LOCK = threading.Lock()
 
 
-def _get_face_cascade() -> cv2.CascadeClassifier | None:
-    global _CASCADE_SINGLETON, _CASCADE_TRIED
-    if _CASCADE_TRIED:
-        return _CASCADE_SINGLETON
-    _CASCADE_TRIED = True
+def find_yunet_model() -> Path | None:
+    """The YuNet face-detection model, if one is on this machine.
+
+    Looked for in `TALKING_HEAD_YUNET_MODEL`, then in `models/yunet/` and the MuseTalk
+    checkout, under the working directory and the project root. `talking-head-prep-avatar`
+    downloads the file on first use.
+    """
+    env = os.environ.get("TALKING_HEAD_YUNET_MODEL", "").strip()
+    candidates = [Path(env)] if env else []
+    for root in (Path.cwd(), Path(__file__).resolve().parents[2]):
+        candidates.append(root / "models" / "yunet" / YUNET_FILENAME)
+        candidates.append(
+            root / "vendor" / "musetalk-stack" / "MuseTalk" / "models" / "yunet" / YUNET_FILENAME
+        )
+    return next((c for c in candidates if c.is_file()), None)
+
+
+def _get_face_detector() -> Any:
+    """A `cv2.FaceDetectorYN`, or None when the model file or the OpenCV class is missing.
+
+    OpenCV 5 dropped the Haar cascade this module used to rely on, and the lookup failed
+    without a word, so every crop was a guess at the middle of the picture. A missing
+    detector is now reported once.
+    """
+    global _FACE_DETECTOR, _FACE_DETECTOR_TRIED
+    if _FACE_DETECTOR_TRIED:
+        return _FACE_DETECTOR
+    _FACE_DETECTOR_TRIED = True
+    model = find_yunet_model()
+    if model is None or not hasattr(cv2, "FaceDetectorYN"):
+        logger.warning(
+            "Face detection is off, so portraits are cropped around the middle of the picture: %s",
+            "this OpenCV build has no FaceDetectorYN"
+            if model is not None
+            else f"{YUNET_FILENAME} was not found (put it in models/yunet/ or set TALKING_HEAD_YUNET_MODEL)",
+        )
+        return None
     try:
-        casc_dir = getattr(cv2.data, "haarcascades", "")
-        if casc_dir:
-            xml_path = Path(casc_dir) / "haarcascade_frontalface_default.xml"
-            if xml_path.is_file():
-                clf = cv2.CascadeClassifier(str(xml_path))
-                if not clf.empty():
-                    _CASCADE_SINGLETON = clf
+        _FACE_DETECTOR = cv2.FaceDetectorYN.create(
+            str(model), "", (320, 320), score_threshold=0.6, nms_threshold=0.3, top_k=20
+        )
     except Exception as exc:
-        logger.debug("Haar cascade load skipped: %s", exc)
-    return _CASCADE_SINGLETON
+        logger.warning("Face detection is off: the model at %s could not be loaded (%s)", model, exc)
+    return _FACE_DETECTOR
 
 
 def detect_primary_face(bgr: np.ndarray) -> tuple[int, int, int, int] | None:
     """Return `(x, y, w, h)` of the largest detected face or `None`."""
     if bgr is None or bgr.size == 0:
         return None
-    clf = _get_face_cascade()
-    if clf is None:
+    detector = _get_face_detector()
+    if detector is None:
         return None
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    faces = clf.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(48, 48))
+    h, w = bgr.shape[:2]
+    scale = min(1.0, _DETECT_MAX_EDGE / float(max(w, h)))
+    small = bgr
+    if scale < 1.0:
+        small = cv2.resize(
+            bgr,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    with _FACE_DETECTOR_LOCK:  # one detector, and imports run on worker threads
+        detector.setInputSize((small.shape[1], small.shape[0]))
+        _, faces = detector.detect(small)
     if faces is None or len(faces) == 0:
         return None
-    best = max(faces, key=lambda rect: int(rect[2]) * int(rect[3]))
-    return (int(best[0]), int(best[1]), int(best[2]), int(best[3]))
+    best = max(faces, key=lambda row: float(row[2]) * float(row[3]))
+    x, y, fw, fh = (float(v) / scale for v in best[:4])
+    x0 = min(w - 1, max(0, int(round(x))))
+    y0 = min(h - 1, max(0, int(round(y))))
+    return (x0, y0, max(1, min(w - x0, int(round(fw)))), max(1, min(h - y0, int(round(fh)))))
 
 
 def _encode_jpeg(bgr: np.ndarray, *, quality: int = 90) -> bytes:

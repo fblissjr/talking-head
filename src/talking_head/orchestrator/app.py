@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import tempfile
@@ -44,7 +45,7 @@ from talking_head.clients.renderer_client import (
 )
 from talking_head.clients.stt import create_stt_client
 from talking_head.clients.tts import create_tts_client
-from talking_head.config import AppConfig, load_config
+from talking_head.config import AppConfig, StorageConfig, load_config
 from talking_head.db import BlobStore, ConflictError, Database, NotFoundError, Repository
 from talking_head.ingest import (
     FRAMING_MODES,
@@ -344,7 +345,19 @@ def create_orchestrator_app(
         temp_data_dir = Path(tempfile.mkdtemp(prefix="talking_head_mock_"))
         resolved_data_dir = temp_data_dir
     else:
-        resolved_data_dir = Path(config.storage.data_dir)
+        # TALKING_HEAD_DATA_DIR relocates the *default* data directory only: an explicit
+        # [storage] data_dir key or a non-default value set in code still wins. The test
+        # suite sets it so no test can open the real ./data database.
+        env_data_dir = os.environ.get("TALKING_HEAD_DATA_DIR", "").strip()
+        default_data_dir = StorageConfig.model_fields["data_dir"].default
+        if (
+            env_data_dir
+            and config.storage.data_dir == default_data_dir
+            and not config.is_explicit("storage", "data_dir")
+        ):
+            resolved_data_dir = Path(env_data_dir)
+        else:
+            resolved_data_dir = Path(config.storage.data_dir)
 
     db = Database(resolved_data_dir / "talking_head.db")
     blobs = BlobStore(resolved_data_dir, db)

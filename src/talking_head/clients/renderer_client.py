@@ -24,16 +24,23 @@ from talking_head.protocol import (
     RenderChunkRequest,
     RenderConfigureRequest,
     RenderedFrameEvent,
+    RenderedIdleClipEvent,
 )
 from talking_head.renderer.base import AvatarBackend
 
 logger = logging.getLogger(__name__)
 
 FrameCallback = Callable[[RenderedFrameEvent], Awaitable[None]]
+IdleClipCallback = Callable[[RenderedIdleClipEvent], Awaitable[None]]
 
 
 class RendererClient(Protocol):
-    async def connect(self, on_frame: FrameCallback) -> None: ...
+    async def connect(
+        self,
+        on_frame: FrameCallback,
+        *,
+        on_idle_clip: IdleClipCallback | None = None,
+    ) -> None: ...
 
     async def configure(
         self,
@@ -67,9 +74,16 @@ class WebSocketRendererClient:
         self._ws: ClientConnection | None = None
         self._recv_task: asyncio.Task[None] | None = None
         self._on_frame: FrameCallback | None = None
+        self._on_idle_clip: IdleClipCallback | None = None
 
-    async def connect(self, on_frame: FrameCallback) -> None:
+    async def connect(
+        self,
+        on_frame: FrameCallback,
+        *,
+        on_idle_clip: IdleClipCallback | None = None,
+    ) -> None:
         self._on_frame = on_frame
+        self._on_idle_clip = on_idle_clip
         self._ws = await websockets.connect(self._ws_url, max_size=16 * 1024 * 1024)
         self._recv_task = asyncio.create_task(self._recv_loop())
 
@@ -80,8 +94,11 @@ class WebSocketRendererClient:
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8")
                 data = json.loads(raw)
-                if data.get("type") == "frame":
+                msg_type = data.get("type")
+                if msg_type == "frame":
                     await self._on_frame(RenderedFrameEvent.model_validate(data))
+                elif msg_type == "idle_clip" and self._on_idle_clip is not None:
+                    await self._on_idle_clip(RenderedIdleClipEvent.model_validate(data))
         except asyncio.CancelledError:
             raise
         except websockets.ConnectionClosed:
@@ -152,14 +169,26 @@ class InProcessRendererClient:
     def __init__(self, backend: AvatarBackend) -> None:
         self._backend = backend
         self._on_frame: FrameCallback | None = None
+        self._on_idle_clip: IdleClipCallback | None = None
         self._aborted_turns = BoundedIdSet(256)
         self._idle_task: asyncio.Task[None] | None = None
         self._speaking_turns: set[str] = set()
+        self._configuring: bool = False
         self._render_lock = asyncio.Lock()
 
-    async def connect(self, on_frame: FrameCallback) -> None:
+    async def connect(
+        self,
+        on_frame: FrameCallback,
+        *,
+        on_idle_clip: IdleClipCallback | None = None,
+    ) -> None:
         self._on_frame = on_frame
+        self._on_idle_clip = on_idle_clip
         await self._backend.warmup()
+        if self._on_idle_clip is not None:
+            clip = self._backend.get_idle_clip()
+            if clip is not None:
+                await self._on_idle_clip(clip)
         self._idle_task = asyncio.create_task(self._idle_loop())
 
     async def _idle_loop(self) -> None:
@@ -168,7 +197,10 @@ class InProcessRendererClient:
         try:
             while True:
                 await asyncio.sleep(0.25)
-                if not self._speaking_turns:
+                if not self._speaking_turns and not self._configuring:
+                    baked = await self._backend.step_idle_bake()
+                    if baked is not None and self._on_idle_clip is not None:
+                        await self._on_idle_clip(baked)
                     frame = await self._backend.render_idle_frame(frame_idx)
                     frame_idx += 1
                     await self._on_frame(frame)
@@ -183,14 +215,27 @@ class InProcessRendererClient:
         show_inpaint_box: bool | None = None,
     ) -> None:
         async with self._render_lock:
-            await self._backend.configure(
-                portrait_b64=portrait_b64,
-                persona_id=persona_id,
-                show_inpaint_box=show_inpaint_box,
-            )
+            self._configuring = True
+            try:
+                await self._backend.configure(
+                    portrait_b64=portrait_b64,
+                    persona_id=persona_id,
+                    show_inpaint_box=show_inpaint_box,
+                )
+            finally:
+                self._configuring = False
             if self._on_frame is not None:
                 frame = await self._backend.render_idle_frame(0)
                 await self._on_frame(frame)
+            if self._on_idle_clip is not None:
+                clip = self._backend.get_idle_clip()
+                await self._on_idle_clip(
+                    clip
+                    if clip is not None
+                    else RenderedIdleClipEvent(
+                        pose_key="", frames_b64=[], backend=self._backend.name
+                    )
+                )
 
     async def send_audio_chunk(
         self,

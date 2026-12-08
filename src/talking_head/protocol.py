@@ -200,6 +200,18 @@ class RenderedFrameEvent(BaseModel):
     vram_mb: float | None = None
     backend: str = "mock"
     is_idle: bool = False
+    is_settle: bool = False
     is_chunk_final: bool = False
     is_turn_final: bool = False
     inpaint_bbox: list[int] | None = None
+
+
+class RenderedIdleClipEvent(BaseModel):
+    """Pre-baked seamless idle animation clip pushed once per portrait to WebRTC."""
+
+    type: Literal["idle_clip"] = "idle_clip"
+    pose_key: str = ""
+    fps: float = 25.0
+    ping_pong: bool = True
+    frames_b64: list[str] = Field(default_factory=list)
+    backend: str = "flashhead_lite"

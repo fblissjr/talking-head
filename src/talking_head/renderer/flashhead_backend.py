@@ -16,8 +16,8 @@ Engineering mitigations built into this backend:
    with GPU-side `uint8` cast slashes D2H transfer 5.5x and eliminates overlap stutter.
 4. Pre-moving `freqs` to CUDA + real-valued fp32 RoPE eliminates TorchInductor's complex128
    fallback warning and avoids the 28 s step-1 recompile on cold start.
-5. Idle defaults to CPU breathing sway on the latest rendered frame (`flashhead_use_idle_diffusion=False`)
-   so idle never holds the CUDA lock and stalls incoming speech turns.
+5. Idle plays a pre-baked 3-chunk (~2.9 s forward, ~5.7 s ping-pong) silent FlashHead
+   loop in WebRTC at 25 FPS (0% idle GPU load), plus non-audible mouth-settle tail frames.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ from PIL import Image
 
 from talking_head.audio_utils import resample_pcm16_to_16k_float32
 from talking_head.config import RendererConfig
-from talking_head.protocol import BoundedIdSet, RenderedFrameEvent
+from talking_head.protocol import BoundedIdSet, RenderedFrameEvent, RenderedIdleClipEvent
 from talking_head.renderer.base import AvatarBackend, query_cuda_vram_mb
 from talking_head.renderer.musetalk_backend import _pushd
 
@@ -286,6 +286,8 @@ class FlashHeadAudioAccumulator:
     rolling_cache_16k: deque[np.ndarray] = field(default_factory=deque)
     rolling_samples: int = 0
     pts_ms: float = 0.0
+    emitted_spoken: bool = False
+    settle_emitted: bool = False
 
     @property
     def samples_per_frame_16k(self) -> int:
@@ -373,6 +375,18 @@ class FlashHeadAudioAccumulator:
         rolling_audio = self._append_rolling(seg_16k)
         return emit_frames, rolling_audio, pcm_slices
 
+    def append_silence_for_settle(self) -> np.ndarray:
+        """Advance rolling audio cache with one exact-zero chunk for tail mouth settling."""
+        return self._append_rolling(np.zeros(self.slice_samples_16k, dtype=np.float32))
+
+
+@dataclass
+class _IdleBakeProgress:
+    pose_key: str
+    chunks_done: int = 0
+    frames_b64: list[str] = field(default_factory=list)
+    bake_motion_frames: Any = None
+
 
 class FlashHeadLiteBackend(AvatarBackend):
     name = "flashhead_lite"
@@ -393,6 +407,8 @@ class FlashHeadLiteBackend(AvatarBackend):
         self._max_pose_bank: int = 24
         self._pose_bank_order: list[str] = []
         self._pose_bank_images: dict[str, Image.Image] = {}
+        self._idle_clip_bank: dict[str, RenderedIdleClipEvent] = {}
+        self._idle_bake_state: dict[str, _IdleBakeProgress] = {}
         self._persona_pose_keys: dict[str, str] = {}
         self._active_pose_key: str | None = None
         self._default_pose_key: str | None = None
@@ -400,6 +416,8 @@ class FlashHeadLiteBackend(AvatarBackend):
         self._gpu_lock = threading.RLock()
         self.pose_bank_hits: int = 0
         self.pose_bank_misses: int = 0
+        self._last_spoken_monotonic: float = 0.0
+        self._idle_anchor_reset_s: float = 1.5
         self._frame_num: int = 33
         self._motion_frames_num: int = 9
         self._slice_len: int = 24
@@ -440,7 +458,109 @@ class FlashHeadLiteBackend(AvatarBackend):
             "hits": self.pose_bank_hits,
             "misses": self.pose_bank_misses,
             "active_key": self._active_pose_key,
+            "idle_clips_cached": len(self._idle_clip_bank),
         }
+
+    def get_idle_clip(self) -> RenderedIdleClipEvent | None:
+        if not self._active_pose_key:
+            return None
+        return self._idle_clip_bank.get(self._active_pose_key)
+
+    @staticmethod
+    def _ping_pong_index(index: int, length: int) -> int:
+        if length <= 1:
+            return 0
+        period = 2 * (length - 1)
+        pos = index % period
+        return pos if pos < length else period - pos
+
+    def _reset_motion_anchor_sync(self) -> None:
+        with self._gpu_lock:
+            if self._pipeline is None:
+                return
+            lat = getattr(self._pipeline, "ref_img_latent", None)
+            if lat is not None:
+                self._pipeline.latent_motion_frames = lat[:, :1].clone()
+
+    def _bake_idle_chunk_sync(self, pose_key: str) -> RenderedIdleClipEvent | None:
+        target_chunks = max(0, int(self._cfg.flashhead_idle_loop_chunks))
+        if (
+            target_chunks <= 0
+            or self._pipeline is None
+            or self._repo_dir is None
+            or self._fn_get_audio_embedding is None
+            or self._fn_run_pipeline is None
+        ):
+            return None
+        with self._gpu_lock:
+            if self._active_pose_key != pose_key:
+                return None
+            existing = self._idle_clip_bank.get(pose_key)
+            if existing is not None:
+                return existing
+
+            prog = self._idle_bake_state.get(pose_key)
+            if prog is None:
+                prog = _IdleBakeProgress(pose_key=pose_key)
+                self._idle_bake_state[pose_key] = prog
+
+            prev_raw = getattr(self._pipeline, "latent_motion_frames", None)
+            prev_motion = prev_raw.clone() if prev_raw is not None and hasattr(prev_raw, "clone") else prev_raw
+            prev_last_live = self._last_live_frame
+            try:
+                if prog.chunks_done == 0 or prog.bake_motion_frames is None:
+                    self._reset_motion_anchor_sync()
+                else:
+                    bm = prog.bake_motion_frames
+                    self._pipeline.latent_motion_frames = bm.clone() if hasattr(bm, "clone") else bm
+
+                dummy_len = max(1, int(round(self._cached_audio_duration * _W2V_SR)))
+                zeros_audio = np.zeros(dummy_len, dtype=np.float32)
+                jpegs = self._infer_chunk_sync(zeros_audio, self._slice_len)
+                prog.frames_b64.extend(jpegs)
+                prog.chunks_done += 1
+
+                cur_motion = getattr(self._pipeline, "latent_motion_frames", None)
+                prog.bake_motion_frames = (
+                    cur_motion.clone()
+                    if cur_motion is not None and hasattr(cur_motion, "clone")
+                    else cur_motion
+                )
+            finally:
+                if prev_motion is not None:
+                    self._pipeline.latent_motion_frames = prev_motion
+                self._last_live_frame = prev_last_live
+
+            if prog.chunks_done < target_chunks:
+                return None
+
+            self._idle_bake_state.pop(pose_key, None)
+            clip = RenderedIdleClipEvent(
+                pose_key=pose_key,
+                fps=float(self._tgt_fps),
+                ping_pong=True,
+                frames_b64=list(prog.frames_b64),
+                backend=self.name,
+            )
+            self._idle_clip_bank[pose_key] = clip
+            approx_kb = sum(len(f) for f in clip.frames_b64) // 1024
+            logger.info(
+                "FlashHead idle clip baked key=%s frames=%d (~%d KB b64)",
+                pose_key,
+                len(clip.frames_b64),
+                approx_kb,
+            )
+            return clip
+
+    async def step_idle_bake(self) -> RenderedIdleClipEvent | None:
+        if (
+            self._cfg.flashhead_idle_loop_chunks <= 0
+            or self._pipeline is None
+            or self._active_pose_key is None
+            or self._active_pose_key in self._idle_clip_bank
+        ):
+            return None
+        return await asyncio.to_thread(self._bake_idle_chunk_sync, self._active_pose_key)
 
     def _touch_pose_key(self, key: str) -> None:
         if key in self._pose_bank_order:
@@ -449,6 +569,8 @@ class FlashHeadLiteBackend(AvatarBackend):
         while len(self._pose_bank_order) > self._max_pose_bank:
             evict = self._pose_bank_order.pop(0)
             self._pose_bank_images.pop(evict, None)
+            self._idle_clip_bank.pop(evict, None)
+            self._idle_bake_state.pop(evict, None)
             if self._pipeline is not None:
                 for attr in ("cond_image_dict", "cond_image_tensor_dict", "ref_img_latent_dict"):
                     d = getattr(self._pipeline, attr, None)
@@ -704,9 +826,11 @@ class FlashHeadLiteBackend(AvatarBackend):
                         step_idx + 1,
                         (time.perf_counter() - wt0) * 1000.0,
                     )
-                # Re-prime initial portrait motion frames after dummy warmup
+                # Re-prime initial portrait motion frames after dummy warmup, then bake default idle clip
                 if self._default_pose_key is not None:
                     pipeline.reset_person_name(self._default_pose_key)
+                    for _ in range(max(0, int(self._cfg.flashhead_idle_loop_chunks))):
+                        self._bake_idle_chunk_sync(self._default_pose_key)
                 else:
                     pipeline.reset_person_name()
 
@@ -742,6 +866,8 @@ class FlashHeadLiteBackend(AvatarBackend):
         logger.info("FlashHead abort turn=%s", turn_id)
         self._aborted.add(turn_id)
         self._turn_buffers.pop(turn_id, None)
+        self._last_live_frame = self._portrait
+        await asyncio.to_thread(self._reset_motion_anchor_sync)
 
     def _encode_rgb(self, img: Image.Image) -> str:
         buf = io.BytesIO()
@@ -802,12 +928,18 @@ class FlashHeadLiteBackend(AvatarBackend):
 
     async def render_idle_frame(self, frame_index: int) -> RenderedFrameEvent:
         t0 = time.perf_counter()
-        base = self._last_live_frame or self._portrait or Image.new("RGB", (512, 512), (18, 20, 28))
-        # Gentle breathing sway on CPU (zero CUDA lock contention on incoming speech onset)
-        sway_y = int(round(math.sin(frame_index * 0.22) * 2.0))
-        canvas = Image.new("RGB", base.size, (14, 16, 22))
-        canvas.paste(base, (0, sway_y))
-        jpeg_b64 = self._encode_rgb(canvas)
+        clip = self.get_idle_clip()
+        if clip is not None and clip.frames_b64:
+            stride = max(1, int(round(self._tgt_fps / 4.0)))
+            pos = self._ping_pong_index(frame_index * stride, len(clip.frames_b64))
+            jpeg_b64 = clip.frames_b64[pos]
+        else:
+            # Never fall back to _last_live_frame so an interrupted turn cannot freeze mid-word.
+            base = self._portrait or Image.new("RGB", (512, 512), (18, 20, 28))
+            sway_y = int(round(math.sin(frame_index * 0.22) * 2.0))
+            canvas = Image.new("RGB", base.size, (14, 16, 22))
+            canvas.paste(base, (0, sway_y))
+            jpeg_b64 = self._encode_rgb(canvas)
         return RenderedFrameEvent(
             turn_id="idle",
             chunk_index=0,
@@ -860,6 +992,11 @@ class FlashHeadLiteBackend(AvatarBackend):
 
         acc = self._turn_buffers.get(turn_id)
         if acc is None:
+            if (
+                self._last_spoken_monotonic > 0.0
+                and (time.monotonic() - self._last_spoken_monotonic) >= self._idle_anchor_reset_s
+            ):
+                await asyncio.to_thread(self._reset_motion_anchor_sync)
             acc = FlashHeadAudioAccumulator(
                 fps=self._tgt_fps,
                 slice_len=self._slice_len,
@@ -872,37 +1009,55 @@ class FlashHeadLiteBackend(AvatarBackend):
             acc.push(pcm16, sample_rate)
 
         frame_dur_ms = 1000.0 / float(self._tgt_fps)
+        want_settle = max(0, min(self._slice_len, int(self._cfg.flashhead_settle_frames)))
         while True:
             emit_frames, rolling_audio_16k, pcm_slices = acc.pop_chunk(flush=is_final)
             if emit_frames == 0:
                 break
 
+            has_more = (not is_final and len(acc.f16k_buf) >= acc.slice_samples_16k) or (
+                is_final and len(acc.f16k_buf) > 0
+            )
+            free_settle = (
+                min(want_settle, max(0, self._slice_len - emit_frames))
+                if (is_final and not has_more)
+                else 0
+            )
+            infer_frames = emit_frames + free_settle
+
             t0 = time.perf_counter()
             jpegs = await asyncio.to_thread(
-                self._infer_chunk_sync, rolling_audio_16k, emit_frames
+                self._infer_chunk_sync, rolling_audio_16k, infer_frames
             )
             total_ms = (time.perf_counter() - t0) * 1000.0
             per_frame_ms = total_ms / max(1, len(jpegs))
             eff_fps = min(240.0, 1000.0 / max(per_frame_ms, 0.5))
             vram_mb = query_cuda_vram_mb()
             logger.debug(
-                "FlashHead chunk turn=%s chunk=%d frames=%d total_ms=%.1f fps=%.1f vram_mb=%s",
+                "FlashHead chunk turn=%s chunk=%d frames=%d(+settle=%d) total_ms=%.1f fps=%.1f vram_mb=%s",
                 turn_id,
                 chunk_index,
-                len(jpegs),
+                emit_frames,
+                free_settle,
                 total_ms,
                 eff_fps,
                 vram_mb,
             )
 
-            has_more = (not is_final and len(acc.f16k_buf) >= acc.slice_samples_16k) or (
-                is_final and len(acc.f16k_buf) > 0
-            )
-            for f_idx, jpeg_b64 in enumerate(jpegs):
+            spoken_jpegs = jpegs[:emit_frames]
+            settle_jpegs = jpegs[emit_frames : emit_frames + free_settle]
+            trailing_settle_follows = is_final and not has_more and not settle_jpegs and want_settle > 0
+
+            if spoken_jpegs:
+                acc.emitted_spoken = True
+                self._last_spoken_monotonic = time.monotonic()
+
+            for f_idx, jpeg_b64 in enumerate(spoken_jpegs):
                 if turn_id in self._aborted:
                     break
                 pcm_slice = pcm_slices[f_idx] if f_idx < len(pcm_slices) else b""
-                is_last = f_idx == len(jpegs) - 1
+                is_last_spoken = f_idx == len(spoken_jpegs) - 1
+                is_chunk_end = is_last_spoken and not has_more and not settle_jpegs
                 yield RenderedFrameEvent(
                     turn_id=turn_id,
                     chunk_index=chunk_index,
@@ -917,13 +1072,81 @@ class FlashHeadLiteBackend(AvatarBackend):
                     vram_mb=vram_mb,
                     backend=self.name,
                     is_idle=False,
-                    is_chunk_final=(is_last and not has_more),
-                    is_turn_final=(is_final and is_last and not has_more),
+                    is_settle=False,
+                    is_chunk_final=is_chunk_end,
+                    is_turn_final=(is_final and is_chunk_end and not trailing_settle_follows),
                 )
                 acc.pts_ms += frame_dur_ms
 
+            if settle_jpegs and turn_id not in self._aborted:
+                acc.settle_emitted = True
+                for s_idx, jpeg_b64 in enumerate(settle_jpegs):
+                    if turn_id in self._aborted:
+                        break
+                    is_last_settle = s_idx == len(settle_jpegs) - 1
+                    yield RenderedFrameEvent(
+                        turn_id=turn_id,
+                        chunk_index=chunk_index,
+                        frame_index=emit_frames + s_idx,
+                        pts_ms=round(acc.pts_ms, 2),
+                        duration_ms=round(frame_dur_ms, 2),
+                        jpeg_b64=jpeg_b64,
+                        pcm16_b64="",
+                        sample_rate=acc.src_sample_rate,
+                        render_ms=round(per_frame_ms, 2),
+                        fps=round(eff_fps, 1),
+                        vram_mb=vram_mb,
+                        backend=self.name,
+                        is_idle=False,
+                        is_settle=True,
+                        is_chunk_final=is_last_settle,
+                        is_turn_final=is_last_settle,
+                    )
+                    acc.pts_ms += frame_dur_ms
+
             if not has_more or turn_id in self._aborted:
                 break
+
+        if (
+            is_final
+            and turn_id not in self._aborted
+            and acc.emitted_spoken
+            and not acc.settle_emitted
+            and want_settle > 0
+        ):
+            settle_audio = acc.append_silence_for_settle()
+            t0 = time.perf_counter()
+            settle_jpegs = await asyncio.to_thread(
+                self._infer_chunk_sync, settle_audio, want_settle
+            )
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            per_frame_ms = total_ms / max(1, len(settle_jpegs))
+            eff_fps = min(240.0, 1000.0 / max(per_frame_ms, 0.5))
+            vram_mb = query_cuda_vram_mb()
+            acc.settle_emitted = True
+            for s_idx, jpeg_b64 in enumerate(settle_jpegs):
+                if turn_id in self._aborted:
+                    break
+                is_last_settle = s_idx == len(settle_jpegs) - 1
+                yield RenderedFrameEvent(
+                    turn_id=turn_id,
+                    chunk_index=chunk_index + 1,
+                    frame_index=s_idx,
+                    pts_ms=round(acc.pts_ms, 2),
+                    duration_ms=round(frame_dur_ms, 2),
+                    jpeg_b64=jpeg_b64,
+                    pcm16_b64="",
+                    sample_rate=acc.src_sample_rate,
+                    render_ms=round(per_frame_ms, 2),
+                    fps=round(eff_fps, 1),
+                    vram_mb=vram_mb,
+                    backend=self.name,
+                    is_idle=False,
+                    is_settle=True,
+                    is_chunk_final=is_last_settle,
+                    is_turn_final=is_last_settle,
+                )
+                acc.pts_ms += frame_dur_ms
 
         if is_final or turn_id in self._aborted:
             self._turn_buffers.pop(turn_id, None)

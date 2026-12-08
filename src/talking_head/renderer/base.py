@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from typing import AsyncIterator
 
 from talking_head.config import RendererConfig
-from talking_head.protocol import RenderedFrameEvent
+from talking_head.protocol import RenderedFrameEvent, RenderedIdleClipEvent
 
 
 def query_cuda_vram_mb() -> float | None:
@@ -61,6 +61,14 @@ class AvatarBackend(ABC):
 
     async def abort(self, turn_id: str) -> None:
         """Flush any queued work for an interrupted turn."""
+        return None
+
+    def get_idle_clip(self) -> RenderedIdleClipEvent | None:
+        """Return pre-baked idle animation clip for the active portrait, if available."""
+        return None
+
+    async def step_idle_bake(self) -> RenderedIdleClipEvent | None:
+        """Pre-bake one incremental idle chunk when idle; returns clip when finished."""
         return None
 
     async def aclose(self) -> None:

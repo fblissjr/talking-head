@@ -262,7 +262,6 @@ def recommend_renderer_settings(gpu: GPUInfo) -> dict[str, Any]:
     return {
         "musetalk_batch_size": mt_batch,
         "flashhead_compile_mode": "default",
-        "flashhead_use_idle_diffusion": False,
         "flashhead_fp8": False,
     }
 

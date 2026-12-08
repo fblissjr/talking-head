@@ -152,8 +152,11 @@ class RendererConfig(BaseModel):
     flashhead_ckpt_dir: str = ""
     flashhead_wav2vec_dir: str = ""
     flashhead_portrait: str = ""
-    # False avoids GPU lock contention on speech onset; True runs continuous silent diffusion.
-    flashhead_use_idle_diffusion: bool = False
+    # Number of 24-frame silent diffusion chunks pre-baked per portrait for the 25 FPS
+    # WebRTC ping-pong idle loop (3 = 72 frames ≈ 2.9 s forward / ~5.7 s cycle; 0 disables).
+    flashhead_idle_loop_chunks: int = 3
+    # Non-audible mouth-closing settle frames emitted after speech ends (0 disables; 8 ≈ 320 ms).
+    flashhead_settle_frames: int = 8
     # Optional native PyTorch torch._scaled_mm rowwise W8A8 FP8 linear GEMMs for DiT blocks (SM89+).
     flashhead_fp8: bool = False
     # torch.compile mode for FlashHead DiT ("default", "reduce-overhead", "max-autotune-no-cudagraphs", "none").

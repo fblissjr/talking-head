@@ -157,7 +157,10 @@ flashhead_repo_dir = ""
 flashhead_ckpt_dir = ""
 flashhead_wav2vec_dir = ""
 flashhead_portrait = ""
-flashhead_use_idle_diffusion = false
+# Silent 24-frame diffusion chunks pre-baked per portrait for the 25 FPS WebRTC ping-pong idle loop (0 disables).
+flashhead_idle_loop_chunks = 3
+# Non-audible mouth-closing settle frames emitted after speech ends (0 disables; 8 = 320 ms).
+flashhead_settle_frames = 8
 # Optional native PyTorch torch._scaled_mm rowwise W8A8 FP8 GEMMs for DiT blocks (SM89+)
 flashhead_fp8 = false
 # torch.compile mode for FlashHead DiT: "default", "reduce-overhead", "max-autotune-no-cudagraphs", "none"

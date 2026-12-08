@@ -25,7 +25,7 @@ import numpy as np
 from PIL import Image
 
 from talking_head.audio_utils import resample_pcm16_mono  # noqa: F401
-from talking_head.protocol import BoundedIdSet, RenderedFrameEvent
+from talking_head.protocol import BoundedIdSet, RenderedFrameEvent, RenderedIdleClipEvent
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +190,7 @@ class MediaSyncBridge:
         self._audio_queue: deque[np.ndarray] = deque()
         self._audio_remainder = np.zeros(0, dtype=np.int16)
         self._video_queue: deque[tuple[float, np.ndarray]] = deque()
+        self._settle_queue: deque[np.ndarray] = deque()
         self._active_turn_id: str | None = None
         self._aborted_turns = BoundedIdSet(256)
         self._audio_clock_ms: float = 0.0
@@ -205,6 +206,77 @@ class MediaSyncBridge:
         self._last_idle_rgb: np.ndarray | None = None
         self._last_idle_b64: str | None = None
         self._last_spoken_rgb: np.ndarray | None = None
+        self._last_displayed_rgb: np.ndarray | None = None
+        self._idle_clip_frames: list[np.ndarray] = []
+        self._idle_clip_pose_key: str = ""
+        self._idle_clip_ping_pong: bool = True
+        self._idle_clip_idx: int = 0
+        self._in_speech_visual: bool = False
+        self._crossfade_from_rgb: np.ndarray | None = None
+        self._crossfade_step: int = 0
+        self._crossfade_total: int = 0
+        self._to_idle_crossfade_frames: int = 6
+        self._to_speech_crossfade_frames: int = 3
+
+    @property
+    def has_idle_clip(self) -> bool:
+        return bool(self._idle_clip_frames)
+
+    def set_idle_clip(self, clip: RenderedIdleClipEvent | None) -> None:
+        """Install or clear the pre-baked idle animation clip decoded once into RAM."""
+        if clip is None or not clip.frames_b64:
+            self._idle_clip_frames.clear()
+            self._idle_clip_pose_key = ""
+            self._idle_clip_idx = 0
+            return
+        if clip.pose_key and clip.pose_key == self._idle_clip_pose_key and self._idle_clip_frames:
+            return
+        decoded: list[np.ndarray] = []
+        for b64 in clip.frames_b64:
+            rgb = self._decode_jpeg_rgb(b64)
+            if rgb is not None:
+                decoded.append(rgb)
+        if not decoded:
+            self._idle_clip_frames.clear()
+            self._idle_clip_pose_key = ""
+            self._idle_clip_idx = 0
+            return
+        self._idle_clip_frames = decoded
+        self._idle_clip_pose_key = clip.pose_key
+        self._idle_clip_ping_pong = bool(clip.ping_pong)
+        self._idle_clip_idx = 0
+
+    def _next_idle_clip_rgb(self) -> np.ndarray:
+        n = len(self._idle_clip_frames)
+        if n <= 1:
+            return self._idle_clip_frames[0]
+        if self._idle_clip_ping_pong:
+            period = 2 * (n - 1)
+            pos = self._idle_clip_idx % period
+            frame_i = pos if pos < n else period - pos
+        else:
+            frame_i = self._idle_clip_idx % n
+        self._idle_clip_idx += 1
+        return self._idle_clip_frames[frame_i]
+
+    @staticmethod
+    def _blend_rgb(a: np.ndarray, b: np.ndarray, alpha: float) -> np.ndarray:
+        if a.shape != b.shape:
+            return b
+        blended = (1.0 - alpha) * a.astype(np.float32) + alpha * b.astype(np.float32)
+        return np.clip(np.round(blended), 0, 255).astype(np.uint8)
+
+    def _apply_crossfade(self, target_rgb: np.ndarray) -> np.ndarray:
+        if self._crossfade_from_rgb is None or self._crossfade_total <= 0:
+            return target_rgb
+        alpha = float(self._crossfade_step + 1) / float(self._crossfade_total + 1)
+        out = self._blend_rgb(self._crossfade_from_rgb, target_rgb, alpha)
+        self._crossfade_step += 1
+        if self._crossfade_step >= self._crossfade_total:
+            self._crossfade_from_rgb = None
+            self._crossfade_step = 0
+            self._crossfade_total = 0
+        return out
 
     @property
     def audio_clock_ms(self) -> float:
@@ -320,6 +392,39 @@ class MediaSyncBridge:
         if frame.turn_id in self._aborted_turns:
             return
 
+        if frame.is_settle:
+            # Visual-only mouth-closing tail: flush any tiny <20 ms real audio remainder
+            # once, never enqueue silence, and never extend speaker playback clocks.
+            if len(self._audio_remainder) > 0 or (
+                frame.is_turn_final and self._audio_resampler is not None
+            ):
+                tail_48k = (
+                    self._resample_stream_pcm16(b"", frame.sample_rate or 24000, flush=True)
+                    if (frame.is_turn_final and self._audio_resampler is not None)
+                    else np.zeros(0, dtype=np.int16)
+                )
+                merged_tail = (
+                    np.concatenate([self._audio_remainder, tail_48k])
+                    if len(self._audio_remainder) and len(tail_48k)
+                    else (self._audio_remainder if len(self._audio_remainder) else tail_48k)
+                )
+                offset = 0
+                while offset + _WEBRTC_SAMPLES_PER_FRAME <= len(merged_tail):
+                    self._audio_queue.append(
+                        merged_tail[offset : offset + _WEBRTC_SAMPLES_PER_FRAME].copy()
+                    )
+                    offset += _WEBRTC_SAMPLES_PER_FRAME
+                rem = merged_tail[offset:]
+                if len(rem) > 0:
+                    pad = np.zeros(_WEBRTC_SAMPLES_PER_FRAME - len(rem), dtype=np.int16)
+                    self._audio_queue.append(np.concatenate([rem, pad]))
+                self._audio_remainder = np.zeros(0, dtype=np.int16)
+                self._reset_audio_resampler()
+            rgb = self._decode_jpeg_rgb(frame.jpeg_b64)
+            if rgb is not None and len(self._settle_queue) < 24:
+                self._settle_queue.append(rgb)
+            return
+
         rgb = self._decode_jpeg_rgb(frame.jpeg_b64)
 
         if frame.turn_id != self._active_turn_id:
@@ -327,6 +432,7 @@ class MediaSyncBridge:
             self._audio_queue.clear()
             self._audio_remainder = np.zeros(0, dtype=np.int16)
             self._video_queue.clear()
+            self._settle_queue.clear()
             self._audio_clock_ms = 0.0
             self._last_spoken_rgb = None
             self._reset_audio_resampler()
@@ -376,12 +482,23 @@ class MediaSyncBridge:
         self._audio_queue.clear()
         self._audio_remainder = np.zeros(0, dtype=np.int16)
         self._video_queue.clear()
+        self._settle_queue.clear()
         self._active_turn_id = None
         self._last_spoken_rgb = None
         self._audio_clock_ms = 0.0
         self._duck_gain = 1.0
         self._target_duck_gain = 1.0
         self._reset_audio_resampler()
+        self._in_speech_visual = False
+        if self._idle_clip_frames and self._last_displayed_rgb is not None:
+            self._idle_clip_idx = 0
+            self._crossfade_from_rgb = self._last_displayed_rgb
+            self._crossfade_step = 0
+            self._crossfade_total = self._to_idle_crossfade_frames
+        else:
+            self._crossfade_from_rgb = None
+            self._crossfade_step = 0
+            self._crossfade_total = 0
 
     def pop_audio_20ms(self) -> tuple[np.ndarray, bool]:
         """Return `(960-sample 48 kHz int16 packet, is_speaking)` and advance audio clock."""
@@ -404,12 +521,40 @@ class MediaSyncBridge:
 
         if self._audio_queue or self._video_queue:
             if self._last_spoken_rgb is not None:
-                return self._last_spoken_rgb
+                if not self._in_speech_visual:
+                    self._in_speech_visual = True
+                    if self._idle_clip_frames and self._last_displayed_rgb is not None:
+                        self._crossfade_from_rgb = self._last_displayed_rgb
+                        self._crossfade_step = 0
+                        self._crossfade_total = self._to_speech_crossfade_frames
+                out = self._apply_crossfade(self._last_spoken_rgb)
+                self._last_displayed_rgb = out
+                return out
+        elif self._settle_queue:
+            rgb = self._settle_queue.popleft()
+            self._in_speech_visual = True
+            out = self._apply_crossfade(rgb)
+            self._last_displayed_rgb = out
+            return out
         else:
             self._last_spoken_rgb = None
+            if self._in_speech_visual:
+                self._in_speech_visual = False
+                if self._idle_clip_frames and self._last_displayed_rgb is not None:
+                    self._idle_clip_idx = 0
+                    self._crossfade_from_rgb = self._last_displayed_rgb
+                    self._crossfade_step = 0
+                    self._crossfade_total = self._to_idle_crossfade_frames
 
+        if self._idle_clip_frames:
+            target = self._next_idle_clip_rgb()
+            out = self._apply_crossfade(target)
+            self._last_displayed_rgb = out
+            return out
         if self._last_idle_rgb is not None:
-            return self._last_idle_rgb
+            out = self._apply_crossfade(self._last_idle_rgb)
+            self._last_displayed_rgb = out
+            return out
         return self._fallback_rgb
 
 

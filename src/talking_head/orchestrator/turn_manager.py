@@ -34,7 +34,13 @@ from talking_head.prompts import (
     compose_tts_instruct,
     text_after_mood_tag,
 )
-from talking_head.protocol import DEFAULT_PERSONAS, Persona, RenderedFrameEvent, TurnMetrics
+from talking_head.protocol import (
+    DEFAULT_PERSONAS,
+    Persona,
+    RenderedFrameEvent,
+    RenderedIdleClipEvent,
+    TurnMetrics,
+)
 
 EventSink = Callable[[dict[str, Any]], Awaitable[None]]
 TurnFinishedCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -169,6 +175,7 @@ class TurnManager:
         self._last_webcam_b64: str | None = None
         self._media_bridge: Any = None
         self._last_idle_frame: RenderedFrameEvent | None = None
+        self._last_idle_clip: RenderedIdleClipEvent | None = None
         self._last_spoken_frame_s: float = 0.0
         self._ws_playback_end_s: float = 0.0
         self._abort_reason: str | None = None
@@ -190,8 +197,17 @@ class TurnManager:
     def set_media_bridge(self, bridge: Any | None) -> None:
         """Attach or detach a WebRTC MediaSyncBridge (suppresses redundant WS frame payloads)."""
         self._media_bridge = bridge
-        if bridge is not None and self._last_idle_frame is not None:
-            bridge.push_frame(self._last_idle_frame)
+        if bridge is not None:
+            if self._last_idle_clip is not None and hasattr(bridge, "set_idle_clip"):
+                bridge.set_idle_clip(self._last_idle_clip)
+            if self._last_idle_frame is not None:
+                bridge.push_frame(self._last_idle_frame)
+
+    async def on_renderer_idle_clip(self, clip: RenderedIdleClipEvent) -> None:
+        """Forward a pre-baked idle animation clip to the WebRTC bridge (never to WS)."""
+        self._last_idle_clip = clip
+        if self._media_bridge is not None and hasattr(self._media_bridge, "set_idle_clip"):
+            self._media_bridge.set_idle_clip(clip)
 
     def is_audio_playing(self, *, grace_ms: int = 750) -> bool:
         """True only while avatar audio is audible, or within `grace_ms` of its echo tail.
@@ -268,13 +284,14 @@ class TurnManager:
         """Forward rendered avatar frames (to WebRTC bridge or WS) and record telemetry."""
         if frame.is_idle:
             self._last_idle_frame = frame
-        else:
+        elif not frame.is_settle:
             now = time.monotonic()
             self._last_spoken_frame_s = now
             dur_s = max(0.0, float(frame.duration_ms)) / 1000.0
             self._ws_playback_end_s = max(self._ws_playback_end_s, now) + dur_s
         if (
             not frame.is_idle
+            and not frame.is_settle
             and self._active_metrics is not None
             and frame.turn_id == self._active_metrics.turn_id
         ):

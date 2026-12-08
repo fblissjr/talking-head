@@ -30,6 +30,7 @@ from talking_head.protocol import (
     RenderAbortRequest,
     RenderChunkRequest,
     RenderConfigureRequest,
+    RenderedIdleClipEvent,
 )
 from talking_head.renderer.base import AvatarBackend, create_renderer_backend, query_cuda_vram_mb
 
@@ -115,6 +116,16 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                             )
                             frame = await backend.render_idle_frame(0)
                             await send_json_safe(frame.model_dump_json())
+                            clip = backend.get_idle_clip()
+                            await send_json_safe(
+                                (
+                                    clip
+                                    if clip is not None
+                                    else RenderedIdleClipEvent(
+                                        pose_key="", frames_b64=[], backend=backend.name
+                                    )
+                                ).model_dump_json()
+                            )
                         finally:
                             configuring = False
                         continue
@@ -146,15 +157,21 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                 while not disconnected:
                     await asyncio.sleep(0.25)
                     if not speaking_turns and chunk_queue.empty() and not configuring:
+                        baked = await backend.step_idle_bake()
+                        if baked is not None and not disconnected:
+                            await send_json_safe(baked.model_dump_json())
                         idle_frame = await backend.render_idle_frame(frame_idx)
                         frame_idx += 1
                         await send_json_safe(idle_frame.model_dump_json())
             except asyncio.CancelledError:
                 raise
 
-        # Send initial idle frame immediately so caller UI paints right away
+        # Send initial idle frame (and pre-baked clip if ready) immediately so caller UI paints right away
         idle0 = await backend.render_idle_frame(0)
         await send_json_safe(idle0.model_dump_json())
+        init_clip = backend.get_idle_clip()
+        if init_clip is not None:
+            await send_json_safe(init_clip.model_dump_json())
 
         worker_task = asyncio.create_task(worker_loop())
         idle_task = asyncio.create_task(idle_loop())

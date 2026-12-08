@@ -2385,7 +2385,10 @@ def create_orchestrator_app(
         }
 
         try:
-            await renderer.connect(manager.on_renderer_frame)
+            await renderer.connect(
+                manager.on_renderer_frame,
+                on_idle_clip=manager.on_renderer_idle_clip,
+            )
         except Exception as exc:
             active_sessions.pop(session_id, None)
             await emit({"type": "error", "message": f"Renderer connection failed: {exc}"})

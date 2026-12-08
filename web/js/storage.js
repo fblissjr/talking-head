@@ -1,6 +1,10 @@
 const ALLOWLIST = new Set([
   "profile_id",
   "audio_env",
+  "mic_device_id",
+  "cam_device_id",
+  "speaker_device_id",
+  "speaker_volume",
   "xray_open",
   "active_view",
   "debug_log",

@@ -1159,6 +1159,15 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           payload.voice_mode = "cloned_voice";
           payload.change_note = `Workshop save, switched to the ${plan.label} voice`;
         }
+        if (
+          selectedSource !== "builtin" &&
+          (plan.kind === "none" || plan.kind === "missing") &&
+          savedSourceOf(activeVersion()) === "builtin"
+        ) {
+          // Another source tab is open but the voice stays built-in: an edit to the speaking
+          // style made on the built-in tab is still part of this save.
+          payload.tts_instruct = els.wsTtsInstruct.value.trim();
+        }
         if (pendingPortraitB64) payload.portrait_b64 = pendingPortraitB64;
         if (pendingPortraitSha) payload.primary_portrait_sha256 = pendingPortraitSha;
         if (pendingFullFrameSha) payload.full_frame_sha256 = pendingFullFrameSha;

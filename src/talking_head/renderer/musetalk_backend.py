@@ -342,6 +342,8 @@ class MuseTalkBackend(AvatarBackend):
         self._show_inpaint_box: bool = config.show_inpaint_box
         self._persona_id: str = "teacher"
         self._cursor: int = 0
+        self._pose_cursors: dict[str, int] = {}
+        self._active_pose_key: str | None = None
         self._kits: dict[str, PreparedAvatarKit] = {}
         self._active_kit: PreparedAvatarKit | None = None
         self._turn_windows: dict[str, TurnAudioWindow] = {}
@@ -504,16 +506,26 @@ class MuseTalkBackend(AvatarBackend):
         portrait_b64: str | None = None,
         persona_id: str | None = None,
         show_inpaint_box: bool | None = None,
-    ) -> None:
+    ) -> str | None:
         if show_inpaint_box is not None:
             self._show_inpaint_box = bool(show_inpaint_box)
+        if portrait_b64 is None and persona_id is None:
+            return None
         if persona_id:
             self._persona_id = persona_id
-            if persona_id in self._kits:
-                self._active_kit = self._kits[persona_id]
-                self._cursor = 0
+            kit_key = (
+                persona_id
+                if persona_id in self._kits
+                else next(iter(self._kits), None)
+            )
+            if kit_key and kit_key in self._kits:
+                self._active_kit = self._kits[kit_key]
+                self._active_pose_key = kit_key
+                self._cursor = self._pose_cursors.get(kit_key, 0)
+            return kit_key
+        return self._active_pose_key
 
-    async def abort(self, turn_id: str) -> None:
+    async def abort(self, turn_id: str, *, pose_key: str | None = None) -> None:
         self._aborted.add(turn_id)
         self._turn_windows.pop(turn_id, None)
 
@@ -532,13 +544,21 @@ class MuseTalkBackend(AvatarBackend):
         Image.fromarray(bgr[:, :, ::-1]).save(buf, format="JPEG", quality=self._cfg.jpeg_quality)
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
-    async def render_idle_frame(self, frame_index: int) -> RenderedFrameEvent:
-        assert self._active_kit is not None, "MuseTalkBackend.warmup() must be called first"
+    async def render_idle_frame(
+        self, frame_index: int, *, pose_key: str | None = None
+    ) -> RenderedFrameEvent:
+        kit = (self._kits.get(pose_key) if pose_key else None) or self._active_kit
+        assert kit is not None, "MuseTalkBackend.warmup() must be called first"
         t0 = time.perf_counter()
-        idx = self._cursor % self._active_kit.cycle_len
-        self._cursor += 1
-        bgr = self._active_kit.frames_bgr[idx]
-        bbox = self._active_kit.coords[idx]
+        if pose_key and pose_key in self._kits:
+            cur = self._pose_cursors.get(pose_key, 0)
+            idx = cur % kit.cycle_len
+            self._pose_cursors[pose_key] = (cur + 1) % kit.cycle_len
+        else:
+            idx = self._cursor % kit.cycle_len
+            self._cursor += 1
+        bgr = kit.frames_bgr[idx]
+        bbox = kit.coords[idx]
         if self._show_inpaint_box:
             bgr = draw_inpaint_box_bgr(bgr, bbox)
         jpeg_b64 = self._encode_bgr(bgr)
@@ -597,12 +617,13 @@ class MuseTalkBackend(AvatarBackend):
         num_frames: int,
         left_ctx_frames: int,
         start_cursor: int,
+        kit: PreparedAvatarKit | None = None,
     ) -> list[tuple[str, list[int]]]:
         """Run MuseTalk 1.5 Whisper -> U-Net -> VAE -> Blending for `num_frames` on CUDA."""
         import cv2  # type: ignore[import-not-found]
         import torch  # type: ignore[import-not-found]
 
-        kit = self._active_kit
+        kit = kit or self._active_kit
         assert kit is not None
 
         total_ctx_frames = left_ctx_frames + num_frames
@@ -670,8 +691,10 @@ class MuseTalkBackend(AvatarBackend):
         sample_rate: int,
         text: str = "",
         is_final: bool = False,
+        pose_key: str | None = None,
     ) -> AsyncIterator[RenderedFrameEvent]:
-        assert self._active_kit is not None, "MuseTalkBackend.warmup() must be called first"
+        kit = (self._kits.get(pose_key) if pose_key else None) or self._active_kit
+        assert kit is not None, "MuseTalkBackend.warmup() must be called first"
         if turn_id in self._aborted:
             return
 
@@ -690,11 +713,20 @@ class MuseTalkBackend(AvatarBackend):
             return
 
         t0 = time.perf_counter()
-        start_cursor = self._cursor
-        self._cursor = (self._cursor + num_frames) % self._active_kit.cycle_len
+        if pose_key and pose_key in self._kits:
+            start_cursor = self._pose_cursors.get(pose_key, 0)
+            self._pose_cursors[pose_key] = (start_cursor + num_frames) % kit.cycle_len
+        else:
+            start_cursor = self._cursor
+            self._cursor = (self._cursor + num_frames) % kit.cycle_len
 
         rendered = await asyncio.to_thread(
-            self._infer_batch_sync, audio_16k, num_frames, left_ctx_frames, start_cursor
+            self._infer_batch_sync,
+            audio_16k,
+            num_frames,
+            left_ctx_frames,
+            start_cursor,
+            kit,
         )
 
         total_ms = (time.perf_counter() - t0) * 1000.0

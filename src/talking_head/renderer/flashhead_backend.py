@@ -53,6 +53,8 @@ logger = logging.getLogger(__name__)
 _W2V_SR = 16000
 # Keep pre-baked clip payloads safely beneath the renderer WS max_size (16 MiB).
 _MAX_IDLE_CLIP_B64_BYTES = 12 * 1024 * 1024
+_IDLE_BAKE_MAX_RETRIES = 3
+_IDLE_BAKE_BACKOFF_S: tuple[float, ...] = (5.0, 20.0, 60.0)
 
 
 def _install_single_gpu_flashhead_shims() -> None:
@@ -290,6 +292,8 @@ class FlashHeadAudioAccumulator:
     pts_ms: float = 0.0
     emitted_spoken: bool = False
     settle_frames_emitted: int = 0
+    pose_key: str | None = None
+    motion_frames: Any = None
 
     @property
     def samples_per_frame_16k(self) -> int:
@@ -411,20 +415,24 @@ class FlashHeadLiteBackend(AvatarBackend):
         self._pose_bank_images: dict[str, Image.Image] = {}
         self._idle_clip_bank: dict[str, RenderedIdleClipEvent] = {}
         self._idle_bake_state: dict[str, _IdleBakeProgress] = {}
-        self._idle_bake_failed: set[str] = set()
+        self._idle_bake_failures: dict[str, tuple[int, float]] = {}
         self._persona_pose_keys: dict[str, str] = {}
         self._active_pose_key: str | None = None
         self._default_pose_key: str | None = None
         self._base_initialized: bool = False
         self._gpu_lock = threading.RLock()
+        self._pin_lock = threading.Lock()
+        self._pinned_pose_counts: dict[str, int] = {}
         self.pose_bank_hits: int = 0
         self.pose_bank_misses: int = 0
         self._last_spoken_monotonic: float = 0.0
+        self._pose_last_spoken_s: dict[str, float] = {}
         self._idle_anchor_reset_s: float = 1.5
-        self._pending_motion_reset: bool = False
+        self._pose_pending_reset: set[str] = set()
+        self._pose_motion_frames: dict[str, Any] = {}
         self._speech_waiting: int = 0
         self._bake_defer_s: float = 1.0
-        self._bake_defer_until: float = 0.0
+        self._pose_bake_defer_until: dict[str, float] = {}
         self._frame_num: int = 33
         self._motion_frames_num: int = 9
         self._slice_len: int = 24
@@ -433,6 +441,58 @@ class FlashHeadLiteBackend(AvatarBackend):
         self._audio_start_idx: int = 167
         self._audio_end_idx: int = 200
         self._turn_buffers: dict[str, FlashHeadAudioAccumulator] = {}
+
+    @property
+    def _pending_motion_reset(self) -> bool:
+        if self._active_pose_key is not None:
+            return self._active_pose_key in self._pose_pending_reset
+        return bool(self._pose_pending_reset)
+
+    @_pending_motion_reset.setter
+    def _pending_motion_reset(self, value: bool) -> None:
+        if not value:
+            self._pose_pending_reset.clear()
+        elif self._active_pose_key is not None:
+            self._pose_pending_reset.add(self._active_pose_key)
+
+    @property
+    def _bake_defer_until(self) -> float:
+        if self._active_pose_key is not None:
+            return self._pose_bake_defer_until.get(self._active_pose_key, 0.0)
+        return max(self._pose_bake_defer_until.values(), default=0.0)
+
+    @_bake_defer_until.setter
+    def _bake_defer_until(self, value: float) -> None:
+        if value <= 0.0:
+            self._pose_bake_defer_until.clear()
+        elif self._active_pose_key is not None:
+            self._pose_bake_defer_until[self._active_pose_key] = float(value)
+
+    def pin_pose_key(self, pose_key: str) -> None:
+        if not pose_key:
+            return
+        with self._pin_lock:
+            self._pinned_pose_counts[pose_key] = self._pinned_pose_counts.get(pose_key, 0) + 1
+
+    def unpin_pose_key(self, pose_key: str) -> None:
+        if not pose_key:
+            return
+        with self._pin_lock:
+            cur = self._pinned_pose_counts.get(pose_key, 0)
+            if cur <= 1:
+                self._pinned_pose_counts.pop(pose_key, None)
+            else:
+                self._pinned_pose_counts[pose_key] = cur - 1
+
+    def _is_bake_blocked(self, pose_key: str, now: float | None = None) -> bool:
+        rec = self._idle_bake_failures.get(pose_key)
+        if rec is None:
+            return False
+        fail_count, retry_after = rec
+        if fail_count >= _IDLE_BAKE_MAX_RETRIES:
+            return True
+        cur = time.monotonic() if now is None else now
+        return cur < retry_after
 
     def _resolve_wav2vec_dir(self, repo_dir: Path, ckpt_dir: Path) -> Path:
         if self._cfg.flashhead_wav2vec_dir:
@@ -468,10 +528,11 @@ class FlashHeadLiteBackend(AvatarBackend):
             "idle_clips_cached": len(self._idle_clip_bank),
         }
 
-    def get_idle_clip(self) -> RenderedIdleClipEvent | None:
-        if not self._active_pose_key:
+    def get_idle_clip(self, *, pose_key: str | None = None) -> RenderedIdleClipEvent | None:
+        target_key = pose_key or self._active_pose_key
+        if not target_key:
             return None
-        return self._idle_clip_bank.get(self._active_pose_key)
+        return self._idle_clip_bank.get(target_key)
 
     @staticmethod
     def _ping_pong_index(index: int, length: int) -> int:
@@ -481,11 +542,15 @@ class FlashHeadLiteBackend(AvatarBackend):
         pos = index % period
         return pos if pos < length else period - pos
 
-    def _reset_motion_anchor_sync(self) -> None:
+    def _reset_motion_anchor_sync(self, pose_key: str | None = None) -> None:
         with self._gpu_lock:
             if self._pipeline is None:
                 return
-            lat = getattr(self._pipeline, "ref_img_latent", None)
+            latents = getattr(self._pipeline, "ref_img_latent_dict", None)
+            if pose_key and isinstance(latents, dict) and pose_key in latents:
+                lat = latents[pose_key]
+            else:
+                lat = getattr(self._pipeline, "ref_img_latent", None)
             if lat is not None:
                 self._pipeline.latent_motion_frames = lat[:, :1].clone()
 
@@ -493,17 +558,18 @@ class FlashHeadLiteBackend(AvatarBackend):
         self, pose_key: str, *, force: bool = False
     ) -> RenderedIdleClipEvent | None:
         target_chunks = max(0, int(self._cfg.flashhead_idle_loop_chunks))
+        now = time.monotonic()
         if (
             target_chunks <= 0
             or self._pipeline is None
             or self._repo_dir is None
             or self._fn_get_audio_embedding is None
             or self._fn_run_pipeline is None
-            or pose_key in self._idle_bake_failed
+            or (not force and self._is_bake_blocked(pose_key, now))
         ):
             return None
         if not force and (
-            self._speech_waiting > 0 or time.monotonic() < self._bake_defer_until
+            self._speech_waiting > 0 or now < self._pose_bake_defer_until.get(pose_key, 0.0)
         ):
             return None
 
@@ -511,10 +577,10 @@ class FlashHeadLiteBackend(AvatarBackend):
         if not acquired:
             return None
         try:
+            latents = getattr(self._pipeline, "ref_img_latent_dict", None)
             if (
-                self._active_pose_key != pose_key
-                or pose_key in self._idle_bake_failed
-                or (not force and self._speech_waiting > 0)
+                (isinstance(latents, dict) and latents and pose_key not in latents)
+                or (not force and (self._is_bake_blocked(pose_key) or self._speech_waiting > 0))
             ):
                 return None
             existing = self._idle_clip_bank.get(pose_key)
@@ -526,6 +592,8 @@ class FlashHeadLiteBackend(AvatarBackend):
                 prog = _IdleBakeProgress(pose_key=pose_key)
                 self._idle_bake_state[pose_key] = prog
 
+            prev_active_key = self._active_pose_key
+            prev_person = getattr(self._pipeline, "person_name", None)
             prev_raw = getattr(self._pipeline, "latent_motion_frames", None)
             prev_motion = (
                 prev_raw.clone()
@@ -535,8 +603,10 @@ class FlashHeadLiteBackend(AvatarBackend):
             prev_last_live = self._last_live_frame
             hit_size_cap = False
             try:
+                if prev_person != pose_key and isinstance(latents, dict) and pose_key in latents:
+                    self._pipeline.reset_person_name(pose_key)
                 if prog.chunks_done == 0 or prog.bake_motion_frames is None:
-                    self._reset_motion_anchor_sync()
+                    self._reset_motion_anchor_sync(pose_key)
                 else:
                     bm = prog.bake_motion_frames
                     self._pipeline.latent_motion_frames = (
@@ -557,10 +627,31 @@ class FlashHeadLiteBackend(AvatarBackend):
                 )
             except Exception as exc:
                 self._idle_bake_state.pop(pose_key, None)
-                self._idle_bake_failed.add(pose_key)
-                logger.warning("FlashHead idle bake failed for key=%s: %s", pose_key, exc)
+                prev_fails, _ = self._idle_bake_failures.get(pose_key, (0, 0.0))
+                fail_count = prev_fails + 1
+                delay_s = _IDLE_BAKE_BACKOFF_S[
+                    min(fail_count - 1, len(_IDLE_BAKE_BACKOFF_S) - 1)
+                ]
+                self._idle_bake_failures[pose_key] = (fail_count, time.monotonic() + delay_s)
+                logger.warning(
+                    "FlashHead idle bake failed for key=%s (attempt %d/%d, retry in %.0fs): %s",
+                    pose_key,
+                    fail_count,
+                    _IDLE_BAKE_MAX_RETRIES,
+                    delay_s,
+                    exc,
+                    exc_info=True,
+                )
                 return None
             finally:
+                if (
+                    prev_person
+                    and prev_person != pose_key
+                    and isinstance(latents, dict)
+                    and prev_person in latents
+                ):
+                    self._pipeline.reset_person_name(prev_person)
+                self._active_pose_key = prev_active_key
                 if prev_motion is not None:
                     self._pipeline.latent_motion_frames = prev_motion
                 self._last_live_frame = prev_last_live
@@ -577,8 +668,14 @@ class FlashHeadLiteBackend(AvatarBackend):
 
             self._idle_bake_state.pop(pose_key, None)
             if not prog.frames_b64:
-                self._idle_bake_failed.add(pose_key)
+                prev_fails, _ = self._idle_bake_failures.get(pose_key, (0, 0.0))
+                fail_count = prev_fails + 1
+                delay_s = _IDLE_BAKE_BACKOFF_S[
+                    min(fail_count - 1, len(_IDLE_BAKE_BACKOFF_S) - 1)
+                ]
+                self._idle_bake_failures[pose_key] = (fail_count, time.monotonic() + delay_s)
                 return None
+            self._idle_bake_failures.pop(pose_key, None)
             clip = RenderedIdleClipEvent(
                 pose_key=pose_key,
                 fps=float(self._tgt_fps),
@@ -598,29 +695,48 @@ class FlashHeadLiteBackend(AvatarBackend):
         finally:
             self._gpu_lock.release()
 
-    async def step_idle_bake(self) -> RenderedIdleClipEvent | None:
+    async def step_idle_bake(
+        self, *, pose_key: str | None = None
+    ) -> RenderedIdleClipEvent | None:
+        target_key = pose_key or self._active_pose_key
+        now = time.monotonic()
         if (
             self._cfg.flashhead_idle_loop_chunks <= 0
             or self._pipeline is None
-            or self._active_pose_key is None
-            or self._active_pose_key in self._idle_clip_bank
-            or self._active_pose_key in self._idle_bake_failed
+            or not target_key
+            or target_key in self._idle_clip_bank
+            or self._is_bake_blocked(target_key, now)
             or self._speech_waiting > 0
-            or time.monotonic() < self._bake_defer_until
+            or now < self._pose_bake_defer_until.get(target_key, 0.0)
         ):
             return None
-        return await asyncio.to_thread(self._bake_idle_chunk_sync, self._active_pose_key)
+        return await asyncio.to_thread(self._bake_idle_chunk_sync, target_key)
 
     def _touch_pose_key(self, key: str) -> None:
         if key in self._pose_bank_order:
             self._pose_bank_order.remove(key)
         self._pose_bank_order.append(key)
         while len(self._pose_bank_order) > self._max_pose_bank:
-            evict = self._pose_bank_order.pop(0)
+            with self._pin_lock:
+                evict = next(
+                    (
+                        cand
+                        for cand in self._pose_bank_order
+                        if cand != key and self._pinned_pose_counts.get(cand, 0) <= 0
+                    ),
+                    None,
+                )
+            if evict is None:
+                break
+            self._pose_bank_order.remove(evict)
             self._pose_bank_images.pop(evict, None)
             self._idle_clip_bank.pop(evict, None)
             self._idle_bake_state.pop(evict, None)
-            self._idle_bake_failed.discard(evict)
+            self._idle_bake_failures.pop(evict, None)
+            self._pose_bake_defer_until.pop(evict, None)
+            self._pose_motion_frames.pop(evict, None)
+            self._pose_last_spoken_s.pop(evict, None)
+            self._pose_pending_reset.discard(evict)
             if self._pipeline is not None:
                 for attr in ("cond_image_dict", "cond_image_tensor_dict", "ref_img_latent_dict"):
                     d = getattr(self._pipeline, attr, None)
@@ -639,6 +755,7 @@ class FlashHeadLiteBackend(AvatarBackend):
             self._pipeline.reset_person_name(key)
             self._touch_pose_key(key)
             self._active_pose_key = key
+            self._idle_bake_failures.pop(key, None)
             cached_img = self._pose_bank_images.get(key)
             if cached_img is not None:
                 self._portrait = cached_img
@@ -715,9 +832,9 @@ class FlashHeadLiteBackend(AvatarBackend):
 
             self._touch_pose_key(key)
             self._active_pose_key = key
-            self._idle_bake_failed.discard(key)
+            self._idle_bake_failures.pop(key, None)
             if self._base_initialized and key not in self._idle_clip_bank and self._bake_defer_s > 0.0:
-                self._bake_defer_until = time.monotonic() + self._bake_defer_s
+                self._pose_bake_defer_until[key] = time.monotonic() + self._bake_defer_s
             if persona_id:
                 self._persona_pose_keys[persona_id] = key
             self.pose_bank_misses += 1
@@ -897,30 +1014,66 @@ class FlashHeadLiteBackend(AvatarBackend):
         portrait_b64: str | None = None,
         persona_id: str | None = None,
         show_inpaint_box: bool | None = None,
-    ) -> None:
+    ) -> str | None:
+        if portrait_b64 is None and persona_id is None:
+            return None
         if portrait_b64:
             raw = base64.b64decode(portrait_b64.split(",", 1)[-1])
             img = Image.open(io.BytesIO(raw)).convert("RGB")
             if self._pipeline is not None:
-                await asyncio.to_thread(self._prepare_portrait_sync, img, persona_id=persona_id)
-            else:
-                self._portrait = self._square_portrait_crop(img, size=512)
-                self._last_live_frame = self._portrait
-        elif self._pipeline is not None:
+                key, _, _ = await asyncio.to_thread(
+                    self._prepare_portrait_sync, img, persona_id=persona_id
+                )
+                return key
+            resized = self._square_portrait_crop(img, size=512)
+            key = hashlib.sha256(resized.tobytes()).hexdigest()[:16]
+            self._pose_bank_images[key] = resized
+            self._touch_pose_key(key)
+            self._active_pose_key = key
+            self._portrait = resized
+            self._last_live_frame = resized
+            if persona_id:
+                self._persona_pose_keys[persona_id] = key
+            return key
+        if self._pipeline is not None:
             if persona_id and persona_id in self._persona_pose_keys:
                 cached_key = self._persona_pose_keys[persona_id]
-                await asyncio.to_thread(self._switch_pose_key_sync, cached_key, persona_id=persona_id)
-            elif self._default_pose_key is not None:
+                ok = await asyncio.to_thread(
+                    self._switch_pose_key_sync, cached_key, persona_id=persona_id
+                )
+                return cached_key if ok else self._active_pose_key
+            if self._default_pose_key is not None:
                 await asyncio.to_thread(
                     self._switch_pose_key_sync, self._default_pose_key, persona_id=None
                 )
+                return self._default_pose_key
+        elif persona_id and persona_id in self._persona_pose_keys:
+            cached_key = self._persona_pose_keys[persona_id]
+            self._active_pose_key = cached_key
+            cached_img = self._pose_bank_images.get(cached_key)
+            if cached_img is not None:
+                self._portrait = cached_img
+                self._last_live_frame = cached_img
+            return cached_key
+        return self._active_pose_key
 
-    async def abort(self, turn_id: str) -> None:
+    async def abort(self, turn_id: str, *, pose_key: str | None = None) -> None:
         logger.info("FlashHead abort turn=%s", turn_id)
         self._aborted.add(turn_id)
-        self._turn_buffers.pop(turn_id, None)
-        self._last_live_frame = self._portrait
-        self._pending_motion_reset = True
+        acc = self._turn_buffers.pop(turn_id, None)
+        target_key = (
+            (acc.pose_key if acc is not None and acc.pose_key else None)
+            or pose_key
+            or self._active_pose_key
+        )
+        if target_key:
+            self._pose_pending_reset.add(target_key)
+            self._pose_motion_frames.pop(target_key, None)
+        if target_key is None or target_key == self._active_pose_key:
+            self._last_live_frame = (
+                (self._pose_bank_images.get(target_key) if target_key else None)
+                or self._portrait
+            )
 
     def _encode_rgb(self, img: Image.Image) -> str:
         buf = io.BytesIO()
@@ -979,16 +1132,23 @@ class FlashHeadLiteBackend(AvatarBackend):
 
         return [Image.fromarray(arr[i, :, :, :3], mode="RGB") for i in range(arr.shape[0])]
 
-    async def render_idle_frame(self, frame_index: int) -> RenderedFrameEvent:
+    async def render_idle_frame(
+        self, frame_index: int, *, pose_key: str | None = None
+    ) -> RenderedFrameEvent:
         t0 = time.perf_counter()
-        clip = self.get_idle_clip()
+        target_key = pose_key or self._active_pose_key
+        clip = self.get_idle_clip(pose_key=target_key)
         if clip is not None and clip.frames_b64:
             stride = max(1, int(round(self._tgt_fps / 4.0)))
             pos = self._ping_pong_index(frame_index * stride, len(clip.frames_b64))
             jpeg_b64 = clip.frames_b64[pos]
         else:
             # Never fall back to _last_live_frame so an interrupted turn cannot freeze mid-word.
-            base = self._portrait or Image.new("RGB", (512, 512), (18, 20, 28))
+            base = (
+                (self._pose_bank_images.get(target_key) if target_key else None)
+                or self._portrait
+                or Image.new("RGB", (512, 512), (18, 20, 28))
+            )
             sway_y = int(round(math.sin(frame_index * 0.22) * 2.0))
             canvas = Image.new("RGB", base.size, (14, 16, 22))
             canvas.paste(base, (0, sway_y))
@@ -1029,6 +1189,70 @@ class FlashHeadLiteBackend(AvatarBackend):
                 self._last_live_frame = pil_frames[-1]
             return [self._encode_rgb(im) for im in pil_frames]
 
+    def _infer_pose_chunk_sync(
+        self,
+        rolling_audio_16k: np.ndarray,
+        emit_frames: int,
+        *,
+        pose_key: str | None,
+        acc: FlashHeadAudioAccumulator,
+    ) -> list[str]:
+        with self._gpu_lock:
+            if pose_key and self._pipeline is not None:
+                latents = getattr(self._pipeline, "ref_img_latent_dict", None)
+                if isinstance(latents, dict) and pose_key in latents:
+                    if getattr(self._pipeline, "person_name", None) != pose_key:
+                        self._pipeline.reset_person_name(pose_key)
+                        self._active_pose_key = pose_key
+                        self._touch_pose_key(pose_key)
+                        cached_img = self._pose_bank_images.get(pose_key)
+                        if cached_img is not None:
+                            self._portrait = cached_img
+                if acc.motion_frames is not None:
+                    self._pipeline.latent_motion_frames = (
+                        acc.motion_frames.clone()
+                        if hasattr(acc.motion_frames, "clone")
+                        else acc.motion_frames
+                    )
+                else:
+                    last_spoken = self._pose_last_spoken_s.get(pose_key, 0.0)
+                    need_reset = (pose_key in self._pose_pending_reset) or (
+                        last_spoken > 0.0
+                        and (time.monotonic() - last_spoken) >= self._idle_anchor_reset_s
+                    )
+                    if need_reset:
+                        self._reset_motion_anchor_sync(pose_key)
+                        self._pose_pending_reset.discard(pose_key)
+                        self._pose_motion_frames.pop(pose_key, None)
+                    elif pose_key in self._pose_motion_frames:
+                        pm = self._pose_motion_frames[pose_key]
+                        self._pipeline.latent_motion_frames = (
+                            pm.clone() if hasattr(pm, "clone") else pm
+                        )
+            elif acc.motion_frames is not None and self._pipeline is not None:
+                self._pipeline.latent_motion_frames = (
+                    acc.motion_frames.clone()
+                    if hasattr(acc.motion_frames, "clone")
+                    else acc.motion_frames
+                )
+
+            jpegs = self._infer_chunk_sync(rolling_audio_16k, emit_frames)
+
+            if self._pipeline is not None:
+                cur_motion = getattr(self._pipeline, "latent_motion_frames", None)
+                acc.motion_frames = (
+                    cur_motion.clone()
+                    if cur_motion is not None and hasattr(cur_motion, "clone")
+                    else cur_motion
+                )
+                if pose_key:
+                    self._pose_motion_frames[pose_key] = (
+                        cur_motion.clone()
+                        if cur_motion is not None and hasattr(cur_motion, "clone")
+                        else cur_motion
+                    )
+            return jpegs
+
     async def render_audio_chunk(
         self,
         *,
@@ -1038,26 +1262,25 @@ class FlashHeadLiteBackend(AvatarBackend):
         sample_rate: int,
         text: str = "",
         is_final: bool = False,
+        pose_key: str | None = None,
     ) -> AsyncIterator[RenderedFrameEvent]:
         assert self._pipeline is not None, "FlashHeadLiteBackend.warmup() must be called first"
         if turn_id in self._aborted:
             return
 
+        target_key = pose_key or self._active_pose_key
         acc = self._turn_buffers.get(turn_id)
         if acc is None:
-            if self._pending_motion_reset or (
-                self._last_spoken_monotonic > 0.0
-                and (time.monotonic() - self._last_spoken_monotonic) >= self._idle_anchor_reset_s
-            ):
-                self._pending_motion_reset = False
-                await asyncio.to_thread(self._reset_motion_anchor_sync)
             acc = FlashHeadAudioAccumulator(
                 fps=self._tgt_fps,
                 slice_len=self._slice_len,
                 cached_audio_duration=self._cached_audio_duration,
                 src_sample_rate=sample_rate,
+                pose_key=target_key,
             )
             self._turn_buffers[turn_id] = acc
+        elif target_key and not acc.pose_key:
+            acc.pose_key = target_key
 
         if pcm16:
             acc.push(pcm16, sample_rate)
@@ -1086,7 +1309,11 @@ class FlashHeadLiteBackend(AvatarBackend):
             self._speech_waiting += 1
             try:
                 jpegs = await asyncio.to_thread(
-                    self._infer_chunk_sync, rolling_audio_16k, infer_frames
+                    self._infer_pose_chunk_sync,
+                    rolling_audio_16k,
+                    infer_frames,
+                    pose_key=acc.pose_key,
+                    acc=acc,
                 )
             finally:
                 self._speech_waiting = max(0, self._speech_waiting - 1)
@@ -1116,7 +1343,10 @@ class FlashHeadLiteBackend(AvatarBackend):
 
             if spoken_jpegs:
                 acc.emitted_spoken = True
-                self._last_spoken_monotonic = time.monotonic()
+                now_spoken = time.monotonic()
+                self._last_spoken_monotonic = now_spoken
+                if acc.pose_key:
+                    self._pose_last_spoken_s[acc.pose_key] = now_spoken
 
             for f_idx, jpeg_b64 in enumerate(spoken_jpegs):
                 if turn_id in self._aborted:
@@ -1185,7 +1415,11 @@ class FlashHeadLiteBackend(AvatarBackend):
             self._speech_waiting += 1
             try:
                 settle_jpegs = await asyncio.to_thread(
-                    self._infer_chunk_sync, settle_audio, rem_settle
+                    self._infer_pose_chunk_sync,
+                    settle_audio,
+                    rem_settle,
+                    pose_key=acc.pose_key,
+                    acc=acc,
                 )
             finally:
                 self._speech_waiting = max(0, self._speech_waiting - 1)

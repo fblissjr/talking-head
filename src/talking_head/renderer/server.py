@@ -17,6 +17,7 @@ import base64
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -71,8 +72,12 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
         current_render_task: asyncio.Task[None] | None = None
         configuring = False
         disconnected = False
+        conn_pose_key: str | None = None
         sent_idle_clip_key = ""
         idle_clip_lock = asyncio.Lock()
+
+        def _pose_kwargs() -> dict[str, str]:
+            return {"pose_key": conn_pose_key} if conn_pose_key is not None else {}
 
         async def send_json_safe(payload: str) -> None:
             nonlocal disconnected
@@ -91,7 +96,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
             async with idle_clip_lock:
                 if disconnected:
                     return
-                clip = backend.get_idle_clip()
+                clip = backend.get_idle_clip(**_pose_kwargs())
                 cur_key = clip.pose_key if (clip is not None and clip.frames_b64) else ""
                 if cur_key != sent_idle_clip_key:
                     payload = (
@@ -112,6 +117,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                 sample_rate=req.sample_rate,
                 text=req.text,
                 is_final=req.is_final,
+                **_pose_kwargs(),
             ):
                 if req.turn_id in aborted_turns or disconnected:
                     break
@@ -119,7 +125,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
 
         async def worker_loop() -> None:
             """Strict FIFO consumer: guarantees in-order frames and zero CUDA races."""
-            nonlocal current_turn_id, current_render_task, configuring
+            nonlocal current_turn_id, current_render_task, configuring, conn_pose_key
             try:
                 while True:
                     req = await chunk_queue.get()
@@ -128,12 +134,17 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                     if isinstance(req, RenderConfigureRequest):
                         configuring = True
                         try:
-                            await backend.configure(
+                            new_key = await backend.configure(
                                 portrait_b64=req.portrait_b64,
                                 persona_id=req.persona_id,
                                 show_inpaint_box=req.show_inpaint_box,
                             )
-                            frame = await backend.render_idle_frame(0)
+                            if new_key is not None and new_key != conn_pose_key:
+                                backend.pin_pose_key(new_key)
+                                if conn_pose_key is not None:
+                                    backend.unpin_pose_key(conn_pose_key)
+                                conn_pose_key = new_key
+                            frame = await backend.render_idle_frame(0, **_pose_kwargs())
                             await send_json_safe(frame.model_dump_json())
                             await sync_idle_clip()
                         finally:
@@ -163,20 +174,39 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
 
         async def idle_loop() -> None:
             frame_idx = 1
+            last_err_s = 0.0
+            last_err_msg = ""
+            suppressed_errs = 0
             try:
                 while not disconnected:
                     await asyncio.sleep(0.25)
                     if not speaking_turns and chunk_queue.empty() and not configuring:
                         try:
-                            await backend.step_idle_bake()
+                            pose_kw = _pose_kwargs()
+                            await backend.step_idle_bake(**pose_kw)
                             await sync_idle_clip()
-                            idle_frame = await backend.render_idle_frame(frame_idx)
+                            idle_frame = await backend.render_idle_frame(frame_idx, **pose_kw)
                             frame_idx += 1
                             await send_json_safe(idle_frame.model_dump_json())
+                            last_err_msg = ""
+                            suppressed_errs = 0
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
-                            logger.warning("Renderer idle tick failed: %s", exc)
+                            now_err = time.monotonic()
+                            err_msg = str(exc)
+                            if err_msg != last_err_msg or (now_err - last_err_s) >= 30.0:
+                                logger.warning(
+                                    "Renderer idle tick failed (suppressed=%d): %s",
+                                    suppressed_errs,
+                                    exc,
+                                    exc_info=True,
+                                )
+                                last_err_s = now_err
+                                last_err_msg = err_msg
+                                suppressed_errs = 0
+                            else:
+                                suppressed_errs += 1
             except asyncio.CancelledError:
                 raise
 
@@ -207,7 +237,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                     logger.info("Renderer WS abort turn=%s", abort_req.turn_id)
                     aborted_turns.add(abort_req.turn_id)
                     speaking_turns.discard(abort_req.turn_id)
-                    await backend.abort(abort_req.turn_id)
+                    await backend.abort(abort_req.turn_id, **_pose_kwargs())
                     if (
                         current_turn_id == abort_req.turn_id
                         and current_render_task is not None
@@ -225,6 +255,8 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                     await t
                 except asyncio.CancelledError:
                     pass
+            if conn_pose_key is not None:
+                backend.unpin_pose_key(conn_pose_key)
 
     return app
 

@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import math
 import time
+from collections import OrderedDict
 from typing import AsyncIterator
 
 import numpy as np
@@ -60,6 +62,39 @@ class MockAvatarBackend(AvatarBackend):
         self._show_inpaint_box: bool = show_inpaint_box
         self._aborted: set[str] = set()
         self._turn_pts_ms: dict[str, float] = {}
+        self._poses: OrderedDict[str, tuple[str, Image.Image | None]] = OrderedDict()
+        self._pinned_pose_counts: dict[str, int] = {}
+        self._active_pose_key: str | None = None
+        self._max_poses: int = 32
+
+    def pin_pose_key(self, pose_key: str) -> None:
+        if pose_key:
+            self._pinned_pose_counts[pose_key] = self._pinned_pose_counts.get(pose_key, 0) + 1
+
+    def unpin_pose_key(self, pose_key: str) -> None:
+        if not pose_key:
+            return
+        cur = self._pinned_pose_counts.get(pose_key, 0)
+        if cur <= 1:
+            self._pinned_pose_counts.pop(pose_key, None)
+        else:
+            self._pinned_pose_counts[pose_key] = cur - 1
+
+    def _store_pose(self, key: str, persona_id: str, portrait: Image.Image | None) -> None:
+        if key in self._poses:
+            self._poses.move_to_end(key)
+        self._poses[key] = (persona_id, portrait)
+        if len(self._poses) > self._max_poses:
+            for cand in list(self._poses.keys()):
+                if cand != key and self._pinned_pose_counts.get(cand, 0) <= 0:
+                    del self._poses[cand]
+                    if len(self._poses) <= self._max_poses:
+                        break
+
+    def _resolve_pose(self, pose_key: str | None) -> tuple[str, Image.Image | None]:
+        if pose_key and pose_key in self._poses:
+            return self._poses[pose_key]
+        return self._persona_id, self._portrait
 
     async def warmup(self) -> None:
         return None
@@ -70,31 +105,55 @@ class MockAvatarBackend(AvatarBackend):
         portrait_b64: str | None = None,
         persona_id: str | None = None,
         show_inpaint_box: bool | None = None,
-    ) -> None:
-        if persona_id:
-            self._persona_id = persona_id
+    ) -> str | None:
         if show_inpaint_box is not None:
             self._show_inpaint_box = bool(show_inpaint_box)
+        if portrait_b64 is None and persona_id is None:
+            return None
+
+        pid = persona_id or self._persona_id
         if portrait_b64 is not None:
             if not portrait_b64:
-                self._portrait = None
+                portrait_img: Image.Image | None = None
             else:
                 # Strip data URI prefix if present
                 raw_b64 = portrait_b64.split(",", 1)[-1]
                 raw = base64.b64decode(raw_b64)
                 img = Image.open(io.BytesIO(raw)).convert("RGB")
-                self._portrait = _fit_cover(img, _WIDTH, _HEIGHT)
+                portrait_img = _fit_cover(img, _WIDTH, _HEIGHT)
+        else:
+            portrait_img = None
 
-    async def abort(self, turn_id: str) -> None:
+        self._persona_id = pid
+        self._portrait = portrait_img
+        img_tag = (
+            hashlib.sha256(portrait_img.tobytes()).hexdigest()[:16]
+            if portrait_img is not None
+            else "procedural"
+        )
+        key = f"{pid}:{img_tag}"
+        self._store_pose(key, pid, portrait_img)
+        self._active_pose_key = key
+        return key
+
+    async def abort(self, turn_id: str, *, pose_key: str | None = None) -> None:
         self._aborted.add(turn_id)
         self._turn_pts_ms.pop(turn_id, None)
 
-    async def render_idle_frame(self, frame_index: int) -> RenderedFrameEvent:
+    async def render_idle_frame(
+        self, frame_index: int, *, pose_key: str | None = None
+    ) -> RenderedFrameEvent:
         t0 = time.perf_counter()
         phase = frame_index * 0.25
         blink = (frame_index % 17) == 0
+        pid, portrait = self._resolve_pose(pose_key)
         img, bbox = self._draw_frame(
-            mouth_open=0.0, breath_phase=phase, blink=blink, speaking=False
+            mouth_open=0.0,
+            breath_phase=phase,
+            blink=blink,
+            speaking=False,
+            persona_id=pid,
+            portrait=portrait,
         )
         jpeg_b64 = _encode_jpeg_b64(img, self._jpeg_quality)
         render_ms = (time.perf_counter() - t0) * 1000.0
@@ -125,6 +184,7 @@ class MockAvatarBackend(AvatarBackend):
         sample_rate: int,
         text: str = "",
         is_final: bool = False,
+        pose_key: str | None = None,
     ) -> AsyncIterator[RenderedFrameEvent]:
         samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
         if len(samples) == 0:
@@ -136,6 +196,7 @@ class MockAvatarBackend(AvatarBackend):
         num_frames = max(1, int(math.ceil(len(samples) / samples_per_frame)))
         frame_budget_s = 1.0 / self._fps
         pts_ms = self._turn_pts_ms.get(turn_id, 0.0)
+        pid, portrait = self._resolve_pose(pose_key)
 
         for f_idx in range(num_frames):
             if turn_id in self._aborted:
@@ -154,6 +215,8 @@ class MockAvatarBackend(AvatarBackend):
                 breath_phase=phase,
                 blink=blink,
                 speaking=True,
+                persona_id=pid,
+                portrait=portrait,
             )
             jpeg_b64 = _encode_jpeg_b64(img, self._jpeg_quality)
             pcm_slice = pcm16[start * 2 : end * 2]
@@ -192,8 +255,17 @@ class MockAvatarBackend(AvatarBackend):
             self._turn_pts_ms[turn_id] = pts_ms
 
     def _draw_frame(
-        self, *, mouth_open: float, breath_phase: float, blink: bool, speaking: bool
+        self,
+        *,
+        mouth_open: float,
+        breath_phase: float,
+        blink: bool,
+        speaking: bool,
+        persona_id: str | None = None,
+        portrait: Image.Image | None = None,
     ) -> tuple[Image.Image, list[int]]:
+        pid = persona_id or self._persona_id
+        img_portrait = portrait
         sway_y = int(round(math.sin(breath_phase) * 3.0))
         sway_x = int(round(math.cos(breath_phase * 0.6) * 2.0))
         cx = _WIDTH // 2 + sway_x
@@ -201,9 +273,9 @@ class MockAvatarBackend(AvatarBackend):
         # Lower-face inpaint region (demonstrates MuseTalk-style face-crop patching)
         inpaint_bbox = [cx - 74, cy + 18, cx + 74, cy + 104]
 
-        if self._portrait is not None:
+        if img_portrait is not None:
             canvas = Image.new("RGB", (_WIDTH, _HEIGHT), (14, 16, 22))
-            canvas.paste(self._portrait, (sway_x, sway_y))
+            canvas.paste(img_portrait, (sway_x, sway_y))
             draw = ImageDraw.Draw(canvas, "RGBA")
             # Subtle audio-reactive lower-face pulse bar at bottom so mock lip-sync is unmistakable
             bar_w = int(60 + mouth_open * 240)
@@ -226,7 +298,7 @@ class MockAvatarBackend(AvatarBackend):
             "babushka": ((30, 24, 21), (156, 122, 86), (225, 190, 162), (126, 134, 145)),
             "skeptic": ((17, 20, 28), (52, 61, 82), (218, 184, 156), (48, 56, 72)),
         }
-        bg, accent, skin, coat = palettes.get(self._persona_id, palettes["teacher"])
+        bg, accent, skin, coat = palettes.get(pid, palettes["teacher"])
         img = Image.new("RGB", (_WIDTH, _HEIGHT), bg)
         draw = ImageDraw.Draw(img, "RGBA")
 
@@ -234,7 +306,7 @@ class MockAvatarBackend(AvatarBackend):
         for x in range(0, _WIDTH, 36):
             shade = (bg[0] + 10, bg[1] + 10, bg[2] + 12, 110)
             draw.rectangle([x, 0, x + 16, _HEIGHT], fill=shade)
-        if self._persona_id == "teacher":
+        if pid == "teacher":
             draw.rectangle([28, 52, _WIDTH - 28, 220], fill=(22, 52, 44, 190), outline=(146, 112, 72, 220), width=4)
         # Backlight window glow
         draw.ellipse([76, 40, _WIDTH - 76, 440], fill=(255, 245, 225, 26))
@@ -252,10 +324,10 @@ class MockAvatarBackend(AvatarBackend):
         )
 
         # Headscarf hood if babushka
-        if self._persona_id == "babushka":
+        if pid == "babushka":
             draw.ellipse([cx - 118, cy - 135, cx + 118, cy + 135], fill=(214, 198, 174))
             draw.ellipse([cx - 102, cy - 118, cx + 102, cy + 116], fill=accent)
-        elif self._persona_id == "teacher":
+        elif pid == "teacher":
             # Soft hair silhouette behind head
             draw.ellipse([cx - 102, cy - 126, cx + 102, cy + 118], fill=(64, 44, 34))
 
@@ -279,7 +351,7 @@ class MockAvatarBackend(AvatarBackend):
                 draw.ellipse([ex - 16, ey - 10, ex + 16, ey + 10], fill=(248, 248, 246))
                 draw.ellipse([ex - 7, ey - 7, ex + 7, ey + 7], fill=(56, 66, 74))
                 draw.ellipse([ex - 3, ey - 3, ex + 3, ey + 3], fill=(16, 18, 22))
-            if self._persona_id == "teacher":
+            if pid == "teacher":
                 # Subtle teacher glasses frames
                 draw.rounded_rectangle(
                     [ex - 24, ey - 15, ex + 24, ey + 15],
@@ -287,7 +359,7 @@ class MockAvatarBackend(AvatarBackend):
                     outline=(44, 48, 58, 220),
                     width=3,
                 )
-        if self._persona_id == "teacher":
+        if pid == "teacher":
             draw.line([(cx - 10, cy - 16), (cx + 10, cy - 16)], fill=(44, 48, 58, 220), width=3)
 
         # Nose

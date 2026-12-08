@@ -13,6 +13,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 from typing import Awaitable, Callable, Protocol
 
 import websockets
@@ -174,15 +175,19 @@ class InProcessRendererClient:
         self._idle_task: asyncio.Task[None] | None = None
         self._speaking_turns: set[str] = set()
         self._configuring: bool = False
+        self._conn_pose_key: str | None = None
         self._sent_idle_clip_key: str = ""
         self._idle_clip_lock = asyncio.Lock()
         self._render_lock = asyncio.Lock()
+
+    def _pose_kwargs(self) -> dict[str, str]:
+        return {"pose_key": self._conn_pose_key} if self._conn_pose_key is not None else {}
 
     async def _sync_idle_clip(self) -> None:
         if self._on_idle_clip is None:
             return
         async with self._idle_clip_lock:
-            clip = self._backend.get_idle_clip()
+            clip = self._backend.get_idle_clip(**self._pose_kwargs())
             cur_key = clip.pose_key if (clip is not None and clip.frames_b64) else ""
             if cur_key != self._sent_idle_clip_key:
                 payload = (
@@ -210,20 +215,39 @@ class InProcessRendererClient:
     async def _idle_loop(self) -> None:
         assert self._on_frame is not None
         frame_idx = 0
+        last_err_s = 0.0
+        last_err_msg = ""
+        suppressed_errs = 0
         try:
             while True:
                 await asyncio.sleep(0.25)
                 if not self._speaking_turns and not self._configuring:
                     try:
-                        await self._backend.step_idle_bake()
+                        pose_kw = self._pose_kwargs()
+                        await self._backend.step_idle_bake(**pose_kw)
                         await self._sync_idle_clip()
-                        frame = await self._backend.render_idle_frame(frame_idx)
+                        frame = await self._backend.render_idle_frame(frame_idx, **pose_kw)
                         frame_idx += 1
                         await self._on_frame(frame)
+                        last_err_msg = ""
+                        suppressed_errs = 0
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        logger.warning("In-process renderer idle tick failed: %s", exc)
+                        now_err = time.monotonic()
+                        err_msg = str(exc)
+                        if err_msg != last_err_msg or (now_err - last_err_s) >= 30.0:
+                            logger.warning(
+                                "In-process renderer idle tick failed (suppressed=%d): %s",
+                                suppressed_errs,
+                                exc,
+                                exc_info=True,
+                            )
+                            last_err_s = now_err
+                            last_err_msg = err_msg
+                            suppressed_errs = 0
+                        else:
+                            suppressed_errs += 1
         except asyncio.CancelledError:
             raise
 
@@ -237,15 +261,20 @@ class InProcessRendererClient:
         async with self._render_lock:
             self._configuring = True
             try:
-                await self._backend.configure(
+                new_key = await self._backend.configure(
                     portrait_b64=portrait_b64,
                     persona_id=persona_id,
                     show_inpaint_box=show_inpaint_box,
                 )
+                if new_key is not None and new_key != self._conn_pose_key:
+                    self._backend.pin_pose_key(new_key)
+                    if self._conn_pose_key is not None:
+                        self._backend.unpin_pose_key(self._conn_pose_key)
+                    self._conn_pose_key = new_key
             finally:
                 self._configuring = False
             if self._on_frame is not None:
-                frame = await self._backend.render_idle_frame(0)
+                frame = await self._backend.render_idle_frame(0, **self._pose_kwargs())
                 await self._on_frame(frame)
             await self._sync_idle_clip()
 
@@ -273,6 +302,7 @@ class InProcessRendererClient:
                     sample_rate=sample_rate,
                     text=text,
                     is_final=is_final,
+                    **self._pose_kwargs(),
                 ):
                     if turn_id in self._aborted_turns:
                         break
@@ -284,7 +314,7 @@ class InProcessRendererClient:
     async def abort(self, turn_id: str) -> None:
         self._aborted_turns.add(turn_id)
         self._speaking_turns.discard(turn_id)
-        await self._backend.abort(turn_id)
+        await self._backend.abort(turn_id, **self._pose_kwargs())
 
     async def aclose(self) -> None:
         if self._idle_task:
@@ -293,4 +323,7 @@ class InProcessRendererClient:
                 await self._idle_task
             except asyncio.CancelledError:
                 pass
+        if self._conn_pose_key is not None:
+            self._backend.unpin_pose_key(self._conn_pose_key)
+            self._conn_pose_key = None
         await self._backend.aclose()

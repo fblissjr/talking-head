@@ -21,7 +21,10 @@ from talking_head.clients.renderer_client import InProcessRendererClient
 from talking_head.clients.stt import MockSTTClient
 from talking_head.clients.tts import MockTTSClient
 from talking_head.config import RendererConfig, load_config
-from talking_head.orchestrator.turn_manager import TurnManager
+from talking_head.orchestrator.turn_manager import (
+    TurnManager,
+    clear_decoded_idle_clip_cache,
+)
 from talking_head.protocol import RenderedFrameEvent, RenderedIdleClipEvent
 from talking_head.renderer.base import AvatarBackend
 from talking_head.renderer.flashhead_backend import FlashHeadLiteBackend
@@ -684,6 +687,7 @@ def test_webrtc_settle_flushes_full_audio_tail_and_turn_manager_decodes_off_loop
 
     # Verify TurnManager decodes off-loop and guards against stale decode races
     async def _run_off_loop() -> None:
+        clear_decoded_idle_clip_cache()
         decode_calls = 0
         orig_decode = MediaSyncBridge.decode_idle_clip_frames
 
@@ -721,13 +725,14 @@ def test_webrtc_settle_flushes_full_audio_tail_and_turn_manager_decodes_off_loop
         assert decode_calls == 1
         assert b2.has_idle_clip is False
 
-        # Normal clip installs decoded frames; re-attaching a bridge reuses cached decode
+        # Normal clip installs decoded frames from shared cache; re-attaching a bridge reuses cached decode
         await mgr.on_renderer_idle_clip(clip_a)
-        assert decode_calls == 2
+        assert decode_calls == 1
         assert b2.has_idle_clip is True
         b3 = MediaSyncBridge(target_fps=25, default_size=(32, 32))
         mgr.set_media_bridge(b3)
-        assert decode_calls == 2
+        assert decode_calls == 1
         assert b3.has_idle_clip is True
+        clear_decoded_idle_clip_cache()
 
     asyncio.run(_run_off_loop())

@@ -35,11 +35,17 @@ class AvatarBackend(ABC):
         portrait_b64: str | None = None,
         persona_id: str | None = None,
         show_inpaint_box: bool | None = None,
-    ) -> None:
-        """Swap active reference portrait, persona, or X-Ray debug overlay at runtime."""
+    ) -> str | None:
+        """Swap active reference portrait, persona, or X-Ray debug overlay at runtime.
+
+        Backends that support multiple concurrent poses return the resolved ``pose_key``
+        when portrait/persona state changes (or ``None`` when unchanged).
+        """
 
     @abstractmethod
-    async def render_idle_frame(self, frame_index: int) -> RenderedFrameEvent:
+    async def render_idle_frame(
+        self, frame_index: int, *, pose_key: str | None = None
+    ) -> RenderedFrameEvent:
         """Generate one idle breathing/blinking frame when nobody is speaking."""
 
     @abstractmethod
@@ -52,6 +58,7 @@ class AvatarBackend(ABC):
         sample_rate: int,
         text: str = "",
         is_final: bool = False,
+        pose_key: str | None = None,
     ) -> AsyncIterator[RenderedFrameEvent]:
         """Turn one streaming PCM16 audio slice into synchronized video frames.
 
@@ -59,16 +66,24 @@ class AvatarBackend(ABC):
         trailing audio so chunk-windowed neural renderers emit the tail cleanly.
         """
 
-    async def abort(self, turn_id: str) -> None:
+    async def abort(self, turn_id: str, *, pose_key: str | None = None) -> None:
         """Flush any queued work for an interrupted turn."""
         return None
 
-    def get_idle_clip(self) -> RenderedIdleClipEvent | None:
-        """Return pre-baked idle animation clip for the active portrait, if available."""
+    def get_idle_clip(self, *, pose_key: str | None = None) -> RenderedIdleClipEvent | None:
+        """Return pre-baked idle animation clip for the requested/active portrait."""
         return None
 
-    async def step_idle_bake(self) -> RenderedIdleClipEvent | None:
+    async def step_idle_bake(self, *, pose_key: str | None = None) -> RenderedIdleClipEvent | None:
         """Pre-bake one incremental idle chunk when idle; returns clip when finished."""
+        return None
+
+    def pin_pose_key(self, pose_key: str) -> None:
+        """Pin a pose key so LRU eviction does not discard an in-use session portrait."""
+        return None
+
+    def unpin_pose_key(self, pose_key: str) -> None:
+        """Release a pin held by a session on ``pose_key``."""
         return None
 
     async def aclose(self) -> None:

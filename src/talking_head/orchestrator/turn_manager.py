@@ -19,19 +19,44 @@ import uuid
 from typing import Any, Awaitable, Callable
 
 from talking_head.audio_dsp import AudioDSPConfig, AudioDSPProcessor
-from talking_head.chunking import SpeechChunker
+from talking_head.chunking import SpeechChunker, clean_for_speech, ends_sentence
 from talking_head.clients.heylook import UNSET, LLMClient
 from talking_head.clients.renderer_client import RendererClient
 from talking_head.clients.stt import STTClient
 from talking_head.clients.tts import TTSClient
 from talking_head.interfaces import VisionDecision, VisionObserver
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
+from talking_head.prompts import PROACTIVE_PASS_TOKEN, build_proactive_cue, build_system_prompt
 from talking_head.protocol import DEFAULT_PERSONAS, Persona, RenderedFrameEvent, TurnMetrics
 
 EventSink = Callable[[dict[str, Any]], Awaitable[None]]
 TurnFinishedCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
+
+# Conversation window. It is trimmed in blocks rather than one message per turn: a window that
+# slides every turn changes the first message of every request, which throws away the LLM's
+# prompt-prefix cache for the rest of the call.
+HISTORY_MAX_MESSAGES = 24
+HISTORY_TRIM_TO = 12
+# A reply is cut at the first sentence end past `max_spoken_chars`. Past this multiple of it,
+# the reply is cut at the next clause even without a sentence end.
+SPOKEN_HARD_CAP_FACTOR = 1.5
+# How long an utterance interrupted before its reply began stays eligible to be merged with
+# the caller's next utterance, and the silence inserted between the two when re-transcribing.
+CARRY_MAX_AGE_S = 20.0
+CARRY_GAP_MS = 250
+# Abort reasons that mean "the caller is still talking".
+_CARRY_ABORT_REASONS = frozenset({"vad_barge_in", "new_utterance"})
+# WebRTC caption clock: poll interval, how long to wait for frames that never came once
+# playback has drained, and how long the last caption stays up after the audio ends.
+CAPTION_CLOCK_TICK_S = 0.04
+CAPTION_CLOCK_SETTLE_S = 2.0
+CAPTION_LINGER_S = 0.6
+
+
+class TTSFailure(RuntimeError):
+    """The character's voice could not be synthesised (after any fallback was tried)."""
 
 
 class TurnManager:
@@ -67,6 +92,10 @@ class TurnManager:
         min_p: float | None = UNSET,
         presence_penalty: float | None = UNSET,
         layer_contrast: float | None = UNSET,
+        max_spoken_chars: int = 0,
+        dumb_mode: bool = False,
+        fallback_tts_model: str | None = None,
+        fallback_tts_voice: str | None = None,
         on_turn_finished: TurnFinishedCallback | None = None,
         memories_provider: Callable[[], list[str]] | None = None,
         on_before_turn_start: Callable[[], Awaitable[Any]] | None = None,
@@ -77,7 +106,8 @@ class TurnManager:
         self._renderer = renderer
         self._emit = emit
 
-        self.persona: Persona = persona or DEFAULT_PERSONAS["teacher"].model_copy(deep=True)
+        self.persona: Persona = persona or DEFAULT_PERSONAS["dirk"].model_copy(deep=True)
+        self.dumb_mode = dumb_mode
         self.thinking_enabled = thinking_enabled
         self.thinking_budget_tokens = thinking_budget_tokens
         self.reasoning_effort = reasoning_effort
@@ -86,7 +116,10 @@ class TurnManager:
         if vision_mode is not None and vision_mode in VISION_MODES:
             self.vision_mode = vision_mode
         else:
-            self.vision_mode = "show_and_tell" if vision_enabled else "off"
+            # `smart_kv` sends a frame only when the scene changes, which keeps the LLM's
+            # prefix cache valid between frames. `show_and_tell` sends one every turn and
+            # reprocesses the whole conversation each time, so it has to be asked for.
+            self.vision_mode = "smart_kv" if vision_enabled else "off"
         self.vision_observer: VisionObserver = vision_observer or SmartVisionObserver()
         self.chunking_enabled = chunking_enabled
         self.first_chunk_min_chars = first_chunk_min_chars
@@ -104,6 +137,11 @@ class TurnManager:
         self.min_p = min_p
         self.presence_penalty = presence_penalty
         self.layer_contrast = layer_contrast
+        # Soft ceiling on characters spoken per reply (0 disables); see SPOKEN_HARD_CAP_FACTOR.
+        self.max_spoken_chars = max_spoken_chars
+        # Voice to fall back to when the character's own voice cannot be synthesised.
+        self.fallback_tts_model = fallback_tts_model
+        self.fallback_tts_voice = fallback_tts_voice
         self._on_turn_finished = on_turn_finished
         self._memories_provider = memories_provider
         self._on_before_turn_start = on_before_turn_start
@@ -125,6 +163,20 @@ class TurnManager:
         self._last_spoken_frame_s: float = 0.0
         self._ws_playback_end_s: float = 0.0
         self._abort_reason: str | None = None
+        self._abort_heard: list[str] = []
+        self._tts_failed_key: tuple[str | None, str] | None = None
+        self._carry_text: str = ""
+        self._carry_pcm: bytes = b""
+        self._carry_sample_rate: int = 16000
+        self._carry_ts: float = 0.0
+        # Monotonic time the active turn's first spoken frame was forwarded, and the
+        # `(start_ms, text)` of every clause handed to the renderer so far.
+        self._turn_audio_start_s: float = 0.0
+        self._turn_cues: list[tuple[float, str]] = []
+        self._last_reply_entry: dict[str, Any] | None = None
+        self._last_reply_prefix: str = ""
+        self._caption_task: asyncio.Task[None] | None = None
+        self._caption_turn_id: str | None = None
 
     def set_media_bridge(self, bridge: Any | None) -> None:
         """Attach or detach a WebRTC MediaSyncBridge (suppresses redundant WS frame payloads)."""
@@ -132,16 +184,25 @@ class TurnManager:
         if bridge is not None and self._last_idle_frame is not None:
             bridge.push_frame(self._last_idle_frame)
 
-    def is_speaking_playback(self, *, grace_ms: int = 750) -> bool:
-        """True while a turn is active or speaker audio is playing / within `grace_ms` echo tail."""
+    def is_audio_playing(self, *, grace_ms: int = 750) -> bool:
+        """True only while avatar audio is audible, or within `grace_ms` of its echo tail.
+
+        False while a turn is still transcribing or generating: nothing is coming out of the
+        speakers then, so there is no echo to guard against and the caller should be heard
+        at normal sensitivity.
+        """
         if self._media_bridge is not None:
-            return self.is_busy or bool(self._media_bridge.is_playing(grace_ms=grace_ms))
+            return bool(self._media_bridge.is_playing(grace_ms=grace_ms))
         now = time.monotonic()
         if self._ws_playback_end_s > 0.0:
-            return self.is_busy or (now < self._ws_playback_end_s + (grace_ms / 1000.0))
+            return now < self._ws_playback_end_s + (grace_ms / 1000.0)
         if self._last_spoken_frame_s <= 0.0:
-            return self.is_busy
-        return self.is_busy or ((now - self._last_spoken_frame_s) * 1000.0 < grace_ms)
+            return False
+        return (now - self._last_spoken_frame_s) * 1000.0 < grace_ms
+
+    def is_speaking_playback(self, *, grace_ms: int = 750) -> bool:
+        """True while a turn is active or speaker audio is playing / within `grace_ms` echo tail."""
+        return self.is_busy or self.is_audio_playing(grace_ms=grace_ms)
 
     @property
     def is_busy(self) -> bool:
@@ -152,6 +213,8 @@ class TurnManager:
 
     def set_persona(self, persona: Persona) -> None:
         self.persona = persona.model_copy(deep=True)
+        # A new or re-saved character gets a fresh chance at its own voice.
+        self._tts_failed_key = None
 
     def effective_voice(self) -> str:
         """Return the active TTS voice (session/config override wins over generic 'default')."""
@@ -159,13 +222,13 @@ class TurnManager:
             return self.tts_voice
         return self.persona.voice or "default"
 
-    def effective_tts_instruct(self) -> str:
+    def effective_tts_instruct(self, tts_model: str | None = None) -> str:
         """Return capability-gated, trimmed TTS style cue ('' when blank or unsupported)."""
         raw = (self.persona.tts_instruct or "").strip()
         if not raw:
             return ""
         if self._tts_instruct_policy is not None:
-            supported, max_chars = self._tts_instruct_policy(self.tts_model)
+            supported, max_chars = self._tts_instruct_policy(tts_model or self.tts_model)
             if not supported:
                 return ""
             return raw[: max(1, max_chars)]
@@ -173,6 +236,8 @@ class TurnManager:
 
     def clear_history(self) -> None:
         self.history.clear()
+        self._carry_text, self._carry_pcm = "", b""
+        self._last_reply_entry = None
         if hasattr(self.vision_observer, "reset"):
             self.vision_observer.reset()
 
@@ -192,6 +257,7 @@ class TurnManager:
         ):
             now_ms = (time.perf_counter() - self._turn_t0) * 1000.0
             if self._active_metrics.renderer_first_frame_ms is None:
+                self._turn_audio_start_s = time.monotonic()
                 self._active_metrics.renderer_first_frame_ms = round(now_ms, 1)
                 self._active_metrics.e2e_first_frame_ms = round(now_ms, 1)
             self._frame_times_ms.append(frame.render_ms)
@@ -228,11 +294,16 @@ class TurnManager:
             self._media_bridge is not None and bool(self._media_bridge.is_playing(grace_ms=0))
         ) or (self._ws_playback_end_s > time.monotonic())
         abort_target_id = turn_id or (self._last_turn_id if was_playing else None)
+        # Judge what the caller heard before the playback clocks below are reset.
+        heard = self._heard_clauses()
+        self._stop_caption_clock()
         if turn_id:
             logger.info("Aborting turn=%s reason=%s req=%s", turn_id, reason, req_id)
             self._abort_reason = reason
+            self._abort_heard = heard
         elif abort_target_id:
             logger.info("Flushing tail playback turn=%s reason=%s", abort_target_id, reason)
+            self._rewrite_interrupted_tail(heard)
 
         if self._media_bridge is not None:
             self._media_bridge.abort(abort_target_id)
@@ -300,17 +371,54 @@ class TurnManager:
         except Exception as exc:
             logger.debug("on_before_turn_start hook failed: %s", exc)
 
+    def _take_carry(self, sample_rate: int) -> tuple[str, bytes]:
+        """Pop the utterance (text and/or audio) left by a reply aborted before it spoke."""
+        text, pcm = self._carry_text, self._carry_pcm
+        fresh = (time.monotonic() - self._carry_ts) <= CARRY_MAX_AGE_S
+        same_rate = self._carry_sample_rate == sample_rate
+        self._carry_text, self._carry_pcm = "", b""
+        if not fresh:
+            return "", b""
+        return text, (pcm if same_rate else b"")
+
+    def _rewrite_interrupted_tail(self, heard: list[str]) -> None:
+        """A finished reply was cut off while still playing: keep only the part that was heard."""
+        entry = self._last_reply_entry
+        if entry is None or not self.history or self.history[-1] is not entry:
+            return
+        if len(heard) >= len(self._turn_cues):
+            return
+        text = self._last_reply_prefix + self._interrupted_text(heard, complete=False)
+        if isinstance(entry["content"], list):
+            for block in entry["content"]:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    block["text"] = text
+        else:
+            entry["content"] = text
+        self._last_reply_entry = None
+
     async def start_audio_turn(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
         """Kick off a full STT -> LLM -> TTS -> Renderer turn from captured speech."""
         await self._notify_before_turn_start()
         if self.is_busy:
             await self.abort_active_turn(reason="new_utterance")
 
+        carry_text, carry_pcm = self._take_carry(sample_rate)
+        if carry_pcm:
+            gap = b"\x00\x00" * int(sample_rate * CARRY_GAP_MS / 1000)
+            pcm16 = carry_pcm + gap + pcm16
+
         turn_id = uuid.uuid4().hex[:10]
         self._active_turn_id = turn_id
         self._last_turn_id = turn_id
         self._active_task = asyncio.create_task(
-            self._run_turn(turn_id=turn_id, pcm16=pcm16, sample_rate=sample_rate, user_text=None)
+            self._run_turn(
+                turn_id=turn_id,
+                pcm16=pcm16,
+                sample_rate=sample_rate,
+                user_text=None,
+                carry_text=carry_text,
+            )
         )
         return turn_id
 
@@ -319,6 +427,7 @@ class TurnManager:
         await self._notify_before_turn_start()
         if self.is_busy:
             await self.abort_active_turn(reason="new_text_turn")
+        self._carry_text, self._carry_pcm = "", b""
 
         turn_id = uuid.uuid4().hex[:10]
         self._active_turn_id = turn_id
@@ -397,11 +506,16 @@ class TurnManager:
         proactive_reason: str | None = None,
         trigger_kind_override: str | None = None,
         assistant_history_prefix: str = "",
+        carry_text: str = "",
     ) -> None:
         self._turn_t0 = time.perf_counter()
         self._frame_times_ms = []
         self._active_heylook_req_id = None
         self._abort_reason = None
+        self._abort_heard = []
+        self._turn_audio_start_s = 0.0
+        self._turn_cues = []
+        self._last_reply_entry = None
         self._turn_seq += 1
         seq_num = self._turn_seq
         is_proactive = proactive_reason is not None
@@ -413,6 +527,9 @@ class TurnManager:
         full_thinking = ""
         full_reply = ""
         final_status = "completed"
+        # The history entry this turn added for the caller's message, so an unanswered turn
+        # can take it back out and leave the conversation alternating.
+        user_entry: dict[str, Any] | None = None
 
         if is_proactive:
             vision_decision = VisionDecision(
@@ -463,18 +580,14 @@ class TurnManager:
 
         tts_queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue()
         tts_worker_task: asyncio.Task[None] | None = None
+        spoken_clauses: list[str] = []
 
         try:
             # ── Stage 1: STT ────────────────────────────────────────────────
             proactive_cue = ""
             if is_proactive:
                 metrics.stt_ms = 0.0
-                proactive_cue = (
-                    f"[Proactive visual check ({proactive_reason}). Look at the current camera frame. "
-                    "If something interesting, funny, or helpful just happened worth commenting on out loud, "
-                    "respond naturally in character in 1-2 short spoken sentences. "
-                    "If nothing needs commentary, reply with the exact token [PASS] and nothing else.]"
-                )
+                proactive_cue = build_proactive_cue(proactive_reason or "scene change")
             elif user_text is None:
                 assert pcm16 is not None
                 stt_req_id = f"th-{turn_id}-stt"
@@ -489,6 +602,11 @@ class TurnManager:
                     self._active_stt_req_id = None
                 metrics.stt_ms = round(stt_res.latency_ms, 1)
                 user_text = stt_res.text
+                if carry_text:
+                    # The caller kept talking after an earlier pause had already started a
+                    # reply. That reply was dropped; answer both halves as one message.
+                    user_text = f"{carry_text} {user_text}".strip() if user_text else carry_text
+                    metrics.notes["merged_interrupted_utterance"] = True
                 await self._emit(
                     {
                         "type": "stt_result",
@@ -497,6 +615,7 @@ class TurnManager:
                         "latency_ms": metrics.stt_ms,
                         "backend": stt_res.backend,
                         "model": stt_res.model,
+                        "merged": bool(carry_text),
                     }
                 )
             else:
@@ -524,34 +643,65 @@ class TurnManager:
                 return
 
             if is_proactive:
-                llm_messages = list(self.history) + [{"role": "user", "content": proactive_cue}]
+                # A new frame replaces the one the model was looking at (see _attach_image).
+                base = (
+                    [{k: v for k, v in m.items() if k != "image_b64"} for m in self.history]
+                    if image_b64
+                    else list(self.history)
+                )
+                llm_messages = base + [{"role": "user", "content": proactive_cue}]
             else:
                 assert user_text is not None
-                self.history.append({"role": "user", "content": user_text})
-                # Keep conversation window bounded for predictable KV/RAM cost
-                if len(self.history) > 16:
-                    self.history = self.history[-16:]
+                user_entry = {"role": "user", "content": user_text}
+                if image_b64:
+                    self._attach_image(user_entry, image_b64)
+                self.history.append(user_entry)
+                self._trim_history()
                 llm_messages = list(self.history)
 
             # ── Stage 2+3+4 overlapped: LLM -> SpeechChunker -> TTS -> 4090 ──
             async def tts_and_render_worker() -> None:
                 audio_chunk_seq = 0
                 last_sample_rate = 24000
-                while True:
-                    item = await tts_queue.get()
-                    if item is None:
-                        break
-                    clause_idx, clause_text = item
-                    tts_req_id = f"th-{turn_id}-tts-c{clause_idx}"
-                    metrics.heylook_tts_req_ids.append(tts_req_id)
-                    await self._emit(
-                        {
-                            "type": "tts_clause",
-                            "turn_id": turn_id,
-                            "clause_index": clause_idx,
-                            "text": clause_text,
-                        }
+                audio_ms = 0.0  # audio handed to the renderer so far, on this turn's timeline
+                clause_has_audio = False
+
+                async def push_audio(
+                    clause_idx: int, clause_text: str, pcm_out: bytes, sr: int
+                ) -> None:
+                    nonlocal audio_chunk_seq, audio_ms, clause_has_audio
+                    if not clause_has_audio:
+                        clause_has_audio = True
+                        await self._announce_clause(turn_id, clause_idx, clause_text, audio_ms)
+                    if metrics.tts_first_audio_ms is None:
+                        metrics.tts_first_audio_ms = round(
+                            (time.perf_counter() - self._turn_t0) * 1000.0, 1
+                        )
+                    metrics.tts_chunks += 1
+                    await self._renderer.send_audio_chunk(
+                        turn_id=turn_id,
+                        chunk_index=audio_chunk_seq,
+                        pcm16=pcm_out,
+                        sample_rate=sr,
+                        text=clause_text,
+                        is_final=False,
                     )
+                    audio_chunk_seq += 1
+                    audio_ms += (len(pcm_out) / 2.0 / max(1, sr)) * 1000.0
+
+                async def speak(
+                    clause_idx: int,
+                    clause_text: str,
+                    *,
+                    voice: str,
+                    model: str | None,
+                    instruct: str,
+                    attempt: int,
+                ) -> None:
+                    nonlocal last_sample_rate
+                    suffix = f"-r{attempt}" if attempt else ""
+                    tts_req_id = f"th-{turn_id}-tts-c{clause_idx}{suffix}"
+                    metrics.heylook_tts_req_ids.append(tts_req_id)
                     dsp_cfg = AudioDSPConfig(
                         speech_speed=self.persona.speech_speed,
                         speech_pitch_semitones=self.persona.speech_pitch_semitones,
@@ -559,9 +709,9 @@ class TurnManager:
                     )
                     dsp: AudioDSPProcessor | None = None
                     tts_kwargs: dict[str, Any] = {
-                        "voice": self.effective_voice(),
-                        "model": self.tts_model,
-                        "instruct": self.effective_tts_instruct(),
+                        "voice": voice,
+                        "model": model,
+                        "instruct": instruct,
                         "request_id": tts_req_id,
                     }
                     for opt_key in (
@@ -573,47 +723,87 @@ class TurnManager:
                     ):
                         if opt_key in self.persona.tts_overrides and self.persona.tts_overrides[opt_key] is not None:
                             tts_kwargs[opt_key] = self.persona.tts_overrides[opt_key]
-                    async for audio in self._tts.synthesize_stream(
-                        clause_text,
-                        **tts_kwargs,
-                    ):
+                    async for audio in self._tts.synthesize_stream(clause_text, **tts_kwargs):
                         last_sample_rate = audio.sample_rate
                         if dsp is None and not dsp_cfg.is_identity():
                             dsp = AudioDSPProcessor(audio.sample_rate, dsp_cfg)
                         pcm_out = dsp.process(audio.pcm16) if dsp is not None else audio.pcm16
-                        if not pcm_out:
-                            continue
-                        if metrics.tts_first_audio_ms is None:
-                            metrics.tts_first_audio_ms = round(
-                                (time.perf_counter() - self._turn_t0) * 1000.0, 1
-                            )
-                        metrics.tts_chunks += 1
-                        await self._renderer.send_audio_chunk(
-                            turn_id=turn_id,
-                            chunk_index=audio_chunk_seq,
-                            pcm16=pcm_out,
-                            sample_rate=audio.sample_rate,
-                            text=clause_text,
-                            is_final=False,
-                        )
-                        audio_chunk_seq += 1
+                        if pcm_out:
+                            await push_audio(clause_idx, clause_text, pcm_out, audio.sample_rate)
                     if dsp is not None:
                         tail = dsp.flush()
                         if tail:
-                            if metrics.tts_first_audio_ms is None:
-                                metrics.tts_first_audio_ms = round(
-                                    (time.perf_counter() - self._turn_t0) * 1000.0, 1
-                                )
-                            metrics.tts_chunks += 1
-                            await self._renderer.send_audio_chunk(
-                                turn_id=turn_id,
-                                chunk_index=audio_chunk_seq,
-                                pcm16=tail,
-                                sample_rate=last_sample_rate,
-                                text=clause_text,
-                                is_final=False,
+                            await push_audio(clause_idx, clause_text, tail, last_sample_rate)
+
+                while True:
+                    item = await tts_queue.get()
+                    if item is None:
+                        break
+                    clause_idx, clause_text = item
+                    clause_has_audio = False
+                    await self._emit(
+                        {
+                            "type": "tts_clause",
+                            "turn_id": turn_id,
+                            "clause_index": clause_idx,
+                            "text": clause_text,
+                        }
+                    )
+                    voice, model, instruct = self._tts_target()
+                    try:
+                        await speak(
+                            clause_idx, clause_text, voice=voice, model=model, instruct=instruct, attempt=0
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        fallback = self._tts_fallback_target(model, voice)
+                        if fallback is None or clause_has_audio:
+                            # No other voice to try, or the clause was already partly spoken
+                            # (retrying would repeat words): fail the turn now.
+                            raise TTSFailure(
+                                f"Voice synthesis failed (voice={voice!r}, model={model!r}): {exc}"
+                            ) from exc
+                        fb_model, fb_voice = fallback
+                        logger.warning(
+                            "TTS failed turn=%s voice=%s model=%s: %s; retrying with voice=%s model=%s",
+                            turn_id, voice, model, exc, fb_voice, fb_model,
+                        )
+                        self._tts_failed_key = (model, voice)
+                        metrics.notes["tts_fallback"] = {
+                            "failed_voice": voice,
+                            "failed_model": model,
+                            "fallback_voice": fb_voice,
+                            "fallback_model": fb_model,
+                            "error": str(exc)[:300],
+                        }
+                        await self._emit(
+                            {
+                                "type": "tts_fallback",
+                                "turn_id": turn_id,
+                                "failed_voice": voice,
+                                "failed_model": model,
+                                "fallback_voice": fb_voice,
+                                "fallback_model": fb_model,
+                                "message": str(exc),
+                            }
+                        )
+                        try:
+                            await speak(
+                                clause_idx,
+                                clause_text,
+                                voice=fb_voice,
+                                model=fb_model,
+                                instruct=self.effective_tts_instruct(fb_model),
+                                attempt=1,
                             )
-                            audio_chunk_seq += 1
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc2:
+                            raise TTSFailure(
+                                f"Voice synthesis failed (voice={voice!r}, model={model!r}): {exc}; "
+                                f"fallback voice {fb_voice!r} also failed: {exc2}"
+                            ) from exc2
 
                 # Always send explicit end-of-turn flush so buffered neural renderers
                 # drain their tail frames and resume idle animation.
@@ -626,6 +816,10 @@ class TurnManager:
                         text="",
                         is_final=True,
                     )
+                    if self._media_bridge is None:
+                        await self._emit(
+                            {"type": "caption_end", "turn_id": turn_id, "end_ms": round(audio_ms, 1)}
+                        )
 
             tts_worker_task = asyncio.create_task(tts_and_render_worker())
 
@@ -637,6 +831,8 @@ class TurnManager:
                 max_chars=self.chunk_max_chars,
             )
             clause_idx = 0
+            spoken_chars = 0
+            reply_truncated = False
             assistant_thinking_chunks: list[str] = []
             assistant_chunks: list[str] = []
             reasoning_watchdog: asyncio.Task[None] | None = None
@@ -659,19 +855,44 @@ class TurnManager:
                     }
                 )
 
-            effective_system = self.persona.system_prompt
+            async def queue_clauses(ready_clauses: list[str]) -> bool:
+                """Hand clauses to TTS; returns True once the spoken-length cap is reached."""
+                nonlocal clause_idx, spoken_chars
+                cap = self.max_spoken_chars
+                for ready in ready_clauses:
+                    await tts_queue.put((clause_idx, ready))
+                    clause_idx += 1
+                    spoken_clauses.append(ready)
+                    spoken_chars += len(ready)
+                    if cap > 0 and (
+                        (spoken_chars >= cap and ends_sentence(ready))
+                        or spoken_chars >= cap * SPOKEN_HARD_CAP_FACTOR
+                    ):
+                        return True
+                return False
+
+            raw_facts: list[str] = []
             if self._memories_provider is not None:
                 try:
-                    raw_facts = self._memories_provider() or []
+                    raw_facts = list(self._memories_provider() or [])
                 except Exception as exc:
                     logger.debug("memories_provider failed: %s", exc)
-                    raw_facts = []
-                facts = [str(f).strip() for f in raw_facts if str(f).strip()][:12]
-                if facts:
-                    effective_system = (
-                        f"{effective_system.rstrip()}\n\nKnown facts about this caller:\n"
-                        + "\n".join(f"- {f}" for f in facts)
-                    )
+            effective_system = build_system_prompt(
+                self.persona.system_prompt,
+                memories=raw_facts,
+                camera_on=self.vision_enabled and self.vision_mode != "off",
+                dumb_mode=self.dumb_mode,
+            )
+
+            eff_thinking = False if (is_proactive or self.dumb_mode) else self.thinking_enabled
+            eff_reasoning = None if (is_proactive or self.dumb_mode) else self.reasoning_effort
+            eff_layer_contrast = None if self.dumb_mode else self.layer_contrast
+            eff_temperature = self.temperature
+            if self.dumb_mode:
+                if eff_temperature is UNSET or eff_temperature is None:
+                    eff_temperature = 1.05
+                else:
+                    eff_temperature = max(1.05, float(eff_temperature))
 
             llm_req_id = f"th-{turn_id}-llm"
             self._active_heylook_req_id = llm_req_id
@@ -679,24 +900,29 @@ class TurnManager:
             pass_gate_open = not is_proactive
             pass_prefix_buf = ""
             proactive_passed = False
+            llm_stream = self._llm.stream_turn(
+                system_prompt=effective_system,
+                messages=llm_messages,
+                model=self.model,
+                thinking_enabled=eff_thinking,
+                thinking_budget_tokens=self.thinking_budget_tokens,
+                reasoning_effort=eff_reasoning,
+                max_tokens=self.max_tokens,
+                temperature=eff_temperature,
+                top_p=self.top_p,
+                top_k=self.top_k,
+                min_p=self.min_p,
+                presence_penalty=self.presence_penalty,
+                layer_contrast=eff_layer_contrast,
+                image_b64=image_b64,
+                request_id=llm_req_id,
+            )
             try:
-                async for ev in self._llm.stream_turn(
-                    system_prompt=effective_system,
-                    messages=llm_messages,
-                    model=self.model,
-                    thinking_enabled=(False if is_proactive else self.thinking_enabled),
-                    thinking_budget_tokens=self.thinking_budget_tokens,
-                    reasoning_effort=(None if is_proactive else self.reasoning_effort),
-                    max_tokens=self.max_tokens,
-                    temperature=self.temperature,
-                    top_p=self.top_p,
-                    top_k=self.top_k,
-                    min_p=self.min_p,
-                    presence_penalty=self.presence_penalty,
-                    layer_contrast=self.layer_contrast,
-                    image_b64=image_b64,
-                    request_id=llm_req_id,
-                ):
+                async for ev in llm_stream:
+                    if tts_worker_task.done():
+                        # Surfaces a voice failure now instead of after the whole reply has
+                        # been generated for nobody to hear.
+                        tts_worker_task.result()
                     if ev.kind == "request_id" and ev.request_id:
                         self._active_heylook_req_id = ev.request_id
                         metrics.heylook_request_id = ev.request_id
@@ -730,7 +956,11 @@ class TurnManager:
                             {"type": "llm_thinking", "turn_id": turn_id, "delta": ev.text}
                         )
                     elif ev.kind == "text":
-                        got_text_delta = True
+                        if not got_text_delta:
+                            got_text_delta = True
+                            metrics.notes["llm_first_text_ms"] = round(
+                                (time.perf_counter() - llm_t0) * 1000.0, 1
+                            )
                         if reasoning_watchdog is not None and not reasoning_watchdog.done():
                             reasoning_watchdog.cancel()
                         if metrics.llm_ttft_ms is None:
@@ -739,10 +969,10 @@ class TurnManager:
                             pass_prefix_buf += ev.text
                             stripped = pass_prefix_buf.lstrip()
                             upper = stripped.upper()
-                            if upper.startswith("[PASS]"):
+                            if upper.startswith(PROACTIVE_PASS_TOKEN):
                                 proactive_passed = True
                                 break
-                            if not stripped or "[PASS]".startswith(upper):
+                            if not stripped or PROACTIVE_PASS_TOKEN.startswith(upper):
                                 continue
                             # Definitely not [PASS]; release buffered prefix into TTS/UI
                             pass_gate_open = True
@@ -754,10 +984,9 @@ class TurnManager:
                         await self._emit(
                             {"type": "llm_text", "turn_id": turn_id, "delta": emit_delta}
                         )
-                        if use_chunking:
-                            for ready in chunker.push(emit_delta):
-                                await tts_queue.put((clause_idx, ready))
-                                clause_idx += 1
+                        if use_chunking and await queue_clauses(chunker.push(emit_delta)):
+                            reply_truncated = True
+                            break
                     elif ev.kind == "usage":
                         metrics.llm_prompt_tokens = int(ev.usage.get("input_tokens") or 0)
                         metrics.llm_output_tokens = int(ev.usage.get("output_tokens") or 0)
@@ -789,10 +1018,16 @@ class TurnManager:
                         await reasoning_watchdog
                     except asyncio.CancelledError:
                         pass
+                closer = getattr(llm_stream, "aclose", None)
+                if closer is not None:
+                    try:
+                        await closer()
+                    except Exception as exc:
+                        logger.debug("llm stream close failed turn=%s: %s", turn_id, exc)
 
             if is_proactive and not pass_gate_open and not proactive_passed:
                 leftover = pass_prefix_buf.strip()
-                if not leftover or leftover.upper().startswith("[PASS]"):
+                if not leftover or leftover.upper().startswith(PROACTIVE_PASS_TOKEN):
                     proactive_passed = True
                 else:
                     pass_gate_open = True
@@ -800,10 +1035,8 @@ class TurnManager:
                     await self._emit(
                         {"type": "llm_text", "turn_id": turn_id, "delta": pass_prefix_buf}
                     )
-                    if use_chunking:
-                        for ready in chunker.push(pass_prefix_buf):
-                            await tts_queue.put((clause_idx, ready))
-                            clause_idx += 1
+                    if use_chunking and await queue_clauses(chunker.push(pass_prefix_buf)):
+                        reply_truncated = True
 
             if proactive_passed:
                 final_status = "passed"
@@ -826,21 +1059,39 @@ class TurnManager:
                 )
                 return
 
-            if use_chunking:
+            if reply_truncated:
+                # The reply ran past the spoken-length cap. Stop generating; what was queued
+                # ends on a sentence and is what the caller hears.
+                metrics.notes["reply_truncated_at_chars"] = spoken_chars
+                if self._active_heylook_req_id:
+                    try:
+                        await self._llm.abort_request(self._active_heylook_req_id)
+                    except Exception as exc:
+                        logger.debug("reply cap abort_request failed: %s", exc)
+                await self._emit(
+                    {"type": "reply_truncated", "turn_id": turn_id, "spoken_chars": spoken_chars}
+                )
+            elif use_chunking:
                 trailing = chunker.flush()
                 if trailing:
-                    await tts_queue.put((clause_idx, trailing))
+                    await queue_clauses([trailing])
             else:
                 # "Bad SaaS Mode": wait until the full LLM response finishes before starting TTS
-                from talking_head.chunking import clean_for_speech
-
                 whole = clean_for_speech("".join(assistant_chunks))
                 if whole:
-                    await tts_queue.put((clause_idx, whole))
+                    await queue_clauses([whole])
 
             metrics.llm_total_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
             full_thinking = "".join(assistant_thinking_chunks).strip()
-            full_reply = "".join(assistant_chunks).strip()
+            full_reply = (
+                " ".join(spoken_clauses) if reply_truncated else "".join(assistant_chunks).strip()
+            )
+
+            # Wait for every queued clause to be synthesised and handed to the renderer. A voice
+            # failure raises here, before the reply is recorded as something the caller heard.
+            await tts_queue.put(None)
+            await tts_worker_task
+
             if full_reply:
                 self.last_assistant_reply = full_reply
                 history_text = (
@@ -849,28 +1100,31 @@ class TurnManager:
                     else full_reply
                 )
                 if is_proactive:
-                    self.history.append(
-                        {"role": "user", "content": f"[Proactive visual observation: {proactive_reason}]"}
-                    )
-                    if len(self.history) > 16:
-                        self.history = self.history[-16:]
+                    observation: dict[str, Any] = {
+                        "role": "user",
+                        "content": f"[Camera view changed: {proactive_reason}]",
+                    }
+                    if image_b64:
+                        self._attach_image(observation, image_b64)
+                    self.history.append(observation)
                 if full_thinking:
                     # Replay thinking blocks in multi-turn history so heylook preserves KV prefixes
-                    self.history.append(
-                        {
-                            "role": "assistant",
-                            "content": [
-                                {"type": "thinking", "thinking": full_thinking},
-                                {"type": "text", "text": history_text},
-                            ],
-                        }
-                    )
+                    reply_entry: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": full_thinking},
+                            {"type": "text", "text": history_text},
+                        ],
+                    }
                 else:
-                    self.history.append({"role": "assistant", "content": history_text})
+                    reply_entry = {"role": "assistant", "content": history_text}
+                self.history.append(reply_entry)
+                self._last_reply_entry = reply_entry
+                self._last_reply_prefix = assistant_history_prefix
+                self._trim_history()
+            else:
+                self._drop_unanswered(user_entry)
 
-            # Wait for all queued TTS clauses to finish pushing to the renderer
-            await tts_queue.put(None)
-            await tts_worker_task
             metrics.e2e_turn_ms = round((time.perf_counter() - self._turn_t0) * 1000.0, 1)
             logger.info(
                 "turn_complete turn=%s stt_ms=%s ttft_ms=%s tts_ms=%s e2e_1st_ms=%s e2e_turn_ms=%s cache=%s",
@@ -899,15 +1153,57 @@ class TurnManager:
                 tts_worker_task.cancel()
                 try:
                     await tts_worker_task
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, Exception):
                     pass
+            heard = list(self._abort_heard)
+            if self._last_reply_entry is not None:
+                # Cancelled after the reply was recorded: trim that entry instead of adding one.
+                self._rewrite_interrupted_tail(heard)
+            elif heard:
+                # The caller interrupted mid-reply: remember only what they actually heard.
+                full_reply = self._interrupted_text(heard, complete=False)
+                self.last_assistant_reply = full_reply
+                if is_proactive:
+                    self.history.append(
+                        {"role": "user", "content": f"[Camera view changed: {proactive_reason}]"}
+                    )
+                self.history.append(
+                    {"role": "assistant", "content": f"{assistant_history_prefix}{full_reply}"}
+                )
+            else:
+                self._drop_unanswered(user_entry)
+                if trigger_kind == "voice" and self._abort_reason in _CARRY_ABORT_REASONS:
+                    # Nothing was said yet and the caller is still talking: keep their words
+                    # so the next utterance is answered together with this one.
+                    self._carry_ts = time.monotonic()
+                    self._carry_sample_rate = sample_rate
+                    if user_text:
+                        self._carry_text, self._carry_pcm = user_text, b""
+                    elif pcm16:
+                        self._carry_text, self._carry_pcm = carry_text, pcm16
             raise
         except Exception as exc:
             final_status = "error"
             metrics.e2e_turn_ms = round((time.perf_counter() - self._turn_t0) * 1000.0, 1)
+            metrics.notes["error"] = str(exc)[:400]
             logger.exception("turn_error turn=%s: %s", turn_id, exc)
             if tts_worker_task is not None and not tts_worker_task.done():
                 tts_worker_task.cancel()
+            if self._active_heylook_req_id:
+                try:
+                    await self._llm.abort_request(self._active_heylook_req_id)
+                except Exception as abort_exc:
+                    logger.debug("turn_error abort_request failed: %s", abort_exc)
+            sent = [text for _, text in self._turn_cues]
+            if self._last_reply_entry is not None:
+                pass  # the reply was already recorded before the failure
+            elif sent:
+                full_reply = self._interrupted_text(sent, complete=False)
+                self.history.append(
+                    {"role": "assistant", "content": f"{assistant_history_prefix}{full_reply}"}
+                )
+            else:
+                self._drop_unanswered(user_entry)
             await self._emit(
                 {
                     "type": "error",
@@ -917,6 +1213,8 @@ class TurnManager:
                 }
             )
         finally:
+            if metrics.notes:
+                metrics.heylook_perf = {**(metrics.heylook_perf or {}), "talking_head": dict(metrics.notes)}
             if self._on_turn_finished is not None and (user_text or is_proactive):
                 try:
                     await self._on_turn_finished(
@@ -938,3 +1236,135 @@ class TurnManager:
             if self._active_turn_id == turn_id:
                 self._active_turn_id = None
                 self._active_heylook_req_id = None
+
+    # ── History, captions and voice helpers ───────────────────────────────
+
+    def _attach_image(self, entry: dict[str, Any], image_b64: str) -> None:
+        """Make `entry` the one history message that carries a camera frame.
+
+        heylook's prompt-prefix cache is keyed on a request's whole image set. Keeping the
+        latest frame attached to the message it arrived with means the turns after it send
+        the same image set and reuse the prefix; dropping it (the old behaviour) changed the
+        image set on every turn and reprocessed the entire conversation each time.
+        """
+        for msg in self.history:
+            msg.pop("image_b64", None)
+        entry["image_b64"] = image_b64
+
+    def _trim_history(self) -> None:
+        if len(self.history) <= HISTORY_MAX_MESSAGES:
+            return
+        keep_from = len(self.history) - HISTORY_TRIM_TO
+        while keep_from < len(self.history) and self.history[keep_from]["role"] != "user":
+            keep_from += 1
+        dropped = self.history[:keep_from]
+        self.history = self.history[keep_from:]
+        if any(m.get("image_b64") for m in dropped) and hasattr(self.vision_observer, "reset"):
+            # The frame the model was looking at just left the window: send a fresh one.
+            self.vision_observer.reset()
+
+    def _drop_unanswered(self, user_entry: dict[str, Any] | None) -> None:
+        """Remove this turn's caller message when no reply followed it."""
+        if user_entry is not None and self.history and self.history[-1] is user_entry:
+            self.history.pop()
+
+    @staticmethod
+    def _interrupted_text(clauses: list[str], *, complete: bool) -> str:
+        text = " ".join(c.strip() for c in clauses if c.strip())
+        if complete or not text:
+            return text
+        return text.rstrip(" .,;:!?—-") + "—"
+
+    def _heard_clauses(self) -> list[str]:
+        """Clauses whose audio has started playing, judged by time since the first frame."""
+        if self._turn_audio_start_s <= 0.0:
+            return []
+        elapsed_ms = (time.monotonic() - self._turn_audio_start_s) * 1000.0
+        return [text for start_ms, text in self._turn_cues if start_ms <= elapsed_ms]
+
+    def _tts_fallback_target(
+        self, model: str | None, voice: str
+    ) -> tuple[str | None, str] | None:
+        """A different (model, voice) to try when the character's own voice fails."""
+        fb_voice = self.fallback_tts_voice or "default"
+        fb_model = self.fallback_tts_model or model
+        if (fb_model, fb_voice) == (model, voice):
+            return None
+        return fb_model, fb_voice
+
+    def _tts_target(self) -> tuple[str, str | None, str]:
+        """`(voice, model, instruct)` for the next clause."""
+        voice, model = self.effective_voice(), self.tts_model
+        if self._tts_failed_key == (model, voice):
+            fallback = self._tts_fallback_target(model, voice)
+            if fallback is not None:
+                # This voice already failed in this session; do not pay for it again per clause.
+                return fallback[1], fallback[0], self.effective_tts_instruct(fallback[0])
+        return voice, model, self.effective_tts_instruct()
+
+    async def _announce_clause(
+        self, turn_id: str, clause_idx: int, text: str, start_ms: float
+    ) -> None:
+        """Publish when a clause becomes audible so captions can follow the audio.
+
+        Over the WebSocket transport the browser owns the playback clock, so it gets the cue
+        and its offset. Over WebRTC the server owns it (the bridge's audio clock), so a clock
+        task sends `caption_show` at the right moment instead.
+        """
+        self._turn_cues.append((start_ms, text))
+        if self._media_bridge is None:
+            await self._emit(
+                {
+                    "type": "caption_cue",
+                    "turn_id": turn_id,
+                    "index": clause_idx,
+                    "text": text,
+                    "start_ms": round(start_ms, 1),
+                }
+            )
+        elif self._caption_turn_id != turn_id or self._caption_task is None or self._caption_task.done():
+            # One clock per turn. A clock still lingering on the previous turn is replaced,
+            # otherwise a one-clause reply would never get its caption.
+            self._stop_caption_clock()
+            self._caption_turn_id = turn_id
+            self._caption_task = asyncio.create_task(self._run_caption_clock(turn_id))
+
+    async def _run_caption_clock(self, turn_id: str) -> None:
+        shown = 0
+        silent_s = 0.0
+        while True:
+            bridge = self._media_bridge
+            if bridge is None or self._last_turn_id != turn_id:
+                return
+            started = getattr(bridge, "active_turn_id", None) == turn_id
+            clock_ms = float(bridge.audio_clock_ms) if started else -1.0
+            cues = self._turn_cues
+            while shown < len(cues) and cues[shown][0] <= clock_ms:
+                await self._emit(
+                    {
+                        "type": "caption_show",
+                        "turn_id": turn_id,
+                        "index": shown,
+                        "text": cues[shown][1],
+                    }
+                )
+                shown += 1
+            pipeline_done = self._active_turn_id != turn_id
+            if pipeline_done and not bridge.is_playing(grace_ms=0):
+                # Playback has drained. Leave once every clause was shown, or after a short
+                # wait if frames for the rest never arrived (a renderer fault must not leave
+                # this task polling until the next turn).
+                silent_s += CAPTION_CLOCK_TICK_S
+                if shown >= len(cues) or silent_s >= CAPTION_CLOCK_SETTLE_S:
+                    break
+            else:
+                silent_s = 0.0
+            await asyncio.sleep(CAPTION_CLOCK_TICK_S)
+        await asyncio.sleep(CAPTION_LINGER_S)
+        await self._emit({"type": "caption_hide", "turn_id": turn_id})
+
+    def _stop_caption_clock(self) -> None:
+        if self._caption_task is not None and not self._caption_task.done():
+            self._caption_task.cancel()
+        self._caption_task = None
+        self._caption_turn_id = None

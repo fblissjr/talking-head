@@ -235,9 +235,11 @@ def test_tuner_pure_derivations_drift_and_toml_rendering() -> None:
     assert choose_vision_edge_from_plan(plan, max_tokens_budget=260) == (512, 258)
     assert choose_vision_edge_from_plan(plan, max_tokens_budget=200) == (384, 146)
 
-    assert tune_chunker_from_tps(53.0)["first_chunk_min_chars"] == 32
-    assert tune_chunker_from_tps(12.0)["first_chunk_min_chars"] == 16
-    assert tune_chunker_from_tps(53.0, tts_ttfa_ms=600.0)["first_chunk_min_chars"] == 26
+    # Derivation and its monotonicity are covered in tests/test_tuner_empirical.py.
+    assert tune_chunker_from_tps(53.0) == {"first_chunk_min_chars": 32}
+    assert tune_chunker_from_tps(12.0) == {"first_chunk_min_chars": 12}
+    assert tune_chunker_from_tps(53.0, tts_ttfa_ms=600.0) == {"first_chunk_min_chars": 12}
+    assert tune_chunker_from_tps(None) == {}
 
     assert derive_load_timeout_seconds(measured_cold_load_ms=34000.0) == 100.0
     assert derive_load_timeout_seconds(resident_memory_mb=61440.0) == 121.0
@@ -822,7 +824,7 @@ def test_orchestrator_models_and_ws_live_set_config() -> None:
             while upd_p["type"] != "config_updated":
                 upd_p = ws.receive_json()
             assert upd_p["persona"]["id"] == "teacher"
-            assert "classroom tutor" in upd_p["tts_instruct"]
+            assert upd_p["tts_instruct"] == DEFAULT_PERSONAS["teacher"].tts_instruct
 
             # Clear optional samplers -> heylook defaults
             ws.send_json({"type": "set_config", "reset_samplers": "heylook_defaults"})

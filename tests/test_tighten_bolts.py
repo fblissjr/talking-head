@@ -17,6 +17,7 @@ from talking_head.clients.tts import MockTTSClient
 from talking_head.config import AppConfig
 from talking_head.db import BlobStore, Database, Repository
 from talking_head.orchestrator.app import create_orchestrator_app
+from talking_head.prompts import MEMORY_HEADER, VOICE_CALL_RULES
 from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.orchestrator.vad import SileroVADOnnx
 from talking_head.protocol import DEFAULT_PERSONAS
@@ -125,7 +126,8 @@ def test_turn_manager_injects_memories_and_forwards_tts_overrides() -> None:
 
         assert len(captured_systems) == 1
         assert "Base prompt." in captured_systems[0]
-        assert "Known facts about this caller:" in captured_systems[0]
+        assert MEMORY_HEADER in captured_systems[0]
+        assert VOICE_CALL_RULES in captured_systems[0]
         assert "- Loves space rockets" in captured_systems[0]
         assert mgr.persona.system_prompt == "Base prompt."  # never mutated
 

@@ -211,6 +211,11 @@ class MediaSyncBridge:
         return self._audio_clock_ms
 
     @property
+    def active_turn_id(self) -> str | None:
+        """Turn whose audio the clock currently measures (None between turns)."""
+        return self._active_turn_id
+
+    @property
     def queued_audio_packets(self) -> int:
         return len(self._audio_queue)
 

@@ -248,6 +248,37 @@ export function draftCharacterIdea(payload) {
   });
 }
 
+export function fetchVoiceCatalog() {
+  return reqJson("/api/voices");
+}
+
+/**
+ * Generate a voice-design sample without changing the character.
+ * Resolves to { blob, sampleId }; pass sampleId back to designCharacterVoice with
+ * lock_to_base so the server keeps the exact audio that was heard.
+ */
+export async function previewDesignedVoice(characterId, payload) {
+  const resp = await fetch(`/api/characters/${encodeURIComponent(characterId)}/voice-design`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      ...profileHeaders(),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ ...(payload || {}), lock_to_base: false }),
+  });
+  if (resp.type === "opaqueredirect" || resp.status === 401) {
+    triggerAuthReload();
+    throw new Error("Session expired; reloading...");
+  }
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => "");
+    throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`);
+  }
+  const sampleId = resp.headers.get("X-Voice-Sample-Id") || "";
+  return { blob: await resp.blob(), sampleId };
+}
+
 export async function auditionCharacterVoice(characterId, payload) {
   const resp = await fetch(`/api/characters/${encodeURIComponent(characterId)}/audition`, {
     method: "POST",

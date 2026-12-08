@@ -220,9 +220,10 @@ class MockAvatarBackend(AvatarBackend):
 
         # Procedural 9:16 stylized talking-head portrait (zero external assets required)
         palettes = {
+            "dirk": ((22, 26, 34), (72, 110, 152), (226, 190, 162), (66, 74, 88)),
             "teacher": ((24, 38, 34), (48, 118, 108), (228, 194, 166), (42, 64, 92)),
+            "interviewer": ((20, 28, 36), (62, 92, 118), (224, 186, 158), (74, 88, 104)),
             "babushka": ((30, 24, 21), (156, 122, 86), (225, 190, 162), (126, 134, 145)),
-            "therapist": ((20, 28, 36), (62, 92, 118), (224, 186, 158), (74, 88, 104)),
             "skeptic": ((17, 20, 28), (52, 61, 82), (218, 184, 156), (48, 56, 72)),
         }
         bg, accent, skin, coat = palettes.get(self._persona_id, palettes["teacher"])

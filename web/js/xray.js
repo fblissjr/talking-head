@@ -219,10 +219,24 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     const useForce = forceInputs || forceNextConfigSync;
     forceNextConfigSync = false;
     currentConfig = { ...currentConfig, ...msg };
+    const isDumb = msg.dumb_mode != null ? !!msg.dumb_mode : !!currentConfig.dumb_mode;
     if (msg.persona) {
       els.personaSelect.value = msg.persona.id;
       setInputValueSafe(els.systemPrompt, msg.persona.system_prompt, useForce);
-      els.frameBadge.textContent = msg.persona.badge || "WIDE · 1.00x";
+      const baseBadge = msg.persona.badge || "WIDE · 1.00x";
+      els.frameBadge.textContent = isDumb ? `${baseBadge} · DUMB AI` : baseBadge;
+    } else if (msg.dumb_mode != null && currentConfig.persona) {
+      const baseBadge = currentConfig.persona.badge || "WIDE · 1.00x";
+      els.frameBadge.textContent = isDumb ? `${baseBadge} · DUMB AI` : baseBadge;
+    }
+    if (els.dumbModeToggle) {
+      els.dumbModeToggle.checked = isDumb;
+    }
+    if (els.dumbModeBtn) {
+      els.dumbModeBtn.textContent = isDumb ? "Dumb AI: ON" : "Dumb AI: OFF";
+      els.dumbModeBtn.classList.toggle("btn-primary", isDumb);
+      els.dumbModeBtn.classList.toggle("active", isDumb);
+      els.dumbModeBtn.classList.toggle("btn-ghost", !isDumb);
     }
     if (msg.tts_instruct !== undefined) {
       setInputValueSafe(els.ttsInstructInput, msg.tts_instruct, useForce);
@@ -405,14 +419,25 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
       els.controlsStatus.textContent = "running /api/tune...";
       logEvent("Running empirical /api/tune probe against heylook...");
       try {
+        // No probe_vision key: the server then probes the camera path whenever the model
+        // supports vision, which is what tells us whether a vision mode defeats its cache.
         const report = await triggerTune({
           model: currentConfig.model || null,
-          probe_vision: false,
           probe_tts: true,
           dry_run: false,
         });
         const m = report.metrics || {};
         logEvent(`Re-tune complete: warm_ttft=${m.warm_ttft_ms ?? "--"} ms, gen=${m.warm_generation_tps ?? "--"} tok/s`);
+        for (const rec of report.recommendations || []) {
+          logEvent(`Tuner: ${typeof rec === "string" ? rec : JSON.stringify(rec)}`);
+        }
+        const live = report.live_apply || {};
+        for (const key of ["live", "new_sessions", "restart", "kept_explicit"]) {
+          const items = live[key];
+          if (Array.isArray(items) && items.length > 0) {
+            logEvent(`Tuner applied (${key.replace("_", " ")}): ${items.join(", ")}`);
+          }
+        }
         await refreshModelsCatalog();
       } catch (err) {
         logEvent(`Re-tune failed: ${err.message}`);
@@ -444,6 +469,11 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     els.inpaintBoxToggle.addEventListener("change", () => {
       sendJson({ type: "set_config", show_inpaint_box: els.inpaintBoxToggle.checked });
     });
+    if (els.dumbModeToggle) {
+      els.dumbModeToggle.addEventListener("change", () => {
+        sendJson({ type: "set_config", dumb_mode: els.dumbModeToggle.checked });
+      });
+    }
 
     let promptDebounce = null;
     els.systemPrompt.addEventListener("input", () => {

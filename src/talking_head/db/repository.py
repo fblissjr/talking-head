@@ -23,6 +23,12 @@ from talking_head.protocol import DEFAULT_PERSONAS, Persona, TurnMetrics
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 
 
+# Change notes that mark a character version as a shipped built-in sheet (see seed_defaults).
+_SEED_NOTE = "Seeded built-in persona"
+_SHEET_UPDATE_NOTE = "Updated built-in character sheet"
+_SHIPPED_SHEET_NOTES = frozenset({_SEED_NOTE, _SHEET_UPDATE_NOTE})
+
+
 class ConflictError(RuntimeError):
     """Raised on optimistic-concurrency row_version mismatch (HTTP 409)."""
 
@@ -228,6 +234,56 @@ class Repository:
                     ),
                 )
 
+        # A built-in whose active version is still a shipped sheet follows the current one, so
+        # prompt improvements reach existing databases. A version saved in the Workshop is the
+        # user's own and is left alone.
+        with self._db.read_conn() as conn:
+            shipped_rows = conn.execute(
+                """
+                SELECT c.id, c.slug, c.row_version, v.change_note,
+                       v.name, v.tagline, v.badge, v.system_prompt, v.engine_overrides_json
+                FROM characters c
+                JOIN character_versions v ON v.id = c.active_version_id
+                WHERE c.is_builtin = 1 AND c.archived_at IS NULL
+                """
+            ).fetchall()
+        for row in shipped_rows:
+            p = DEFAULT_PERSONAS.get(row["slug"])
+            if row["change_note"] not in _SHIPPED_SHEET_NOTES:
+                continue
+            if p is None:
+                try:
+                    self.archive_character(row["id"], row_version=int(row["row_version"]))
+                except (ConflictError, NotFoundError):
+                    pass
+                continue
+            qtts = (_json_loads_safe(row["engine_overrides_json"], {}) or {}).get("qwen3_tts") or {}
+            cur_instruct = str(qtts.get("instruct") or "")
+            if (
+                row["name"] == p.name
+                and row["tagline"] == p.tagline
+                and row["badge"] == p.badge
+                and row["system_prompt"] == p.system_prompt
+                and cur_instruct == p.tts_instruct
+            ):
+                continue
+            try:
+                self.patch_character(
+                    row["id"],
+                    row_version=int(row["row_version"]),
+                    updates={
+                        "name": p.name,
+                        "tagline": p.tagline,
+                        "badge": p.badge,
+                        "system_prompt": p.system_prompt,
+                        "tts_instruct": p.tts_instruct,
+                    },
+                    change_note=_SHEET_UPDATE_NOTE,
+                )
+            except ConflictError:
+                # Edited between the read and the write: it is the user's now.
+                continue
+
     # ── Characters & Versioning ───────────────────────────────────────────
 
     def list_characters(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
@@ -326,6 +382,7 @@ class Repository:
         engine_overrides: dict[str, Any] | None = None,
         vision_policy: dict[str, Any] | None = None,
         starter_hooks: list[str] | None = None,
+        extras: dict[str, Any] | None = None,
         input_kind: str = "manual",
         raw_idea_text: str = "",
         change_note: str = "Initial version",
@@ -378,8 +435,9 @@ class Repository:
                     name, tagline, badge, greeting, system_prompt, primary_portrait_sha256,
                     voice_mode, voice_id, voice_ref_sha256, voice_ref_text,
                     speech_speed, speech_pitch_semitones, voice_fx_preset,
-                    engine_overrides_json, vision_policy_json, starter_hooks_json, created_at
-                ) VALUES (?, ?, 1, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    engine_overrides_json, vision_policy_json, starter_hooks_json,
+                    extras_json, created_at
+                ) VALUES (?, ?, 1, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ver_id,
@@ -402,6 +460,7 @@ class Repository:
                     json.dumps(overrides),
                     json.dumps(vision_policy or {}),
                     json.dumps(starter_hooks or []),
+                    json.dumps(extras or {}),
                     now,
                 ),
             )
@@ -460,6 +519,12 @@ class Repository:
 
         starter_hooks = updates.get("starter_hooks", cur_ver.get("starter_hooks", []))
 
+        # Extras (voice provenance and other non-engine annotations) follow the character
+        # across versions; a version that dropped them would forget where its voice came from.
+        extras = dict(cur_ver.get("extras") or {})
+        if isinstance(updates.get("extras"), dict):
+            extras.update(updates["extras"])
+
         with self._db.write_tx() as conn:
             max_row = conn.execute(
                 "SELECT COALESCE(MAX(version_num), 0) AS max_v FROM character_versions WHERE character_id = ?",
@@ -475,8 +540,9 @@ class Repository:
                     name, tagline, badge, greeting, system_prompt, primary_portrait_sha256,
                     voice_mode, voice_id, voice_ref_sha256, voice_ref_text,
                     speech_speed, speech_pitch_semitones, voice_fx_preset,
-                    engine_overrides_json, vision_policy_json, starter_hooks_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    engine_overrides_json, vision_policy_json, starter_hooks_json,
+                    extras_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_ver_id,
@@ -501,6 +567,7 @@ class Repository:
                     json.dumps(overrides),
                     json.dumps(vision_policy),
                     json.dumps(starter_hooks),
+                    json.dumps(extras),
                     now,
                 ),
             )
@@ -580,6 +647,8 @@ class Repository:
                 "primary_portrait_sha256": r["primary_portrait_sha256"],
                 "voice_mode": r["voice_mode"],
                 "voice_id": r["voice_id"],
+                "voice_ref_sha256": r["voice_ref_sha256"],
+                "extras": _json_loads_safe(r["extras_json"], {}),
                 "speech_speed": r["speech_speed"],
                 "speech_pitch_semitones": r["speech_pitch_semitones"],
                 "voice_fx_preset": r["voice_fx_preset"],
@@ -644,6 +713,7 @@ class Repository:
             for k in ("language", "temperature", "top_p", "repetition_penalty", "streaming_interval")
             if k in qtts and qtts[k] is not None
         }
+        extras = v.get("extras") or {}
         return Persona(
             id=char["slug"],
             name=v["name"],
@@ -659,6 +729,7 @@ class Repository:
             speech_pitch_semitones=float(v.get("speech_pitch_semitones") or 0.0),
             voice_fx_preset=str(v.get("voice_fx_preset") or "none"),
             badge=v["badge"] or "LIVE",
+            dumb_mode=bool(extras.get("dumb_mode", False)),
         )
 
     @staticmethod
@@ -825,6 +896,109 @@ class Repository:
                 (exclude_character_id, voice_id),
             ).fetchone()
         return row is not None
+
+    def find_character_clone(self, character_id: str, voice_id: str) -> dict[str, Any] | None:
+        """The cloned voice this character holds under `voice_id`, or None.
+
+        A name counts as this character's clone when one of its own versions used it as a
+        cloned voice, or when it was registered on the speech backend from one of this
+        character's reference recordings. Returns the reference that goes with the name.
+        """
+        with self._db.read_conn() as conn:
+            ver = conn.execute(
+                """
+                SELECT voice_ref_sha256, voice_ref_text
+                FROM character_versions
+                WHERE character_id = ? AND voice_mode = 'cloned_voice' AND voice_id = ?
+                ORDER BY version_num DESC
+                LIMIT 1
+                """,
+                (character_id, voice_id),
+            ).fetchone()
+            if ver is not None:
+                return {
+                    "voice_ref_sha256": ver["voice_ref_sha256"],
+                    "voice_ref_text": ver["voice_ref_text"] or "",
+                }
+            cache = conn.execute(
+                """
+                SELECT dc.source_blob_sha256, dc.meta_json
+                FROM derived_caches dc
+                WHERE dc.cache_key LIKE 'voice:%'
+                  AND dc.external_ref = ?
+                  AND dc.source_blob_sha256 IN (
+                      SELECT voice_ref_sha256 FROM character_versions
+                      WHERE character_id = ? AND voice_ref_sha256 IS NOT NULL
+                  )
+                ORDER BY dc.last_used_at DESC
+                LIMIT 1
+                """,
+                (voice_id, character_id),
+            ).fetchone()
+        if cache is None:
+            return None
+        meta = _json_loads_safe(cache["meta_json"], {})
+        return {
+            "voice_ref_sha256": cache["source_blob_sha256"],
+            "voice_ref_text": str(meta.get("ref_text") or "") if isinstance(meta, dict) else "",
+        }
+
+    def find_clone_name_for_ref(self, character_id: str, voice_ref_sha256: str) -> str | None:
+        """The voice name this character's reference recording was last registered under."""
+        with self._db.read_conn() as conn:
+            ver = conn.execute(
+                """
+                SELECT voice_id
+                FROM character_versions
+                WHERE character_id = ? AND voice_mode = 'cloned_voice' AND voice_ref_sha256 = ?
+                ORDER BY version_num DESC
+                LIMIT 1
+                """,
+                (character_id, voice_ref_sha256),
+            ).fetchone()
+            if ver is not None and ver["voice_id"] and ver["voice_id"] != "default":
+                return str(ver["voice_id"])
+            cache = conn.execute(
+                """
+                SELECT external_ref
+                FROM derived_caches
+                WHERE cache_key LIKE 'voice:%' AND source_blob_sha256 = ?
+                ORDER BY last_used_at DESC
+                LIMIT 1
+                """,
+                (voice_ref_sha256,),
+            ).fetchone()
+        if cache is not None and cache["external_ref"]:
+            return str(cache["external_ref"])
+        return None
+
+    def is_known_clone_name(self, voice_id: str) -> bool:
+        """True when any character version or backend registration used `voice_id` as a clone."""
+        with self._db.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM character_versions
+                WHERE voice_mode = 'cloned_voice' AND voice_id = ?
+                UNION ALL
+                SELECT 1 FROM derived_caches
+                WHERE cache_key LIKE 'voice:%' AND external_ref = ?
+                LIMIT 1
+                """,
+                (voice_id, voice_id),
+            ).fetchone()
+        return row is not None
+
+    def list_character_voice_refs(self, character_id: str) -> list[str]:
+        """Every reference recording any version of this character has pointed at."""
+        with self._db.read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT voice_ref_sha256 FROM character_versions
+                WHERE character_id = ? AND voice_ref_sha256 IS NOT NULL
+                """,
+                (character_id,),
+            ).fetchall()
+        return [str(r["voice_ref_sha256"]) for r in rows]
 
     def search_memories(
         self,

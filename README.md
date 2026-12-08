@@ -43,7 +43,7 @@ Re-run the built-in auto-tuner and stack doctor (optional — Layer 1 also adapt
 
 ```bash
 # Re-probe live LLM/vision/TTS latency & GPU headroom -> updates gitignored talking-head.tuned.toml
-.venv/bin/talking-head-tune --config talking-head.toml --probe-vision
+.venv/bin/talking-head-tune --config talking-head.toml
 
 # Verify LLM, STT, streaming PCM16 TTS TTFA, renderer, and tune-profile drift
 .venv/bin/talking-head-check --config talking-head.toml --probe-tts
@@ -100,7 +100,7 @@ Copy [`talking-head.example.toml`](talking-head.example.toml) to `talking-head.t
 ### 4. Tune & Verify
 
 ```bash
-.venv/bin/talking-head-tune --config talking-head.toml --probe-vision
+.venv/bin/talking-head-tune --config talking-head.toml
 .venv/bin/talking-head-check --config talking-head.toml --probe-tts
 ```
 
@@ -148,8 +148,11 @@ Then start the two processes in [Daily Start](#daily-start-on-the-cuda-box-once-
 
 1. **VAD & STT:** Browser `AudioWorklet` streams 16 kHz PCM16 (with circular `pre_roll_ms`). On end-of-speech, the clip goes to `POST /v1/audio/transcriptions` (or typed text skips STT).
 2. **Overlapped LLM -> TTS -> Renderer:** As `heylook` streams `text_delta` tokens on `POST /v1/messages`, `SpeechChunker` dispatches the first speakable clause immediately to `POST /v1/audio/speech` (raw headerless 24 kHz PCM16 from `heylook`'s isolated audio subprocess, running concurrently with LLM decode with zero LLM eviction). Each ~160 ms PCM slice flows straight to the 4090 renderer, which returns PTS-locked JPEG frames + audio while the LLM is still finishing the reply.
-3. **KV prefix reuse & vision:** Multi-turn history replays prior assistant `thinking` blocks so `heylook` keeps KV prefix hits. Webcam frames are only attached when **Attach Webcam Frame (VLM)** is ON (attaching an image changes the media hash and triggers a fresh prefill).
-4. **Instant barge-in abort:** Speaking over the avatar or clicking **Interrupt** flushes Web Audio buffers, sends `DELETE /v1/requests/{id}` to `heylook` for both the active LLM turn and any in-flight `heylook_audio` TTS stream, and aborts the active `turn_id` on the 4090 renderer.
+3. **KV prefix reuse & vision:** Multi-turn history replays prior assistant `thinking` blocks so `heylook` keeps KV prefix hits. `heylook` keys its prefix cache on a request's whole image set, so the latest webcam frame stays attached to the message it arrived with and is re-sent in place until a new frame replaces it. The default camera mode (`smart_kv`) sends a new frame only when the scene changes; "every turn" (`show_and_tell`) reprocesses the whole conversation each turn. The history window is trimmed in blocks (`HISTORY_MAX_MESSAGES` / `HISTORY_TRIM_TO` in `orchestrator/turn_manager.py`) for the same reason.
+4. **Captions follow the audio:** each clause is announced with its offset into the turn's audio. Over WebSocket the browser pins the clause to the first frame at that offset; over WebRTC the server releases it when the bridge's audio clock reaches it. The X-Ray pane still shows text as the model writes it.
+5. **Bounded replies:** every character's prompt is its own sheet plus the shared call rules in `src/talking_head/prompts.py`, and generation is stopped at the first sentence end past `[orchestrator] max_spoken_chars`.
+6. **Barge-in:** speaking over audible playback (after a sustained-speech gate) or clicking **Interrupt** flushes Web Audio buffers, sends `DELETE /v1/requests/{id}` to `heylook` for the active LLM turn and any in-flight TTS stream, and aborts the `turn_id` on the renderer. The conversation keeps only the part of the reply that was heard. Speech that starts while a reply is still being prepared interrupts it once it has lasted `[vad] min_speech_ms`, and that half-utterance is merged with what the caller says next. In WebSocket mode on speakers the mic is half-duplex while the avatar is audible, so use **Interrupt**, headphones, or WebRTC to cut in by voice.
+7. **Voice failures are visible:** if a character's voice cannot be synthesised the turn retries once with the configured default voice and says so in the call view; if that fails too the turn ends with an error straight away.
 
 ---
 
@@ -175,7 +178,7 @@ Inspects `GET /v1/capabilities`, `GET /v1/models`, `GET /v1/system/metrics`, `/v
 
 ### Layer 2 — Empirical Tuner (`talking-head-tune` / `POST /api/tune`)
 
-Measures live cold load, warm LLM TTFT/`tok/s`/cache reuse, `/image-plan` (+ optional `--probe-vision`), warm streaming TTS TTFA + headerless PCM check, and free GPU VRAM, then writes `talking-head.tuned.toml` (never overwrites `talking-head.toml`, never writes secrets).
+Measures what a live turn experiences against the running server: cold load, time to first spoken text with thinking off and with the configured thinking settings, generation `tok/s`, prefix-cache outcome across a short camera conversation (skip with `--no-probe-vision`), streaming TTS time to first audio, and free GPU VRAM. It writes `talking-head.tuned.toml` (never `talking-head.toml`, never secrets) containing the measurements under `[tune_meta]`, model pins, and a setting only where a measurement moves it off its default. Findings that concern your explicit settings (thinking cost, a camera mode that defeats the cache) are reported as recommendations, not applied. An overlay from an older server version, or one that pins a model the server no longer offers, is ignored at startup with a warning to re-run the tuner.
 
 ---
 
@@ -195,7 +198,7 @@ Measures live cold load, warm LLM TTFT/`tok/s`/cache reuse, `/image-plan` (+ opt
 |---|---|
 | `talking-head` | Run orchestrator + Call/Workshop/X-Ray UI (`--config`, `--mock`, `--in-process-renderer`, `--host`, `--port`, `--log-level`, `--log-file`) |
 | `talking-head-renderer` | Run standalone CUDA/mock renderer microservice (`--config`, `--backend`, `--host`, `--port`, `--log-level`, `--log-file`) |
-| `talking-head-tune` | Empirical auto-tuner writing `talking-head.tuned.toml` (`--config`, `--model`, `--probe-vision`, `--dry-run`, `--json`) |
+| `talking-head-tune` | Empirical auto-tuner writing `talking-head.tuned.toml` (`--config`, `--model`, `--no-probe-vision`, `--dry-run`, `--json`) |
 | `talking-head-check` | Live stack doctor verifying LLM, STT, TTS (`--probe-tts`), renderer, and tune-profile drift |
 | `talking-head-prep-avatar` | Build reusable MuseTalk 1.5 avatar kits from an idle portrait video using OpenCV YuNet |
 

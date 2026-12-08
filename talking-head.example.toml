@@ -6,9 +6,9 @@
 [orchestrator]
 host = "127.0.0.1"
 port = 8765
-# Default avatar persona ("dirk", "teacher", "babushka", "therapist", "skeptic").
+# Default avatar persona ("dirk", "teacher", "interviewer", "babushka", "skeptic").
 # Can be overridden at runtime via the UI or custom portrait upload.
-default_persona = "teacher"
+default_persona = "dirk"
 # Eagerly split LLM tokens into speakable clauses (toggle OFF in X-Ray HUD to demonstrate SaaS stalls).
 chunking_enabled = true
 # Automatically use WebRTC H.264/Opus (`h264_nvenc` on RTX CUDA with `libx264` fallback)
@@ -18,6 +18,9 @@ prefer_webrtc = true
 auto_tune_runtime = true
 # Extract durable caller memories via free-form heylook generation when an idle session closes.
 auto_dream_on_close = true
+# Soft ceiling on characters spoken per reply: generation stops at the first sentence end past
+# it, so no character can monologue whatever its prompt says. 0 disables.
+max_spoken_chars = 280
 # SpeechChunker clause sizing (run `talking-head-tune` to adapt to your active model's tok/s).
 first_chunk_min_chars = 24
 chunk_min_chars = 40
@@ -36,23 +39,34 @@ api_key = ""
 model = ""
 # API dialect: "heylook_messages" (native /v1/messages + DELETE /v1/requests/{id}) or "mock"
 backend = "heylook_messages"
-# For low-latency voice, disable thinking by default; flip on in X-Ray HUD to expose <think> stalls.
+# Thinking is off for live calls. With it on, every reply waits for the model to finish
+# reasoning before the first spoken word, and a small thinking budget cuts the reasoning off
+# mid-thought so that its tail leaks into what the character says out loud.
 thinking_enabled = false
-thinking_budget_tokens = 128
+# Used only when thinking is on. Keep it large enough for the model to finish a thought.
+thinking_budget_tokens = 256
 # Optional reasoning effort (validated per model against engine.thinking.depth.values; omit for auto-low).
 # reasoning_effort = "low"
 # Optional dead-air ceiling (s) when thinking is ON: triggers POST /v1/requests/{id}/reasoning-end.
 # thinking_max_wait_seconds = 3.0
-# Omit unset sampler fields to defer to heylook's 4-layer sampler cascade (vendor -> model config).
-# For non-thinking live character voice on Qwen4, uncomment the voice profile below:
-# Keep max_tokens generous as a safety ceiling (system prompt + barge-in handle brevity; avoids mid-sentence TTS cuts).
-max_tokens = 512
-# temperature = 0.90
-# top_p = 0.92
+#
+# Samplers: leave these unset so heylook applies the model's own defaults (reported per model
+# as `sampler_defaults` by GET /api/models). Reply length is handled by the shared call rules
+# in src/talking_head/prompts.py and by [orchestrator] max_spoken_chars, not by sampling.
+# Change one at a time and listen before keeping it:
+#   temperature       raise slightly for a more playful character, lower for a steadier one
+#   presence_penalty  pushes the model toward new words and topics; on a voice call that
+#                     reads as rambling and chained asides, so it is left off
+#   layer_contrast    DoLa decoding; any value above 0 gives up heylook's multi-token
+#                     drafting speed, so it is left off
+# temperature = 0.8
+# top_p = 0.9
 # top_k = 40
 # min_p = 0.05
-# presence_penalty = 0.55
-# layer_contrast = 0.65  # DoLa (capability-gated on `layer_contrast`; 0.0 keeps full MTP speed)
+# presence_penalty = 0.0
+# layer_contrast = 0.0
+# Safety ceiling on generated tokens, not a style control.
+max_tokens = 512
 # Tight per-turn /v1/messages streaming read timeout (cold loads run on /v1/models/{id}/load?warm=true).
 timeout_seconds = 30.0
 load_timeout_seconds = 180.0
@@ -102,6 +116,8 @@ rms_threshold = 0.022
 # Open-speaker echo/barge-in guards while avatar audio plays back.
 barge_in_rms_multiplier = 2.4
 barge_in_min_speech_ms = 280
+# Longest dip (ms) tolerated inside a building interruption before the count restarts.
+barge_in_gap_ms = 64
 # Optional Silero VAD v5/v6 ONNX path (run `bash scripts/setup_vad.sh`; falls back to RMS if empty)
 silero_onnx_path = ""
 # e.g. "models/vad/silero_vad.onnx"
@@ -146,7 +162,9 @@ flashhead_compile_mode = "default"
 
 [storage]
 # Local SQLite DB + SHA-256 blob store + character bundle exports (gitignored).
-data_dir = "data"
+# "data" is the default. Leave this commented unless you need another location: once it is
+# set, `talking-head --mock` uses this directory too instead of a throwaway one.
+# data_dir = "data"
 store_vision_snapshots = false
 
 [auth]

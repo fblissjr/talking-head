@@ -45,6 +45,7 @@ export function createCallController({
   let lastMotionGray = null;
   let lastMotionSentAt = 0;
   let pttRecording = false;
+  let dumbMode = false;
   let storedAudioEnv = getStored("audio_env", "") || "";
   let audioEnv = storedAudioEnv || "speakers";
 
@@ -62,6 +63,17 @@ export function createCallController({
     }
   }
   applyAudioEnvUi(audioEnv, { persist: false });
+
+  function applyDumbModeUi(on) {
+    dumbMode = !!on;
+    if (els.dumbModeBtn) {
+      els.dumbModeBtn.textContent = dumbMode ? "Dumb AI: ON" : "Dumb AI: OFF";
+      els.dumbModeBtn.classList.toggle("btn-primary", dumbMode);
+      els.dumbModeBtn.classList.toggle("active", dumbMode);
+      els.dumbModeBtn.classList.toggle("btn-ghost", !dumbMode);
+    }
+  }
+  applyDumbModeUi(false);
 
   async function toggleMic() {
     if (micActive) {
@@ -204,7 +216,7 @@ export function createCallController({
 
     const nextMode = modeOverride && modeOverride !== "off"
       ? modeOverride
-      : (visionMode !== "off" ? visionMode : "show_and_tell");
+      : (visionMode !== "off" ? visionMode : "smart_kv");
     visionMode = nextMode;
     lastMotionGray = null;
     lastMotionSentAt = 0;
@@ -359,6 +371,14 @@ export function createCallController({
       const muted = audioCtrl.setMuted(!audioCtrl.isMuted());
       els.muteBtn.textContent = `Audio: ${muted ? "MUTED" : "ON"}`;
     });
+    if (els.dumbModeBtn) {
+      els.dumbModeBtn.addEventListener("click", () => {
+        const next = !els.dumbModeBtn.classList.contains("active");
+        applyDumbModeUi(next);
+        sendJson({ type: "set_config", dumb_mode: next });
+        logEvent(`Dumb AI mode -> ${next ? "ON" : "OFF"}`);
+      });
+    }
     els.clearBtn.addEventListener("click", () => sendJson({ type: "reset_history" }));
 
     if (els.recordClipBtn && clipRecorder) {
@@ -559,6 +579,7 @@ export function createCallController({
     },
     renderCastStrip,
     applyAudioEnvUi,
+    applyDumbModeUi,
     hasMicNode: () => !!micNode,
     getAudioEnv: () => audioEnv,
     hasStoredAudioEnv: () => !!storedAudioEnv,

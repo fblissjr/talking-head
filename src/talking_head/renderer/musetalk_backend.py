@@ -6,7 +6,7 @@ Architecture:
   holding `full_imgs/`, `mask/`, `coords.pkl`, `mask_coords.pkl`, and `latents.pt`.
 - Also supports multi-persona hot-swap: if `musetalk_avatar_dir` is a parent
   folder containing `<persona_id>/latents.pt` subdirectories (e.g. `teacher/`,
-  `babushka/`, `therapist/`), switching persona in the X-Ray UI swaps the active
+  `babushka/`, `interviewer/`), switching persona in the X-Ray UI swaps the active
   1080p avatar kit live.
 - Resamples incoming streaming PCM16 (e.g. 24 kHz from Qwen3-TTS) -> 16 kHz float32,
   maintains a sliding left-context audio buffer across chunks for seamless lip

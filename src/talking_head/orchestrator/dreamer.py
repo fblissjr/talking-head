@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from talking_head.clients.heylook import LLMClient
 from talking_head.db.repository import NotFoundError, Repository
+from talking_head.prompts import MEMORY_DREAM_SYSTEM, build_memory_dream_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -202,19 +203,11 @@ class MemoryDreamer:
                 if a:
                     transcript_lines.append(f"Character: {a}")
 
-            prompt_parts = [
-                f"Character: {char['display_name']}",
-                "Extract ONLY durable, non-trivial new facts, preferences, events, inside jokes, or relationships about the caller.",
-                "Do NOT repeat facts already stored below. Do NOT invent anything not explicitly stated.",
-                'Output each new item on its own line as <memory category="fact|preference|event|inside_joke|relationship">short concise fact</memory>.',
-                "If there are no new durable memories, output ONLY <none/>.",
-                "",
-                "Already known memories:",
-                *(existing_lines or ["- (none yet)"]),
-                "",
-                "Recent conversation turns:",
-                *transcript_lines,
-            ]
+            dream_prompt = build_memory_dream_prompt(
+                character_name=str(char["display_name"]),
+                existing_lines=existing_lines,
+                transcript_lines=transcript_lines,
+            )
 
             chunks: list[str] = []
             req_id = f"th-dream-{job['id'][:8]}"
@@ -223,10 +216,8 @@ class MemoryDreamer:
             try:
                 # Free-form generation (never send response_format) with thinking disabled
                 async for ev in self._llm.stream_turn(
-                    system_prompt=(
-                        "You consolidate concise long-term memories about a caller from conversation transcripts."
-                    ),
-                    messages=[{"role": "user", "content": "\n".join(prompt_parts)}],
+                    system_prompt=MEMORY_DREAM_SYSTEM,
+                    messages=[{"role": "user", "content": dream_prompt}],
                     model=model_id,
                     thinking_enabled=False,
                     reasoning_effort=None,

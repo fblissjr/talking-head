@@ -232,7 +232,12 @@ class SmartTurnV3Onnx:
 
 @dataclass
 class VADEvent:
-    kind: str  # "speech_start" | "soft_duck" | "soft_duck_release" | "turn_incomplete" | "utterance_ready" | "rms"
+    # "rms" on every chunk, then as speech develops: "soft_duck" / "soft_duck_release" (possible
+    # barge-in building or fading), "speech_start" (first speech frame), "speech_confirmed"
+    # (the speech has lasted `min_speech_ms`, so it is not a click or a cough),
+    # "turn_incomplete" (paused mid-thought), and finally "utterance_ready" or
+    # "speech_discarded" (ended before it was ever confirmed).
+    kind: str
     rms: float = 0.0
     pcm16: bytes = b""
     duration_ms: float = 0.0
@@ -318,8 +323,10 @@ class TurnEndpointDetector:
         self._speech_ms = 0.0
         self._silence_ms = 0.0
         self._barge_in_ms = 0.0
+        self._barge_in_gap_ms = 0.0
         self._barge_in_chunks: list[bytes] = []
         self._soft_ducked = False
+        self._confirmed = False
         self._last_smart_turn_eval_ms = 0.0
         self._buffer = bytearray()
         self._pre_roll: deque[bytes] = deque()
@@ -362,8 +369,10 @@ class TurnEndpointDetector:
         self._speech_ms = 0.0
         self._silence_ms = 0.0
         self._barge_in_ms = 0.0
+        self._barge_in_gap_ms = 0.0
         self._barge_in_chunks.clear()
         self._soft_ducked = False
+        self._confirmed = False
         self._last_smart_turn_eval_ms = 0.0
         self._buffer.clear()
         self._pre_roll.clear()
@@ -379,6 +388,21 @@ class TurnEndpointDetector:
         while self._pre_roll and self._pre_roll_bytes > self._max_pre_roll_bytes:
             dropped = self._pre_roll.popleft()
             self._pre_roll_bytes -= len(dropped)
+
+    def _confirm_if_sustained(
+        self, events: list[VADEvent], rms: float, vad_prob: float | None
+    ) -> None:
+        if self._confirmed or self._speech_ms < self._cfg.min_speech_ms:
+            return
+        self._confirmed = True
+        events.append(
+            VADEvent(
+                kind="speech_confirmed",
+                rms=round(rms, 5),
+                duration_ms=round(self._speech_ms, 1),
+                vad_prob=round(vad_prob, 3) if vad_prob is not None else None,
+            )
+        )
 
     def push_pcm16(
         self, pcm16: bytes, *, speaking_playback: bool = False
@@ -440,6 +464,7 @@ class TurnEndpointDetector:
                 min_barge_ms = float(max(0, self._cfg.barge_in_min_speech_ms))
                 if speaking_playback and min_barge_ms > 0.0:
                     self._barge_in_ms += chunk_ms
+                    self._barge_in_gap_ms = 0.0
                     self._barge_in_chunks.append(pcm16)
                     soft_duck_min_ms = min(80.0, min_barge_ms * 0.5)
                     if self._barge_in_ms < min_barge_ms:
@@ -455,6 +480,7 @@ class TurnEndpointDetector:
                         return events
                     self._soft_ducked = False
                 self._speaking = True
+                self._confirmed = False
                 self._speech_ms = 0.0
                 self._silence_ms = 0.0
                 self._last_smart_turn_eval_ms = 0.0
@@ -469,6 +495,7 @@ class TurnEndpointDetector:
                         self._buffer.extend(bchunk)
                     self._speech_ms = self._barge_in_ms
                     self._barge_in_ms = 0.0
+                    self._barge_in_gap_ms = 0.0
                     self._barge_in_chunks.clear()
                 else:
                     self._buffer.extend(pcm16)
@@ -483,6 +510,7 @@ class TurnEndpointDetector:
             else:
                 self._buffer.extend(pcm16)
                 self._speech_ms += chunk_ms
+            self._confirm_if_sustained(events, rms, vad_prob)
             self._silence_ms = 0.0
             self._last_smart_turn_eval_ms = 0.0
         elif self._speaking:
@@ -539,12 +567,28 @@ class TurnEndpointDetector:
                                 vad_prob=round(vad_prob, 3) if vad_prob is not None else None,
                             )
                         )
+                    else:
+                        events.append(
+                            VADEvent(
+                                kind="speech_discarded",
+                                rms=round(rms, 5),
+                                duration_ms=round(duration_ms, 1),
+                            )
+                        )
         else:
             if self._barge_in_chunks:
+                self._barge_in_gap_ms += chunk_ms
+                if speaking_playback and self._barge_in_gap_ms <= self._cfg.barge_in_gap_ms:
+                    # A short dip inside real speech (a stop consonant, a breath). Requiring
+                    # every single frame to clear the strict playback thresholds made
+                    # interrupting the avatar a matter of luck.
+                    self._barge_in_chunks.append(pcm16)
+                    return events
                 for bchunk in self._barge_in_chunks:
                     self._append_pre_roll(bchunk)
                 self._barge_in_chunks.clear()
                 self._barge_in_ms = 0.0
+                self._barge_in_gap_ms = 0.0
             if self._soft_ducked:
                 self._soft_ducked = False
                 events.append(

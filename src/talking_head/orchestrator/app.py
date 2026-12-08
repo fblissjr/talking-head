@@ -65,12 +65,22 @@ from talking_head.orchestrator.vad import (
     calibrate_noise_floor,
     load_shared_vad_sessions,
 )
+from talking_head.prompts import (
+    CHARACTER_DRAFT_MIN_TOKENS,
+    CHARACTER_DRAFT_SYSTEM,
+    build_banter_cue,
+    build_character_draft_prompt,
+    build_sfx_cue,
+)
 from talking_head.protocol import DEFAULT_PERSONAS
 from talking_head.renderer.base import create_renderer_backend
 from talking_head.transport.webrtc import MediaSyncBridge, WebRTCManager
 from talking_head.tuner import (
     RuntimeProfile,
     apply_runtime_profile,
+    apply_tuned_sections_live,
+    discard_tuned_overlay,
+    overlay_stale_reasons,
     resolve_runtime_profile,
     run_empirical_tune,
 )
@@ -137,6 +147,7 @@ class CharacterCreateRequest(BaseModel):
     starter_hooks: list[str] = Field(default_factory=list)
     raw_idea_text: str = ""
     change_note: str = "Created in Workshop"
+    dumb_mode: bool = False
 
 
 class CharacterPatchRequest(BaseModel):
@@ -160,6 +171,7 @@ class CharacterPatchRequest(BaseModel):
     voice_fx_preset: str | None = None
     tags: list[str] | None = None
     memory_enabled: bool | None = None
+    dumb_mode: bool | None = None
     change_note: str = "Updated in Workshop"
 
 
@@ -178,6 +190,9 @@ class VoiceDesignRequest(BaseModel):
     lock_to_base: bool = False
     row_version: int = 1
     voice_name: str = ""
+    # Id of a preview this server just generated (X-Voice-Sample-Id header). When it is
+    # still held, locking registers that exact audio instead of synthesizing a new take.
+    sample_id: str = ""
 
 
 class WorkshopDraftRequest(BaseModel):
@@ -226,7 +241,8 @@ class WebRTCOfferRequest(BaseModel):
 
 class TuneRequest(BaseModel):
     model: str | None = None
-    probe_vision: bool = False
+    # None probes vision whenever the model supports it; False skips the webcam-frame turns.
+    probe_vision: bool | None = None
     probe_tts: bool = True
     dry_run: bool = False
 
@@ -359,6 +375,19 @@ def create_orchestrator_app(
         else:
             resolved_data_dir = Path(config.storage.data_dir)
 
+    # Say which database this process owns. Mock mode normally gets a throwaway one, but an
+    # explicit [storage] data_dir wins, and then a "mock" run reads and writes real characters.
+    if config.heylook.backend == "mock" and temp_data_dir is None and data_dir is None:
+        logger.warning(
+            "Mock mode is using the configured data directory %s (set by [storage] data_dir). "
+            "Remove that key to get a throwaway one.",
+            resolved_data_dir,
+        )
+    else:
+        logger.info(
+            "Data directory: %s%s", resolved_data_dir, " (throwaway)" if temp_data_dir else ""
+        )
+
     db = Database(resolved_data_dir / "talking_head.db")
     blobs = BlobStore(resolved_data_dir, db)
     repo = Repository(db, blobs)
@@ -375,6 +404,8 @@ def create_orchestrator_app(
     runtime_state: dict[str, Any] = {
         "profile": None,
         "auto_applied": {},
+        # Why the tuned overlay was ignored at startup (empty when it is in force).
+        "tuned_overlay_ignored": [],
         "profile_error": None,
         "loading_model": None,
         "preload_task": None,
@@ -608,16 +639,37 @@ def create_orchestrator_app(
             try:
                 hl_client = llm if isinstance(llm, HeylookMessagesClient) else None
                 profile = await resolve_runtime_profile(config, llm=hl_client)
+
+                # A tuned overlay describes one server build and one set of models. Once the
+                # live server says otherwise, drop what the overlay supplied and let Layer 1
+                # resolve from scratch. Until the server answers, the overlay stays in force.
+                reverted: list[str] = []
+                stale_reasons = overlay_stale_reasons(config, profile)
+                if stale_reasons:
+                    reverted = discard_tuned_overlay(config)
+                    runtime_state["tuned_overlay_ignored"] = stale_reasons
+                    logger.warning(
+                        "Ignoring stale tuned overlay %s (%s): %d value(s) back to defaults "
+                        "for this run [%s]. Re-run `talking-head-tune`.",
+                        config.tuned_path,
+                        "; ".join(stale_reasons),
+                        len(reverted),
+                        ", ".join(reverted) or "none differed",
+                    )
+                    profile = await resolve_runtime_profile(config, llm=hl_client)
+
                 applied = apply_runtime_profile(config, profile)
                 runtime_state["profile"] = profile
                 runtime_state["auto_applied"] = applied
                 runtime_state["profile_error"] = None
 
-                # If native heylook /v1/audio/* settings were auto-resolved, rebuild STT/TTS clients
-                if any(k.startswith("stt.") for k in applied):
+                # If native heylook /v1/audio/* settings were auto-resolved (or a stale overlay's
+                # were dropped), rebuild STT/TTS clients: they bind their endpoint at construction.
+                changed_keys = [*applied, *reverted]
+                if any(k.startswith("stt.") for k in changed_keys):
                     await clients["stt"].aclose()
                     clients["stt"] = create_stt_client(config.stt)
-                if any(k.startswith("tts.") for k in applied):
+                if any(k.startswith("tts.") for k in changed_keys):
                     await clients["tts"].aclose()
                     clients["tts"] = create_tts_client(config.tts)
 
@@ -821,11 +873,20 @@ def create_orchestrator_app(
             "auto_applied": runtime_state.get("auto_applied", {}),
             "tuned_path": str(config.tuned_path) if config.tuned_path else None,
             "tune_meta": config.tune_meta,
+            "tuned_fields": {sec: sorted(keys) for sec, keys in config.tuned_fields().items()},
+            "tuned_overlay_ignored": runtime_state.get("tuned_overlay_ignored", []),
         }
 
     @app.post("/api/tune")
     async def trigger_tune(request: Request, req: TuneRequest) -> dict[str, Any]:
         _require_admin(request, "Only admins may re-tune live server models")
+        # Probes run on the same single generation slot as live turns: they would stall the
+        # caller's reply, and the contention would be measured as if it were the server's speed.
+        if any(s["manager"].is_busy for s in active_sessions.values()):
+            raise HTTPException(
+                status_code=409,
+                detail="A live turn is in progress; re-tune when the call is idle",
+            )
         report = await run_empirical_tune(
             config,
             model_override=req.model,
@@ -835,34 +896,36 @@ def create_orchestrator_app(
         )
         runtime_state["profile"] = report.profile
         runtime_state["profile_error"] = None
+        payload = report.to_dict()
 
-        if not req.dry_run:
-            # Propagate tuned non-explicit defaults into running config + active sessions
-            orch_sec = report.tuned_sections.get("orchestrator", {})
-            hl_sec = report.tuned_sections.get("heylook", {})
-            if not config.is_explicit("orchestrator", "vision_max_edge") and "vision_max_edge" in orch_sec:
-                config.orchestrator.vision_max_edge = int(orch_sec["vision_max_edge"])
-            for key in ("first_chunk_min_chars", "chunk_min_chars", "chunk_max_chars"):
-                if not config.is_explicit("orchestrator", key) and key in orch_sec:
-                    setattr(config.orchestrator, key, int(orch_sec[key]))
-            if not config.is_explicit("heylook", "model") and "model" in hl_sec:
-                config.heylook.model = str(hl_sec["model"])
-            if not config.is_explicit("heylook", "reasoning_effort") and "reasoning_effort" in hl_sec:
-                config.heylook.reasoning_effort = str(hl_sec["reasoning_effort"])
-            if (
-                not config.is_explicit("heylook", "thinking_max_wait_seconds")
-                and "thinking_max_wait_seconds" in hl_sec
-            ):
-                config.heylook.thinking_max_wait_seconds = float(hl_sec["thinking_max_wait_seconds"])
-            config.tune_meta = dict(report.tuned_sections.get("tune_meta", {}))
+        # `written_path` is unset for a dry run and in mock mode, where nothing was measured.
+        if report.written_path:
+            # Knobs each open session copied from the config when it started.
+            session_knobs: dict[str, str] = {
+                "first_chunk_min_chars": "orchestrator",
+                "chunk_min_chars": "orchestrator",
+                "chunk_max_chars": "orchestrator",
+                "reasoning_effort": "heylook",
+                "thinking_max_wait_seconds": "heylook",
+            }
+            before = {k: getattr(getattr(config, sec), k) for k, sec in session_knobs.items()}
+
+            # Make the running config match what a restart would load (new overlay + Layer 1).
+            # `live_apply` tells the caller which changes are in force now, which reach only
+            # new sessions, and which need a restart.
+            payload["live_apply"] = apply_tuned_sections_live(
+                config, report.tuned_sections, report.profile
+            )
+            runtime_state["tuned_overlay_ignored"] = []
 
             for sess in list(active_sessions.values()):
                 mgr: TurnManager = sess["manager"]
-                mgr.first_chunk_min_chars = config.orchestrator.first_chunk_min_chars
-                mgr.chunk_min_chars = config.orchestrator.chunk_min_chars
-                mgr.chunk_max_chars = config.orchestrator.chunk_max_chars
-                mgr.reasoning_effort = config.heylook.reasoning_effort
-                mgr.thinking_max_wait_seconds = config.heylook.thinking_max_wait_seconds
+                for knob, sec in session_knobs.items():
+                    now_val = getattr(getattr(config, sec), knob)
+                    # Follow the config only where the session never diverged from it, so
+                    # a value the user set live in X-Ray survives a re-tune.
+                    if now_val != before[knob] and getattr(mgr, knob) == before[knob]:
+                        setattr(mgr, knob, now_val)
                 sync_fn = sess.get("emit_config")
                 if sync_fn is not None:
                     try:
@@ -870,7 +933,7 @@ def create_orchestrator_app(
                     except Exception:
                         pass
 
-        return report.to_dict()
+        return payload
 
     @app.post("/api/webrtc/offer")
     async def webrtc_offer(request: Request, req: WebRTCOfferRequest) -> dict[str, str]:
@@ -981,6 +1044,222 @@ def create_orchestrator_app(
         role = req.role if req.role in ("admin", "member", "kid") else "member"
         return repo.create_profile(display_name=req.display_name, role=role)
 
+    # ── Character voice consistency ───────────────────────────────────────
+    # A character's voice is stored as (voice_mode, voice_id, voice_ref_sha256). Every
+    # write goes through _resolve_voice_fields so the stored triple can always speak:
+    #   custom_voice  -> a built-in speaker of the TTS model, or "default"
+    #   cloned_voice  -> a named voice backed by a reference recording we hold, or a
+    #                    name the caller says is already registered on the speech server
+    voice_catalog_timeout_s = 4.0
+
+    async def _tts_voices_for_mode(voice_mode: str) -> tuple[str | None, list[str], bool]:
+        """(model id, voice names, verified) for the TTS model that serves `voice_mode`.
+
+        `verified` is True only when the names come from the speech server's own model
+        listing. An empty list means "cannot check", never "this model has no voices".
+        """
+        if not isinstance(llm, HeylookMessagesClient):
+            return (config.tts.model or None), [], False
+        try:
+            model_id = await asyncio.wait_for(
+                _resolve_tts_model_for_mode(voice_mode), timeout=voice_catalog_timeout_s
+            )
+        except Exception:
+            model_id = _match_tts_model_from_cache(voice_mode)
+        info = llm.get_cached_model_info(model_id) if model_id else None
+        if info is None:
+            return model_id, [], False
+        voices = [str(v) for v in (info.audio_voices or []) if str(v).strip()]
+        return model_id, voices, bool(voices)
+
+    def _is_generated_clone_name(char: dict[str, Any], voice_id: str, ref: str | None) -> bool:
+        """True when `voice_id` is a name this app derives from one of the character's recordings."""
+        refs = set(repo.list_character_voice_refs(str(char["id"])))
+        if ref:
+            refs.add(str(ref))
+        low = voice_id.lower()
+        return any(
+            low.endswith(f"_{sha[:6].lower()}") or low == f"v_{sha[:8].lower()}" for sha in refs if sha
+        )
+
+    async def _resolve_voice_fields(
+        char: dict[str, Any],
+        *,
+        current: dict[str, Any],
+        requested: dict[str, Any],
+        caller: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None]:
+        """Turn a requested voice change into voice fields that can actually speak.
+
+        `current` is the active version's voice fields ({} for a new character);
+        `requested` holds only the voice keys the request carried. Returns the fields to
+        store plus a plain-language notice when the request had to be adjusted. Raises
+        HTTP 400 when the request explicitly asks for something that cannot speak.
+        """
+        cur_mode = str(current.get("voice_mode") or "custom_voice")
+        cur_id = str(current.get("voice_id") or "default").strip() or "default"
+        cur_ref = current.get("voice_ref_sha256") or None
+
+        mode = str(requested.get("voice_mode") or cur_mode)
+        if mode not in ("custom_voice", "cloned_voice", "external"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unknown voice source {mode!r}. Use 'custom_voice' for a built-in voice "
+                    "or 'cloned_voice' for a cloned one."
+                ),
+            )
+        mode_requested = "voice_mode" in requested
+        mode_changed = mode != cur_mode
+
+        ref = requested.get("voice_ref_sha256") or cur_ref
+        ref_changed = bool(requested.get("voice_ref_sha256")) and requested["voice_ref_sha256"] != cur_ref
+        if ref and blobs.get_metadata(str(ref)) is None:
+            if requested.get("voice_ref_sha256"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="That voice recording is not in the library. Upload it again.",
+                )
+            ref = None
+
+        if "voice_id" in requested:
+            vid = str(requested["voice_id"] or "").strip()
+        elif mode_changed or (ref_changed and mode == "cloned_voice"):
+            # The stored name belongs to the other source or to the previous recording.
+            vid = ""
+        else:
+            vid = cur_id
+        if vid.lower() == "default":
+            vid = ""
+
+        out: dict[str, Any] = {
+            "voice_mode": mode,
+            "voice_id": vid or "default",
+            "voice_ref_sha256": ref,
+        }
+        if mode == "external":
+            return out, None
+
+        notice: str | None = None
+        if mode == "custom_voice":
+            if not vid:
+                return out, None
+            _model, speakers, _verified = await _tts_voices_for_mode("custom_voice")
+            by_lower = {s.lower(): s for s in speakers}
+            if vid.lower() in by_lower:
+                out["voice_id"] = by_lower[vid.lower()]
+                return out, None
+            clone = repo.find_character_clone(str(char["id"]), vid)
+            if clone is None:
+                if vid == (config.tts.voice or ""):
+                    return out, None
+                if speakers:
+                    out["voice_id"] = "default"
+                    names = ", ".join(sorted(speakers, key=str.lower))
+                    return out, (
+                        f"'{vid}' is not one of the built-in speakers, so the default built-in "
+                        f"voice was saved instead. Available speakers: {names}."
+                    )
+                if repo.is_known_clone_name(vid) or _is_generated_clone_name(char, vid, ref):
+                    out["voice_id"] = "default"
+                    return out, (
+                        f"'{vid}' is a cloned-voice name, not a built-in speaker, so the default "
+                        "built-in voice was saved instead. To use a recording, choose "
+                        "'Clone from a recording'."
+                    )
+                # The speaker list is unavailable and nothing marks this as a clone: keep it.
+                return out, None
+            # A built-in source carrying this character's own clone name: it is a clone.
+            mode = "cloned_voice"
+            mode_changed = mode != cur_mode
+            if clone.get("voice_ref_sha256"):
+                if clone["voice_ref_sha256"] != ref:
+                    out["voice_ref_text"] = str(clone.get("voice_ref_text") or "")
+                ref = clone["voice_ref_sha256"]
+            notice = (
+                f"'{vid}' is this character's cloned voice, not a built-in speaker, "
+                "so it was saved as a cloned voice."
+            )
+
+        # cloned_voice
+        if not vid:
+            if ref:
+                vid = (
+                    repo.find_clone_name_for_ref(str(char["id"]), str(ref))
+                    or f"{char['slug']}_{str(ref)[:6]}"
+                )
+            elif mode_requested:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "A cloned voice needs a recording. Add one under "
+                        "'Clone from a recording' first."
+                    ),
+                )
+            else:
+                return (
+                    {"voice_mode": "custom_voice", "voice_id": "default", "voice_ref_sha256": None},
+                    "This character was set to a cloned voice but has no recording, so the "
+                    "default built-in voice was saved instead.",
+                )
+        # Re-scope the name only when this request produced it; an untouched stored name
+        # is left alone so saving other fields can never rename (and break) the voice.
+        if "voice_id" in requested or mode_changed or ref_changed or vid != cur_id:
+            vid = _scope_voice_name(char, vid, str(ref or char["id"]), caller)
+        out.update({"voice_mode": "cloned_voice", "voice_id": vid, "voice_ref_sha256": ref})
+        return out, notice
+
+    @app.get("/api/voices")
+    async def voice_catalog() -> dict[str, Any]:
+        """Which voice sources the Workshop can offer right now, and the built-in speakers."""
+        default_voice = (config.tts.voice or "default").strip() or "default"
+        heylook_backed = isinstance(llm, HeylookMessagesClient)
+        builtin_model, speakers, verified = await _tts_voices_for_mode("custom_voice")
+        supports_style, max_style_chars = _tts_instruct_policy(builtin_model)
+
+        clone_model: str | None = None
+        design_model: str | None = None
+        clone_reason = ""
+        design_reason = ""
+        reachable = True
+        if not heylook_backed:
+            clone_model = design_model = config.tts.model or None
+            clone_ok = design_ok = True
+        else:
+            reachable = any(info.supports_tts for info in llm._model_meta.values())
+            if reachable:
+                clone_model, _, _ = await _tts_voices_for_mode("cloned_voice")
+                design_model, _, _ = await _tts_voices_for_mode("voice_design")
+            clone_ok = bool(clone_model)
+            design_ok = bool(design_model)
+            if not reachable:
+                clone_reason = design_reason = "The speech server could not be reached."
+            else:
+                if not clone_ok:
+                    clone_reason = "The speech server has no voice-cloning model."
+                if not design_ok:
+                    design_reason = "The speech server has no voice-design model."
+        _, max_description_chars = _tts_instruct_policy(design_model)
+        return {
+            "reachable": reachable,
+            "default_voice": default_voice,
+            "builtin": {
+                "available": True,
+                "model": builtin_model,
+                "voices": speakers,
+                "verified": verified,
+                "supports_style": supports_style,
+                "max_style_chars": max_style_chars,
+            },
+            "clone": {"available": clone_ok, "model": clone_model, "reason": clone_reason},
+            "design": {
+                "available": design_ok,
+                "model": design_model,
+                "max_description_chars": max_description_chars,
+                "reason": design_reason,
+            },
+        }
+
     @app.get("/api/characters")
     async def list_characters(include_archived: bool = False) -> dict[str, Any]:
         return {"characters": repo.list_characters(include_archived=include_archived)}
@@ -990,16 +1269,15 @@ def create_orchestrator_app(
         caller = _request_profile(request)
         char_id = uuid.uuid4().hex[:12]
         provisional_slug = re.sub(r"[^a-z0-9]+", "-", (req.slug or req.name).lower()).strip("-") or "character"
-        voice_id = req.voice_id
-        if req.voice_mode == "cloned_voice" or req.voice_ref_sha256:
-            fallback_sha = req.voice_ref_sha256 or char_id
-            raw_voice = (req.voice_id or "").strip()
-            voice_id = _scope_voice_name(
-                {"id": char_id, "slug": provisional_slug},
-                raw_voice if (raw_voice and raw_voice != "default") else f"{provisional_slug}_{fallback_sha[:6]}",
-                fallback_sha,
-                caller,
-            )
+        requested_voice: dict[str, Any] = {"voice_mode": req.voice_mode, "voice_id": req.voice_id}
+        if req.voice_ref_sha256:
+            requested_voice["voice_ref_sha256"] = req.voice_ref_sha256
+        voice_fields, voice_notice = await _resolve_voice_fields(
+            {"id": char_id, "slug": provisional_slug},
+            current={},
+            requested=requested_voice,
+            caller=caller,
+        )
         portrait_sha: str | None = req.primary_portrait_sha256
         if req.portrait_b64:
             try:
@@ -1018,16 +1296,17 @@ def create_orchestrator_app(
             greeting=req.greeting,
             slug=req.slug,
             tags=req.tags,
-            voice_mode=req.voice_mode,
-            voice_id=voice_id,
+            voice_mode=voice_fields["voice_mode"],
+            voice_id=voice_fields["voice_id"],
             tts_instruct=req.tts_instruct,
-            voice_ref_sha256=req.voice_ref_sha256,
+            voice_ref_sha256=voice_fields["voice_ref_sha256"],
             voice_ref_text=req.voice_ref_text,
             primary_portrait_sha256=portrait_sha,
             speech_speed=req.speech_speed,
             speech_pitch_semitones=req.speech_pitch_semitones,
             voice_fx_preset=req.voice_fx_preset,
             starter_hooks=req.starter_hooks,
+            extras={"dumb_mode": True} if req.dumb_mode else {},
             raw_idea_text=req.raw_idea_text,
             change_note=req.change_note,
             character_id=char_id,
@@ -1038,7 +1317,9 @@ def create_orchestrator_app(
                 repo.upsert_character_pose(ver_id, "default", portrait_sha, crop=req.portrait_crop, sort_order=0)
             if req.full_frame_sha256:
                 repo.upsert_character_pose(ver_id, "full_frame", req.full_frame_sha256, sort_order=1)
-        return repo.get_character(created["id"], profile_id=str(caller["id"])) or created
+        out = repo.get_character(created["id"], profile_id=str(caller["id"])) or created
+        out["voice_notice"] = voice_notice
+        return out
 
     @app.get("/api/characters/{character_id}")
     async def get_character(character_id: str, request: Request) -> dict[str, Any]:
@@ -1060,28 +1341,20 @@ def create_orchestrator_app(
         caller = _request_profile(request)
         updates = req.model_dump(
             exclude_none=True,
-            exclude={"row_version", "change_note", "portrait_b64", "full_frame_sha256", "portrait_crop"},
+            exclude={"row_version", "change_note", "portrait_b64", "full_frame_sha256", "portrait_crop", "dumb_mode"},
         )
+        if req.dumb_mode is not None:
+            updates["extras"] = {"dumb_mode": bool(req.dumb_mode)}
         existing_ver = existing.get("active_version") or {}
-        effective_voice_mode = str(updates.get("voice_mode") or existing_ver.get("voice_mode") or "custom_voice")
-        if effective_voice_mode == "cloned_voice" or "voice_ref_sha256" in updates:
-            raw_voice = str(updates.get("voice_id") or existing_ver.get("voice_id") or "").strip()
-            fallback_sha = str(
-                updates.get("voice_ref_sha256")
-                or existing_ver.get("voice_ref_sha256")
-                or existing["id"]
-            )
-            if (
-                "voice_id" in updates
-                or "voice_ref_sha256" in updates
-                or (raw_voice and raw_voice != "default")
-            ):
-                updates["voice_id"] = _scope_voice_name(
-                    existing,
-                    raw_voice if (raw_voice and raw_voice != "default") else f"{existing['slug']}_{fallback_sha[:6]}",
-                    fallback_sha,
-                    caller,
-                )
+        # Resolve the voice on every save, including saves that do not mention it: a
+        # consistent stored voice comes back unchanged, an inconsistent one is repaired.
+        requested_voice = {
+            k: updates[k] for k in ("voice_mode", "voice_id", "voice_ref_sha256") if k in updates
+        }
+        voice_fields, voice_notice = await _resolve_voice_fields(
+            existing, current=existing_ver, requested=requested_voice, caller=caller
+        )
+        updates.update(voice_fields)
         if req.portrait_b64:
             try:
                 raw, mime = _decode_data_url(req.portrait_b64)
@@ -1105,7 +1378,9 @@ def create_orchestrator_app(
                     repo.upsert_character_pose(ver_id, "default", p_sha, crop=req.portrait_crop, sort_order=0)
                 if req.full_frame_sha256:
                     repo.upsert_character_pose(ver_id, "full_frame", req.full_frame_sha256, sort_order=1)
-            return repo.get_character(updated["id"], profile_id=str(caller["id"])) or updated
+            out = repo.get_character(updated["id"], profile_id=str(caller["id"])) or updated
+            out["voice_notice"] = voice_notice
+            return out
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
@@ -1143,7 +1418,27 @@ def create_orchestrator_app(
         if existing.get("is_builtin"):
             _require_admin(request, "Built-in character rollback requires admin role")
         try:
-            return repo.activate_version(character_id, version_id, row_version=req.row_version)
+            activated = repo.activate_version(character_id, version_id, row_version=req.row_version)
+            # An old version can predate the voice checks. If its voice cannot speak,
+            # repair it in a new version rather than leaving a broken one active.
+            ver = activated.get("active_version") or {}
+            voice_fields, voice_notice = await _resolve_voice_fields(
+                activated, current=ver, requested={}, caller=_request_profile(request)
+            )
+            stored = {
+                "voice_mode": str(ver.get("voice_mode") or "custom_voice"),
+                "voice_id": str(ver.get("voice_id") or "default"),
+                "voice_ref_sha256": ver.get("voice_ref_sha256") or None,
+            }
+            if any(voice_fields.get(k) != stored[k] for k in stored):
+                activated = repo.patch_character(
+                    activated["id"],
+                    row_version=activated["row_version"],
+                    updates=voice_fields,
+                    change_note=f"Voice repaired after restoring v{ver.get('version_num')}",
+                )
+            activated["voice_notice"] = voice_notice
+            return activated
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
@@ -1355,13 +1650,20 @@ def create_orchestrator_app(
                     "voice_id": safe_name,
                     "voice_ref_sha256": voice_sha,
                     "voice_ref_text": req.ref_text.strip(),
+                    "extras": {"voice_source": "recording"},
                 },
-                change_note=f"Registered cloned voice {safe_name}",
+                change_note=f"Voice cloned from a recording ({safe_name})",
             )
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         updated["registered_model"] = reg_model
+        updated["voice_notice"] = None
         return updated
+
+    # Previews generated by /voice-design, newest last. VoiceDesign is not repeatable:
+    # a second synthesis gives a different voice, so "keep" must reuse the audio heard.
+    voice_design_samples: dict[str, dict[str, Any]] = {}
+    voice_design_samples_max = 8
 
     @app.post("/api/characters/{character_id}/voice-design")
     async def design_character_voice(
@@ -1400,20 +1702,45 @@ def create_orchestrator_app(
             or str(v.get("greeting") or "").strip()
             or f"Hello there! It's {v.get('name') or char['display_name']}, nice and clear over the call."
         )
-        if req.lock_to_base and len(sample_text) < 48:
-            sample_text = (
-                f"{sample_text} Pull up a chair, settle in, and let me tell you what's on my mind today."
+        held = voice_design_samples.get(req.sample_id.strip()) if req.sample_id.strip() else None
+        if held is not None and held.get("character_id") != char["id"]:
+            held = None
+        kept_previewed_sample = bool(req.lock_to_base and held is not None)
+        if kept_previewed_sample and held is not None:
+            # Register the exact audio the user listened to, with the text and
+            # description that produced it.
+            wav_bytes = held["wav"]
+            sample_text = held["text"]
+            clean_instruct = held["instruct"]
+        else:
+            if req.lock_to_base and len(sample_text) < 48:
+                sample_text = (
+                    f"{sample_text} Pull up a chair, settle in, and let me tell you what's on my mind today."
+                )
+            wav_bytes = await clients["tts"].synthesize_wav(
+                sample_text,
+                voice="default",
+                model=design_model,
+                instruct=clean_instruct,
+                request_id=f"th-vd-{uuid.uuid4().hex[:8]}",
+                include_ref_audio=False,
             )
-        wav_bytes = await clients["tts"].synthesize_wav(
-            sample_text,
-            voice="default",
-            model=design_model,
-            instruct=clean_instruct,
-            request_id=f"th-vd-{uuid.uuid4().hex[:8]}",
-            include_ref_audio=False,
-        )
         if not req.lock_to_base:
-            return Response(content=wav_bytes, media_type="audio/wav")
+            sample_id = hashlib.sha256(wav_bytes).hexdigest()[:16]
+            voice_design_samples.pop(sample_id, None)
+            voice_design_samples[sample_id] = {
+                "wav": wav_bytes,
+                "text": sample_text,
+                "instruct": clean_instruct,
+                "character_id": char["id"],
+            }
+            while len(voice_design_samples) > voice_design_samples_max:
+                voice_design_samples.pop(next(iter(voice_design_samples)))
+            return Response(
+                content=wav_bytes,
+                media_type="audio/wav",
+                headers={"X-Voice-Sample-Id": sample_id},
+            )
 
         voice_sha = blobs.put_bytes(
             wav_bytes, kind="audio_isolated", mime_type="audio/wav", ext="wav"
@@ -1455,14 +1782,17 @@ def create_orchestrator_app(
                     "voice_ref_sha256": voice_sha,
                     "voice_ref_text": sample_text,
                     "tts_instruct": clean_instruct,
+                    "extras": {"voice_source": "description"},
                 },
-                change_note=f"VoiceDesign locked to Base voice {safe_name}",
+                change_note=f"Voice designed from a description ({safe_name})",
             )
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         updated["wav_url"] = f"/api/blobs/{voice_sha}"
         updated["design_model"] = design_model
         updated["registered_model"] = reg_model
+        updated["kept_previewed_sample"] = kept_previewed_sample
+        updated["voice_notice"] = None
         return updated
 
     @app.post("/api/workshop/draft")
@@ -1470,28 +1800,18 @@ def create_orchestrator_app(
         idea = req.idea.strip()
         if not idea:
             raise HTTPException(status_code=400, detail="Character idea must not be empty")
-        prompt_parts = [
-            "Create a talking-head video-call character profile from the idea below.",
-            "Output ONLY the tagged sections below (no markdown code fences, keep system_prompt spoken-only and concise 1-3 sentences per turn):",
-            "<name>Display Name</name>",
-            "<tagline>Short witty 1-line subtitle</tagline>",
-            "<badge>SHORT · LIVE</badge>",
-            "<greeting>What they say right when picking up the call</greeting>",
-            "<tts_instruct>Voice tone and speaking style direction (1 short sentence)</tts_instruct>",
-            "<system_prompt>Full character instructions for spoken video calls</system_prompt>",
-            f"\nIdea: {idea}",
-        ]
-        if req.current_name.strip():
-            prompt_parts.append(f"Preferred Name Hint: {req.current_name.strip()}")
-        if req.transcript.strip():
-            prompt_parts.append(f"Sample Speech Cadence From Clip: {req.transcript.strip()}")
+        draft_prompt = build_character_draft_prompt(
+            idea, name_hint=req.current_name, speech_sample=req.transcript
+        )
 
-        draft_max_tokens = max(480, int(config.heylook.max_tokens or 480))
+        # A full sheet with example lines needs room; the live-call max_tokens is tuned for
+        # short spoken replies and would cut the draft off mid-tag.
+        draft_max_tokens = max(CHARACTER_DRAFT_MIN_TOKENS, int(config.heylook.max_tokens or 0))
         chunks: list[str] = []
         # Free-form generation (never send response_format)
         async for ev in llm.stream_turn(
-            system_prompt="You are a character designer for an interactive family video-call app.",
-            messages=[{"role": "user", "content": "\n".join(prompt_parts)}],
+            system_prompt=CHARACTER_DRAFT_SYSTEM,
+            messages=[{"role": "user", "content": draft_prompt}],
             model=config.heylook.model or None,
             thinking_enabled=False,
             max_tokens=draft_max_tokens,
@@ -1520,6 +1840,20 @@ def create_orchestrator_app(
                 if req.voice_id is not None
                 else (persona.voice or "default")
             )
+            if raw_voice != "default" and raw_voice != (config.tts.voice or ""):
+                # A test must not succeed (or fail obscurely) with a voice a call cannot use.
+                _aud_model, speakers, _aud_verified = await _tts_voices_for_mode("custom_voice")
+                by_lower = {s.lower(): s for s in speakers}
+                if speakers and raw_voice.lower() not in by_lower:
+                    whose = "is not" if req.voice_id is not None else "is saved on this character but is not"
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"'{raw_voice}' {whose} one of the built-in speakers. "
+                            "Pick a speaker from the list and save."
+                        ),
+                    )
+                raw_voice = by_lower.get(raw_voice.lower(), raw_voice)
             eff_voice = (config.tts.voice or "default") if raw_voice == "default" else raw_voice
         else:
             target_tts, eff_voice = await _sync_persona_voice(persona)
@@ -1784,16 +2118,6 @@ def create_orchestrator_app(
             elif default_persona.voice and default_persona.voice != "default":
                 initial_tts_voice = init_voice
 
-        repo.create_session(
-            session_id=session_id,
-            profile_id=str(profile["id"]),
-            character_id=session_state["character_id"],
-            character_version_id=session_state["character_version_id"],
-            active_llm_model=config.heylook.model or "",
-            active_tts_model=initial_tts_model or "",
-            active_renderer=config.renderer.backend,
-        )
-
         session_completed_turns = 0
 
         async def _persist_turn(record: dict[str, Any]) -> None:
@@ -1873,11 +2197,16 @@ def create_orchestrator_app(
             min_p=config.heylook.min_p,
             presence_penalty=config.heylook.presence_penalty,
             layer_contrast=config.heylook.layer_contrast,
+            max_spoken_chars=config.orchestrator.max_spoken_chars,
+            dumb_mode=bool(default_persona.dumb_mode),
+            fallback_tts_model=config.tts.model or None,
+            fallback_tts_voice=config.tts.voice or None,
             on_turn_finished=_persist_turn,
             memories_provider=_memories_for_turn,
             on_before_turn_start=dreamer.abort_active,
         )
         session_vision_max_edge = config.orchestrator.vision_max_edge
+        session_dumb_override: bool | None = None
 
         def _session_config_fields() -> dict[str, Any]:
             prof_now: RuntimeProfile | None = runtime_state.get("profile")
@@ -1887,6 +2216,7 @@ def create_orchestrator_app(
                 "character_id": session_state.get("character_id"),
                 "character_version_id": session_state.get("character_version_id"),
                 "audio_env": session_state.get("audio_env", "speakers"),
+                "dumb_mode": manager.dumb_mode,
                 "model": manager.model or (prof_now.selected_model if prof_now else ""),
                 "tts_model": manager.tts_model or config.tts.model,
                 "tts_voice": manager.effective_voice(),
@@ -1972,8 +2302,11 @@ def create_orchestrator_app(
             if session_state.get("audio_env") == "ptt":
                 return
 
-            playing = manager.is_speaking_playback(grace_ms=vad_cfg.barge_in_grace_ms)
-            for vad_ev in vad.push_pcm16(pcm, speaking_playback=playing):
+            # Stricter thresholds apply only while avatar audio is actually audible. While a
+            # reply is still being transcribed or generated there is no echo to guard against,
+            # and a caller who keeps talking must be heard at normal sensitivity.
+            audible = manager.is_audio_playing(grace_ms=vad_cfg.barge_in_grace_ms)
+            for vad_ev in vad.push_pcm16(pcm, speaking_playback=audible):
                 if vad_ev.kind == "rms":
                     await emit({"type": "vad_rms", "rms": vad_ev.rms, "speaking": vad.is_speaking})
                 elif vad_ev.kind == "soft_duck":
@@ -1984,10 +2317,21 @@ def create_orchestrator_app(
                     await emit({"type": "soft_duck_release", "rms": vad_ev.rms})
                 elif vad_ev.kind == "speech_start":
                     bridge.set_duck_gain(1.0)
-                    await _cancel_banter()
                     await emit({"type": "vad_speech_start", "rms": vad_ev.rms})
-                    if manager.is_busy or manager.is_speaking_playback(grace_ms=0):
+                    if manager.is_audio_playing(grace_ms=0):
+                        # Speech over audible playback has already cleared the sustained
+                        # barge-in gate: stop talking now.
+                        await _cancel_banter()
                         await manager.abort_active_turn(reason="vad_barge_in")
+                elif vad_ev.kind == "speech_confirmed":
+                    # Speech that starts while a reply is still being prepared interrupts it
+                    # only once it has lasted long enough to be speech. A cough or a click in
+                    # the thinking gap no longer throws the pending reply away.
+                    await _cancel_banter()
+                    if manager.is_busy or manager.is_audio_playing(grace_ms=0):
+                        await manager.abort_active_turn(reason="vad_barge_in")
+                elif vad_ev.kind == "speech_discarded":
+                    await emit({"type": "vad_speech_discarded", "duration_ms": vad_ev.duration_ms})
                 elif vad_ev.kind == "turn_incomplete":
                     await emit(
                         {
@@ -2023,6 +2367,19 @@ def create_orchestrator_app(
             await emit({"type": "error", "message": f"Renderer connection failed: {exc}"})
             await ws.close()
             return
+
+        # Recorded only once the call can actually happen. Writing the row before the renderer
+        # connected left one empty session behind for every reconnect attempt while the
+        # renderer was still starting.
+        repo.create_session(
+            session_id=session_id,
+            profile_id=str(profile["id"]),
+            character_id=session_state["character_id"],
+            character_version_id=session_state["character_version_id"],
+            active_llm_model=config.heylook.model or "",
+            active_tts_model=initial_tts_model or "",
+            active_renderer=config.renderer.backend,
+        )
 
         prof: RuntimeProfile | None = runtime_state.get("profile")
         await emit(
@@ -2147,12 +2504,11 @@ def create_orchestrator_app(
                                 if idx % 2 == 0:
                                     await _activate_banter_speaker(partner_char, partner_persona, "partner", idx)
                                     prev = manager.last_assistant_reply.strip()
-                                    if idx == 0 and topic:
-                                        cue = f"[Banter on stage with {host_persona.name}. Jump in briefly and playfully about: {topic}]"
-                                    elif prev:
-                                        cue = f"[Banter on stage with {host_persona.name}. They just said: \"{prev}\". Give a quick playful 1-2 sentence reply!]"
-                                    else:
-                                        cue = f"[Banter on stage with {host_persona.name}. Say a brief witty opening line in 1-2 sentences!]"
+                                    cue = build_banter_cue(
+                                        other_name=host_persona.name,
+                                        previous_line="" if (idx == 0 and topic) else prev,
+                                        topic=topic if idx == 0 else "",
+                                    )
                                     await manager.start_banter_turn(
                                         cue,
                                         assistant_history_prefix=f"[{partner_persona.name}] ",
@@ -2160,10 +2516,8 @@ def create_orchestrator_app(
                                 else:
                                     await _activate_banter_speaker(host_char, host_persona, "host", idx)
                                     prev = manager.last_assistant_reply.strip()
-                                    cue = (
-                                        f"[Banter on stage with {partner_persona.name}. They just said: \"{prev}\". React briefly in character in 1-2 sentences!]"
-                                        if prev
-                                        else f"[Banter on stage with {partner_persona.name}. Riff back in 1-2 short sentences!]"
+                                    cue = build_banter_cue(
+                                        other_name=partner_persona.name, previous_line=prev
                                     )
                                     await manager.start_banter_turn(
                                         cue,
@@ -2208,7 +2562,7 @@ def create_orchestrator_app(
                         await emit({"type": "soundboard_played", "sfx": clean_sfx})
                         if bool(msg.get("react")) and not manager.is_busy:
                             await manager.start_text_turn(
-                                f"[Stage sound effect played: {clean_sfx}. React naturally in 1 short sentence if appropriate.]"
+                                build_sfx_cue(clean_sfx)
                             )
 
                 elif mtype == "audio_pcm":
@@ -2376,7 +2730,7 @@ def create_orchestrator_app(
                         if "vision_enabled" in msg:
                             manager.vision_enabled = bool(msg["vision_enabled"])
                             if manager.vision_enabled and manager.vision_mode == "off":
-                                manager.vision_mode = "show_and_tell"
+                                manager.vision_mode = "smart_kv"
                             elif not manager.vision_enabled and "vision_mode" not in msg:
                                 manager.vision_mode = "off"
                             repo.update_session(
@@ -2420,6 +2774,9 @@ def create_orchestrator_app(
                                     setattr(vad_cfg, k, v)
                             repo.update_session(session_id, audio_env_preset=env_name)
                             logger.info("Updated audio_env=%s session=%s", env_name, session_id)
+                        if "dumb_mode" in msg:
+                            session_dumb_override = bool(msg["dumb_mode"])
+                            manager.dumb_mode = session_dumb_override
                         char_lookup = msg.get("character_id") or msg.get("persona_id")
                         if char_lookup:
                             await _cancel_banter()
@@ -2444,6 +2801,8 @@ def create_orchestrator_app(
                                         update={"voice": eff_voice}
                                     )
                                     manager.set_persona(next_persona)
+                                    if "dumb_mode" not in msg:
+                                        manager.dumb_mode = bool(next_persona.dumb_mode or session_dumb_override)
                                     session_state["character_id"] = char_row["id"]
                                     session_state["character_version_id"] = char_row["active_version_id"]
                                     repo.update_session(
@@ -2463,7 +2822,10 @@ def create_orchestrator_app(
                                         portrait_b64=portrait_b64,
                                     )
                             elif str(char_lookup) in DEFAULT_PERSONAS:
-                                manager.set_persona(DEFAULT_PERSONAS[str(char_lookup)])
+                                fallback_p = DEFAULT_PERSONAS[str(char_lookup)]
+                                manager.set_persona(fallback_p)
+                                if "dumb_mode" not in msg:
+                                    manager.dumb_mode = bool(fallback_p.dumb_mode or session_dumb_override)
                                 await renderer.configure(persona_id=manager.persona.id)
                         if "system_prompt" in msg and isinstance(msg["system_prompt"], str):
                             updated = manager.persona.model_copy(
@@ -2681,10 +3043,12 @@ def main() -> None:
     if args.port:
         cfg.orchestrator.port = args.port
 
+    # No explicit data_dir: create_orchestrator_app then gives `--mock` a throwaway directory
+    # (unless [storage] data_dir is set in the config) instead of the real database. Passing
+    # the configured value here made every mock run read and write the real one.
     app = create_orchestrator_app(
         cfg,
         in_process_renderer=(args.mock or args.in_process_renderer),
-        data_dir=cfg.storage.data_dir,
     )
     uvicorn.run(
         app,

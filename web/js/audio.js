@@ -1,4 +1,7 @@
-export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl }) {
+// How long the last caption stays up after the final frame of a turn has played.
+const CAPTION_LINGER_SEC = 0.6;
+
+export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl, onCaption }) {
   let audioCtx = null;
   let masterGainNode = null;
   let recordDestNode = null;
@@ -12,7 +15,23 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
   const pendingFrames = [];
   let audioMuted = false;
   let wsTurnInFlight = false;
+  let wsTurnAudioStarted = false;
   let wsWorkletPlaying = false;
+  // Caption cues for the WebSocket transport. A cue names the offset (ms into the turn's
+  // audio) where its clause starts; it is pinned to the play time of the first frame at or
+  // past that offset, so the text appears with the words even when playback stalls.
+  const captionCues = [];
+  let captionHideAt = null;
+
+  function showCaption(text) {
+    if (typeof onCaption === "function") onCaption(text);
+  }
+
+  function clearCaptions() {
+    captionCues.length = 0;
+    captionHideAt = null;
+    showCaption(null);
+  }
   let wsPlaybackCooldownUntil = 0;
 
   function mediaClockSec() {
@@ -97,6 +116,8 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     }
     pendingFrames.length = 0;
     turnClockOrigin = null;
+    wsTurnAudioStarted = false;
+    clearCaptions();
     nextAudioTime = mediaClockSec() - 1.0;
     if (audioCtx && masterGainNode) {
       masterGainNode.gain.cancelScheduledValues(audioCtx.currentTime);
@@ -116,7 +137,10 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
   }
 
   function isAvatarPlayingWsAudio() {
-    if (wsTurnInFlight) return true;
+    // A turn only counts once its audio has started arriving. Before that the avatar is
+    // silent (transcribing, thinking), and gating the mic there dropped whatever the caller
+    // said next.
+    if (wsTurnInFlight && wsTurnAudioStarted) return true;
     if (wsWorkletPlaying) return true;
     if (pcmPlayerPending.length > 0) return true;
     if (activeAudioSources.size > 0) return true;
@@ -195,6 +219,7 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
       return;
     }
     if (msg.turn_id !== activeTurnId) return;
+    if (msg.pcm16_b64) wsTurnAudioStarted = true;
     const { playAt } = schedulePcm16Base64(msg.pcm16_b64, msg.sample_rate || 24000);
     let framePlayAt = playAt;
     if (framePlayAt == null) {
@@ -211,6 +236,39 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
         turnId: msg.turn_id,
       });
     }
+    const frameEndMs = (msg.pts_ms || 0) + (msg.duration_ms || 40);
+    for (const cue of captionCues) {
+      if (cue.playAt == null && cue.turnId === msg.turn_id && cue.startMs < frameEndMs) {
+        cue.playAt = framePlayAt;
+      }
+    }
+    if (msg.is_turn_final) {
+      captionHideAt = framePlayAt + (msg.duration_ms || 40) / 1000.0 + CAPTION_LINGER_SEC;
+    }
+  }
+
+  function addCaptionCue(turnId, startMs, text) {
+    captionHideAt = null;
+    captionCues.push({ turnId, startMs: Number(startMs) || 0, text, playAt: null });
+  }
+
+  function setCaptionEnd(turnId, endMs) {
+    // Fallback for renderers that never flag a final frame.
+    if (captionHideAt == null && turnClockOrigin != null) {
+      captionHideAt = turnClockOrigin + (Number(endMs) || 0) / 1000.0 + CAPTION_LINGER_SEC;
+    }
+  }
+
+  function pumpCaptions(now) {
+    let due = null;
+    while (captionCues.length > 0 && captionCues[0].playAt != null && captionCues[0].playAt <= now + 0.004) {
+      due = captionCues.shift();
+    }
+    if (due) showCaption(due.text);
+    if (captionHideAt != null && captionCues.length === 0 && now >= captionHideAt) {
+      captionHideAt = null;
+      showCaption(null);
+    }
   }
 
   function pumpVideoQueue() {
@@ -223,6 +281,7 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
       avatarImgEl.src = `data:image/jpeg;base64,${latestDue.jpeg_b64}`;
       videoStatsEl.textContent = latestDue.statsText;
     }
+    pumpCaptions(now);
     requestAnimationFrame(pumpVideoQueue);
   }
   requestAnimationFrame(pumpVideoQueue);
@@ -246,6 +305,9 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     setDuckGain,
     isAvatarPlayingWsAudio,
     handleWsFrame,
+    addCaptionCue,
+    setCaptionEnd,
+    clearCaptions,
     setTurnInFlight: (val) => {
       wsTurnInFlight = !!val;
       if (!val) {

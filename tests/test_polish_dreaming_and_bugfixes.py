@@ -142,6 +142,10 @@ def test_dream_endpoint_watermark_busy_deferred_and_trusted_proxy_isolation(
         with client.websocket_connect("/ws/session", headers=alice_hdrs) as ws:
             ready = ws.receive_json()
             assert ready["type"] == "session_ready"
+            ws.send_json({"type": "set_config", "character_id": "teacher"})
+            while True:
+                if ws.receive_json()["type"] == "config_updated":
+                    break
             ws.send_json({"type": "text_turn", "text": "I love pour-over Ethiopian coffee and I do robotics in Austin."})
             while True:
                 if ws.receive_json()["type"] == "turn_complete":
@@ -544,13 +548,15 @@ def test_shared_vad_sessions_loaded_once_and_per_session_silero_isolated(
 
     monkeypatch.setattr(app_mod, "load_shared_vad_sessions", fake_load_shared)
 
-    created_silero_ids: list[int] = []
+    # Hold the objects, not their id()s: once the first session closes its wrapper can be
+    # collected and CPython may hand the same address to the second one.
+    created_sileros: list[Any] = []
     created_smart_turns: list[Any] = []
     orig_det = app_mod.TurnEndpointDetector
 
     def tracking_detector(*args: Any, **kwargs: Any) -> Any:
         det = orig_det(*args, **kwargs)
-        created_silero_ids.append(id(det._silero))
+        created_sileros.append(det._silero)
         created_smart_turns.append(det._smart_turn)
         return det
 
@@ -571,8 +577,8 @@ def test_shared_vad_sessions_loaded_once_and_per_session_silero_isolated(
             assert ws2.receive_json()["type"] == "session_ready"
 
     assert load_calls == 1
-    assert len(created_silero_ids) == 2
-    assert created_silero_ids[0] != created_silero_ids[1]
+    assert len(created_sileros) == 2
+    assert created_sileros[0] is not created_sileros[1]
     assert created_smart_turns == [fake_smart_turn, fake_smart_turn]
 
 

@@ -35,6 +35,7 @@ const els = {
   audioEnvSelect: $("audio-env-select"),
   calibrateBtn: $("calibrate-btn"),
   muteBtn: $("mute-btn"),
+  dumbModeBtn: $("dumb-mode-btn"),
   clearBtn: $("clear-btn"),
   recordClipBtn: $("record-clip-btn"),
   downloadClipLink: $("download-clip-link"),
@@ -95,6 +96,7 @@ const els = {
   visionToggle: $("vision-toggle"),
   visionModeSelect: $("vision-mode-select"),
   inpaintBoxToggle: $("inpaint-box-toggle"),
+  dumbModeToggle: $("dumb-mode-toggle"),
   systemPrompt: $("system-prompt"),
   rmsFill: $("rms-fill"),
   wireStt: $("wire-stt"),
@@ -133,13 +135,12 @@ const els = {
   wsTagline: $("ws-tagline"),
   wsGreeting: $("ws-greeting"),
   wsBadge: $("ws-badge"),
-  wsVoiceMode: $("ws-voice-mode"),
-  wsVoiceId: $("ws-voice-id"),
   wsSpeed: $("ws-speed"),
   wsPitch: $("ws-pitch"),
   wsVoiceFx: $("ws-voice-fx"),
   wsTtsInstruct: $("ws-tts-instruct"),
   wsSystemPrompt: $("ws-system-prompt"),
+  wsDumbMode: $("ws-dumb-mode"),
   wsSaveBtn: $("ws-save-btn"),
   wsDeleteBtn: $("ws-delete-btn"),
   wsExportBtn: $("ws-export-btn"),
@@ -204,10 +205,36 @@ function renderBackendPills(backends) {
   });
 }
 
+let callNoticeTimer = null;
+
+function setCaption(text) {
+  const clean = (text || "").trim();
+  if (!clean) {
+    if (!els.caption.classList.contains("notice")) els.caption.classList.remove("visible");
+    return;
+  }
+  clearTimeout(callNoticeTimer);
+  els.caption.classList.remove("notice");
+  els.caption.textContent = clean;
+  els.caption.classList.add("visible");
+}
+
+// Problems the caller needs to know about (a failed reply, a voice that could not be used)
+// appear where they are looking, not only in the X-Ray log.
+function showCallNotice(text, holdMs = 7000) {
+  clearTimeout(callNoticeTimer);
+  els.caption.textContent = text;
+  els.caption.classList.add("visible", "notice");
+  callNoticeTimer = setTimeout(() => {
+    els.caption.classList.remove("visible", "notice");
+  }, holdMs);
+}
+
 const audioCtrl = createAudioController({
   avatarImgEl: els.avatarImg,
   videoStatsEl: els.videoStats,
   avatarVideoEl: els.avatarVideo,
+  onCaption: (text) => setCaption(text),
 });
 
 let callCtrl = null;
@@ -337,8 +364,6 @@ const wsClient = createWsClient({
           els.wireSpoken.textContent = "";
           els.clauseList.innerHTML = "";
           els.chipClauses.textContent = "0";
-          els.caption.textContent = "";
-          els.caption.classList.remove("visible");
         }
         if (msg.vision_preview_b64) {
           els.wireVisionImg.src = `data:image/jpeg;base64,${msg.vision_preview_b64}`;
@@ -381,12 +406,44 @@ const wsClient = createWsClient({
           els.wireSpoken.textContent = "";
           els.clauseList.innerHTML = "";
           els.chipClauses.textContent = "0";
-          els.caption.textContent = "";
-          els.caption.classList.remove("visible");
         }
+        // The X-Ray pane shows text as the model writes it. The caption over the portrait is
+        // driven by playback instead (caption_cue / caption_show below), so it never runs
+        // ahead of the voice.
         els.wireSpoken.textContent += msg.delta;
-        els.caption.textContent = els.wireSpoken.textContent;
-        els.caption.classList.add("visible");
+        break;
+
+      case "caption_cue":
+        if (msg.turn_id === activeTurnId) {
+          audioCtrl.addCaptionCue(msg.turn_id, msg.start_ms, msg.text);
+        }
+        break;
+
+      case "caption_end":
+        if (msg.turn_id === activeTurnId) audioCtrl.setCaptionEnd(msg.turn_id, msg.end_ms);
+        break;
+
+      case "caption_show":
+        if (msg.turn_id === activeTurnId) setCaption(msg.text);
+        break;
+
+      case "caption_hide":
+        if (msg.turn_id === activeTurnId) setCaption(null);
+        break;
+
+      case "tts_fallback":
+        showCallNotice(
+          `This character's voice (${msg.failed_voice}) could not be used, so the default voice is speaking. Pick a working voice in Character Studio.`
+        );
+        xrayCtrl.logEvent(`TTS fallback: ${msg.failed_voice} -> ${msg.fallback_voice} (${msg.message})`);
+        break;
+
+      case "reply_truncated":
+        xrayCtrl.logEvent(`Reply stopped at the spoken-length cap (${msg.spoken_chars} chars)`);
+        break;
+
+      case "vad_speech_discarded":
+        xrayCtrl.logEvent(`VAD ignored a ${Math.round(msg.duration_ms)} ms sound (too short to be speech)`);
         break;
 
       case "tts_clause": {
@@ -411,6 +468,7 @@ const wsClient = createWsClient({
         proactivePendingText = false;
         audioCtrl.setTurnInFlight(false);
         audioCtrl.resetAudioQueue();
+        setCaption(null);
         xrayCtrl.refreshTelemetryHistory();
         xrayCtrl.logEvent(`ABORTED ${msg.turn_id} (${msg.reason})`);
         break;
@@ -439,6 +497,9 @@ const wsClient = createWsClient({
       case "error":
         proactivePendingText = false;
         audioCtrl.setTurnInFlight(false);
+        setCaption(null);
+        // A failed turn used to be silent in the call view: the avatar just never answered.
+        showCallNotice(`That reply failed: ${msg.message}`);
         xrayCtrl.logEvent(`ERROR: ${msg.message}`);
         break;
     }

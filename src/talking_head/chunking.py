@@ -12,15 +12,51 @@ import re
 
 _SENTENCE_END = re.compile(r"([.!?]+)(?:\s+|$)")
 _CLAUSE_END = re.compile(r"([,;:\u2014]+)(?:\s+|$)")
+_SENTENCE_FINAL = re.compile(r"[.!?\u2026][\"'\u201d\u2019)\]]*\s*$")
 _STAGE_DIRECTION_LINE = re.compile(r"(?m)^[ \t]*\*(?!\*)([^*\n]{1,80})\*[ \t]*$")
+# **bold** and __bold__ keep their words; they are emphasis, not narration.
+_BOLD_SPAN = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1")
+# *two or more words* inside a sentence is narration ("*settles in comfortably*"), so it is
+# dropped. A single starred word is emphasis and keeps its word once the stars are stripped.
+_INLINE_STAGE_DIRECTION = re.compile(r"(?<![*\w])\*(?!\*)[^*\n]*\s[^*\n]*\*(?![*\w])")
+# [laughs], [sound of rain]: bracketed cues the synthesiser would read out.
+_BRACKET_CUE = re.compile(r"\[[^\]\n]{1,40}\]")
+# (laughs), (sighing softly): a short lowercase parenthetical led by a verb.
+_PAREN_CUE = re.compile(r"\((?:[a-z]+(?:s|ing))(?: [a-z]+){0,2}\)")
+_EMOJI = re.compile(
+    "["
+    "\U0001F000-\U0001FAFF"  # pictographs, emoticons, transport, supplemental symbols
+    "\U0001F1E6-\U0001F1FF"  # regional indicators (flags)
+    "\u2600-\u27BF"  # misc symbols and dingbats
+    "\u2B00-\u2BFF"  # stars and arrows used as emoji
+    "\uFE0F\u200D"  # variation selector and zero-width joiner
+    "]+"
+)
 _MARKDOWN_STRIP = re.compile(r"[*_`#]+")
+_LEADING_JUNK = re.compile(r"^[\s.,;:!?\-\u2013\u2014]+")
 
 
 def clean_for_speech(text: str) -> str:
-    """Strip stage-direction lines and markdown artifacts before TTS synthesis."""
-    without_stage = _STAGE_DIRECTION_LINE.sub("", text)
-    cleaned = _MARKDOWN_STRIP.sub("", without_stage)
-    return " ".join(cleaned.split())
+    """Remove everything a speech synthesiser would read out wrongly.
+
+    Drops narrated stage directions, bracketed cues and emoji, and strips markdown markers
+    while keeping the words they wrapped.
+    """
+    out = _STAGE_DIRECTION_LINE.sub("", text)
+    out = _BOLD_SPAN.sub(r"\2", out)
+    out = _INLINE_STAGE_DIRECTION.sub(" ", out)
+    out = _BRACKET_CUE.sub(" ", out)
+    out = _PAREN_CUE.sub(" ", out)
+    out = _EMOJI.sub("", out)
+    out = _MARKDOWN_STRIP.sub("", out)
+    out = " ".join(out.split())
+    # Removing a cue can leave its punctuation stranded: "Well , hello" / "Hi . there".
+    return re.sub(r"\s+([,.;:!?])", r"\1", out)
+
+
+def ends_sentence(text: str) -> bool:
+    """True when `text` finishes on sentence-final punctuation (ignoring closing quotes)."""
+    return bool(_SENTENCE_FINAL.search(text))
 
 
 class SpeechChunker:
@@ -50,15 +86,23 @@ class SpeechChunker:
             chunk = self._try_pop()
             if chunk is None:
                 break
-            cleaned = clean_for_speech(chunk)
+            cleaned = self._clean(chunk)
             if cleaned:
                 self._emitted_any = True
                 out.append(cleaned)
         return out
 
+    def _clean(self, chunk: str) -> str:
+        cleaned = clean_for_speech(chunk)
+        if not self._emitted_any:
+            # A reply that opens on stray punctuation (a cut-off thought spilling into the
+            # answer) would make the synthesiser start with a pause or a click.
+            cleaned = _LEADING_JUNK.sub("", cleaned)
+        return cleaned
+
     def flush(self) -> str | None:
         """Emit any trailing text when the LLM stream ends."""
-        rem = clean_for_speech(self._buffer)
+        rem = self._clean(self._buffer)
         self._buffer = ""
         if rem:
             self._emitted_any = True
@@ -71,11 +115,14 @@ class SpeechChunker:
             return None
 
         # 1. Always split eagerly on sentence terminators once we have a few words.
-        m = _SENTENCE_END.search(buf)
-        if m and m.end() >= (8 if self._emitted_any else 6):
-            piece = buf[: m.end()]
-            self._buffer = buf[m.end() :]
-            return piece
+        #    Take the first terminator that leaves enough to say: a reply opening with a short
+        #    interjection ("Oh! ...", "Yes. ...") must not block the sentence after it.
+        min_end = 8 if self._emitted_any else 6
+        for m in _SENTENCE_END.finditer(buf):
+            if m.end() >= min_end:
+                piece = buf[: m.end()]
+                self._buffer = buf[m.end() :]
+                return piece
 
         # 2. For the VERY FIRST chunk (or long run-on sentences), split on clause punctuation.
         threshold = self._first_chunk_min_chars if not self._emitted_any else self._min_chars

@@ -28,7 +28,7 @@ class OrchestratorConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8765
     # Default avatar portrait shown in the UI and sent to the renderer on session start.
-    default_persona: str = "teacher"
+    default_persona: str = "dirk"
     # Eagerly dispatch first speakable clauses to TTS while LLM is still streaming.
     chunking_enabled: bool = True
     # Use WebRTC (H.264/Opus) when `aiortc` is installed for open-speaker browser AEC.
@@ -43,6 +43,9 @@ class OrchestratorConfig(BaseModel):
     vision_max_edge: int = 512
     # Run watermarked free-form Memory Dreaming when an idle session closes.
     auto_dream_on_close: bool = True
+    # Soft ceiling on characters spoken per reply. Generation stops at the first sentence end
+    # past it, so a character cannot monologue however its prompt is written. 0 disables.
+    max_spoken_chars: int = 280
 
 
 class HeylookConfig(BaseModel):
@@ -110,6 +113,10 @@ class VADConfig(BaseModel):
     barge_in_rms_multiplier: float = 2.4
     # Require sustained loud speech (ms) before aborting an active turn (ignores clicks/AEC onset pops)
     barge_in_min_speech_ms: int = 280
+    # Longest dip below the barge-in thresholds (ms) tolerated inside a building interruption
+    # before the count restarts: two Silero frames, enough to ride through a stop consonant.
+    # Without it, interrupting needed an unbroken run of loud frames.
+    barge_in_gap_ms: int = 64
     silero_onnx_path: str = ""
     silero_threshold: float = 0.5
     silero_barge_in_threshold: float = 0.85
@@ -191,10 +198,20 @@ class AppConfig(BaseModel):
     _explicit_fields: dict[str, set[str]] = PrivateAttr(default_factory=dict)
     _config_path: Path | None = PrivateAttr(default=None)
     _tuned_path: Path | None = PrivateAttr(default=None)
+    # section -> fields whose current value was supplied by the tuned overlay (never explicit ones).
+    _tuned_fields: dict[str, set[str]] = PrivateAttr(default_factory=dict)
 
     def is_explicit(self, section: str, field: str) -> bool:
         """True if `section.field` was explicitly set in the user's primary TOML."""
         return field in self._explicit_fields.get(section, set())
+
+    def tuned_fields(self) -> dict[str, set[str]]:
+        """Fields currently supplied by the tuned overlay, so a stale overlay can be undone."""
+        return {sec: set(keys) for sec, keys in self._tuned_fields.items()}
+
+    def set_tuned_fields(self, fields: dict[str, set[str]]) -> None:
+        """Replace the overlay provenance after the tuner rewrites or discards the overlay."""
+        self._tuned_fields = {sec: set(keys) for sec, keys in fields.items() if keys}
 
     @property
     def config_path(self) -> Path | None:
@@ -214,6 +231,7 @@ class AppConfig(BaseModel):
         copy._explicit_fields = {k: set(v) for k, v in self._explicit_fields.items()}
         copy._config_path = self._config_path
         copy._tuned_path = self._tuned_path
+        copy._tuned_fields = {k: set(v) for k, v in self._tuned_fields.items()}
         return copy
 
 
@@ -312,6 +330,11 @@ def load_config(
     cfg._explicit_fields = explicit
     cfg._config_path = chosen
     cfg._tuned_path = loaded_tuned_path
+    cfg._tuned_fields = {
+        sec: keys - explicit.get(sec, set())
+        for sec, keys in _extract_explicit_fields(tuned_raw).items()
+        if sec != "tune_meta" and keys - explicit.get(sec, set())
+    }
 
     # When stt/tts use `heylook_audio` without an explicit base_url, inherit heylook.base_url
     # rather than falling back to the standalone mlx-audio default port (8081).

@@ -241,10 +241,28 @@ body {
   min-height: 0;
   opacity: 0;
   transition: opacity 0.18s ease;
+  /* One clause at a time, never more than two lines, so the caption stays a subtitle
+     strip at the bottom edge instead of climbing over the face. */
+  text-align: center;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 .caption-overlay.visible {
   opacity: 1;
+}
+
+/* A problem the caller should see (failed reply, voice fallback): allowed to wrap fully. */
+.caption-overlay.notice {
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  text-align: left;
+  background: rgba(88, 28, 28, 0.9);
+  border: 1px solid rgba(248, 113, 113, 0.55);
 }
 
 .webcam-pip {
@@ -1175,5 +1193,314 @@ select:disabled {
   }
   .video-shell {
     max-height: 62dvh;
+  }
+}
+
+/* --- Character Workshop: sections, voice sources, save bar (web/js/workshop.js) --- */
+.workshop-editor-col {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ws-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.ws-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.ws-section-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ws-section .ws-portrait-row,
+.ws-section .co-create-row {
+  margin: 0;
+}
+
+.ws-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.ws-warn {
+  color: var(--amber);
+}
+
+.ws-optional {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--muted);
+  opacity: 0.85;
+}
+
+.ws-inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ws-inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ws-new-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+
+.ws-empty {
+  align-items: flex-start;
+}
+
+.ws-grid-2 {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+}
+
+.ws-voice-current {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+
+.ws-voice-current-text {
+  min-width: 0;
+}
+
+.ws-voice-current-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.ws-voice-current-value {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ws-voice-current-detail {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-voice-pending {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--amber);
+}
+
+.ws-source-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ws-source-tab {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.ws-source-tab:hover {
+  border-color: #3d4868;
+}
+
+.ws-source-tab input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ws-source-tab:has(input:checked) {
+  border-color: var(--blue);
+  background: rgba(96, 165, 250, 0.1);
+}
+
+.ws-source-tab:has(input:focus-visible) {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.ws-source-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ws-source-desc {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.ws-source-flag {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(110, 231, 183, 0.45);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.ws-source-flag.is-ready {
+  border-color: rgba(251, 191, 36, 0.45);
+  color: var(--amber);
+}
+
+.ws-voice-panel {
+  gap: 10px;
+}
+
+.ws-voice-panel .audition-audio {
+  margin-top: 0;
+}
+
+.ws-voice-onfile,
+.ws-voice-panel .ingest-voice-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.ws-voice-onfile {
+  border: 1px dashed var(--border);
+}
+
+.ws-voice-panel .ingest-voice-row {
+  border: 1px solid rgba(110, 231, 183, 0.45);
+}
+
+.ws-voice-onfile .btn,
+.ws-voice-panel .ingest-voice-row .btn {
+  align-self: flex-start;
+}
+
+.ws-save-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 4px -16px -14px;
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 14px 14px;
+}
+
+.ws-save-bar .btn-primary {
+  min-width: 96px;
+}
+
+.ws-dirty {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--amber);
+}
+
+.ws-status {
+  flex: 1;
+  min-width: 160px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.ws-status:empty {
+  display: none;
+}
+
+.ws-status.is-busy {
+  color: var(--blue);
+}
+
+.ws-status.is-ok {
+  color: var(--accent);
+}
+
+.ws-status.is-warn {
+  color: var(--amber);
+}
+
+.ws-status.is-error {
+  color: var(--danger);
+}
+
+.ws-version-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ws-version-note {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.file-btn.is-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (max-width: 920px) {
+  .ws-source-tabs,
+  .ws-grid-2 {
+    grid-template-columns: 1fr;
   }
 }

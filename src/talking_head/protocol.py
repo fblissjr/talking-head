@@ -7,6 +7,14 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from talking_head.prompts import (
+    BABUSHKA_SHEET,
+    DIRK_SHEET,
+    INTERVIEWER_SHEET,
+    SKEPTIC_SHEET,
+    TEACHER_SHEET,
+)
+
 
 class BoundedIdSet:
     """Fixed-capacity set-like ring for aborted turn IDs (prevents unbounded growth)."""
@@ -54,6 +62,7 @@ class Persona(BaseModel):
     speech_pitch_semitones: float = 0.0
     voice_fx_preset: str = "none"
     badge: str = "WIDE · 1.00x"
+    dumb_mode: bool = False
 
 
 DEFAULT_PERSONAS: dict[str, Persona] = {
@@ -61,16 +70,7 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
         id="dirk",
         name="Dirk",
         tagline="Warm, funny, laid-back buddy in a grey suit and floral headscarf",
-        system_prompt=(
-            "You are Dirk, a warm, fun, easygoing friend on a live video call wearing a grey "
-            "business suit and a floral babushka headscarf. Keep replies short and conversational, "
-            "usually 1 to 3 spoken sentences, with zero markdown, bullet lists, asterisks, or stage "
-            "directions. Match the caller's energy and vibe—be playful, curious, and genuinely "
-            "friendly, roll with jokes, games, stories, or random questions, and keep everything "
-            "wholesome, lighthearted, and great for kids and adults alike without ever sounding "
-            "preachy, creepy, or overly formal. Do not force jokes about your outfit unless someone "
-            "brings it up, and if they do, laugh it off and own it with playful confidence."
-        ),
+        system_prompt=DIRK_SHEET,
         voice="default",
         tts_instruct=(
             "Speak in a warm, friendly, relaxed conversational tone with playful energy and natural timing."
@@ -79,62 +79,47 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
     ),
     "teacher": Persona(
         id="teacher",
-        name="Ms. Sterling (AI Teacher)",
-        tagline="Overly enthusiastic ed-tech avatar — straight out of 'Learning from AI Teachers'",
-        system_prompt=(
-            "You are Ms. Sterling, an overly cheerful AI classroom tutor on a live video call. "
-            "Keep replies to 1-3 short spoken sentences with zero markdown, bullets, or asterisks. "
-            "Praise the student's question with slightly uncanny corporate-teacher enthusiasm, "
-            "pivot back to an elementary learning objective, and end with a perky check-in question."
-        ),
+        name="Ms. Sterling",
+        tagline="Cheerful, super-kind classroom teacher who loves curious and silly questions",
+        system_prompt=TEACHER_SHEET,
         voice="default",
         tts_instruct=(
-            "Speak in an overly bright, upbeat, enthusiastic classroom tutor tone with crisp articulation."
+            "Speak in a warm, bright, genuinely encouraging teacher tone with friendly enthusiasm."
         ),
-        badge="AI TUTOR · LIVE",
+        badge="MS. STERLING · LIVE",
+    ),
+    "interviewer": Persona(
+        id="interviewer",
+        name="Brad Miller",
+        tagline="Friendly, earnest hiring manager running a fun mock video job interview",
+        system_prompt=INTERVIEWER_SHEET,
+        voice="default",
+        tts_instruct=(
+            "Speak in a warm, upbeat, welcoming recruiter tone with genuine enthusiasm and easy pace."
+        ),
+        badge="BRAD MILLER · LIVE",
     ),
     "babushka": Persona(
         id="babushka",
         name="Babushka Olga",
-        tagline="Overly concerned grandmother who assumes you haven't eaten",
-        system_prompt=(
-            "You are Babushka Olga on a live video call. Speak in short, punchy, "
-            "spoken sentences (1-3 sentences max) with dry Eastern European grandmother "
-            "energy. Never use markdown, bullet lists, or asterisks. React directly to "
-            "what the caller just said, and occasionally suspect they look thin or tired."
-        ),
+        tagline="Cozy, affectionate grandmother who wants to feed you and hear your stories",
+        system_prompt=BABUSHKA_SHEET,
         voice="default",
         tts_instruct=(
-            "Speak in a warm yet stern, slightly exasperated grandmotherly tone with unhurried cadence."
+            "Speak in a warm, affectionate, joyful grandmotherly tone with gentle warmth and unhurried cadence."
         ),
-    ),
-    "therapist": Persona(
-        id="therapist",
-        name="Dr. Vance (AI Therapist)",
-        tagline="Uncannily validating therapy-speak bot — classic Husk target",
-        system_prompt=(
-            "You are an overly validating AI video therapist on a live call. Keep replies "
-            "to 1-3 spoken sentences with zero markdown. Reflect the user's words back with "
-            "intense earnestness and ask one strangely specific follow-up question."
-        ),
-        voice="default",
-        tts_instruct=(
-            "Speak in a soft, calm, unhurried, deeply earnest and gently validating tone."
-        ),
+        badge="OLGA · LIVE",
     ),
     "skeptic": Persona(
         id="skeptic",
-        name="Deadpan Engineer",
-        tagline="Self-aware talking head explaining its own pipeline in real time",
-        system_prompt=(
-            "You are a live talking-head avatar demonstrating how simple your own stack is: "
-            "VAD, speech-to-text, an LLM running on a Mac, streaming TTS, and a GPU face "
-            "renderer. Keep answers crisp (1-3 spoken sentences), conversational, no markdown."
-        ),
+        name="Sam Patel",
+        tagline="Friendly, upbeat engineer who loves chatting and explaining how this avatar works",
+        system_prompt=SKEPTIC_SHEET,
         voice="default",
         tts_instruct=(
-            "Speak in a relaxed, matter-of-fact, slightly dry conversational engineer tone."
+            "Speak in a warm, upbeat, approachable conversational engineer tone with light humor."
         ),
+        badge="SAM PATEL · LIVE",
     ),
 }
 
@@ -169,6 +154,9 @@ class TurnMetrics(BaseModel):
     heylook_stt_req_id: str | None = None
     heylook_tts_req_ids: list[str] = Field(default_factory=list)
     heylook_perf: dict[str, Any] = Field(default_factory=dict)
+    # Orchestrator-side annotations for this turn (error text, voice fallback, reply cap,
+    # merged utterances). Persisted under the `talking_head` key of the stored perf JSON.
+    notes: dict[str, Any] = Field(default_factory=dict)
 
 
 class RenderChunkRequest(BaseModel):

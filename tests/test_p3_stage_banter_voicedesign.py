@@ -252,12 +252,12 @@ def test_ws_banter_soundboard_and_fts5_telemetry(tmp_path: Path) -> None:
     with TestClient(app) as client:
         chars = client.get("/api/characters").json()["characters"]
         assert len(chars) >= 2
-        partner = next(c for c in chars if c["slug"] != "teacher")
 
         with client.websocket_connect("/ws/session") as ws:
             ready = ws.receive_json()
             assert ready["type"] == "session_ready"
             host_slug = ready["persona"]["id"]
+            partner = next(c for c in chars if c["slug"] != host_slug)
 
             # Soundboard event broadcast
             ws.send_json({"type": "soundboard_sfx", "sfx": "rimshot", "react": False})

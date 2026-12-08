@@ -482,6 +482,7 @@ def build_messages_payload(
     include_thinking: bool = True,
     include_thinking_budget: bool = True,
     include_layer_contrast: bool = True,
+    allow_images: bool = True,
 ) -> dict[str, Any]:
     """Construct a schema-valid heylookitsanllm POST /v1/messages body.
 
@@ -493,7 +494,18 @@ def build_messages_payload(
     wire_messages: list[dict[str, Any]] = []
     for idx, msg in enumerate(messages):
         is_last_user = idx == len(messages) - 1 and msg["role"] == "user"
-        if is_last_user and image_b64:
+        # An earlier user message may carry the camera frame it was sent with (`image_b64`).
+        # Re-sending it in place keeps the request's image set, and so heylook's prefix-cache
+        # key, the same from turn to turn until a new frame replaces it.
+        msg_image = image_b64 if (is_last_user and image_b64) else None
+        if (
+            msg_image is None
+            and allow_images
+            and msg["role"] == "user"
+            and isinstance(msg.get("content"), str)
+        ):
+            msg_image = msg.get("image_b64") or None
+        if msg_image:
             wire_messages.append(
                 {
                     "role": "user",
@@ -503,7 +515,7 @@ def build_messages_payload(
                             "source": {
                                 "type": "base64",
                                 "media_type": image_media_type,
-                                "data": image_b64,
+                                "data": msg_image,
                             },
                         },
                         {"type": "text", "text": msg["content"]},
@@ -970,6 +982,7 @@ class HeylookMessagesClient:
             include_thinking=(meta.supports_thinking if meta is not None else True),
             include_thinking_budget=(meta.supports_thinking_budget if meta is not None else True),
             include_layer_contrast=(meta.supports_layer_contrast if meta is not None else False),
+            allow_images=(meta.supports_vision if meta is not None else True),
         )
 
         # Fresh per-request X-Request-ID enables DELETE /v1/requests/{id} and /reasoning-end.
@@ -994,6 +1007,11 @@ class HeylookMessagesClient:
                     "Accept": "text/event-stream",
                     "X-Request-ID": client_req_id,
                 },
+                # Read per request, not at construction: startup can drop a stale tuned
+                # overlay (and with it this value) after the client already exists.
+                timeout=httpx.Timeout(
+                    connect=5.0, read=float(self._cfg.timeout_seconds), write=10.0, pool=5.0
+                ),
             ) as resp:
                 if resp.status_code == 503 and attempt + 1 < max_attempts:
                     body = (await resp.aread()).decode("utf-8", errors="replace")
@@ -1208,26 +1226,26 @@ class MockHeylookClient:
             else ""
         )
         prompt_l = system_prompt.lower()
-        if "ms. sterling" in prompt_l or "classroom tutor" in prompt_l:
+        if "ms. sterling" in prompt_l or "classroom teacher" in prompt_l:
             reply = (
-                f"Wow, what a fantastic question about '{last_user}'!{vision_note} "
-                "Let's unpack that together using our growth mindset—what do you think comes next?"
+                f"Ooh, what a fun question about '{last_user}'!{vision_note} "
+                "Let's explore that together—what's your favorite guess so far?"
             )
         elif "babushka" in prompt_l:
             reply = (
-                f"Oh, you say '{last_user}', yes? Look at you, sitting by that bright screen "
-                f"like a pale Turnip instead of eating soup.{vision_note} Tell Babushka why you are still awake."
+                f"Hello, sweetheart! You say '{last_user}', yes?{vision_note} "
+                "Tell Babushka more after you grab nice warm tea!"
             )
-        elif "therapist" in prompt_l:
+        elif "brad miller" in prompt_l or "job interview" in prompt_l:
             reply = (
-                f"I hear how deeply '{last_user}' is resonating in your body right now.{vision_note} "
-                "Let us pause and sit with that feeling—what color would you say it is?"
+                f"Awesome answer on '{last_user}'—putting a gold star right next to that!{vision_note} "
+                "Now tell me, what would you bring to the breakroom on day one?"
             )
         else:
             reply = (
-                f"You just said '{last_user}', which went straight from audio to text to a local LLM, "
-                f"and now these words are being chunked into TTS and painted onto my face.{vision_note} "
-                "That really is the whole trick."
+                f"Haha, '{last_user}' went straight from audio to text to my Mac model, "
+                f"and now I'm speaking it back to you.{vision_note} "
+                "Pretty fun setup, right?"
             )
 
         words = reply.split(" ")

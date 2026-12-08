@@ -30,6 +30,7 @@ from talking_head.db import BlobStore, Database, Repository
 from talking_head.orchestrator.app import create_orchestrator_app
 from talking_head.orchestrator.dreamer import MemoryDreamer
 from talking_head.orchestrator.turn_manager import TurnManager
+from talking_head.prompts import CHARACTER_DRAFT_MIN_TOKENS
 from talking_head.protocol import TurnMetrics
 from talking_head.renderer.flashhead_backend import FlashHeadLiteBackend
 from talking_head.renderer.mock_backend import MockAvatarBackend
@@ -664,7 +665,7 @@ def test_workshop_draft_uses_heylook_config_and_voice_design_clamps_by_model_pol
         r_draft = client.post("/api/workshop/draft", json={"idea": "Calm lighthouse keeper"})
         assert r_draft.status_code == 200
         assert draft_calls[-1]["temperature"] == pytest.approx(0.73)
-        assert draft_calls[-1]["max_tokens"] == 480
+        assert draft_calls[-1]["max_tokens"] == CHARACTER_DRAFT_MIN_TOKENS
 
         r_vd = client.post(
             "/api/characters/dirk/voice-design",
@@ -967,3 +968,150 @@ def test_media_sync_bridge_abort_without_turn_id_blocks_trailing_frames() -> Non
         )
     )
     assert bridge.queued_audio_packets == 0
+
+
+def test_default_personas_friendly_named_no_therapist_and_dirk_default(tmp_path: Path) -> None:
+    from talking_head.config import OrchestratorConfig
+    from talking_head.protocol import DEFAULT_PERSONAS
+
+    assert OrchestratorConfig().default_persona == "dirk"
+    assert "therapist" not in DEFAULT_PERSONAS
+    assert "interviewer" in DEFAULT_PERSONAS
+    assert DEFAULT_PERSONAS["interviewer"].name == "Brad Miller"
+    for slug, persona in DEFAULT_PERSONAS.items():
+        assert "(AI " not in persona.name, slug
+        assert persona.name != "Deadpan Engineer", slug
+
+    db = Database(tmp_path / "talking_head.db")
+    db.migrate()
+    blobs = BlobStore(tmp_path, db)
+    repo = Repository(db, blobs)
+    try:
+        repo.seed_defaults()
+        # Simulate a legacy database that still has an active built-in therapist character,
+        # plus one user-edited character whose active version must NOT be overwritten.
+        with db.write_tx() as conn:
+            conn.execute(
+                "INSERT INTO characters(id, slug, display_name, active_version_id, is_builtin, tags_json, memory_enabled, row_version, created_at, updated_at) "
+                "VALUES ('therapist', 'therapist', 'Dr. Vance (AI Therapist)', 'ver-therapist-1', 1, '[\"builtin\"]', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO character_inputs(id, character_id, input_kind, raw_idea_text, created_at) "
+                "VALUES ('in-therapist-builtin', 'therapist', 'builtin', 'legacy', '2026-01-01T00:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO character_versions(id, character_id, version_num, source_input_id, change_note, name, tagline, badge, system_prompt, voice_mode, voice_id, engine_overrides_json, created_at) "
+                "VALUES ('ver-therapist-1', 'therapist', 1, 'in-therapist-builtin', 'Seeded built-in persona', 'Dr. Vance (AI Therapist)', 'legacy', 'THERAPIST', 'You are Dr. Vance.', 'custom_voice', 'default', '{}', '2026-01-01T00:00:00Z')"
+            )
+        dirk = repo.get_character("dirk")
+        assert dirk is not None
+        repo.patch_character(
+            dirk["id"],
+            row_version=dirk["row_version"],
+            updates={"system_prompt": "Custom Dirk kept untouched"},
+        )
+
+        repo.seed_defaults()
+
+        active = {c["slug"]: c for c in repo.list_characters()}
+        assert "therapist" not in active
+        assert "interviewer" in active
+        assert active["interviewer"]["display_name"] == "Brad Miller"
+        assert active["dirk"]["active_version"]["system_prompt"] == "Custom Dirk kept untouched"
+        assert active["skeptic"]["display_name"] == "Sam Patel"
+    finally:
+        db.close()
+
+
+def test_dumb_mode_modifies_prompt_and_llm_runtime_knobs(tmp_path: Path) -> None:
+    from talking_head.prompts import DUMB_AI_MODE_RULES, VOICE_CALL_RULES, build_system_prompt
+
+    normal_prompt = build_system_prompt("You are Ms. Sterling.")
+    dumb_prompt = build_system_prompt("You are Ms. Sterling.", dumb_mode=True)
+    assert DUMB_AI_MODE_RULES not in normal_prompt
+    assert DUMB_AI_MODE_RULES in dumb_prompt
+    assert dumb_prompt.index(DUMB_AI_MODE_RULES) < dumb_prompt.index(VOICE_CALL_RULES)
+
+    async def _run_mgr() -> None:
+        calls: list[dict[str, Any]] = []
+
+        class _SpyLLM:
+            async def stream_turn(self, **kwargs: Any) -> AsyncIterator[LLMStreamEvent]:
+                calls.append(kwargs)
+                yield LLMStreamEvent(kind="text", text="Seven comes after Tuesday!")
+                yield LLMStreamEvent(kind="usage", usage={})
+
+            async def abort_request(self, _req_id: str) -> None:
+                return None
+
+            async def aclose(self) -> None:
+                return None
+
+        renderer = InProcessRendererClient(MockAvatarBackend())
+        await renderer.connect(lambda _ev: asyncio.sleep(0))
+        mgr = TurnManager(
+            llm=_SpyLLM(),  # type: ignore[arg-type]
+            stt=MockSTTClient(),
+            tts=MockTTSClient(),
+            renderer=renderer,
+            emit=lambda _ev: asyncio.sleep(0),
+            thinking_enabled=True,
+            reasoning_effort="medium",
+            layer_contrast=0.65,
+            temperature=0.7,
+            dumb_mode=True,
+        )
+        await mgr.start_text_turn("What comes after Tuesday?")
+        await mgr.wait_active_turn()
+        await renderer.aclose()
+
+        assert len(calls) == 1
+        assert DUMB_AI_MODE_RULES in calls[0]["system_prompt"]
+        assert calls[0]["thinking_enabled"] is False
+        assert calls[0]["reasoning_effort"] is None
+        assert calls[0]["layer_contrast"] is None
+        assert calls[0]["temperature"] >= 1.05
+
+    asyncio.run(_run_mgr())
+
+    cfg = AppConfig().with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    with TestClient(app) as client:
+        interviewer = client.get("/api/characters/interviewer").json()
+        patched = client.patch(
+            f"/api/characters/{interviewer['id']}",
+            json={"row_version": interviewer["row_version"], "dumb_mode": True},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["active_version"]["extras"]["dumb_mode"] is True
+
+        with client.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+            assert ready["persona"]["id"] == "dirk"
+            assert ready["dumb_mode"] is False
+
+            # Switching to a character saved with dumb_mode=True enables it automatically
+            ws.send_json({"type": "set_config", "character_id": "interviewer"})
+            for _ in range(30):
+                ev = ws.receive_json()
+                if ev.get("type") == "config_updated":
+                    assert ev["persona"]["id"] == "interviewer"
+                    assert ev["dumb_mode"] is True
+                    break
+
+            # Live session toggle turns Dumb AI ON and carries across character switches
+            ws.send_json({"type": "set_config", "dumb_mode": True})
+            for _ in range(30):
+                ev = ws.receive_json()
+                if ev.get("type") == "config_updated":
+                    assert ev["dumb_mode"] is True
+                    break
+
+            ws.send_json({"type": "set_config", "character_id": "teacher"})
+            for _ in range(30):
+                ev = ws.receive_json()
+                if ev.get("type") == "config_updated":
+                    assert ev["persona"]["id"] == "teacher"
+                    assert ev["dumb_mode"] is True
+                    break

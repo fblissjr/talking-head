@@ -73,6 +73,9 @@
           <button class="btn btn-ghost" id="mute-btn" type="button">
             Audio: ON
           </button>
+          <button class="btn btn-ghost" id="dumb-mode-btn" type="button" title="Make any character play a clueless, gullible HuskIRL-style comedy AI">
+            Dumb AI: OFF
+          </button>
           <button class="btn btn-ghost" id="clear-btn" type="button">
             Clear Memory
           </button>
@@ -110,157 +113,363 @@
         <div class="workshop-grid-col">
           <div class="card">
             <div class="card-head">
-              <h2>Cast Library</h2>
-              <button class="btn btn-primary btn-sm" id="ws-new-btn" type="button">+ New Character</button>
+              <h2>Characters</h2>
+              <button class="btn btn-primary btn-sm" id="ws-new-btn" type="button">New character</button>
             </div>
+            <form class="ws-new-form hidden" id="ws-new-form" autocomplete="off">
+              <label class="field">
+                <span>Name</span>
+                <input type="text" id="ws-new-name" maxlength="60" placeholder="Captain Ember" />
+              </label>
+              <label class="field">
+                <span>Who are they? <em class="ws-optional">optional</em></span>
+                <textarea id="ws-new-idea" rows="3" placeholder="A cheerful pirate astrophysicist who answers bedtime questions"></textarea>
+              </label>
+              <p class="ws-hint">
+                With a description, the language model writes a first draft of the personality, greeting and
+                speaking style. You can change all of it afterwards.
+              </p>
+              <div class="ws-inline-actions">
+                <button class="btn btn-primary btn-sm" id="ws-new-create-btn" type="submit">Create</button>
+                <button class="btn btn-ghost btn-sm" id="ws-new-cancel-btn" type="button">Cancel</button>
+              </div>
+              <span class="ws-status" id="ws-new-status" role="status"></span>
+            </form>
             <div class="char-grid" id="ws-grid"></div>
           </div>
         </div>
 
         <div class="workshop-editor-col">
-          <div class="card">
+          <div class="card ws-empty hidden" id="ws-empty-state">
+            <h2>No character selected</h2>
+            <p class="ws-hint">Pick a character on the left to edit it, or press "New character" to make one.</p>
+          </div>
+
+          <div class="card" id="ws-editor-card">
             <div class="card-head">
               <div>
                 <h2 id="ws-char-title">Character Workshop</h2>
-                <div class="mono muted" id="ws-char-meta">Select a character</div>
+                <div class="muted" id="ws-char-meta">Select a character</div>
               </div>
               <div class="drawer-actions">
                 <button class="btn btn-danger btn-sm hidden" id="ws-delete-btn" type="button">Delete</button>
-                <button class="btn btn-ghost btn-sm" id="ws-export-btn" type="button">Export TOML</button>
-                <button class="btn btn-primary btn-sm" id="ws-call-now-btn" type="button">Call Now</button>
-              </div>
-            </div>
-
-            <div class="ws-portrait-row">
-              <img id="ws-portrait-preview" class="ws-portrait-preview hidden" alt="Character portrait preview" />
-              <div class="ws-portrait-actions">
-                <div class="drawer-actions">
-                  <label class="btn btn-ghost btn-sm file-btn">
-                    Import MP4 / Audio / Photo
-                    <input type="file" id="ws-media-input" accept="video/*,audio/*,image/*" hidden />
-                  </label>
-                  <select id="ws-framing-select" class="env-select" title="Portrait crop framing (original full_frame is always preserved)">
-                    <option value="head_shoulders">Head &amp; Shoulders (FlashHead)</option>
-                    <option value="upper_body">Upper Body (Gestures)</option>
-                    <option value="full_frame">Full Frame (Full Body)</option>
-                  </select>
-                  <label class="btn btn-ghost btn-sm file-btn">
-                    Quick Photo
-                    <input type="file" id="ws-portrait-input" accept="image/*" hidden />
-                  </label>
-                </div>
-                <span class="mono muted" id="ws-status">ready</span>
-              </div>
-            </div>
-
-            <div class="wire-block hidden" id="ws-ingest-panel">
-              <div class="wire-title">Extracted Candidates (Framing Non-Destructive)</div>
-              <div class="ingest-strip" id="ws-ingest-candidates"></div>
-              <div class="ingest-voice-row hidden" id="ws-ingest-voice-row">
-                <span class="mono muted" id="ws-voice-clip-info">--</span>
-                <button class="btn btn-primary btn-sm" id="ws-clone-voice-btn" type="button">Register Cloned Voice</button>
-              </div>
-            </div>
-
-            <div class="co-create-row">
-              <input type="text" id="ws-idea-input" placeholder="Co-Create idea (e.g. 'Cheery pirate astrophysicist for bedtime Q&A')..." />
-              <button class="btn btn-ghost btn-sm" id="ws-draft-btn" type="button">Draft with LLM</button>
-            </div>
-
-            <div class="control-primary-grid control-primary-grid-4">
-              <label class="field">
-                <span>Name</span>
-                <input type="text" id="ws-name" />
-              </label>
-              <label class="field">
-                <span>Badge</span>
-                <input type="text" id="ws-badge" />
-              </label>
-              <label class="field">
-                <span>Voice Mode</span>
-                <select id="ws-voice-mode">
-                  <option value="custom_voice">custom_voice</option>
-                  <option value="cloned_voice">cloned_voice</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Voice ID</span>
-                <input type="text" id="ws-voice-id" placeholder="default / ryan / serena..." />
-              </label>
-            </div>
-
-            <div class="control-primary-grid" style="grid-template-columns: 2fr 1fr 1fr 1fr;">
-              <label class="field">
-                <span>Tagline</span>
-                <input type="text" id="ws-tagline" />
-              </label>
-              <label class="field">
-                <span>Speed (0.75–1.35x)</span>
-                <input type="number" id="ws-speed" min="0.75" max="1.35" step="0.05" value="1.0" />
-              </label>
-              <label class="field">
-                <span>Pitch (st)</span>
-                <input type="number" id="ws-pitch" min="-6" max="6" step="0.5" value="0" />
-              </label>
-              <label class="field">
-                <span>Voice FX</span>
-                <select id="ws-voice-fx">
-                  <option value="none">none</option>
-                  <option value="warm">warm</option>
-                  <option value="radio">radio</option>
-                  <option value="robot">robot</option>
-                  <option value="phone">phone</option>
-                  <option value="whisper">whisper</option>
-                </select>
-              </label>
-            </div>
-
-            <label class="field">
-              <span>Call Greeting</span>
-              <input type="text" id="ws-greeting" placeholder="What they say when picking up..." />
-            </label>
-
-            <label class="field">
-              <span>TTS Voice Style / Emotion (instruct)</span>
-              <input type="text" id="ws-tts-instruct" maxlength="512" />
-            </label>
-
-            <label class="field">
-              <span>System Prompt</span>
-              <textarea id="ws-system-prompt" rows="5"></textarea>
-            </label>
-
-            <div class="drawer-actions">
-              <button class="btn btn-primary" id="ws-save-btn" type="button">Save New Version</button>
-              <button class="btn btn-ghost" id="ws-audition-btn" type="button">Audition Voice</button>
-              <button class="btn btn-ghost" id="ws-voice-preview-btn" type="button" title="Preview VoiceDesign instruct without changing the saved character">Preview VoiceDesign</button>
-              <button class="btn btn-ghost" id="ws-voice-design-btn" type="button" title="Synthesize via VoiceDesign instruct and lock speaker onto Base">Design &amp; Lock Voice</button>
-            </div>
-            <audio id="ws-audition-audio" controls playsinline class="audition-audio hidden"></audio>
-
-            <div class="wire-block">
-              <div class="wire-title-row">
-                <div class="wire-title">Caller Memories (Injected into Prompt)</div>
                 <button
                   class="btn btn-ghost btn-sm"
-                  id="ws-dream-btn"
+                  id="ws-export-btn"
                   type="button"
-                  title="Extract durable caller memories from recent conversations when idle"
+                  title="Write this character to a folder you can copy to another machine"
                 >
-                  Dream Memories
+                  Export
                 </button>
-              </div>
-              <div class="memories-list" id="ws-memories-list"></div>
-              <div class="memory-add-row">
-                <input type="text" id="ws-memory-input" placeholder="Remember a fact about the active caller profile..." />
-                <button class="btn btn-ghost btn-sm" id="ws-memory-add-btn" type="button">+ Add</button>
+                <button
+                  class="btn btn-primary btn-sm"
+                  id="ws-call-now-btn"
+                  type="button"
+                  title="Start a call with the saved version of this character"
+                >
+                  Call now
+                </button>
               </div>
             </div>
 
-            <div class="wire-block">
-              <div class="wire-title">Version Lineage (Immutable Snapshots)</div>
-              <div class="versions-list" id="ws-versions-list"></div>
+            <!-- Look -->
+            <div class="ws-section">
+              <div class="ws-section-head">
+                <h3>Look</h3>
+                <span class="ws-hint">The portrait that is animated during a call.</span>
+              </div>
+              <div class="ws-portrait-row">
+                <img id="ws-portrait-preview" class="ws-portrait-preview hidden" alt="Character portrait preview" />
+                <div class="ws-portrait-actions">
+                  <div class="ws-inline-actions">
+                    <label class="btn btn-ghost btn-sm file-btn" title="Use this exact image as the portrait">
+                      Upload a photo
+                      <input type="file" id="ws-portrait-input" accept="image/*" hidden />
+                    </label>
+                    <label
+                      class="btn btn-ghost btn-sm file-btn"
+                      title="Finds the clearest face frames in a video or photo. A video with speech also yields a recording you can clone the voice from."
+                    >
+                      Import from a video
+                      <input type="file" id="ws-media-input" accept="video/*,image/*" hidden />
+                    </label>
+                    <label class="ws-inline-field">
+                      <span>Crop</span>
+                      <select
+                        id="ws-framing-select"
+                        class="env-select"
+                        title="How tightly imported frames are cropped. The uncropped frame is always kept too."
+                      >
+                        <option value="head_shoulders">Head and shoulders</option>
+                        <option value="upper_body">Upper body</option>
+                        <option value="full_frame">Whole frame</option>
+                      </select>
+                    </label>
+                  </div>
+                  <span class="ws-hint">A new portrait is kept when you press Save.</span>
+                </div>
+              </div>
+              <div class="wire-block hidden" id="ws-ingest-panel">
+                <div class="wire-title">Portraits found in your file: pick one</div>
+                <div class="ingest-strip" id="ws-ingest-candidates"></div>
+              </div>
             </div>
+
+            <!-- Personality -->
+            <div class="ws-section">
+              <div class="ws-section-head">
+                <h3>Personality</h3>
+                <span class="ws-hint">Who they are and how they talk.</span>
+              </div>
+              <div class="co-create-row">
+                <input
+                  type="text"
+                  id="ws-idea-input"
+                  placeholder="Describe a direction, e.g. 'grumpy lighthouse keeper who loves riddles'"
+                />
+                <button class="btn btn-ghost btn-sm" id="ws-draft-btn" type="button">Draft with AI</button>
+              </div>
+              <p class="ws-hint">
+                Drafting rewrites the fields below from your description. Nothing is saved until you press Save.
+              </p>
+              <div class="control-primary-grid">
+                <label class="field">
+                  <span>Name</span>
+                  <input type="text" id="ws-name" />
+                </label>
+                <label class="field">
+                  <span>Tagline</span>
+                  <input type="text" id="ws-tagline" />
+                </label>
+                <label class="field">
+                  <span>Badge <em class="ws-optional">shown on the video</em></span>
+                  <input type="text" id="ws-badge" />
+                </label>
+              </div>
+              <label class="field">
+                <span>Greeting</span>
+                <input type="text" id="ws-greeting" placeholder="What they say when they pick up" />
+              </label>
+              <label class="field">
+                <span>Personality and instructions</span>
+                <textarea id="ws-system-prompt" rows="6"></textarea>
+              </label>
+              <label class="toggle" title="Turns on the clueless, gullible HuskIRL-style comedy AI preset whenever you call this character">
+                <input type="checkbox" id="ws-dumb-mode" />
+                <span>Dumb AI mode (goofy, gullible comedy bot)</span>
+              </label>
+            </div>
+
+            <!-- Voice -->
+            <div class="ws-section" id="ws-voice-section">
+              <div class="ws-section-head">
+                <h3>Voice</h3>
+                <span class="ws-hint">How they sound. There are three ways to set it; pick one.</span>
+              </div>
+
+              <div class="ws-voice-current">
+                <div class="ws-voice-current-text">
+                  <div class="ws-voice-current-label">Current voice</div>
+                  <div class="ws-voice-current-value" id="ws-voice-summary">--</div>
+                  <div class="ws-voice-current-detail" id="ws-voice-detail"></div>
+                  <div class="ws-voice-pending hidden" id="ws-voice-pending"></div>
+                </div>
+                <button
+                  class="btn btn-ghost btn-sm"
+                  id="ws-audition-btn"
+                  type="button"
+                  title="Speaks the greeting the way a call would"
+                >
+                  Test voice
+                </button>
+              </div>
+              <audio id="ws-audition-audio" controls playsinline class="audition-audio hidden"></audio>
+
+              <div class="ws-source-tabs" role="radiogroup" aria-label="Voice source">
+                <label class="ws-source-tab">
+                  <input type="radio" name="ws-voice-source" value="builtin" id="ws-source-builtin" />
+                  <span class="ws-source-name">Built-in voice</span>
+                  <span class="ws-source-desc">Pick a ready-made speaker. The quickest option.</span>
+                  <span class="ws-source-flag hidden" id="ws-source-flag-builtin">In use</span>
+                </label>
+                <label class="ws-source-tab">
+                  <input type="radio" name="ws-voice-source" value="clone" id="ws-source-clone" />
+                  <span class="ws-source-name">Clone from a recording</span>
+                  <span class="ws-source-desc">Copy a real person's voice from a short clip.</span>
+                  <span class="ws-source-flag hidden" id="ws-source-flag-clone">In use</span>
+                </label>
+                <label class="ws-source-tab">
+                  <input type="radio" name="ws-voice-source" value="design" id="ws-source-design" />
+                  <span class="ws-source-name">Design from a description</span>
+                  <span class="ws-source-desc">Describe a voice in words and have one invented.</span>
+                  <span class="ws-source-flag hidden" id="ws-source-flag-design">In use</span>
+                </label>
+              </div>
+
+              <div class="wire-block ws-voice-panel" id="ws-voice-panel-builtin">
+                <p class="ws-hint">
+                  The speech model comes with a set of speakers. Choose one and, if you like, describe how lines
+                  should be delivered. Your choice is kept when you press Save.
+                </p>
+                <div class="control-primary-grid ws-grid-2">
+                  <label class="field">
+                    <span>Speaker</span>
+                    <select id="ws-voice-speaker"></select>
+                  </label>
+                  <label class="field" id="ws-style-field">
+                    <span>Speaking style <em class="ws-optional">optional</em></span>
+                    <input
+                      type="text"
+                      id="ws-tts-instruct"
+                      maxlength="512"
+                      placeholder="Warm and unhurried, with a dry sense of humour"
+                    />
+                  </label>
+                </div>
+                <p class="ws-hint ws-warn hidden" id="ws-builtin-note"></p>
+              </div>
+
+              <div class="wire-block ws-voice-panel hidden" id="ws-voice-panel-clone">
+                <p class="ws-hint">
+                  Give the speech model a short recording of one person talking and the character speaks in that
+                  voice. Clear speech with no music or other voices works best.
+                </p>
+                <p class="ws-hint ws-warn hidden" id="ws-clone-unavailable"></p>
+                <div class="ws-voice-onfile hidden" id="ws-clone-onfile">
+                  <span id="ws-clone-onfile-text"></span>
+                  <audio id="ws-clone-onfile-audio" controls playsinline preload="none" class="audition-audio"></audio>
+                  <button class="btn btn-primary btn-sm hidden" id="ws-clone-switch-btn" type="button">
+                    Use this recorded voice
+                  </button>
+                </div>
+                <div class="ws-inline-actions">
+                  <label class="btn btn-ghost btn-sm file-btn" id="ws-clone-file-label">
+                    Choose a recording
+                    <input type="file" id="ws-clone-file-input" accept="audio/*,video/*" hidden />
+                  </label>
+                  <span class="ws-hint">An audio file, or a video with speech in it.</span>
+                </div>
+                <div class="ingest-voice-row hidden" id="ws-ingest-voice-row">
+                  <span class="ws-hint" id="ws-voice-clip-info">--</span>
+                  <audio id="ws-clone-pending-audio" controls playsinline preload="none" class="audition-audio"></audio>
+                  <button class="btn btn-primary btn-sm" id="ws-clone-voice-btn" type="button">
+                    Use this recording as the voice
+                  </button>
+                </div>
+              </div>
+
+              <div class="wire-block ws-voice-panel hidden" id="ws-voice-panel-design">
+                <p class="ws-hint">
+                  Describe the voice you want and the speech model invents one. Generate a sample and listen; each
+                  new sample is a different take. Keeping a sample makes it this character's voice.
+                </p>
+                <p class="ws-hint ws-warn hidden" id="ws-design-unavailable"></p>
+                <div class="ws-voice-onfile hidden" id="ws-design-onfile">
+                  <span id="ws-design-onfile-text"></span>
+                  <audio id="ws-design-onfile-audio" controls playsinline preload="none" class="audition-audio"></audio>
+                  <button class="btn btn-primary btn-sm hidden" id="ws-design-switch-btn" type="button">
+                    Use this designed voice
+                  </button>
+                </div>
+                <label class="field">
+                  <span>Voice description</span>
+                  <input
+                    type="text"
+                    id="ws-voice-desc"
+                    maxlength="512"
+                    placeholder="An older woman with a gentle Scottish accent, calm and a little amused"
+                  />
+                </label>
+                <div class="ws-inline-actions">
+                  <button class="btn btn-ghost btn-sm" id="ws-voice-preview-btn" type="button">Generate a sample</button>
+                  <button class="btn btn-primary btn-sm" id="ws-voice-design-btn" type="button" disabled>
+                    Keep this voice
+                  </button>
+                  <span class="ws-hint" id="ws-design-hint">Generate a sample first.</span>
+                </div>
+                <audio id="ws-design-audio" controls playsinline class="audition-audio hidden"></audio>
+              </div>
+
+              <details class="tune-drawer">
+                <summary>
+                  <span>Fine-tune delivery</span>
+                  <span class="muted drawer-summary" id="ws-delivery-summary">no adjustments</span>
+                </summary>
+                <div class="drawer-body">
+                  <p class="ws-hint">
+                    Applied on top of whichever voice is in use. Kept when you press Save.
+                  </p>
+                  <div class="param-grid param-grid-3">
+                    <label class="field">
+                      <span>Speed</span>
+                      <input type="number" id="ws-speed" min="0.75" max="1.35" step="0.05" value="1.0" />
+                    </label>
+                    <label class="field">
+                      <span>Pitch (semitones)</span>
+                      <input type="number" id="ws-pitch" min="-6" max="6" step="0.5" value="0" />
+                    </label>
+                    <label class="field">
+                      <span>Effect</span>
+                      <select id="ws-voice-fx">
+                        <option value="none">None</option>
+                        <option value="warm">Warm</option>
+                        <option value="radio">Radio</option>
+                        <option value="robot">Robot</option>
+                        <option value="phone">Phone</option>
+                        <option value="whisper">Whisper</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div class="ws-save-bar">
+              <button class="btn btn-primary" id="ws-save-btn" type="button">Save</button>
+              <span class="ws-dirty hidden" id="ws-dirty-flag">Unsaved changes</span>
+              <span class="ws-status" id="ws-status" role="status">Ready</span>
+            </div>
+          </div>
+
+          <div class="card" id="ws-memories-card">
+            <div class="card-head">
+              <h2>Memories</h2>
+              <button
+                class="btn btn-ghost btn-sm"
+                id="ws-dream-btn"
+                type="button"
+                title="Reads the conversations since the last time and saves any lasting facts it finds"
+              >
+                Learn from recent calls
+              </button>
+            </div>
+            <p class="ws-hint">
+              Facts this character remembers about the caller profile in use; they are added to its instructions
+              on every call. "Learn from recent calls" reads your conversations since the last time and saves any
+              lasting facts it finds. Unless it is turned off in the config, the same thing runs when a call ends.
+            </p>
+            <div class="memories-list" id="ws-memories-list"></div>
+            <div class="memory-add-row">
+              <input type="text" id="ws-memory-input" placeholder="Add a fact yourself, e.g. 'Has a dog named Biscuit'" />
+              <button class="btn btn-ghost btn-sm" id="ws-memory-add-btn" type="button">Add</button>
+            </div>
+            <span class="ws-status" id="ws-memory-status" role="status"></span>
+          </div>
+
+          <div class="card" id="ws-history-card">
+            <details class="tune-drawer">
+              <summary>
+                <span>Version history</span>
+                <span class="muted drawer-summary" id="ws-history-summary"></span>
+              </summary>
+              <div class="drawer-body">
+                <p class="ws-hint">
+                  Every save keeps the previous version. Restoring an old one makes it current again; nothing is
+                  deleted.
+                </p>
+                <div class="versions-list" id="ws-versions-list"></div>
+              </div>
+            </details>
           </div>
         </div>
       </section>
@@ -329,7 +538,7 @@
             </label>
             <label class="toggle">
               <input type="checkbox" id="thinking-toggle" />
-              <span>Expose &lt;think&gt;</span>
+              <span title="Lets the model reason before it answers. Adds a pause before every reply; leave off for live calls.">Think before answering (slower)</span>
             </label>
             <label class="toggle">
               <input type="checkbox" id="vision-toggle" />
@@ -339,14 +548,18 @@
               <input type="checkbox" id="inpaint-box-toggle" />
               <span>Show Inpaint Box</span>
             </label>
+            <label class="toggle" title="Applies the clueless, gullible comedy AI modifier + disables thinking/DoLa">
+              <input type="checkbox" id="dumb-mode-toggle" />
+              <span>Dumb AI Mode</span>
+            </label>
           </div>
           <label class="field">
-            <span>Vision Mode (VLM attachment &amp; battery gating)</span>
+            <span>Camera: when the character is shown a new frame</span>
             <select id="vision-mode-select">
               <option value="off">Off</option>
-              <option value="show_and_tell">Show &amp; Tell (on-demand per turn)</option>
-              <option value="smart_kv">Smart KV Reuse (motion-gated)</option>
-              <option value="proactive">Proactive Companion ([PASS])</option>
+              <option value="smart_kv">When the scene changes (recommended, fastest)</option>
+              <option value="show_and_tell">Every turn (slower: re-reads the whole call each time)</option>
+              <option value="proactive">When the scene changes, and may speak up unprompted</option>
             </select>
           </label>
           <label class="field">

@@ -34,6 +34,7 @@ TORCHINDUCTOR_FX_GRAPH_CACHE=1 .venv/bin/talking-head-renderer --config talking-
 Open the UI (`http://127.0.0.1:8765` locally, or `https://<your-subdomain>` over LAN):
 - Use the **Call** view to switch characters via the Cast Strip. The call bar under the portrait has **Mic**, **Camera**, **Sound**, **Stop talking** and **Settings**. Mic and Camera need `localhost` or HTTPS; switching the mic off keeps the call open. **Settings** holds the microphone, speaker and camera pickers (speaker choice only where the browser allows it; Safari and iOS use the system output), a volume slider, the listening setup (speakers, headphones, noisy room, hold-to-talk) and **Measure room noise**. **New conversation** makes the character forget the current chat; memories saved in the Workshop are kept
 - Open **Workshop** to create/edit SQLite-persisted versioned characters, upload portraits, roll back snapshots, and export `character.toml` bundles
+- Importing a photo or video in the Workshop crops the portrait around the face with OpenCV's YuNet detector. It needs `face_detection_yunet_2023mar.onnx` in `models/yunet/`, in the MuseTalk checkout, or at the path in `TALKING_HEAD_YUNET_MODEL` (`talking-head-prep-avatar` downloads the file). Without it the server logs a warning, a photo is used whole and a video frame is cropped around its middle.
 - Toggle **X-Ray Lab** to inspect live latency waterfalls, correlated `th-<turn_id>-*` traces, KV cache telemetry, and SQLite Turn History
 - Click **Stop talking** (or speak over the avatar) to cut the character off mid-sentence
 

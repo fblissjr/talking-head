@@ -240,7 +240,7 @@ class Repository:
         with self._db.read_conn() as conn:
             shipped_rows = conn.execute(
                 """
-                SELECT c.id, c.slug, c.row_version, v.change_note,
+                SELECT c.id, c.slug, c.row_version, c.heylook_preset_id, v.change_note,
                        v.name, v.tagline, v.badge, v.system_prompt, v.engine_overrides_json
                 FROM characters c
                 JOIN character_versions v ON v.id = c.active_version_id
@@ -248,6 +248,8 @@ class Repository:
                 """
             ).fetchall()
         for row in shipped_rows:
+            if row["heylook_preset_id"]:
+                continue
             p = DEFAULT_PERSONAS.get(row["slug"])
             if row["change_note"] not in _SHIPPED_SHEET_NOTES:
                 continue
@@ -387,11 +389,13 @@ class Repository:
         raw_idea_text: str = "",
         change_note: str = "Initial version",
         character_id: str | None = None,
+        heylook_preset_id: str | None = None,
     ) -> dict[str, Any]:
         char_id = character_id or uuid.uuid4().hex[:12]
         chosen_slug = _slugify(slug or name)
         input_id = f"in-{uuid.uuid4().hex[:10]}"
         ver_id = f"ver-{uuid.uuid4().hex[:10]}"
+        clean_preset_id = (heylook_preset_id or "").strip() or None
         now = utc_now_iso()
 
         overrides = dict(engine_overrides or {})
@@ -405,10 +409,20 @@ class Repository:
                 """
                 INSERT INTO characters(
                     id, slug, display_name, active_version_id, is_builtin,
-                    tags_json, memory_enabled, row_version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 0, ?, 1, 1, ?, ?)
+                    heylook_preset_id, tags_json, memory_enabled, row_version,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, 1, 1, ?, ?)
                 """,
-                (char_id, chosen_slug, name.strip(), ver_id, json.dumps(tags or []), now, now),
+                (
+                    char_id,
+                    chosen_slug,
+                    name.strip(),
+                    ver_id,
+                    clean_preset_id,
+                    json.dumps(tags or []),
+                    now,
+                    now,
+                ),
             )
             conn.execute(
                 """
@@ -504,6 +518,11 @@ class Repository:
         next_fx = str(updates.get("voice_fx_preset", cur_ver.get("voice_fx_preset", "none")))
         next_tags = updates.get("tags", current.get("tags", []))
         next_memory_enabled = int(bool(updates.get("memory_enabled", current.get("memory_enabled", True))))
+        if "heylook_preset_id" in updates:
+            raw_pid = updates["heylook_preset_id"]
+            next_preset_id = (str(raw_pid).strip() or None) if raw_pid is not None else None
+        else:
+            next_preset_id = current.get("heylook_preset_id")
 
         overrides = dict(cur_ver.get("engine_overrides") or {})
         if isinstance(updates.get("engine_overrides"), dict):
@@ -599,6 +618,7 @@ class Repository:
                 UPDATE characters
                 SET display_name = ?,
                     active_version_id = ?,
+                    heylook_preset_id = ?,
                     tags_json = ?,
                     memory_enabled = ?,
                     row_version = row_version + 1,
@@ -609,6 +629,7 @@ class Repository:
                 (
                     next_name,
                     new_ver_id,
+                    next_preset_id,
                     json.dumps(next_tags),
                     next_memory_enabled,
                     now,
@@ -744,6 +765,7 @@ class Repository:
             "display_name": row["display_name"],
             "active_version_id": row["active_version_id"],
             "is_builtin": bool(row["is_builtin"]),
+            "heylook_preset_id": row["heylook_preset_id"] if "heylook_preset_id" in row.keys() else None,
             "tags": _json_loads_safe(row["tags_json"], []),
             "memory_enabled": bool(row["memory_enabled"]),
             "row_version": int(row["row_version"]),
@@ -1365,6 +1387,10 @@ class Repository:
             f"greeting = {_toml_escape(v.get('greeting', ''))}",
             f"system_prompt = {_toml_multiline(v.get('system_prompt', ''))}",
             f"portrait = {_toml_escape(portrait_rel)}",
+        ]
+        if char.get("heylook_preset_id"):
+            toml_lines.append(f"heylook_preset_id = {_toml_escape(str(char['heylook_preset_id']))}")
+        toml_lines += [
             "",
             "[voice]",
             f"mode = {_toml_escape(v.get('voice_mode', 'custom_voice'))}",
@@ -1419,6 +1445,7 @@ class Repository:
             speech_speed=float(voice_sec.get("speed") or 1.0),
             speech_pitch_semitones=float(voice_sec.get("pitch_semitones") or 0.0),
             voice_fx_preset=str(voice_sec.get("fx_preset") or "none"),
+            heylook_preset_id=(str(raw.get("heylook_preset_id") or "").strip() or None),
             input_kind="toml_import",
             change_note=f"Imported from {root.name}",
         )

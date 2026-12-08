@@ -304,6 +304,25 @@
                 <span>Greeting</span>
                 <input type="text" id="ws-greeting" placeholder="What they say when they pick up" />
               </label>
+              <div class="wire-block ws-preset-box" id="ws-preset-box">
+                <div class="ws-preset-head">
+                  <div class="wire-title">heylook preset</div>
+                  <span class="ws-hint">Sync this character's instructions with a heylook preset.</span>
+                </div>
+                <div class="ws-preset-row">
+                  <select id="ws-preset-select" class="env-select"></select>
+                  <button class="btn btn-ghost btn-sm" id="ws-preset-link-btn" type="button">Link</button>
+                  <button class="btn btn-ghost btn-sm hidden" id="ws-preset-sync-btn" type="button">Sync</button>
+                  <button class="btn btn-ghost btn-sm hidden" id="ws-preset-unlink-btn" type="button">Unlink</button>
+                  <button class="btn btn-ghost btn-sm" id="ws-preset-create-btn" type="button">Save as new preset</button>
+                </div>
+                <div class="ws-preset-row hidden" id="ws-preset-create-row">
+                  <input type="text" id="ws-preset-new-name" placeholder="Talking Head: Name" />
+                  <button class="btn btn-primary btn-sm" id="ws-preset-create-confirm-btn" type="button">Create &amp; link</button>
+                  <button class="btn btn-ghost btn-sm" id="ws-preset-create-cancel-btn" type="button">Cancel</button>
+                </div>
+                <p class="ws-hint hidden" id="ws-preset-status"></p>
+              </div>
               <label class="field">
                 <span>Personality and instructions</span>
                 <textarea id="ws-system-prompt" rows="6"></textarea>

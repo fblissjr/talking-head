@@ -52,6 +52,16 @@ def _fact_value(obj: Any) -> Any:
     return obj
 
 
+class HeylookHTTPStatusError(RuntimeError):
+    """HTTP error raised by HeylookMessagesClient carrying the numeric status code."""
+
+    def __init__(self, message: str, *, status_code: int, path: str = "", body: str = "") -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.path = path
+        self.body = body
+
+
 @dataclass
 class HeylookModelInfo:
     id: str
@@ -841,6 +851,66 @@ class HeylookMessagesClient:
             logger.debug("Post-delete list_model_info failed: %s", exc)
         return body if isinstance(body, dict) else {"deleted": True}
 
+    async def list_presets(self, *, timeout_seconds: float = 10.0) -> list[dict[str, Any]]:
+        """List saved presets from GET /v1/presets."""
+        resp = await self._client.get("/v1/presets", timeout=float(timeout_seconds))
+        if resp.status_code >= 400:
+            raise self._format_http_error("/v1/presets", resp.status_code, resp.text)
+        body = resp.json() if resp.content else {}
+        raw_list = body.get("presets", []) if isinstance(body, dict) else []
+        return [p for p in raw_list if isinstance(p, dict)]
+
+    async def create_preset(
+        self,
+        *,
+        name: str,
+        system_prompt: str | None = None,
+        params: dict[str, Any] | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        """Create a preset via POST /v1/presets."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Preset name must not be empty")
+        payload: dict[str, Any] = {
+            "name": clean_name,
+            "system_prompt": system_prompt,
+            "params": dict(params) if params is not None else {},
+        }
+        resp = await self._client.post(
+            "/v1/presets",
+            json=payload,
+            timeout=float(timeout_seconds),
+        )
+        if resp.status_code >= 400:
+            raise self._format_http_error("/v1/presets", resp.status_code, resp.text)
+        body = resp.json() if resp.content else {}
+        return body if isinstance(body, dict) else {"result": body}
+
+    async def update_preset(
+        self,
+        preset_id: str,
+        *,
+        name: str | None = None,
+        system_prompt: str | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        """Patch a preset via PUT /v1/presets/{id}, omitting `params` so sampler knobs stay intact."""
+        clean_id = preset_id.strip()
+        if not clean_id:
+            raise ValueError("Preset ID must not be empty")
+        payload: dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = name.strip()
+        if system_prompt is not None:
+            payload["system_prompt"] = system_prompt
+        path = f"/v1/presets/{quote(clean_id, safe='')}"
+        resp = await self._client.put(path, json=payload, timeout=float(timeout_seconds))
+        if resp.status_code >= 400:
+            raise self._format_http_error(path, resp.status_code, resp.text)
+        body = resp.json() if resp.content else {}
+        return body if isinstance(body, dict) else {"result": body}
+
     async def plan_image_sizes(
         self,
         model_id: str,
@@ -888,7 +958,7 @@ class HeylookMessagesClient:
         return self._cached_model, best
 
     @staticmethod
-    def _format_http_error(path: str, status_code: int, raw_body: str) -> RuntimeError:
+    def _format_http_error(path: str, status_code: int, raw_body: str) -> "HeylookHTTPStatusError":
         snippet = raw_body[:500]
         err_code = ""
         try:
@@ -900,22 +970,41 @@ class HeylookMessagesClient:
             pass
 
         if status_code == 401:
-            return RuntimeError(
+            return HeylookHTTPStatusError(
                 f"heylook {path} returned 401 auth_required: set [heylook].api_key, "
-                "HEYLOOK_API_KEY, HEYLOOK_API_KEY_FILE, ~/.heylook/api_key, or /etc/heylook/api_key"
+                "HEYLOOK_API_KEY, HEYLOOK_API_KEY_FILE, ~/.heylook/api_key, or /etc/heylook/api_key",
+                status_code=status_code,
+                path=path,
+                body=snippet,
             )
         if status_code == 403:
-            return RuntimeError(
-                f"heylook {path} returned 403 ({err_code or 'host/origin rejected'}): {snippet}"
+            return HeylookHTTPStatusError(
+                f"heylook {path} returned 403 ({err_code or 'host/origin rejected'}): {snippet}",
+                status_code=status_code,
+                path=path,
+                body=snippet,
             )
         if status_code == 503 and err_code == "auth_misconfigured":
-            return RuntimeError(
+            return HeylookHTTPStatusError(
                 "heylook returned 503 auth_misconfigured: check key file "
-                "permissions (must be chmod 0600 and non-empty)"
+                "permissions (must be chmod 0600 and non-empty)",
+                status_code=status_code,
+                path=path,
+                body=snippet,
             )
         if status_code == 503:
-            return RuntimeError(f"heylook {path} busy (503 model_overloaded): {snippet}")
-        return RuntimeError(f"heylook {path} failed ({status_code}): {snippet}")
+            return HeylookHTTPStatusError(
+                f"heylook {path} busy (503 model_overloaded): {snippet}",
+                status_code=status_code,
+                path=path,
+                body=snippet,
+            )
+        return HeylookHTTPStatusError(
+            f"heylook {path} failed ({status_code}): {snippet}",
+            status_code=status_code,
+            path=path,
+            body=snippet,
+        )
 
     async def stream_turn(
         self,

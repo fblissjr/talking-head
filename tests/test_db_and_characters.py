@@ -27,7 +27,7 @@ _PNG_1X1_DATA_URL = "data:image/png;base64," + base64.b64encode(_PNG_1X1).decode
 def test_sqlite_database_pragmas_strict_checks_and_reader_isolation(tmp_path: Path) -> None:
     db = Database(tmp_path / "th.db")
     applied = db.migrate()
-    assert applied == [1]
+    assert applied == [1, 2]
     assert db.migrate() == []  # idempotent
 
     with db.read_conn() as rconn:

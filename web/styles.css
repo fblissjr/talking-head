@@ -1283,6 +1283,32 @@ select:disabled {
   align-items: flex-start;
 }
 
+.ws-preset-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ws-preset-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ws-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ws-preset-row select,
+.ws-preset-row input[type="text"] {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
 .ws-grid-2 {
   grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
 }

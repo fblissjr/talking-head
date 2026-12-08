@@ -37,7 +37,13 @@ from pydantic import BaseModel, Field
 from talking_head.audio_dsp import AudioDSPConfig, apply_audio_dsp
 from talking_head.audio_utils import pcm16_to_wav_bytes, resample_pcm16_bytes
 from talking_head.auth import AuthError, RequestAuthResolver
-from talking_head.clients.heylook import UNSET, VOICE_NAME_RE, HeylookMessagesClient, create_llm_client
+from talking_head.clients.heylook import (
+    UNSET,
+    VOICE_NAME_RE,
+    HeylookHTTPStatusError,
+    HeylookMessagesClient,
+    create_llm_client,
+)
 from talking_head.clients.renderer_client import (
     InProcessRendererClient,
     RendererClient,
@@ -148,6 +154,19 @@ class CharacterCreateRequest(BaseModel):
     raw_idea_text: str = ""
     change_note: str = "Created in Workshop"
     dumb_mode: bool = False
+    heylook_preset_id: str | None = None
+
+
+class CharacterPresetLinkRequest(BaseModel):
+    row_version: int
+    preset_id: str | None = None
+    pull: bool = True
+
+
+class CharacterPresetCreateRequest(BaseModel):
+    row_version: int
+    name: str = ""
+    system_prompt: str | None = None
 
 
 class CharacterPatchRequest(BaseModel):
@@ -445,6 +464,89 @@ def create_orchestrator_app(
             except Exception as exc:
                 logger.warning("Live session refresh failed session=%s char=%s: %s", sid, character_id, exc)
         return refreshed
+
+    async def _pull_linked_preset_for_character(
+        character_id: str,
+        *,
+        timeout_seconds: float = 3.0,
+        presets_by_id: dict[str, dict[str, Any]] | None = None,
+        notify_sessions: bool = False,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        char = repo.get_character(character_id)
+        if char is None:
+            return None, {"status": "not_found", "synced": False, "changed": False}
+        pid = str(char.get("heylook_preset_id") or "").strip()
+        if not pid:
+            return char, {"status": "unlinked", "synced": False, "changed": False}
+        if not isinstance(llm, HeylookMessagesClient):
+            return char, {
+                "status": "unavailable",
+                "synced": False,
+                "changed": False,
+                "preset_id": pid,
+                "warning": "heylook presets are not available in this backend mode.",
+            }
+        if presets_by_id is None:
+            try:
+                plist = await llm.list_presets(timeout_seconds=timeout_seconds)
+                presets_by_id = {
+                    str(p.get("id") or ""): p for p in plist if str(p.get("id") or "").strip()
+                }
+            except Exception as exc:
+                logger.warning("Failed to pull heylook presets for %s: %s", char["id"], exc)
+                return char, {
+                    "status": "offline",
+                    "synced": False,
+                    "changed": False,
+                    "preset_id": pid,
+                    "warning": f"Could not reach heylook presets; using cached prompt ({exc})",
+                }
+        preset = presets_by_id.get(pid)
+        if preset is None:
+            return char, {
+                "status": "missing",
+                "synced": False,
+                "changed": False,
+                "preset_id": pid,
+                "warning": "Linked heylook preset was not found on heylook. You can unlink it or save as a new preset.",
+            }
+        preset_name = str(preset.get("name") or pid)
+        remote_prompt = preset.get("system_prompt")
+        cur_prompt = str((char.get("active_version") or {}).get("system_prompt") or "")
+        # Follow heylook's override-box rule: null/empty remote system_prompt leaves local prompt intact.
+        if isinstance(remote_prompt, str) and remote_prompt.strip() != "" and remote_prompt != cur_prompt:
+            try:
+                updated = repo.patch_character(
+                    char["id"],
+                    row_version=int(char["row_version"]),
+                    updates={"system_prompt": remote_prompt},
+                    change_note=f"Synced prompt from heylook preset ({preset_name})",
+                )
+            except ConflictError:
+                fresh = repo.get_character(char["id"]) or char
+                return fresh, {
+                    "status": "conflict",
+                    "synced": False,
+                    "changed": False,
+                    "preset_id": pid,
+                    "preset_name": preset_name,
+                }
+            if notify_sessions:
+                await _sync_live_sessions_for_character(char["id"])
+            return updated, {
+                "status": "ok",
+                "synced": True,
+                "changed": True,
+                "preset_id": pid,
+                "preset_name": preset_name,
+            }
+        return char, {
+            "status": "ok",
+            "synced": True,
+            "changed": False,
+            "preset_id": pid,
+            "preset_name": preset_name,
+        }
 
     def _supports_vision_model(model_id: str) -> bool:
         if not isinstance(llm, HeylookMessagesClient):
@@ -1348,6 +1450,7 @@ def create_orchestrator_app(
             raw_idea_text=req.raw_idea_text,
             change_note=req.change_note,
             character_id=char_id,
+            heylook_preset_id=req.heylook_preset_id,
         )
         ver_id = created.get("active_version_id")
         if ver_id:
@@ -1359,13 +1462,151 @@ def create_orchestrator_app(
         out["voice_notice"] = voice_notice
         return out
 
+    @app.get("/api/heylook/presets")
+    async def list_heylook_presets() -> dict[str, Any]:
+        if not isinstance(llm, HeylookMessagesClient):
+            return {"available": False, "presets": [], "reason": "heylook backend is not active."}
+        try:
+            presets = await llm.list_presets(timeout_seconds=5.0)
+            return {"available": True, "presets": presets, "reason": None}
+        except Exception as exc:
+            return {"available": False, "presets": [], "reason": str(exc)}
+
     @app.get("/api/characters/{character_id}")
-    async def get_character(character_id: str, request: Request) -> dict[str, Any]:
+    async def get_character(
+        character_id: str, request: Request, sync_preset: bool = False
+    ) -> dict[str, Any]:
         caller_pid = str(_request_profile(request)["id"])
         char = repo.get_character(character_id, profile_id=caller_pid)
         if char is None:
             raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        if sync_preset and char.get("heylook_preset_id"):
+            synced_char, sync_info = await _pull_linked_preset_for_character(
+                char["id"], timeout_seconds=3.0, notify_sessions=True
+            )
+            if synced_char is not None:
+                char = repo.get_character(synced_char["id"], profile_id=caller_pid) or synced_char
+            char["preset_sync"] = sync_info
         return char
+
+    @app.post("/api/characters/{character_id}/preset/link")
+    async def link_character_preset(
+        character_id: str, request: Request, req: CharacterPresetLinkRequest
+    ) -> dict[str, Any]:
+        existing = repo.get_character(character_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        if existing.get("is_builtin"):
+            _require_admin(request, "Built-in characters can only be edited by admins")
+        caller = _request_profile(request)
+        pid = (req.preset_id or "").strip() or None
+        if pid is None:
+            try:
+                updated = repo.patch_character(
+                    existing["id"],
+                    row_version=req.row_version,
+                    updates={"heylook_preset_id": None},
+                    change_note="Unlinked heylook preset",
+                )
+            except ConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            out = repo.get_character(updated["id"], profile_id=str(caller["id"])) or updated
+            out["preset_name"] = None
+            await _sync_live_sessions_for_character(updated["id"])
+            return out
+
+        if not isinstance(llm, HeylookMessagesClient):
+            raise HTTPException(status_code=503, detail="heylook backend is not active.")
+        try:
+            presets = await llm.list_presets(timeout_seconds=5.0)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Could not reach heylook presets: {exc}") from exc
+        preset = next((p for p in presets if str(p.get("id") or "") == pid), None)
+        if preset is None:
+            raise HTTPException(status_code=404, detail=f"heylook preset not found: {pid}")
+        preset_name = str(preset.get("name") or pid)
+        updates: dict[str, Any] = {"heylook_preset_id": pid}
+        remote_prompt = preset.get("system_prompt")
+        if req.pull and isinstance(remote_prompt, str) and remote_prompt.strip() != "":
+            updates["system_prompt"] = remote_prompt
+        try:
+            updated = repo.patch_character(
+                existing["id"],
+                row_version=req.row_version,
+                updates=updates,
+                change_note=f"Linked heylook preset ({preset_name})",
+            )
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        out = repo.get_character(updated["id"], profile_id=str(caller["id"])) or updated
+        out["preset_name"] = preset_name
+        await _sync_live_sessions_for_character(updated["id"])
+        return out
+
+    @app.post("/api/characters/{character_id}/preset/create")
+    async def create_character_preset(
+        character_id: str, request: Request, req: CharacterPresetCreateRequest
+    ) -> dict[str, Any]:
+        existing = repo.get_character(character_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        if existing.get("is_builtin"):
+            _require_admin(request, "Built-in characters can only be edited by admins")
+        if not isinstance(llm, HeylookMessagesClient):
+            raise HTTPException(status_code=503, detail="heylook backend is not active.")
+        caller = _request_profile(request)
+        cur_prompt = str((existing.get("active_version") or {}).get("system_prompt") or "")
+        preset_name = req.name.strip() or f"Talking Head: {existing['display_name']}"
+        prompt_to_save = req.system_prompt if req.system_prompt is not None else cur_prompt
+        try:
+            created = await llm.create_preset(
+                name=preset_name,
+                system_prompt=prompt_to_save,
+                params={},
+                timeout_seconds=5.0,
+            )
+        except HeylookHTTPStatusError as exc:
+            if exc.status_code == 409:
+                raise HTTPException(
+                    status_code=409, detail="A heylook preset with that name already exists."
+                ) from exc
+            if exc.status_code == 400:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=502, detail=f"Failed to create heylook preset: {exc}") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Could not reach heylook presets: {exc}") from exc
+
+        created_id = str(created.get("id") or "").strip()
+        if not created_id:
+            raise HTTPException(status_code=502, detail="heylook did not return a preset ID.")
+        updates: dict[str, Any] = {"heylook_preset_id": created_id}
+        if prompt_to_save != cur_prompt:
+            updates["system_prompt"] = prompt_to_save
+        try:
+            updated = repo.patch_character(
+                existing["id"],
+                row_version=req.row_version,
+                updates=updates,
+                change_note=f"Saved & linked heylook preset ({created.get('name') or preset_name})",
+            )
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        out = repo.get_character(updated["id"], profile_id=str(caller["id"])) or updated
+        out["preset"] = created
+        await _sync_live_sessions_for_character(updated["id"])
+        return out
+
+    @app.post("/api/characters/{character_id}/preset/sync")
+    async def sync_character_preset(character_id: str, request: Request) -> dict[str, Any]:
+        caller_pid = str(_request_profile(request)["id"])
+        synced_char, sync_info = await _pull_linked_preset_for_character(
+            character_id, timeout_seconds=5.0, notify_sessions=True
+        )
+        if synced_char is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        out = repo.get_character(synced_char["id"], profile_id=caller_pid) or synced_char
+        out["preset_sync"] = sync_info
+        return out
 
     @app.patch("/api/characters/{character_id}")
     async def patch_character(
@@ -1418,6 +1659,33 @@ def create_orchestrator_app(
                     repo.upsert_character_pose(ver_id, "full_frame", req.full_frame_sha256, sort_order=1)
             out = repo.get_character(updated["id"], profile_id=str(caller["id"])) or updated
             out["voice_notice"] = voice_notice
+            linked_preset_id = str(updated.get("heylook_preset_id") or "").strip()
+            if (
+                linked_preset_id
+                and req.system_prompt is not None
+                and isinstance(llm, HeylookMessagesClient)
+            ):
+                try:
+                    await llm.update_preset(
+                        linked_preset_id,
+                        system_prompt=req.system_prompt,
+                        timeout_seconds=5.0,
+                    )
+                except HeylookHTTPStatusError as exc:
+                    if exc.status_code == 404:
+                        out["preset_notice"] = (
+                            "Saved locally, but the linked heylook preset was not found on heylook. "
+                            "Unlink it or save as a new preset."
+                        )
+                        out["preset_missing"] = True
+                    else:
+                        out["preset_notice"] = (
+                            f"Saved locally, but could not sync to heylook preset: {exc}"
+                        )
+                except Exception as exc:
+                    out["preset_notice"] = (
+                        f"Saved locally, but could not sync to heylook preset: {exc}"
+                    )
             await _sync_live_sessions_for_character(updated["id"])
             return out
         except NotFoundError as exc:
@@ -2142,6 +2410,10 @@ def create_orchestrator_app(
             renderer = WebSocketRendererClient(config.renderer.ws_url)
 
         initial_char = repo.get_character(config.orchestrator.default_persona)
+        if initial_char is not None and initial_char.get("heylook_preset_id"):
+            initial_char, _ = await _pull_linked_preset_for_character(
+                initial_char["id"], timeout_seconds=3.0, notify_sessions=False
+            )
         default_persona = (
             repo.to_persona(config.orchestrator.default_persona)
             or DEFAULT_PERSONAS.get(
@@ -3030,6 +3302,10 @@ def create_orchestrator_app(
                             session_state["custom_portrait_b64"] = None
                             char_row = repo.get_character(str(char_lookup))
                             vision_observer.reset()
+                            if char_row is not None and char_row.get("heylook_preset_id"):
+                                char_row, _ = await _pull_linked_preset_for_character(
+                                    char_row["id"], timeout_seconds=3.0, notify_sessions=False
+                                )
                             if char_row is not None:
                                 next_persona = repo.to_persona(char_row["id"])
                                 if next_persona is not None:

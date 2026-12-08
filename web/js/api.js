@@ -80,8 +80,35 @@ export function fetchCharacters() {
   return reqJson("/api/characters");
 }
 
-export function fetchCharacter(characterId) {
-  return reqJson(`/api/characters/${encodeURIComponent(characterId)}`);
+export function fetchCharacter(characterId, { syncPreset = false } = {}) {
+  const qs = syncPreset ? "?sync_preset=true" : "";
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}${qs}`);
+}
+
+export function fetchHeylookPresets() {
+  return reqJson("/api/heylook/presets");
+}
+
+export function linkCharacterPreset(characterId, payload) {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}/preset/link`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createCharacterPreset(characterId, payload) {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}/preset/create`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function syncCharacterPreset(characterId) {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}/preset/sync`, {
+    method: "POST",
+  });
 }
 
 export function createCharacter(payload) {

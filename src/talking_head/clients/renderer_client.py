@@ -174,7 +174,26 @@ class InProcessRendererClient:
         self._idle_task: asyncio.Task[None] | None = None
         self._speaking_turns: set[str] = set()
         self._configuring: bool = False
+        self._sent_idle_clip_key: str = ""
+        self._idle_clip_lock = asyncio.Lock()
         self._render_lock = asyncio.Lock()
+
+    async def _sync_idle_clip(self) -> None:
+        if self._on_idle_clip is None:
+            return
+        async with self._idle_clip_lock:
+            clip = self._backend.get_idle_clip()
+            cur_key = clip.pose_key if (clip is not None and clip.frames_b64) else ""
+            if cur_key != self._sent_idle_clip_key:
+                payload = (
+                    clip
+                    if cur_key
+                    else RenderedIdleClipEvent(
+                        pose_key="", frames_b64=[], backend=self._backend.name
+                    )
+                )
+                await self._on_idle_clip(payload)
+                self._sent_idle_clip_key = cur_key
 
     async def connect(
         self,
@@ -185,10 +204,7 @@ class InProcessRendererClient:
         self._on_frame = on_frame
         self._on_idle_clip = on_idle_clip
         await self._backend.warmup()
-        if self._on_idle_clip is not None:
-            clip = self._backend.get_idle_clip()
-            if clip is not None:
-                await self._on_idle_clip(clip)
+        await self._sync_idle_clip()
         self._idle_task = asyncio.create_task(self._idle_loop())
 
     async def _idle_loop(self) -> None:
@@ -198,12 +214,16 @@ class InProcessRendererClient:
             while True:
                 await asyncio.sleep(0.25)
                 if not self._speaking_turns and not self._configuring:
-                    baked = await self._backend.step_idle_bake()
-                    if baked is not None and self._on_idle_clip is not None:
-                        await self._on_idle_clip(baked)
-                    frame = await self._backend.render_idle_frame(frame_idx)
-                    frame_idx += 1
-                    await self._on_frame(frame)
+                    try:
+                        await self._backend.step_idle_bake()
+                        await self._sync_idle_clip()
+                        frame = await self._backend.render_idle_frame(frame_idx)
+                        frame_idx += 1
+                        await self._on_frame(frame)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("In-process renderer idle tick failed: %s", exc)
         except asyncio.CancelledError:
             raise
 
@@ -227,15 +247,7 @@ class InProcessRendererClient:
             if self._on_frame is not None:
                 frame = await self._backend.render_idle_frame(0)
                 await self._on_frame(frame)
-            if self._on_idle_clip is not None:
-                clip = self._backend.get_idle_clip()
-                await self._on_idle_clip(
-                    clip
-                    if clip is not None
-                    else RenderedIdleClipEvent(
-                        pose_key="", frames_b64=[], backend=self._backend.name
-                    )
-                )
+            await self._sync_idle_clip()
 
     async def send_audio_chunk(
         self,

@@ -222,29 +222,43 @@ class MediaSyncBridge:
     def has_idle_clip(self) -> bool:
         return bool(self._idle_clip_frames)
 
+    @classmethod
+    def decode_idle_clip_frames(cls, clip: RenderedIdleClipEvent) -> list[np.ndarray]:
+        """Decode all JPEG frames in an idle clip (safe to run in a worker thread)."""
+        decoded: list[np.ndarray] = []
+        for b64 in clip.frames_b64:
+            rgb = cls._decode_jpeg_rgb(b64)
+            if rgb is not None:
+                decoded.append(rgb)
+        return decoded
+
+    def set_idle_clip_decoded(
+        self, *, pose_key: str, ping_pong: bool, frames: list[np.ndarray]
+    ) -> None:
+        """Install already-decoded idle clip frames onto the bridge in O(1)."""
+        if not frames:
+            self._idle_clip_frames.clear()
+            self._idle_clip_pose_key = ""
+            self._idle_clip_idx = 0
+            return
+        if pose_key and pose_key == self._idle_clip_pose_key and self._idle_clip_frames:
+            return
+        self._idle_clip_frames = list(frames)
+        self._idle_clip_pose_key = pose_key
+        self._idle_clip_ping_pong = bool(ping_pong)
+        self._idle_clip_idx = 0
+
     def set_idle_clip(self, clip: RenderedIdleClipEvent | None) -> None:
         """Install or clear the pre-baked idle animation clip decoded once into RAM."""
         if clip is None or not clip.frames_b64:
-            self._idle_clip_frames.clear()
-            self._idle_clip_pose_key = ""
-            self._idle_clip_idx = 0
+            self.set_idle_clip_decoded(pose_key="", ping_pong=True, frames=[])
             return
         if clip.pose_key and clip.pose_key == self._idle_clip_pose_key and self._idle_clip_frames:
             return
-        decoded: list[np.ndarray] = []
-        for b64 in clip.frames_b64:
-            rgb = self._decode_jpeg_rgb(b64)
-            if rgb is not None:
-                decoded.append(rgb)
-        if not decoded:
-            self._idle_clip_frames.clear()
-            self._idle_clip_pose_key = ""
-            self._idle_clip_idx = 0
-            return
-        self._idle_clip_frames = decoded
-        self._idle_clip_pose_key = clip.pose_key
-        self._idle_clip_ping_pong = bool(clip.ping_pong)
-        self._idle_clip_idx = 0
+        decoded = self.decode_idle_clip_frames(clip)
+        self.set_idle_clip_decoded(
+            pose_key=clip.pose_key, ping_pong=bool(clip.ping_pong), frames=decoded
+        )
 
     def _next_idle_clip_rgb(self) -> np.ndarray:
         n = len(self._idle_clip_frames)
@@ -393,14 +407,12 @@ class MediaSyncBridge:
             return
 
         if frame.is_settle:
-            # Visual-only mouth-closing tail: flush any tiny <20 ms real audio remainder
-            # once, never enqueue silence, and never extend speaker playback clocks.
-            if len(self._audio_remainder) > 0 or (
-                frame.is_turn_final and self._audio_resampler is not None
-            ):
+            # Visual-only mouth-closing tail: flush any remaining real speech audio + FIR
+            # resampler delay once on arrival, never enqueue silence, and never extend clocks.
+            if len(self._audio_remainder) > 0 or self._audio_resampler is not None:
                 tail_48k = (
                     self._resample_stream_pcm16(b"", frame.sample_rate or 24000, flush=True)
-                    if (frame.is_turn_final and self._audio_resampler is not None)
+                    if self._audio_resampler is not None
                     else np.zeros(0, dtype=np.int16)
                 )
                 merged_tail = (

@@ -154,9 +154,9 @@ class RendererConfig(BaseModel):
     flashhead_portrait: str = ""
     # Number of 24-frame silent diffusion chunks pre-baked per portrait for the 25 FPS
     # WebRTC ping-pong idle loop (3 = 72 frames ≈ 2.9 s forward / ~5.7 s cycle; 0 disables).
-    flashhead_idle_loop_chunks: int = 3
+    flashhead_idle_loop_chunks: int = Field(default=3, ge=0, le=8)
     # Non-audible mouth-closing settle frames emitted after speech ends (0 disables; 8 ≈ 320 ms).
-    flashhead_settle_frames: int = 8
+    flashhead_settle_frames: int = Field(default=8, ge=0, le=24)
     # Optional native PyTorch torch._scaled_mm rowwise W8A8 FP8 linear GEMMs for DiT blocks (SM89+).
     flashhead_fp8: bool = False
     # torch.compile mode for FlashHead DiT ("default", "reduce-overhead", "max-autotune-no-cudagraphs", "none").

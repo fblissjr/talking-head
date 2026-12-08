@@ -181,6 +181,8 @@ class TurnManager:
         self._media_bridge: Any = None
         self._last_idle_frame: RenderedFrameEvent | None = None
         self._last_idle_clip: RenderedIdleClipEvent | None = None
+        self._last_idle_clip_decoded: tuple[str, bool, list[Any]] | None = None
+        self._idle_clip_gen: int = 0
         self._last_spoken_frame_s: float = 0.0
         self._ws_playback_end_s: float = 0.0
         self._abort_reason: str | None = None
@@ -205,16 +207,55 @@ class TurnManager:
         """Attach or detach a WebRTC MediaSyncBridge (suppresses redundant WS frame payloads)."""
         self._media_bridge = bridge
         if bridge is not None:
-            if self._last_idle_clip is not None and hasattr(bridge, "set_idle_clip"):
+            if (
+                self._last_idle_clip_decoded is not None
+                and hasattr(bridge, "set_idle_clip_decoded")
+            ):
+                pose_key, ping_pong, frames = self._last_idle_clip_decoded
+                bridge.set_idle_clip_decoded(
+                    pose_key=pose_key, ping_pong=ping_pong, frames=frames
+                )
+            elif self._last_idle_clip is not None and hasattr(bridge, "set_idle_clip"):
                 bridge.set_idle_clip(self._last_idle_clip)
             if self._last_idle_frame is not None:
                 bridge.push_frame(self._last_idle_frame)
 
     async def on_renderer_idle_clip(self, clip: RenderedIdleClipEvent) -> None:
-        """Forward a pre-baked idle animation clip to the WebRTC bridge (never to WS)."""
+        """Decode and forward a pre-baked idle clip off the event loop (never to WS)."""
+        self._idle_clip_gen += 1
+        gen = self._idle_clip_gen
         self._last_idle_clip = clip
-        if self._media_bridge is not None and hasattr(self._media_bridge, "set_idle_clip"):
-            self._media_bridge.set_idle_clip(clip)
+        if not clip.frames_b64:
+            self._last_idle_clip_decoded = None
+            bridge = self._media_bridge
+            if bridge is not None:
+                if hasattr(bridge, "set_idle_clip_decoded"):
+                    bridge.set_idle_clip_decoded(pose_key="", ping_pong=True, frames=[])
+                elif hasattr(bridge, "set_idle_clip"):
+                    bridge.set_idle_clip(clip)
+            return
+
+        cached = self._last_idle_clip_decoded
+        if cached is not None and clip.pose_key and cached[0] == clip.pose_key:
+            frames = cached[2]
+        else:
+            from talking_head.transport.webrtc import MediaSyncBridge
+
+            frames = await asyncio.to_thread(MediaSyncBridge.decode_idle_clip_frames, clip)
+            if gen != self._idle_clip_gen:
+                return
+            self._last_idle_clip_decoded = (clip.pose_key, bool(clip.ping_pong), frames)
+
+        bridge = self._media_bridge
+        if bridge is not None:
+            if hasattr(bridge, "set_idle_clip_decoded"):
+                bridge.set_idle_clip_decoded(
+                    pose_key=clip.pose_key,
+                    ping_pong=bool(clip.ping_pong),
+                    frames=frames,
+                )
+            elif hasattr(bridge, "set_idle_clip"):
+                bridge.set_idle_clip(clip)
 
     def is_audio_playing(self, *, grace_ms: int = 750) -> bool:
         """True only while avatar audio is audible, or within `grace_ms` of its echo tail.

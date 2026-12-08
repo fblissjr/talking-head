@@ -2513,13 +2513,19 @@ def create_orchestrator_app(
                 },
             }
         )
-        await renderer.configure(
-            persona_id=manager.persona.id,
-            portrait_b64=initial_portrait_b64,
-            show_inpaint_box=manager.show_inpaint_box,
-        )
-
         try:
+            # Inside the try: a renderer that fails here must still get the cleanup below,
+            # or the session is never closed and its renderer connection is left open.
+            try:
+                await renderer.configure(
+                    persona_id=manager.persona.id,
+                    portrait_b64=initial_portrait_b64,
+                    show_inpaint_box=manager.show_inpaint_box,
+                )
+            except Exception as exc:
+                await emit({"type": "error", "message": f"Renderer setup failed: {exc}"})
+                await ws.close()
+                return
             while True:
                 raw = await ws.receive_text()
                 msg = json.loads(raw)

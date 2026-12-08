@@ -30,6 +30,23 @@ _UNSET = object()
 _SEED_NOTE = "Seeded built-in persona"
 _SHEET_UPDATE_NOTE = "Updated built-in character sheet"
 _SHIPPED_SHEET_NOTES = frozenset({_SEED_NOTE, _SHEET_UPDATE_NOTE})
+# A shipped sheet written onto a built-in the user has changed in other ways (voice, portrait).
+_SHEET_UPDATE_KEPT_NOTE = "Updated built-in character sheet, kept your other changes"
+# Versions whose sheet came from the app. A built-in whose active sheet still equals its
+# newest one of these has not had its sheet edited, whatever else was saved since.
+_SHEET_BASELINE_NOTES = _SHIPPED_SHEET_NOTES | {_SHEET_UPDATE_KEPT_NOTE}
+
+
+def _sheet_of(row: Any) -> tuple[str, str, str, str, str]:
+    """The fields a shipped sheet owns: name, tagline, badge, instructions and speaking style."""
+    qtts = (_json_loads_safe(row["engine_overrides_json"], {}) or {}).get("qwen3_tts") or {}
+    return (
+        str(row["name"] or "").strip(),
+        str(row["tagline"] or "").strip(),
+        str(row["badge"] or "").strip(),
+        str(row["system_prompt"] or "").strip(),
+        str(qtts.get("instruct") or "").strip(),
+    )
 
 
 class ConflictError(RuntimeError):
@@ -265,9 +282,12 @@ class Repository:
                     ),
                 )
 
-        # A built-in whose active version is still a shipped sheet follows the current one, so
-        # prompt improvements reach existing databases. A version saved in the Workshop is the
-        # user's own and is left alone.
+        # A built-in whose sheet is still the one the app wrote follows the current one, so
+        # prompt improvements reach existing databases. "Still the one the app wrote" is
+        # judged by the sheet itself, not by which save came last: giving a stock character a
+        # portrait or a voice in the Workshop, or restoring it from a backup, leaves the sheet
+        # untouched and must not cut it off from later improvements. A sheet the user edited
+        # is their own and is left alone.
         with self._db.read_conn() as conn:
             shipped_rows = conn.execute(
                 """
@@ -278,27 +298,46 @@ class Repository:
                 WHERE c.is_builtin = 1 AND c.archived_at IS NULL
                 """
             ).fetchall()
+            baseline_notes = sorted(_SHEET_BASELINE_NOTES)
+            marks = ",".join("?" for _ in baseline_notes)
+            baselines = {
+                row["id"]: conn.execute(
+                    f"""
+                    SELECT name, tagline, badge, system_prompt, engine_overrides_json
+                    FROM character_versions
+                    WHERE character_id = ? AND change_note IN ({marks})
+                    ORDER BY version_num DESC LIMIT 1
+                    """,
+                    (row["id"], *baseline_notes),
+                ).fetchone()
+                for row in shipped_rows
+                if row["change_note"] not in _SHIPPED_SHEET_NOTES
+            }
         for row in shipped_rows:
             p = DEFAULT_PERSONAS.get(row["slug"])
-            if row["change_note"] not in _SHIPPED_SHEET_NOTES:
-                continue
+            untouched = row["change_note"] in _SHIPPED_SHEET_NOTES
+            if not untouched:
+                baseline = baselines.get(row["id"])
+                if baseline is None or _sheet_of(row) != _sheet_of(baseline):
+                    continue
             if p is None:
-                try:
-                    self.archive_character(row["id"], row_version=int(row["row_version"]))
-                except (ConflictError, NotFoundError):
-                    pass
+                # Retiring is only for a character nobody has changed in any way.
+                if untouched:
+                    try:
+                        self.archive_character(row["id"], row_version=int(row["row_version"]))
+                    except (ConflictError, NotFoundError):
+                        pass
                 continue
             if row["heylook_preset_id"] or row["heylook_preset_name"]:
                 continue
-            qtts = (_json_loads_safe(row["engine_overrides_json"], {}) or {}).get("qwen3_tts") or {}
-            cur_instruct = str(qtts.get("instruct") or "")
-            if (
-                row["name"] == p.name
-                and row["tagline"] == p.tagline
-                and row["badge"] == p.badge
-                and row["system_prompt"] == p.system_prompt
-                and cur_instruct == p.tts_instruct
-            ):
+            shipped_sheet = (
+                p.name.strip(),
+                p.tagline.strip(),
+                p.badge.strip(),
+                p.system_prompt.strip(),
+                (p.tts_instruct or "").strip(),
+            )
+            if _sheet_of(row) == shipped_sheet:
                 continue
             try:
                 self.patch_character(
@@ -311,7 +350,7 @@ class Repository:
                         "system_prompt": p.system_prompt,
                         "tts_instruct": p.tts_instruct,
                     },
-                    change_note=_SHEET_UPDATE_NOTE,
+                    change_note=_SHEET_UPDATE_NOTE if untouched else _SHEET_UPDATE_KEPT_NOTE,
                 )
             except ConflictError:
                 # Edited between the read and the write: it is the user's now.

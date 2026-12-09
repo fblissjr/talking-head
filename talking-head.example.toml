@@ -166,6 +166,9 @@ speculative_warm_on_stt = true
 # Allow zero-MP4 2-4 frame video bursts when heylook advertises engine.vision.supports_video.
 allow_video_bursts = true
 video_burst_fps = 2.0
+# Retain up to N recent media-bearing user turns in history (excluding pinned avatar portrait).
+# 2 keeps prefix-scoped APC hot across consecutive camera turns and enables visual comparison.
+max_retained_media_turns = 2
 # Optional: pause Tier-1 classifier inference while avatar speech is actively playing (ring buffer still updates).
 pause_classifier_during_speech = false
 

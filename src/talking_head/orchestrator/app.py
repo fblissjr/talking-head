@@ -3825,6 +3825,7 @@ def create_orchestrator_app(
             speculative_warm_on_stt=config.vision.speculative_warm_on_stt,
             allow_video_bursts=config.vision.allow_video_bursts,
             video_burst_fps=config.vision.video_burst_fps,
+            max_retained_media_turns=config.vision.max_retained_media_turns,
         )
         session_vision_max_edge = config.orchestrator.vision_max_edge
         session_pause_classifier_during_speech = bool(config.vision.pause_classifier_during_speech)

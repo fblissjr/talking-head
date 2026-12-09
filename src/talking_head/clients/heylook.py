@@ -861,7 +861,7 @@ def build_messages_payload(
                     },
                 },
             ]
-            if msg.get("content") or not open_final_user_turn:
+            if msg.get("content") or not (is_last_user and open_final_user_turn):
                 blocks.append({"type": "text", "text": msg.get("content", "")})
             wire_messages.append({"role": "user", "content": blocks})
         else:

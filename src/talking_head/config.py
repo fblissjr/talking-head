@@ -207,6 +207,10 @@ class VisionConfig(BaseModel):
     # Allow zero-MP4 2-4 frame video bursts when heylook advertises engine.vision.supports_video.
     allow_video_bursts: bool = True
     video_burst_fps: float = Field(default=2.0, ge=0.5, le=8.0)
+    # Bounded multi-turn camera/video history (excluding pinned system/Turn-0 avatar).
+    # Retaining 2 media turns preserves KV prefixes across back-to-back camera turns on
+    # heylook v2.0.346+ (prefix-scoped APC) and gives short-term visual comparison.
+    max_retained_media_turns: int = Field(default=2, ge=1, le=4)
     # Optional: skip Tier-1 classifier inference during active avatar speech playback.
     pause_classifier_during_speech: bool = False
 

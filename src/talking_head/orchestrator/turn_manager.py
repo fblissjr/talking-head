@@ -183,6 +183,7 @@ class TurnManager:
         speculative_warm_on_stt: bool = False,
         allow_video_bursts: bool = True,
         video_burst_fps: float = 2.0,
+        max_retained_media_turns: int = 2,
     ) -> None:
         self._llm = llm
         self._stt = stt
@@ -240,6 +241,7 @@ class TurnManager:
         self.speculative_warm_on_stt: bool = bool(speculative_warm_on_stt)
         self.allow_video_bursts: bool = bool(allow_video_bursts)
         self.video_burst_fps: float = max(0.5, min(8.0, float(video_burst_fps)))
+        self.max_retained_media_turns: int = max(1, int(max_retained_media_turns))
         self._avatar_portrait_raw_b64: str | None = None
         self._avatar_portrait_aligned_b64: str | None = None
         if avatar_portrait_b64:
@@ -1199,14 +1201,9 @@ class TurnManager:
                     warm_req_id = f"th-{turn_id}-warm"
                     self._active_warm_req_id = warm_req_id
                     if has_pending_media:
-                        warm_messages: list[dict[str, Any]] = [
-                            {
-                                k: v
-                                for k, v in m.items()
-                                if k not in ("image_b64", "video_frames_b64", "video_fps")
-                            }
-                            for m in self.history
-                        ]
+                        warm_messages: list[dict[str, Any]] = self._history_with_media_limit(
+                            self._prior_media_budget()
+                        )
                         warm_messages.append({"role": "user", "content": ""})
                         warm_open_user = True
                     else:
@@ -1324,17 +1321,10 @@ class TurnManager:
                 return
 
             if is_proactive:
-                # A new frame/burst replaces the one the model was looking at (see _attach_image).
+                # Retain the same bounded prior media window as live turns and warm_cache.
                 has_new_media = bool(image_b64 or video_frames_b64)
                 base = (
-                    [
-                        {
-                            k: v
-                            for k, v in m.items()
-                            if k not in ("image_b64", "video_frames_b64", "video_fps")
-                        }
-                        for m in self.history
-                    ]
+                    self._history_with_media_limit(self._prior_media_budget())
                     if has_new_media
                     else list(self.history)
                 )
@@ -2057,30 +2047,56 @@ class TurnManager:
 
     # ── History, captions and voice helpers ───────────────────────────────
 
+    _MEDIA_KEYS: tuple[str, ...] = ("image_b64", "video_frames_b64", "video_fps")
+
+    @staticmethod
+    def _msg_has_media(msg: dict[str, Any]) -> bool:
+        return bool(msg.get("image_b64") or msg.get("video_frames_b64"))
+
+    def _prior_media_budget(self) -> int:
+        """Number of historical media turns to retain when attaching one new media turn."""
+        return max(0, int(self.max_retained_media_turns) - 1)
+
+    def _history_with_media_limit(self, keep_media: int) -> list[dict[str, Any]]:
+        """Non-mutating copy of `self.history` keeping only the latest `keep_media` media turns.
+
+        Shared by speculative `warm_cache` and proactive turns so warmed prefixes match live
+        `/v1/messages` turns token-for-token under prefix-scoped APC.
+        """
+        keep = max(0, int(keep_media))
+        media_indices = [idx for idx, m in enumerate(self.history) if self._msg_has_media(m)]
+        strip_indices = set(media_indices[:-keep]) if keep > 0 else set(media_indices)
+        out: list[dict[str, Any]] = []
+        for idx, m in enumerate(self.history):
+            if idx in strip_indices:
+                out.append({k: v for k, v in m.items() if k not in self._MEDIA_KEYS})
+            else:
+                out.append(dict(m))
+        return out
+
+    def _prune_history_media(self, keep_media: int) -> None:
+        """Prune older media attachments in place so at most `keep_media` remain in `self.history`."""
+        keep = max(0, int(keep_media))
+        media_indices = [idx for idx, m in enumerate(self.history) if self._msg_has_media(m)]
+        strip_indices = media_indices[:-keep] if keep > 0 else media_indices
+        for idx in strip_indices:
+            msg = self.history[idx]
+            for k in self._MEDIA_KEYS:
+                msg.pop(k, None)
+
     def _clear_history_media(self) -> None:
-        for msg in self.history:
-            msg.pop("image_b64", None)
-            msg.pop("video_frames_b64", None)
-            msg.pop("video_fps", None)
+        self._prune_history_media(0)
 
     def _attach_image(self, entry: dict[str, Any], image_b64: str) -> None:
-        """Make `entry` the one history message that carries a camera frame.
-
-        Keeping the latest frame attached to the message it arrived with lets subsequent
-        cues-only turns reuse 100% of the prefix cache until a newer frame replaces it.
-        """
-        self._clear_history_media()
+        """Attach a camera frame to `entry`, keeping up to `max_retained_media_turns` total media turns."""
+        self._prune_history_media(self._prior_media_budget())
         entry["image_b64"] = image_b64
 
     def _attach_video(
         self, entry: dict[str, Any], video_frames_b64: list[str], video_fps: float
     ) -> None:
-        """Make `entry` the one history message that carries a zero-MP4 video burst.
-
-        Replaying the exact same video burst in history on subsequent cues-only turns keeps
-        heylook v2.0.349's mixed image+video PrefixMediaSalt and ViT cache 100% hot.
-        """
-        self._clear_history_media()
+        """Attach a zero-MP4 video burst to `entry`, keeping up to `max_retained_media_turns` total media turns."""
+        self._prune_history_media(self._prior_media_budget())
         entry["video_frames_b64"] = list(video_frames_b64)
         entry["video_fps"] = float(video_fps)
 
@@ -2092,10 +2108,12 @@ class TurnManager:
             keep_from += 1
         dropped = self.history[:keep_from]
         self.history = self.history[keep_from:]
-        if any(m.get("image_b64") or m.get("video_frames_b64") for m in dropped) and hasattr(
-            self.vision_observer, "reset"
+        if (
+            any(self._msg_has_media(m) for m in dropped)
+            and not any(self._msg_has_media(m) for m in self.history)
+            and hasattr(self.vision_observer, "reset")
         ):
-            # The frame/clip the model was looking at just left the window: send a fresh one.
+            # All camera media just left the window: send a fresh frame next turn.
             self.vision_observer.reset()
 
     def _drop_unanswered(self, user_entry: dict[str, Any] | None) -> None:

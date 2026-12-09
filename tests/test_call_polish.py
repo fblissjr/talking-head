@@ -605,7 +605,7 @@ async def test_latest_camera_frame_stays_attached_so_the_image_set_is_stable() -
 
     class OneFrameThenUnchanged:
         def __init__(self) -> None:
-            self.frames = ["FRAME_A", None, "FRAME_B"]
+            self.frames = ["FRAME_A", None, "FRAME_B", "FRAME_C"]
 
         async def inspect_turn(self, **_kw: Any) -> Any:
             from talking_head.interfaces import VisionDecision
@@ -616,7 +616,7 @@ async def test_latest_camera_frame_stays_attached_so_the_image_set_is_stable() -
     mgr.vision_observer = OneFrameThenUnchanged()  # type: ignore[assignment]
     mgr.update_webcam_frame("ignored")
 
-    for text in ("one", "two", "three"):
+    for text in ("one", "two", "three", "four"):
         await mgr.start_text_turn(text)
         await mgr.wait_active_turn()
 
@@ -627,8 +627,10 @@ async def test_latest_camera_frame_stays_attached_so_the_image_set_is_stable() -
     # No new frame on turn two: the first frame is re-sent in place, same image set.
     assert images(llm.calls[1]) == ["FRAME_A", None]
     assert llm.calls[1]["image_b64"] is None
-    # A new frame replaces the old one instead of piling up.
-    assert images(llm.calls[2]) == [None, None, "FRAME_B"]
+    # Default max_retained_media_turns=2 retains the prior frame alongside the new one.
+    assert images(llm.calls[2]) == ["FRAME_A", None, "FRAME_B"]
+    # A third media turn evicts only the oldest frame, keeping the window bounded at 2.
+    assert images(llm.calls[3]) == [None, None, "FRAME_B", "FRAME_C"]
     assert CAMERA_RULES in llm.calls[0]["system_prompt"]
 
 

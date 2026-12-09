@@ -507,16 +507,22 @@ async def test_turn_manager_avatar_awareness_and_parallel_warm_during_stt() -> N
         await manager.wait_active_turn()
         assert len(warm_calls) == 3
 
-        # 6) _attach_video stores video_frames_b64 on history and clears prior media
+        # 6) _attach_video retains up to max_retained_media_turns=2 and evicts oldest on 3rd
         u1: dict[str, Any] = {"role": "user", "content": "wave"}
         manager._attach_image(u1, "IMG_OLD")
         manager.history.append(u1)
         u2: dict[str, Any] = {"role": "user", "content": "watch this"}
         manager._attach_video(u2, ["F1", "F2", "F3", "F4"], 2.0)
         manager.history.append(u2)
-        assert "image_b64" not in u1
+        assert u1.get("image_b64") == "IMG_OLD"
         assert u2["video_frames_b64"] == ["F1", "F2", "F3", "F4"]
         assert u2["video_fps"] == 2.0
+        u3: dict[str, Any] = {"role": "user", "content": "now look here"}
+        manager._attach_image(u3, "IMG_NEW")
+        manager.history.append(u3)
+        assert "image_b64" not in u1
+        assert u2["video_frames_b64"] == ["F1", "F2", "F3", "F4"]
+        assert u3["image_b64"] == "IMG_NEW"
     finally:
         await renderer.aclose()
 
@@ -567,4 +573,108 @@ def test_build_messages_payload_replays_historical_video_frames_for_kv_continuit
     )
     assert body_still["messages"][0]["content"][0]["type"] == "image"
     assert body_still["messages"][0]["content"][0]["source"]["data"] == "FD"
+
+
+@pytest.mark.asyncio
+async def test_bounded_media_retention_matches_warm_cache_and_live_turns_token_for_token() -> None:
+    """Speculative warm_cache and live stream_turn must share identical pruned media history."""
+    from talking_head.interfaces import VisionDecision
+
+    warm_calls: list[dict[str, Any]] = []
+    stream_calls: list[dict[str, Any]] = []
+
+    class _ParityLLM:
+        async def warm_cache(self, **kwargs: Any) -> dict[str, Any]:
+            warm_calls.append(
+                {
+                    "messages": [dict(m) for m in kwargs["messages"]],
+                    "image_b64": kwargs.get("image_b64"),
+                    "video_frames_b64": list(kwargs.get("video_frames_b64") or []),
+                    "open_final_user_turn": kwargs.get("open_final_user_turn"),
+                }
+            )
+            return {"status": "warmed"}
+
+        async def stream_turn(self, **kwargs: Any) -> AsyncIterator[LLMStreamEvent]:
+            stream_calls.append(
+                {
+                    "messages": [dict(m) for m in kwargs["messages"]],
+                    "image_b64": kwargs.get("image_b64"),
+                    "video_frames_b64": list(kwargs.get("video_frames_b64") or []),
+                }
+            )
+            yield LLMStreamEvent(kind="request_id", request_id=kwargs.get("request_id"))
+            yield LLMStreamEvent(kind="text", text="Got it!")
+            yield LLMStreamEvent(kind="done")
+
+        async def abort_request(self, req_id: str) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            return None
+
+    class _ScriptedDecisions:
+        def __init__(self, decisions: list[VisionDecision]) -> None:
+            self._decisions = list(decisions)
+
+        async def inspect_turn(self, **_kw: Any) -> VisionDecision:
+            return self._decisions.pop(0)
+
+    decisions = [
+        VisionDecision(attach_video_frames_b64=["A1", "A2"], attach_video_fps=2.0, reason="burst_a", media_tier="video_burst"),
+        VisionDecision(attach_video_frames_b64=["B1", "B2"], attach_video_fps=2.0, reason="burst_b", media_tier="video_burst"),
+        VisionDecision(attach_image_b64=None, reason="cues_only", media_tier="cues_only"),
+        VisionDecision(attach_image_b64="STILL_C", reason="detail_c", media_tier="still_detail"),
+    ]
+    renderer = InProcessRendererClient(MockAvatarBackend())
+    mgr = TurnManager(
+        llm=_ParityLLM(),
+        stt=MockSTTClient(),
+        tts=MockTTSClient(),
+        renderer=renderer,
+        emit=lambda _ev: asyncio.sleep(0),
+        vision_enabled=True,
+        vision_mode="smart_kv",
+        vision_observer=_ScriptedDecisions(decisions),  # type: ignore[arg-type]
+        speculative_warm_on_stt=True,
+        allow_video_bursts=True,
+        max_retained_media_turns=2,
+    )
+    mgr.update_webcam_frame("dummy")
+    await renderer.connect(mgr.on_renderer_frame)
+    try:
+        # Turn 1: video A
+        await mgr.start_audio_turn(b"\x00\x01" * 1600, sample_rate=16000)
+        await mgr.wait_active_turn()
+        assert warm_calls[-1]["messages"][:-1] == stream_calls[-1]["messages"][:-1]
+        assert warm_calls[-1]["video_frames_b64"] == ["A1", "A2"]
+
+        # Turn 2: video B -> warm_cache AND stream_turn BOTH retain video A in history!
+        await mgr.start_audio_turn(b"\x00\x01" * 1600, sample_rate=16000)
+        await mgr.wait_active_turn()
+        assert warm_calls[-1]["messages"][:-1] == stream_calls[-1]["messages"][:-1]
+        assert warm_calls[-1]["messages"][0].get("video_frames_b64") == ["A1", "A2"]
+        assert stream_calls[-1]["messages"][0].get("video_frames_b64") == ["A1", "A2"]
+        assert stream_calls[-1]["messages"][2].get("video_frames_b64") == ["B1", "B2"]
+
+        # Turn 3: cues_only -> retains both video A and video B without calling warm_cache
+        warm_before_t3 = len(warm_calls)
+        await mgr.start_audio_turn(b"\x00\x01" * 1600, sample_rate=16000)
+        await mgr.wait_active_turn()
+        assert len(warm_calls) == warm_before_t3
+        assert stream_calls[-1]["messages"][0].get("video_frames_b64") == ["A1", "A2"]
+        assert stream_calls[-1]["messages"][2].get("video_frames_b64") == ["B1", "B2"]
+
+        # Turn 4: still C -> warm_cache AND stream_turn BOTH strip ONLY video A, retaining video B + still C!
+        await mgr.start_audio_turn(b"\x00\x01" * 1600, sample_rate=16000)
+        await mgr.wait_active_turn()
+        assert warm_calls[-1]["messages"][:-1] == stream_calls[-1]["messages"][:-1]
+        assert "video_frames_b64" not in warm_calls[-1]["messages"][0]
+        assert "video_frames_b64" not in stream_calls[-1]["messages"][0]
+        assert warm_calls[-1]["messages"][2].get("video_frames_b64") == ["B1", "B2"]
+        assert stream_calls[-1]["messages"][2].get("video_frames_b64") == ["B1", "B2"]
+        assert stream_calls[-1]["messages"][6].get("image_b64") == "STILL_C"
+    finally:
+        await renderer.aclose()
+
 

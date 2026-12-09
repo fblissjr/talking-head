@@ -627,7 +627,15 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     if (els.wsPitch) els.wsPitch.value = v.speech_pitch_semitones ?? 0.0;
     if (els.wsVoiceFx) els.wsVoiceFx.value = v.voice_fx_preset || "none";
     if (els.wsIdeaInput) els.wsIdeaInput.value = "";
-    if (ui.voiceDesc) ui.voiceDesc.value = v.tts_instruct || "";
+    if (ui.voiceDesc) {
+      const savedDesc = v.extras && v.extras.voice_design_description;
+      ui.voiceDesc.value =
+        savedDesc != null
+          ? savedDesc
+          : savedSourceOf(v) === "design"
+            ? v.tts_instruct || ""
+            : "";
+    }
 
     if (char.portrait_url) {
       els.wsPortraitPreview.src = char.portrait_url;
@@ -1829,7 +1837,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           if (voiceCatalog.clone.supports_style) {
             payload.tts_instruct = els.wsTtsInstruct.value.trim();
           }
-        } else if (voiceCatalog.clone.supports_style && plan.kind !== "design") {
+        } else if (voiceCatalog.clone.supports_style) {
           payload.tts_instruct = els.wsTtsInstruct.value.trim();
         }
         if (

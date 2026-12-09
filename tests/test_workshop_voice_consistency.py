@@ -575,6 +575,8 @@ def test_keeping_a_designed_voice_registers_the_sample_that_was_heard(tmp_path: 
         assert len(takes) == 1, "keeping must not synthesize a second, different voice"
         v = body["active_version"]
         assert v["voice_mode"] == "cloned_voice" and v["extras"]["voice_source"] == "description"
+        assert v["extras"]["voice_design_description"] == "Calm older woman"
+        assert v["tts_instruct"] != "Calm older woman"
         assert v["voice_ref_text"] == "Hello from the sample."
         assert client.get(f"/api/blobs/{v['voice_ref_sha256']}").content == takes[0]
 

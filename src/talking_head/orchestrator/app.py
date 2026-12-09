@@ -1169,13 +1169,18 @@ def create_orchestrator_app(
                 known_voices = set(tts_info.audio_registered_voices)
             else:
                 known_voices = set(tts_info.audio_voices) if tts_info is not None else set()
-            if voice_name not in known_voices:
+            safe_name = (
+                re.sub(r"[^a-zA-Z0-9._-]+", "_", voice_name)[:60].strip("._-")
+                or f"v_{str(persona.voice_ref_sha256)[:8]}"
+            )
+            safe_name = _avoid_builtin_voice_collision(
+                target_tts, safe_name, str(persona.voice_ref_sha256)
+            )
+            if safe_name in known_voices:
+                voice_name = safe_name
+            elif voice_name not in known_voices:
                 wav_bytes = blobs.read_bytes(str(persona.voice_ref_sha256))
                 if wav_bytes:
-                    safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", voice_name)[:60].strip("._-") or f"v_{str(persona.voice_ref_sha256)[:8]}"
-                    safe_name = _avoid_builtin_voice_collision(
-                        target_tts, safe_name, str(persona.voice_ref_sha256)
-                    )
                     try:
                         await llm.register_voice(
                             target_tts,
@@ -3107,8 +3112,10 @@ def create_orchestrator_app(
                     "voice_id": safe_name,
                     "voice_ref_sha256": voice_sha,
                     "voice_ref_text": sample_text,
-                    "tts_instruct": clean_instruct,
-                    "extras": {"voice_source": "description"},
+                    "extras": {
+                        "voice_source": "description",
+                        "voice_design_description": clean_instruct,
+                    },
                 },
                 change_note=f"Voice designed from a description ({safe_name})",
             )

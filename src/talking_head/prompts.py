@@ -221,10 +221,10 @@ def compose_tts_prosody(
     `[weight_min, weight_max]`; drops near-zero entries; and caps to `max_axes`.
     """
     key = (mood or "").strip().lower()
-    merged: dict[str, float] = {k: float(v) for k, v in MOOD_PROSODY_MAP.get(key, {}).items()}
+    merged: dict[str, float] = {k.lower(): float(v) for k, v in MOOD_PROSODY_MAP.get(key, {}).items()}
     if overrides and isinstance(overrides, Mapping):
         for raw_k, raw_v in overrides.items():
-            axis = str(raw_k or "").strip()
+            axis = str(raw_k or "").strip().lower()
             if not axis or isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
                 continue
             fv = float(raw_v)
@@ -232,8 +232,8 @@ def compose_tts_prosody(
                 continue
             merged[axis] = merged.get(axis, 0.0) + fv
 
-    allowed_set = (
-        {str(a).strip() for a in allowed_axes if str(a).strip()}
+    allowed_map = (
+        {str(a).strip().lower(): str(a).strip() for a in allowed_axes if str(a).strip()}
         if allowed_axes is not None
         else None
     )
@@ -241,12 +241,17 @@ def compose_tts_prosody(
     hi = float(max(weight_min, weight_max))
     out: dict[str, float] = {}
     for axis, val in merged.items():
-        if allowed_set is not None and axis not in allowed_set:
-            continue
+        if allowed_map is not None:
+            canonical = allowed_map.get(axis)
+            if canonical is None:
+                continue
+            out_key = canonical
+        else:
+            out_key = axis
         clamped = max(lo, min(hi, float(val)))
         if abs(clamped) < eps:
             continue
-        out[axis] = round(clamped, 3)
+        out[out_key] = round(clamped, 3)
     cap = max(1, int(max_axes))
     if len(out) > cap:
         top_keys = sorted(out.keys(), key=lambda k: abs(out[k]), reverse=True)[:cap]

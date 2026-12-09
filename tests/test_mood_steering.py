@@ -645,3 +645,18 @@ async def test_turn_manager_zero_prefix_miss_prosody_steering_keeps_instruct_con
     assert cues[1]["steering_mode"] == "prosody" and cues[1]["prosody"] == {"warm": 0.85}
     assert cues[2]["steering_mode"] == "prosody" and cues[2]["prosody"] == {"whisper": 1.15, "tender": 0.4}
 
+
+def test_prosody_axis_normalization_is_case_insensitive() -> None:
+    from talking_head.clients.tts import sanitize_prosody_weights
+    from talking_head.prompts import compose_tts_prosody
+
+    assert sanitize_prosody_weights({"Warm": 0.6, "WHISPER": -0.4}, allowed_axes=["warm", "whisper"]) == {
+        "warm": 0.6,
+        "whisper": -0.4,
+    }
+    assert compose_tts_prosody("warm", overrides={"Warm": 0.3, "Tender": 0.25}, allowed_axes=["warm", "tender"]) == {
+        "warm": 1.15,
+        "tender": 0.25,
+    }
+
+

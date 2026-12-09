@@ -417,6 +417,7 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
           const v = parseFloat(input.value) || 0;
           valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
           const draft = readProsodyDraft();
+          currentConfig.tts_prosody = draft;
           updateProsodyHint(draft);
           clearTimeout(prosodyDebounce);
           prosodyDebounce = setTimeout(() => {
@@ -832,6 +833,7 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
 
     if (els.ttsProsodyResetBtn) {
       els.ttsProsodyResetBtn.addEventListener("click", () => {
+        clearTimeout(prosodyDebounce);
         currentConfig.tts_prosody = {};
         if (els.ttsProsodySliders) {
           els.ttsProsodySliders.querySelectorAll("input[data-axis]").forEach((inp) => {

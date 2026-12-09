@@ -91,8 +91,8 @@ def sanitize_prosody_weights(
     """
     if not prosody or not isinstance(prosody, Mapping):
         return {}
-    allowed_set = (
-        {str(a).strip() for a in allowed_axes if str(a).strip()}
+    allowed_map = (
+        {str(a).strip().lower(): str(a).strip() for a in allowed_axes if str(a).strip()}
         if allowed_axes is not None
         else None
     )
@@ -103,8 +103,13 @@ def sanitize_prosody_weights(
         key = str(raw_k or "").strip()
         if not key:
             continue
-        if allowed_set is not None and key not in allowed_set:
-            continue
+        if allowed_map is not None:
+            canonical = allowed_map.get(key.lower())
+            if canonical is None:
+                continue
+            key = canonical
+        else:
+            key = key.lower()
         if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
             continue
         val = float(raw_v)

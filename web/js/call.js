@@ -20,22 +20,54 @@ function downsampleTo16kPcm16(float32, inputRate) {
   return int16BufferToBase64(pcm.buffer);
 }
 
-function snapDimensionsForVision(vw, vh, { maxEdge = 512, alignPx = 32, minPixels = 65536 } = {}) {
+function snapDimensionsForVision(
+  vw,
+  vh,
+  { maxEdge = 512, maxTokens = 0, alignPx = 32, minPixels = 65536 } = {}
+) {
   const align = Math.max(1, Math.round(alignPx) || 32);
   const srcW = Math.max(1, vw || 640);
   const srcH = Math.max(1, vh || 480);
-  const edgeCap = Math.max(align, Math.floor((maxEdge || 512) / align) * align);
-  const scale = Math.min(1.0, edgeCap / Math.max(srcW, srcH));
-  let gw = Math.max(1, Math.round((srcW * scale) / align));
-  let gh = Math.max(1, Math.round((srcH * scale) / align));
-  const maxGrid = Math.max(1, Math.floor(edgeCap / align));
-  gw = Math.min(gw, maxGrid);
-  gh = Math.min(gh, maxGrid);
-  const minTokens = Math.ceil(Math.max(align * align, minPixels || 65536) / (align * align));
   const aspect = srcW / srcH;
+  let gw;
+  let gh;
+  let maxGrid;
+  if (maxTokens && maxTokens > 0) {
+    const budget = Math.max(1, Math.round(maxTokens));
+    const maxPx = budget * align * align;
+    let scale = Math.min(1.0, Math.sqrt(maxPx / (srcW * srcH)));
+    if (maxEdge && maxEdge > 0) {
+      scale = Math.min(scale, maxEdge / Math.max(srcW, srcH));
+    }
+    gw = Math.max(1, Math.round((srcW * scale) / align));
+    gh = Math.max(1, Math.round((srcH * scale) / align));
+    maxGrid = maxEdge && maxEdge > 0 ? Math.max(1, Math.floor(maxEdge / align)) : 1e6;
+    gw = Math.min(gw, maxGrid);
+    gh = Math.min(gh, maxGrid);
+    while (gw * gh > budget && (gw > 1 || gh > 1)) {
+      if (gw === 1) gh -= 1;
+      else if (gh === 1) gw -= 1;
+      else {
+        const errW = Math.abs((gw - 1) / gh - aspect);
+        const errH = Math.abs(gw / (gh - 1) - aspect);
+        if (errW <= errH) gw -= 1;
+        else gh -= 1;
+      }
+    }
+  } else {
+    const edgeCap = Math.max(align, Math.floor((maxEdge || 512) / align) * align);
+    const scale = Math.min(1.0, edgeCap / Math.max(srcW, srcH));
+    gw = Math.max(1, Math.round((srcW * scale) / align));
+    gh = Math.max(1, Math.round((srcH * scale) / align));
+    maxGrid = Math.max(1, Math.floor(edgeCap / align));
+    gw = Math.min(gw, maxGrid);
+    gh = Math.min(gh, maxGrid);
+  }
+  const minTokens = Math.ceil(Math.max(align * align, minPixels || 65536) / (align * align));
+  const tokenCap = maxTokens && maxTokens > 0 ? Math.max(minTokens, Math.round(maxTokens)) : Infinity;
   while (gw * gh < minTokens) {
-    const canW = gw < maxGrid;
-    const canH = gh < maxGrid;
+    const canW = gw < maxGrid && (gw + 1) * gh <= tokenCap;
+    const canH = gh < maxGrid && gw * (gh + 1) <= tokenCap;
     if (!canW && !canH) break;
     if (canW && !canH) gw += 1;
     else if (canH && !canW) gh += 1;
@@ -76,6 +108,7 @@ export function createCallController({
   let visionMode = "off";
   let lastMotionGray = null;
   let lastMotionSentAt = 0;
+  let lastDetailSentAt = 0;
   let pttRecording = false;
   let dumbMode = false;
   let storedAudioEnv = getStored("audio_env", "") || "";
@@ -499,6 +532,8 @@ export function createCallController({
     return {
       patchAlignPx: (g && g.patchAlignPx) || 32,
       minPixels: (g && g.minPixels) || 65536,
+      ambientMaxTokens: (g && g.ambientMaxTokens) || 128,
+      detailMaxTokens: (g && g.detailMaxTokens) || 260,
       classifierPollMs: (g && g.classifierPollMs) || 400,
       classifierMaxEdge: (g && g.classifierMaxEdge) || 384,
       classifierBackend: (g && g.classifierBackend) || "pixel_diff",
@@ -533,6 +568,7 @@ export function createCallController({
       captureWebcamDataUrlFn = null;
       lastMotionGray = null;
       lastMotionSentAt = 0;
+      lastDetailSentAt = 0;
       visionMode = "off";
       setCamUi(false);
       els.webcamVideo.classList.add("hidden");
@@ -568,11 +604,15 @@ export function createCallController({
         const vw = els.webcamVideo.videoWidth || 640;
         const vh = els.webcamVideo.videoHeight || 480;
         const geom = currentVisionGeom();
-        const edge = detail || visionMode === "show_and_tell"
-          ? getVisionMaxEdge()
+        const wantDetail = detail || visionMode === "show_and_tell";
+        // Detail captures target exact token budget (e.g. 576x448 or 672x384 for 260 tok)
+        // so server prepare_aligned_jpeg_b64 takes its zero-reencode pass-through.
+        const maxEdge = wantDetail
+          ? Math.max(getVisionMaxEdge(), 672)
           : Math.min(getVisionMaxEdge(), geom.classifierMaxEdge);
         const [cw, ch] = snapDimensionsForVision(vw, vh, {
-          maxEdge: edge,
+          maxEdge,
+          maxTokens: wantDetail ? geom.detailMaxTokens : geom.ambientMaxTokens,
           alignPx: geom.patchAlignPx,
           minPixels: geom.minPixels,
         });
@@ -614,13 +654,15 @@ export function createCallController({
           }
         }
 
-        const dataUrl = captureAligned({ detail: detail || force });
+        const isDetail = !!(detail || force || visionMode === "show_and_tell");
+        const dataUrl = captureAligned({ detail: isDetail });
         if (!dataUrl) return;
         if (graySample) {
           lastMotionGray = graySample;
           lastMotionSentAt = now;
         }
-        sendJson({ type: "webcam_frame", jpeg_b64: dataUrl });
+        if (isDetail) lastDetailSentAt = now;
+        sendJson({ type: "webcam_frame", jpeg_b64: dataUrl, detail: isDetail });
       };
       pushWebcamFrameFn = pushFrame;
       pushFrame({ force: true, detail: true });
@@ -655,6 +697,7 @@ export function createCallController({
       els.webcamVideo.srcObject = webcamStream;
       lastMotionGray = null;
       lastMotionSentAt = 0;
+      lastDetailSentAt = 0;
       refreshDevices();
     } catch (err) {
       webcamStream = null;
@@ -977,7 +1020,9 @@ export function createCallController({
         pttRecording = false;
         els.pttBtn.classList.remove("active");
         els.pttBtn.textContent = "Hold to Talk";
-        if (pushWebcamFrameFn) pushWebcamFrameFn({ force: true });
+        if (pushWebcamFrameFn && performance.now() - lastDetailSentAt > 1200) {
+          pushWebcamFrameFn({ force: true, detail: true });
+        }
         sendJson({ type: "ptt_end" });
       };
       els.pttBtn.addEventListener("pointerdown", startPtt);
@@ -992,7 +1037,9 @@ export function createCallController({
       onUserInteracted();
       const text = els.textInput.value.trim();
       if (!text) return;
-      if (pushWebcamFrameFn) pushWebcamFrameFn();
+      if (pushWebcamFrameFn && performance.now() - lastDetailSentAt > 1200) {
+        pushWebcamFrameFn({ force: true, detail: true });
+      }
       els.textInput.value = "";
       sendJson({ type: "text_turn", text });
     });

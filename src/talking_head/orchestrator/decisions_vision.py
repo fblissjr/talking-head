@@ -394,6 +394,21 @@ class LocalCudaEmbeddingGemma2:
         self._load_permanent_error: bool = False
         self._load_retry_after: float = 0.0
         self._load_fail_count: int = 0
+
+    @property
+    def supports_video_frames(self) -> bool:
+        return True
+
+    async def warm(self) -> bool:
+        """Best-effort background pre-load (skips cleanly if checkpoint dir is absent)."""
+        if not self.available:
+            return False
+        try:
+            await self._ensure_loaded()
+            return True
+        except Exception as exc:
+            logger.debug("LocalCudaEmbeddingGemma2 background warm skipped: %s", exc)
+            return False
         self._device: Any = None
         self._dtype: Any = None
         self._processor: Any = None
@@ -704,6 +719,21 @@ class HeylookAneEmbeddingAdapter:
         self.backend_name = "heylook_ane"
         self._model_id: str | None = None
         self._unavailable_reason: str | None = None
+        self._supports_video_frames: bool = False
+
+    @property
+    def supports_video_frames(self) -> bool:
+        return self._supports_video_frames
+
+    async def warm(self) -> bool:
+        try:
+            model_id = await self._resolve_model()
+            if hasattr(self._client, "ensure_model_loaded"):
+                await self._client.ensure_model_loaded(model_id, warm=True)
+            return True
+        except Exception as exc:
+            logger.debug("HeylookAneEmbeddingAdapter background warm skipped: %s", exc)
+            return False
 
     async def _resolve_model(self) -> str:
         if self._model_id:
@@ -720,6 +750,7 @@ class HeylookAneEmbeddingAdapter:
             )
             raise RuntimeError(self._unavailable_reason)
         self._model_id = best.id
+        self._supports_video_frames = "video" in best.embedding_modalities
         return best.id
 
     async def embed_texts(
@@ -807,6 +838,18 @@ class FailoverVisionEmbedder:
         if self._using_secondary:
             return f"{self._secondary.backend_name}:failover"
         return self._primary.backend_name
+
+    @property
+    def supports_video_frames(self) -> bool:
+        active = self._secondary if self._using_secondary else self._primary
+        return bool(getattr(active, "supports_video_frames", True))
+
+    async def warm(self) -> bool:
+        """Pre-load primary embedder in background; leave secondary lazy until needed."""
+        primary_warm = getattr(self._primary, "warm", None)
+        if primary_warm is not None:
+            return bool(await primary_warm())
+        return False
 
     def _should_try_primary(self) -> bool:
         if self._primary_permanent_error:
@@ -931,7 +974,18 @@ class VisualDecisionEngine:
 
         self._init_lock = asyncio.Lock()
         self._ready = False
-        # Pre-embedded normalized prototype vectors:
+        self._active_proto_backend: str | None = None
+        # Per-backend cached normalized prototype bundles so failover across CUDA BF16 <->
+        # CoreML ANE FP16 never dot-products vectors from different embedding spaces.
+        self._prototypes_by_backend: dict[
+            str,
+            tuple[
+                dict[str, tuple[list[str], np.ndarray, float]],
+                dict[str, tuple[BinaryProbe, np.ndarray, np.ndarray]],
+                dict[str, tuple[np.ndarray, float]],
+            ],
+        ] = {}
+        # Active normalized prototype vectors (for `_active_proto_backend`):
         self._choice_vecs: dict[str, tuple[list[str], np.ndarray, float]] = {}
         self._binary_vecs: dict[str, tuple[BinaryProbe, np.ndarray, np.ndarray]] = {}
         self._score_vecs: dict[str, tuple[np.ndarray, float]] = {}
@@ -946,12 +1000,13 @@ class VisualDecisionEngine:
         self._last_presence: str | None = None
         self._has_baseline: bool = False
         self._last_vlm_vec: np.ndarray | None = None
+        self._last_vlm_vec_backend: str | None = None
         self._last_vlm_ts: float = 0.0
         self._last_vec: np.ndarray | None = None
 
     @property
     def ready(self) -> bool:
-        return self._ready
+        return self._ready and self._active_proto_backend == self.embedder.backend_name
 
     def reset_temporal_state(self) -> None:
         self._ema_choices.clear()
@@ -963,6 +1018,7 @@ class VisualDecisionEngine:
         self._last_presence = None
         self._has_baseline = False
         self._last_vlm_vec = None
+        self._last_vlm_vec_backend = None
         self._last_vlm_ts = 0.0
         self._last_vec = None
 
@@ -970,13 +1026,19 @@ class VisualDecisionEngine:
         ts = time.monotonic() if now is None else now
         if vec is not None:
             self._last_vlm_vec = vec.copy()
+            self._last_vlm_vec_backend = self.embedder.backend_name
         elif self._last_vec is not None:
             self._last_vlm_vec = self._last_vec.copy()
+            self._last_vlm_vec_backend = self.embedder.backend_name
         self._last_vlm_ts = ts
 
     def current_scene_delta(self) -> float:
         """Compute live cosine delta between the latest frame vector and the last VLM-sent vector."""
-        if self._last_vlm_vec is None or self._last_vec is None:
+        if (
+            self._last_vlm_vec is None
+            or self._last_vec is None
+            or self._last_vlm_vec_backend != self.embedder.backend_name
+        ):
             return 1.0
         return float(max(0.0, min(2.0, 1.0 - float(np.dot(self._last_vec, self._last_vlm_vec)))))
 
@@ -986,11 +1048,24 @@ class VisualDecisionEngine:
         ts = time.monotonic() if now is None else now
         return max(0.0, ts - self._last_vlm_ts)
 
+    def _activate_prototype_bundle(self, backend: str) -> bool:
+        bundle = self._prototypes_by_backend.get(backend)
+        if bundle is None:
+            return False
+        self._choice_vecs, self._binary_vecs, self._score_vecs = bundle
+        self._active_proto_backend = backend
+        self._ready = True
+        return True
+
     async def ensure_ready(self) -> None:
-        if self._ready:
+        target_backend = self.embedder.backend_name
+        if self._ready and self._active_proto_backend == target_backend:
             return
         async with self._init_lock:
-            if self._ready:
+            target_backend = self.embedder.backend_name
+            if self._ready and self._active_proto_backend == target_backend:
+                return
+            if self._activate_prototype_bundle(target_backend):
                 return
             all_texts: list[str] = []
             # Record slices into `all_texts` so everything embeds in one batched pass.
@@ -1024,28 +1099,34 @@ class VisualDecisionEngine:
 
             matrix = await self.embedder.embed_texts(all_texts)
             matrix = _l2_normalize_rows(matrix)
+            # Re-read backend_name AFTER embed_texts in case FailoverVisionEmbedder switched.
+            actual_backend = self.embedder.backend_name
 
+            choice_vecs: dict[str, tuple[list[str], np.ndarray, float]] = {}
             for cp, opt_slices in choice_slices:
                 keys: list[str] = []
                 vecs: list[np.ndarray] = []
                 for opt_key, s, e in opt_slices:
                     keys.append(opt_key)
                     vecs.append(_l2_normalize_rows(np.mean(matrix[s:e], axis=0)))
-                self._choice_vecs[cp.name] = (keys, np.stack(vecs, axis=0), cp.temperature)
+                choice_vecs[cp.name] = (keys, np.stack(vecs, axis=0), cp.temperature)
 
+            binary_vecs: dict[str, tuple[BinaryProbe, np.ndarray, np.ndarray]] = {}
             for bp, ps, pe, ns, ne in binary_slices:
                 p_vec = _l2_normalize_rows(np.mean(matrix[ps:pe], axis=0))
                 n_vec = _l2_normalize_rows(np.mean(matrix[ns:ne], axis=0))
-                self._binary_vecs[bp.name] = (bp, p_vec, n_vec)
+                binary_vecs[bp.name] = (bp, p_vec, n_vec)
 
+            score_vecs: dict[str, tuple[np.ndarray, float]] = {}
             for sp, lvl_slices in score_slices:
                 vecs = [_l2_normalize_rows(np.mean(matrix[s:e], axis=0)) for s, e in lvl_slices]
-                self._score_vecs[sp.name] = (np.stack(vecs, axis=0), sp.temperature)
+                score_vecs[sp.name] = (np.stack(vecs, axis=0), sp.temperature)
 
-            self._ready = True
+            self._prototypes_by_backend[actual_backend] = (choice_vecs, binary_vecs, score_vecs)
+            self._activate_prototype_bundle(actual_backend)
             logger.info(
                 "VisualDecisionEngine ready (%s, %d prompts across %d choices / %d binaries / %d scores)",
-                self.embedder.backend_name,
+                actual_backend,
                 len(all_texts),
                 len(self._choice_vecs),
                 len(self._binary_vecs),
@@ -1070,7 +1151,10 @@ class VisualDecisionEngine:
 
         scene_delta = (
             float(max(0.0, min(2.0, 1.0 - float(np.dot(v, self._last_vlm_vec)))))
-            if self._last_vlm_vec is not None
+            if (
+                self._last_vlm_vec is not None
+                and self._last_vlm_vec_backend == self.embedder.backend_name
+            )
             else 1.0
         )
 
@@ -1415,10 +1499,12 @@ class DecisionsVisionObserver:
         now: float | None = None,
         allow_video: bool = False,
         request_id: str | None = None,
+        push_to_ring: bool = True,
     ) -> FrameObservation:
         """Async Tier-1 classification of one incoming webcam frame."""
         ts = time.monotonic() if now is None else now
-        self.push_frame(jpeg_b64, now=ts)
+        if push_to_ring:
+            self.push_frame(jpeg_b64, now=ts)
 
         norm_mode = "smart_kv" if mode == "smart" else mode
         if norm_mode == "off" or not jpeg_b64:
@@ -1451,10 +1537,12 @@ class DecisionsVisionObserver:
 
         was_degraded = self._embedder_disabled_reason is not None
         try:
-            await self._engine.ensure_ready()
             t0 = time.monotonic()
             rid = request_id or f"th-emb-{uuid.uuid4().hex[:8]}"
+            # Embed image FIRST so FailoverVisionEmbedder settles any primary <-> secondary
+            # transition before ensure_ready() matches text prototypes to the exact active backend.
             vec = await self._engine.embedder.embed_image(jpeg_b64, request_id=rid)
+            await self._engine.ensure_ready()
             if was_degraded:
                 logger.info(
                     "Tier-1 VisionEmbedder (%s) recovered after transient fallback",
@@ -1462,8 +1550,9 @@ class DecisionsVisionObserver:
                 )
                 self._embedder_disabled_reason = None
                 self._embedder_retry_after = 0.0
-            # When consecutive frames show real pixel motion, run a 2-frame temporal clip pass
-            # so gesture/motion probes (`waving`, `active_motion`) use temporal features.
+            # When consecutive frames show real pixel motion and the active embedder supports
+            # native multi-frame video clips (e.g. local CUDA; skipped on image-only heylook_ane),
+            # run a 2-frame temporal clip pass for motion/gesture probes (`waving`, `active_motion`).
             motion_vec: np.ndarray | None = None
             cur_gray = SmartVisionObserver._decode_tiny_gray(jpeg_b64)
             motion_diff = (
@@ -1473,7 +1562,8 @@ class DecisionsVisionObserver:
             )
             if cur_gray is not None:
                 self._last_motion_gray = cur_gray
-            if motion_diff >= 0.025 and len(self._ring) >= 2:
+            supports_vid = bool(getattr(self._engine.embedder, "supports_video_frames", True))
+            if supports_vid and motion_diff >= 0.025 and len(self._ring) >= 2:
                 prev_ts, prev_b64 = self._ring[-2]
                 if 0.0 <= (ts - prev_ts) <= 2.5:
                     pair = [prev_b64, self._ring[-1][1]]
@@ -1551,6 +1641,7 @@ class DecisionsVisionObserver:
         self,
         *,
         latest_jpeg_b64: str | None,
+        detail_jpeg_b64: str | None = None,
         vision_enabled: bool,
         mode: str = "smart",
         now: float | None = None,
@@ -1564,13 +1655,15 @@ class DecisionsVisionObserver:
     ) -> VisionDecision:
         """Select Tier-1 cues-only, patch-aligned still, or zero-MP4 video burst for a turn."""
         norm_mode = "smart_kv" if mode == "smart" else mode
-        if not vision_enabled or norm_mode == "off" or not latest_jpeg_b64:
+        if not vision_enabled or norm_mode == "off" or not (latest_jpeg_b64 or detail_jpeg_b64):
             return VisionDecision(attach_image_b64=None, reason="vision_off", media_tier="none")
 
         geom = geometry or VisionGeometry()
         ts = time.monotonic() if now is None else now
         has_motion_deixis = bool(user_text and _MOTION_DEIXIS_RE.search(user_text))
         has_detail_deixis = bool(user_text and _DETAIL_DEIXIS_RE.search(user_text))
+        detail_src = detail_jpeg_b64 or latest_jpeg_b64 or ""
+        ambient_src = latest_jpeg_b64 or detail_src
 
         # Fallback path when no Tier-1 embedding engine is active.
         if self._engine is None or self._embedder_in_backoff(ts):
@@ -1591,16 +1684,16 @@ class DecisionsVisionObserver:
                             reason="motion_deixis_video_burst",
                         )
                 aligned = self._safe_align_jpeg(
-                    latest_jpeg_b64, max_tokens=detail_max_tokens, geometry=geom
+                    detail_src, max_tokens=detail_max_tokens, geometry=geom
                 )
-                self.mark_vlm_sent(now=ts, jpeg_b64=latest_jpeg_b64)
+                self.mark_vlm_sent(now=ts, jpeg_b64=detail_src)
                 return VisionDecision(
                     attach_image_b64=aligned,
                     media_tier="still_detail",
                     reason="show_and_tell_forced" if force_detail else "visual_deixis_detail",
                 )
             dec = await self._fallback.inspect_turn(
-                latest_jpeg_b64=latest_jpeg_b64,
+                latest_jpeg_b64=detail_src if norm_mode == "show_and_tell" else ambient_src,
                 vision_enabled=vision_enabled,
                 mode=norm_mode,
                 now=ts,
@@ -1627,7 +1720,7 @@ class DecisionsVisionObserver:
         obs = self._last_obs
         if obs is None or (ts - self._last_obs_ts) > 1.2:
             obs = await self.process_frame(
-                latest_jpeg_b64,
+                ambient_src,
                 mode=norm_mode,
                 now=ts,
                 allow_video=allow_video,
@@ -1636,6 +1729,7 @@ class DecisionsVisionObserver:
         if self._embedder_in_backoff(ts):
             return await self.inspect_turn(
                 latest_jpeg_b64=latest_jpeg_b64,
+                detail_jpeg_b64=detail_jpeg_b64,
                 vision_enabled=vision_enabled,
                 mode=norm_mode,
                 now=ts,
@@ -1683,7 +1777,7 @@ class DecisionsVisionObserver:
             or obs.escalate_media in ("still_detail", "video_burst")
         ):
             aligned = self._safe_align_jpeg(
-                latest_jpeg_b64, max_tokens=detail_max_tokens, geometry=geom
+                detail_src, max_tokens=detail_max_tokens, geometry=geom
             )
             self._engine.mark_vlm_sent(now=ts)
             why = (
@@ -1710,7 +1804,7 @@ class DecisionsVisionObserver:
             or elapsed_vlm >= self.heartbeat_s
         ):
             aligned = self._safe_align_jpeg(
-                latest_jpeg_b64, max_tokens=ambient_max_tokens, geometry=geom
+                ambient_src, max_tokens=ambient_max_tokens, geometry=geom
             )
             self._engine.mark_vlm_sent(now=ts)
             if self._engine._last_vlm_vec is None:

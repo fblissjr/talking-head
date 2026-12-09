@@ -413,3 +413,153 @@ def test_ws_session_emits_vision_cues_and_handles_show_and_tell(tmp_path) -> Non
             assert turn_start["vision_attached"] is True
             assert turn_start["vision_media_tier"] == "still_detail"
             assert turn_done is not None
+
+
+@pytest.mark.asyncio
+async def test_failover_per_backend_prototype_cache_and_single_frame_ane_guard() -> None:
+    """Failover across orthogonal CUDA <-> ANE vector spaces re-embeds prototypes and skips embed_frames on ANE."""
+
+    class _OrthogonalEmbedder:
+        def __init__(self, name: str, *, offset: int, supports_video: bool) -> None:
+            self.backend_name = name
+            self.dimensions = 32
+            self.prompt_name = "Retrieval-query"
+            self.supports_video_frames = supports_video
+            self._offset = offset
+            self.fail_next = False
+            self.text_calls = 0
+            self.frame_calls = 0
+
+        def _vec_for_text(self, t: str) -> np.ndarray:
+            v = np.zeros(32, dtype=np.float32)
+            low = t.lower()
+            if "waving" in low and "not waving" not in low and "no raised hand" not in low:
+                v[self._offset + 0] = 1.0
+            elif "not waving" in low or "no raised hand" in low:
+                v[self._offset + 1] = 1.0
+            else:
+                v[self._offset + 2] = 1.0
+            return v
+
+        async def embed_texts(self, texts: list[str], *, prompt_name: str | None = None) -> np.ndarray:
+            if self.fail_next:
+                raise RuntimeError("transient OOM")
+            self.text_calls += 1
+            return np.stack([self._vec_for_text(t) for t in texts], axis=0)
+
+        async def embed_image(self, jpeg_b64: str, *, request_id: str | None = None) -> np.ndarray:
+            if self.fail_next:
+                raise RuntimeError("transient OOM")
+            v = np.zeros(32, dtype=np.float32)
+            v[self._offset + 0] = 1.0  # waving vector strictly inside this backend's subspace
+            return v
+
+        async def embed_frames(self, frames_b64: list[str], *, request_id: str | None = None) -> np.ndarray:
+            self.frame_calls += 1
+            return await self.embed_image(frames_b64[-1], request_id=request_id)
+
+        async def abort_request(self, request_id: str) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    primary = _OrthogonalEmbedder("local_cuda", offset=0, supports_video=True)
+    secondary = _OrthogonalEmbedder("heylook_ane", offset=8, supports_video=False)
+    failover = FailoverVisionEmbedder(primary, secondary, primary_retry_cooldown_s=1.0)
+    obs = DecisionsVisionObserver(failover, ema_alpha=1.0)
+
+    f1 = _color_jpeg_b64((240, 20, 20))
+    f2 = _color_jpeg_b64((20, 240, 20))
+    f3 = _color_jpeg_b64((20, 20, 240))
+
+    # 1) Primary (local_cuda) embeds prototypes in [0..7] and detects waving
+    r1 = await obs.process_frame(f1, mode="smart_kv", now=10.0)
+    assert r1.snapshot["backend"] == "local_cuda"
+    assert r1.snapshot["binaries"]["waving"]["active"] is True
+    assert primary.text_calls == 1 and secondary.text_calls == 0
+
+    # 2) Primary transiently fails -> failover switches to heylook_ane [8..15], embeds ANE prototypes
+    #    BEFORE scoring r2 (so waving still hits > 0.9 instead of 0.5 against CUDA vectors), and
+    #    skips embed_frames because secondary.supports_video_frames is False!
+    primary.fail_next = True
+    r2 = await obs.process_frame(f2, mode="smart_kv", now=10.5)
+    assert r2.snapshot["backend"] == "heylook_ane:failover"
+    assert r2.snapshot["binaries"]["waving"]["active"] is True
+    assert r2.snapshot["binaries"]["waving"]["margin"] > 0.5
+    assert secondary.text_calls == 1
+    assert secondary.frame_calls == 0
+
+    # 3) Primary recovers after cooldown -> instant O(1) swap back to cached CUDA prototypes (no extra embed_texts)
+    primary.fail_next = False
+    failover._primary_retry_after = 0.0
+    r3 = await obs.process_frame(f3, mode="smart_kv", now=11.0)
+    assert r3.snapshot["backend"] == "local_cuda"
+    assert r3.snapshot["binaries"]["waving"]["active"] is True
+    assert primary.text_calls == 1
+    assert primary.frame_calls == 1
+
+
+def test_ws_webcam_frame_non_blocking_latest_frame_wins(tmp_path) -> None:
+    """A slow/cold Tier-1 embedder must never block WS set_config / abort, and drops stale frames."""
+    import threading
+
+    started = threading.Event()
+    gate = threading.Event()
+    seen_frames: list[str] = []
+
+    class _SlowBlockingEmbedder(_DeterministicVisionEmbedder):
+        supports_video_frames = False
+
+        async def embed_image(self, jpeg_b64: str, *, request_id: str | None = None) -> np.ndarray:
+            seen_frames.append(jpeg_b64)
+            if len(seen_frames) == 1:
+                started.set()
+                await asyncio.to_thread(gate.wait, 5.0)
+            return await super().embed_image(jpeg_b64, request_id=request_id)
+
+    def _recv_type(ws: Any, wanted: str, limit: int = 30) -> dict[str, Any]:
+        for _ in range(limit):
+            ev = ws.receive_json()
+            if ev.get("type") == wanted:
+                return ev
+        raise AssertionError(f"Did not receive event type={wanted!r} within {limit} messages")
+
+    cfg = AppConfig().with_mock_mode()
+    app = create_orchestrator_app(
+        cfg,
+        in_process_renderer=True,
+        data_dir=tmp_path,
+        vision_embedder=_SlowBlockingEmbedder(),
+    )
+    f1 = _color_jpeg_b64((240, 20, 20))
+    f2 = _color_jpeg_b64((20, 240, 20))
+    f3 = _color_jpeg_b64((20, 20, 240))
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/session") as ws:
+            ready = _recv_type(ws, "session_ready")
+            assert ready["vision_detail_max_tokens"] == 260
+
+            ws.send_json({"type": "set_config", "vision_enabled": True, "vision_mode": "smart_kv"})
+            assert _recv_type(ws, "config_updated")["vision_enabled"] is True
+
+            # Send 3 frames while frame #1 is blocked inside embed_image
+            ws.send_json({"type": "webcam_frame", "jpeg_b64": f1})
+            assert started.wait(timeout=2.0), "Background vision worker did not start on frame #1"
+            ws.send_json({"type": "webcam_frame", "jpeg_b64": f2})
+            ws.send_json({"type": "webcam_frame", "jpeg_b64": f3, "detail": True})
+
+            # WS control plane MUST respond immediately without waiting for blocked embed_image!
+            ws.send_json({"type": "set_config", "pause_classifier_during_speech": True})
+            cfg_ack = _recv_type(ws, "config_updated")
+            assert cfg_ack["pause_classifier_during_speech"] is True
+            assert not gate.is_set()
+
+            # Unblock embedder and verify both f1 and f3 emit cues while stale f2 was dropped
+            gate.set()
+            cues1 = _recv_type(ws, "vision_cues")
+            cues2 = _recv_type(ws, "vision_cues")
+            assert cues1["ready"] is True and cues2["ready"] is True
+            assert seen_frames == [f1, f3]
+

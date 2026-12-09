@@ -1374,10 +1374,31 @@ def create_orchestrator_app(
             except Exception as exc:
                 logger.warning("System presets startup sync error: %s", exc)
 
+        vision_warm_task: asyncio.Task[Any] | None = None
+        if (
+            shared_vision_embedder is not None
+            and config.vision.classifier_backend != "pixel_diff"
+            and hasattr(shared_vision_embedder, "warm")
+        ):
+            async def _warm_vision_bg() -> None:
+                try:
+                    await shared_vision_embedder.warm()
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    logger.debug("Background vision embedder warm skipped: %s", exc)
+
+            vision_warm_task = asyncio.create_task(_warm_vision_bg())
+
         yield
 
         runtime_state["shutting_down"] = True
-        for task in (runtime_state.get("preload_task"), audio_preload_task, *list(dream_tasks)):
+        for task in (
+            runtime_state.get("preload_task"),
+            audio_preload_task,
+            vision_warm_task,
+            *list(dream_tasks),
+        ):
             if task is not None and not task.done():
                 task.cancel()
                 try:
@@ -3853,6 +3874,8 @@ def create_orchestrator_app(
                 "vision_max_edge": session_vision_max_edge,
                 "vision_patch_align_px": manager.vision_geometry.patch_align_px,
                 "vision_min_pixels": manager.vision_geometry.min_pixels,
+                "vision_ambient_max_tokens": manager.ambient_vision_max_tokens,
+                "vision_detail_max_tokens": manager.detail_vision_max_tokens,
                 "supports_system_media": manager.vision_geometry.supports_system_media,
                 "supports_video": manager.vision_geometry.supports_video,
                 "classifier_backend": vision_observer.active_backend,
@@ -3947,12 +3970,119 @@ def create_orchestrator_app(
         cal_buf = bytearray()
         banter_task: asyncio.Task[None] | None = None
         reflex_revert_task: asyncio.Task[None] | None = None
+        vision_inbox: dict[str, Any] = {"b64": None}
+        vision_wakeup = asyncio.Event()
+        vision_worker_task: asyncio.Task[None] | None = None
 
         def _cancel_reflex_revert() -> None:
             nonlocal reflex_revert_task
             if reflex_revert_task is not None and not reflex_revert_task.done():
                 reflex_revert_task.cancel()
             reflex_revert_task = None
+
+        async def _vision_worker() -> None:
+            """1-slot latest-frame-wins background worker so Tier-1 never blocks WS audio/abort."""
+            nonlocal reflex_revert_task
+            while not disconnected:
+                await vision_wakeup.wait()
+                vision_wakeup.clear()
+                b64_next = vision_inbox["b64"]
+                vision_inbox["b64"] = None
+                if not b64_next or disconnected:
+                    continue
+                if not manager.vision_enabled or manager.vision_mode == "off":
+                    continue
+                if session_pause_classifier_during_speech and manager.is_audio_playing(grace_ms=0):
+                    continue
+                try:
+                    obs = await vision_observer.process_frame(
+                        b64_next,
+                        mode=manager.vision_mode,
+                        allow_video=bool(
+                            manager.allow_video_bursts
+                            and manager.vision_geometry.supports_video
+                        ),
+                        push_to_ring=False,
+                    )
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    logger.debug("Background Tier-1 vision worker failed: %s", exc)
+                    continue
+                if disconnected:
+                    return
+                vad.set_pause_scale(obs.vad_pause_scale)
+                if obs.snapshot:
+                    await emit({"type": "vision_cues", **obs.snapshot})
+                if (
+                    obs.reflex_pose_hint
+                    and not manager.is_busy
+                    and not manager.is_speaking_playback()
+                    and session_state.get("character_id")
+                    and not session_state.get("custom_portrait_b64")
+                ):
+                    cur_char = repo.get_character(str(session_state["character_id"]))
+                    poses = (cur_char or {}).get("poses") or []
+                    match_pose = next(
+                        (
+                            p
+                            for p in poses
+                            if str(p.get("pose_key") or "").lower()
+                            == obs.reflex_pose_hint.lower()
+                            and str(p.get("pose_key") or "").lower()
+                            not in ("default", "full_frame")
+                        ),
+                        None,
+                    )
+                    if match_pose and match_pose.get("blob_sha256"):
+                        pose_bytes = blobs.read_bytes(str(match_pose["blob_sha256"]))
+                        if pose_bytes is not None:
+                            _cancel_reflex_revert()
+                            expected_char_id = session_state.get("character_id")
+                            default_p_sha = session_state.get("portrait_sha256")
+                            await renderer.configure(
+                                persona_id=manager.persona.id,
+                                portrait_b64=base64.b64encode(pose_bytes).decode("ascii"),
+                            )
+
+                            async def _revert_reflex_pose(
+                                char_id_snap: Any = expected_char_id,
+                                sha_snap: Any = default_p_sha,
+                            ) -> None:
+                                try:
+                                    await asyncio.sleep(2.5)
+                                    if (
+                                        disconnected
+                                        or session_state.get("character_id") != char_id_snap
+                                        or session_state.get("custom_portrait_b64")
+                                    ):
+                                        return
+                                    def_b64 = None
+                                    if sha_snap:
+                                        raw_def = blobs.read_bytes(str(sha_snap))
+                                        if raw_def is not None:
+                                            def_b64 = base64.b64encode(raw_def).decode("ascii")
+                                    await renderer.configure(
+                                        persona_id=manager.persona.id,
+                                        portrait_b64=def_b64,
+                                    )
+                                except asyncio.CancelledError:
+                                    return
+                                except Exception as exc:
+                                    logger.debug("Reflex pose revert failed: %s", exc)
+
+                            reflex_revert_task = asyncio.create_task(_revert_reflex_pose())
+                if (
+                    obs.should_trigger_proactive
+                    and not manager.is_busy
+                    and not manager.is_speaking_playback()
+                    and (banter_task is None or banter_task.done())
+                ):
+                    await manager.start_proactive_vision_turn(
+                        reason=obs.proactive_reason,
+                        cues=obs.proactive_cues,
+                        escalate_media=obs.escalate_media,
+                    )
 
         async def _cancel_banter() -> None:
             nonlocal banter_task
@@ -4408,95 +4538,21 @@ def create_orchestrator_app(
 
                 elif mtype == "webcam_frame":
                     b64 = msg.get("jpeg_b64") or ""
-                    manager.update_webcam_frame(b64)
-                    if not manager.vision_enabled or manager.vision_mode == "off":
-                        vision_observer.push_frame(b64)
-                    elif (
-                        session_pause_classifier_during_speech
-                        and manager.is_audio_playing(grace_ms=0)
-                    ):
-                        vision_observer.push_frame(b64)
-                    else:
-                        obs = await vision_observer.process_frame(
-                            b64,
-                            mode=manager.vision_mode,
-                            allow_video=bool(
-                                manager.allow_video_bursts
-                                and manager.vision_geometry.supports_video
-                            ),
+                    manager.update_webcam_frame(b64, is_detail=bool(msg.get("detail")))
+                    vision_observer.push_frame(b64)
+                    if (
+                        b64
+                        and manager.vision_enabled
+                        and manager.vision_mode != "off"
+                        and not (
+                            session_pause_classifier_during_speech
+                            and manager.is_audio_playing(grace_ms=0)
                         )
-                        vad.set_pause_scale(obs.vad_pause_scale)
-                        if obs.snapshot:
-                            await emit({"type": "vision_cues", **obs.snapshot})
-                        if (
-                            obs.reflex_pose_hint
-                            and not manager.is_busy
-                            and not manager.is_speaking_playback()
-                            and session_state.get("character_id")
-                            and not session_state.get("custom_portrait_b64")
-                        ):
-                            cur_char = repo.get_character(str(session_state["character_id"]))
-                            poses = (cur_char or {}).get("poses") or []
-                            match_pose = next(
-                                (
-                                    p
-                                    for p in poses
-                                    if str(p.get("pose_key") or "").lower()
-                                    == obs.reflex_pose_hint.lower()
-                                    and str(p.get("pose_key") or "").lower()
-                                    not in ("default", "full_frame")
-                                ),
-                                None,
-                            )
-                            if match_pose and match_pose.get("blob_sha256"):
-                                pose_bytes = blobs.read_bytes(str(match_pose["blob_sha256"]))
-                                if pose_bytes is not None:
-                                    _cancel_reflex_revert()
-                                    expected_char_id = session_state.get("character_id")
-                                    default_p_sha = session_state.get("portrait_sha256")
-                                    await renderer.configure(
-                                        persona_id=manager.persona.id,
-                                        portrait_b64=base64.b64encode(pose_bytes).decode("ascii"),
-                                    )
-
-                                    async def _revert_reflex_pose(
-                                        char_id_snap: Any = expected_char_id,
-                                        sha_snap: Any = default_p_sha,
-                                    ) -> None:
-                                        try:
-                                            await asyncio.sleep(2.5)
-                                            if (
-                                                disconnected
-                                                or session_state.get("character_id") != char_id_snap
-                                                or session_state.get("custom_portrait_b64")
-                                            ):
-                                                return
-                                            def_b64 = None
-                                            if sha_snap:
-                                                raw_def = blobs.read_bytes(str(sha_snap))
-                                                if raw_def is not None:
-                                                    def_b64 = base64.b64encode(raw_def).decode("ascii")
-                                            await renderer.configure(
-                                                persona_id=manager.persona.id,
-                                                portrait_b64=def_b64,
-                                            )
-                                        except asyncio.CancelledError:
-                                            return
-                                        except Exception as exc:
-                                            logger.debug("Reflex pose revert failed: %s", exc)
-
-                                    reflex_revert_task = asyncio.create_task(_revert_reflex_pose())
-                        if (
-                            obs.should_trigger_proactive
-                            and not manager.is_busy
-                            and not manager.is_speaking_playback()
-                            and (banter_task is None or banter_task.done())
-                        ):
-                            await manager.start_proactive_vision_turn(
-                                reason=obs.proactive_reason,
-                                cues=obs.proactive_cues,
-                                escalate_media=obs.escalate_media,
-                            )
+                    ):
+                        vision_inbox["b64"] = b64
+                        vision_wakeup.set()
+                        if vision_worker_task is None or vision_worker_task.done():
+                            vision_worker_task = asyncio.create_task(_vision_worker())
 
                 elif mtype == "show_and_tell":
                     b64 = msg.get("jpeg_b64") or ""
@@ -4905,6 +4961,12 @@ def create_orchestrator_app(
         finally:
             disconnected = True
             _cancel_reflex_revert()
+            if vision_worker_task is not None and not vision_worker_task.done():
+                vision_worker_task.cancel()
+                try:
+                    await vision_worker_task
+                except asyncio.CancelledError:
+                    pass
             active_sessions.pop(session_id, None)
             manager.set_media_bridge(None)
             await _cancel_banter()

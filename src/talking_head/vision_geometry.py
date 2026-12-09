@@ -145,16 +145,38 @@ def prepare_aligned_jpeg_b64(
 ) -> tuple[str, int, int, int]:
     """Decode bytes/base64, EXIF-transpose, snap to `patch_align_px`, and encode clean JPEG.
 
+    Zero-reencode fast path: when the input is already an unrotated RGB JPEG whose dimensions
+    already equal the snapped `(tw, th)` target, returns the original JPEG bytes verbatim
+    with zero double-JPEG generation loss.
+
     Returns `(raw_b64, width, height, est_tokens)`.
     """
     if isinstance(raw_or_b64, str):
-        raw_bytes = base64.b64decode(strip_data_url_prefix(raw_or_b64), validate=False)
+        clean_b64 = strip_data_url_prefix(raw_or_b64)
+        raw_bytes = base64.b64decode(clean_b64, validate=False)
     else:
         raw_bytes = bytes(raw_or_b64)
+        clean_b64 = ""
     if not raw_bytes:
         raise ValueError("Empty image payload")
 
     with Image.open(io.BytesIO(raw_bytes)) as opened:
+        try:
+            orient = int(opened.getexif().get(274, 1))
+        except Exception:
+            orient = 1
+        if opened.format == "JPEG" and opened.mode == "RGB" and orient == 1:
+            tw, th, tokens = snap_dimensions_for_vision(
+                opened.width,
+                opened.height,
+                max_tokens=max_tokens,
+                patch_align_px=patch_align_px,
+                min_pixels=min_pixels,
+                max_edge=max_edge,
+            )
+            if (opened.width, opened.height) == (tw, th):
+                out_b64 = clean_b64 or base64.b64encode(raw_bytes).decode("ascii")
+                return out_b64, tw, th, tokens
         img = ImageOps.exif_transpose(opened)
         rgb = img.convert("RGB")
         tw, th, tokens = snap_dimensions_for_vision(

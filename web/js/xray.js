@@ -15,6 +15,8 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
   let visionGeometry = {
     patchAlignPx: 32,
     minPixels: 65536,
+    ambientMaxTokens: 128,
+    detailMaxTokens: 260,
     supportsSystemMedia: false,
     supportsVideo: false,
     classifierPollMs: 400,
@@ -83,6 +85,12 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     }
     if (msg.vision_min_pixels != null) {
       visionGeometry.minPixels = Number(msg.vision_min_pixels) || 65536;
+    }
+    if (msg.vision_ambient_max_tokens != null) {
+      visionGeometry.ambientMaxTokens = Number(msg.vision_ambient_max_tokens) || 128;
+    }
+    if (msg.vision_detail_max_tokens != null) {
+      visionGeometry.detailMaxTokens = Number(msg.vision_detail_max_tokens) || 260;
     }
     if (msg.supports_system_media != null) {
       visionGeometry.supportsSystemMedia = !!msg.supports_system_media;

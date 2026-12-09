@@ -257,6 +257,8 @@ class TurnManager:
         self._turn_t0: float = 0.0
         self._frame_times_ms: list[float] = []
         self._last_webcam_b64: str | None = None
+        self._last_detail_webcam_b64: str | None = None
+        self._last_detail_webcam_ts: float = 0.0
         self._media_bridge: Any = None
         self._last_idle_frame: RenderedFrameEvent | None = None
         self._last_idle_clip: RenderedIdleClipEvent | None = None
@@ -371,8 +373,23 @@ class TurnManager:
     def is_busy(self) -> bool:
         return self._active_task is not None and not self._active_task.done()
 
-    def update_webcam_frame(self, jpeg_b64: str) -> None:
-        self._last_webcam_b64 = jpeg_b64.split(",", 1)[-1] if jpeg_b64 else None
+    def update_webcam_frame(self, jpeg_b64: str, *, is_detail: bool = False) -> None:
+        clean = jpeg_b64.split(",", 1)[-1] if jpeg_b64 else None
+        self._last_webcam_b64 = clean
+        if is_detail and clean:
+            self._last_detail_webcam_b64 = clean
+            self._last_detail_webcam_ts = time.monotonic()
+        elif not clean:
+            self._last_detail_webcam_b64 = None
+            self._last_detail_webcam_ts = 0.0
+
+    def _fresh_detail_webcam_b64(self, *, max_age_s: float = 5.0) -> str | None:
+        if (
+            self._last_detail_webcam_b64
+            and (time.monotonic() - self._last_detail_webcam_ts) <= max_age_s
+        ):
+            return self._last_detail_webcam_b64
+        return self._last_webcam_b64
 
     def set_avatar_portrait(self, portrait_b64: str | None) -> None:
         """Store and patch-align the active avatar's own portrait for self-awareness turns."""
@@ -442,6 +459,7 @@ class TurnManager:
         if isinstance(self.vision_observer, DecisionsVisionObserver):
             return await self.vision_observer.inspect_turn(
                 latest_jpeg_b64=self._last_webcam_b64,
+                detail_jpeg_b64=self._fresh_detail_webcam_b64(),
                 vision_enabled=self.vision_enabled,
                 mode=self.vision_mode,
                 user_text=user_text,
@@ -896,7 +914,7 @@ class TurnManager:
         if self.is_busy:
             await self.abort_active_turn(reason="show_and_tell")
         if jpeg_b64:
-            self.update_webcam_frame(jpeg_b64)
+            self.update_webcam_frame(jpeg_b64, is_detail=True)
             if isinstance(self.vision_observer, DecisionsVisionObserver):
                 self.vision_observer.push_frame(jpeg_b64)
         text = (prompt_text or "").strip() or "Take a look at what I'm showing you on camera!"
@@ -975,7 +993,7 @@ class TurnManager:
 
         if is_proactive:
             pro_video_frames: list[str] = []
-            pro_img = self._last_webcam_b64
+            pro_img = self._fresh_detail_webcam_b64()
             pro_tier = "still_detail" if pro_img else "none"
             if (
                 proactive_escalate_media == "video_burst"

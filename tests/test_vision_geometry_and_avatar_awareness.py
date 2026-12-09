@@ -78,6 +78,64 @@ def test_prepare_aligned_jpeg_b64_outputs_exact_snapped_jpeg() -> None:
         assert im.size == (w, h)
         assert im.mode == "RGB"
 
+    # Zero-reencode pass-through: feeding an already-aligned RGB JPEG returns byte-identical base64
+    aligned_detail = _make_rgb_jpeg_b64(576, 448, (40, 180, 90))
+    pass_b64, pw, ph, ptok = prepare_aligned_jpeg_b64(
+        f"data:image/jpeg;base64,{aligned_detail}",
+        max_tokens=260,
+        patch_align_px=32,
+        min_pixels=65536,
+    )
+    assert (pw, ph, ptok) == (576, 448, 252)
+    assert pass_b64 == aligned_detail
+
+
+@pytest.mark.asyncio
+async def test_turn_manager_preserves_detail_webcam_frame_across_lowres_polls() -> None:
+    """A 384x288 background poll must not overwrite a fresh 576x448 detail snap on voice deixis."""
+    seen_images: list[str | None] = []
+
+    class _CaptureLLM:
+        async def stream_turn(self, **kwargs: Any) -> AsyncIterator[LLMStreamEvent]:
+            seen_images.append(kwargs.get("image_b64"))
+            yield LLMStreamEvent(kind="request_id", request_id=kwargs.get("request_id"))
+            yield LLMStreamEvent(kind="text", text="I see it clearly!")
+            yield LLMStreamEvent(kind="done")
+
+        async def abort_request(self, req_id: str) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            return None
+
+    from talking_head.orchestrator.decisions_vision import DecisionsVisionObserver
+
+    renderer = InProcessRendererClient(MockAvatarBackend())
+    mgr = TurnManager(
+        llm=_CaptureLLM(),
+        stt=MockSTTClient(),
+        tts=MockTTSClient(),
+        renderer=renderer,
+        emit=lambda _ev: asyncio.sleep(0),
+        vision_enabled=True,
+        vision_mode="smart_kv",
+        vision_observer=DecisionsVisionObserver(None),
+        vision_geometry=VisionGeometry(patch_align_px=32, min_pixels=65536),
+        ambient_vision_max_tokens=128,
+        detail_vision_max_tokens=260,
+    )
+    detail_b64 = _make_rgb_jpeg_b64(576, 448, (200, 90, 40))
+    poll_b64 = _make_rgb_jpeg_b64(384, 288, (30, 80, 200))
+    await renderer.connect(mgr.on_renderer_frame)
+    try:
+        mgr.update_webcam_frame(detail_b64, is_detail=True)
+        mgr.update_webcam_frame(poll_b64, is_detail=False)
+        await mgr.start_text_turn("Hey look at this drawing!")
+        await mgr.wait_active_turn()
+        assert seen_images[-1] == detail_b64  # byte-identical zero-reencode pass-through!
+    finally:
+        await renderer.aclose()
+
 
 def test_heylook_model_info_vision_geometry_and_strict_ane_embedding_gate() -> None:
     qwen = HeylookModelInfo.from_api_dict(

@@ -319,7 +319,14 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     }
     const summary = rows
       .map((r) => {
-        const label = r.key === "character_draft" ? "Draft" : r.key === "memory_dream" ? "Dream" : r.key;
+        const label =
+          r.key === "character_draft"
+            ? "Draft"
+            : r.key === "character_edit"
+              ? "Edit"
+              : r.key === "memory_dream"
+                ? "Dream"
+                : r.key;
         const srcLabel = SYSTEM_PRESET_SOURCE_LABELS[r.source] || r.source;
         const tag = r.has_params ? `${srcLabel} + params` : srcLabel;
         return `${label}: ${tag}`;

@@ -601,16 +601,39 @@ def test_persona_switch_preserves_configured_default_tts_voice(tmp_path: Path) -
     ).with_mock_mode()
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
     with TestClient(app) as client:
+        created = client.post(
+            "/api/characters",
+            json={
+                "name": "Default Voice Tester",
+                "system_prompt": "You test the fallback voice.",
+                "voice_id": "default",
+            },
+        )
+        assert created.status_code == 200
+        created_body = created.json()
+        default_char_id = created_body["id"]
+        default_char_slug = created_body["slug"]
+
         with client.websocket_connect("/ws/session") as ws:
             ready = ws.receive_json()
             assert ready["type"] == "session_ready"
             assert ready["tts_voice"] == "ryan"
 
+            # Stock teacher now carries her distinct curated voice ("vivian").
             ws.send_json({"type": "set_config", "character_id": "teacher"})
             while True:
                 msg = ws.receive_json()
                 if msg["type"] == "config_updated":
                     assert msg["persona"]["id"] == "teacher"
+                    assert msg["tts_voice"] == "vivian"
+                    break
+
+            # Characters whose saved voice is "default" must preserve the configured TTS voice.
+            ws.send_json({"type": "set_config", "character_id": default_char_id})
+            while True:
+                msg = ws.receive_json()
+                if msg["type"] == "config_updated":
+                    assert msg["persona"]["id"] == default_char_slug
                     assert msg["tts_voice"] == "ryan"
                     break
 

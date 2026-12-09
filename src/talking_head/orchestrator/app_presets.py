@@ -26,6 +26,7 @@ from talking_head.db.repository import Repository
 from talking_head.prompts import (
     APP_PRESET_PREFIX,
     CHARACTER_DRAFT_SYSTEM,
+    CHARACTER_EDIT_SYSTEM,
     MEMORY_DREAM_SYSTEM,
     is_app_system_preset_name,
 )
@@ -215,6 +216,12 @@ APP_PRESET_SPECS: tuple[AppPresetSpec, ...] = (
         key="character_draft",
         name=f"{APP_PRESET_PREFIX}Character Draft",
         default_text=CHARACTER_DRAFT_SYSTEM,
+        allow_params=True,
+    ),
+    AppPresetSpec(
+        key="character_edit",
+        name=f"{APP_PRESET_PREFIX}Character Edit",
+        default_text=CHARACTER_EDIT_SYSTEM,
         allow_params=True,
     ),
     AppPresetSpec(

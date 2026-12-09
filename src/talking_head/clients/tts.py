@@ -26,7 +26,7 @@ import httpx
 import numpy as np
 
 from talking_head.audio_utils import pcm16_to_wav_bytes
-from talking_head.clients.heylook import build_heylook_headers
+from talking_head.clients.heylook import build_heylook_headers, build_http_async_client
 from talking_head.config import TTSConfig
 
 logger = logging.getLogger(__name__)
@@ -108,16 +108,33 @@ def build_ref_audio_payload(ref_audio_path: str, *, backend: str) -> Any:
 class HTTPTTSClient:
     """Streams PCM16 chunks from POST {base_url}/v1/audio/speech with X-Request-ID abort."""
 
-    def __init__(self, config: TTSConfig, *, fallback_api_key: str = "") -> None:
+    def __init__(
+        self,
+        config: TTSConfig,
+        *,
+        fallback_api_key: str = "",
+        fallback_api_key_file: str = "",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
         self._cfg = config
-        headers = build_heylook_headers(
-            config.api_key, backend=config.backend, fallback_api_key=fallback_api_key
-        )
-        self._client = httpx.AsyncClient(
-            base_url=config.base_url.rstrip("/"),
-            headers=headers,
-            timeout=httpx.Timeout(connect=5.0, read=config.timeout_seconds, write=10.0, pool=5.0),
-        )
+        self._timeout = httpx.Timeout(connect=5.0, read=config.timeout_seconds, write=10.0, pool=5.0)
+        if http_client is not None:
+            self._client = http_client
+            self._owns_client = False
+        else:
+            headers = build_heylook_headers(
+                config.api_key,
+                explicit_key_file=config.api_key_file,
+                backend=config.backend,
+                fallback_api_key=fallback_api_key,
+                fallback_api_key_file=fallback_api_key_file,
+            )
+            self._client = build_http_async_client(
+                base_url=config.base_url,
+                headers=headers,
+                timeout=self._timeout,
+            )
+            self._owns_client = True
         self._inflight_request_ids: set[str] = set()
         self._cached_ref_audio: Any = None
         self._cached_ref_audio_src: str = ""
@@ -200,7 +217,11 @@ class HTTPTTSClient:
         )
         try:
             async with self._client.stream(
-                "POST", "/v1/audio/speech", json=payload, headers=req_headers
+                "POST",
+                "/v1/audio/speech",
+                json=payload,
+                headers=req_headers,
+                timeout=self._timeout,
             ) as resp:
                 if resp.status_code >= 400:
                     body = await resp.aread()
@@ -239,6 +260,7 @@ class HTTPTTSClient:
                         chunks_emitted += 1
                         yield TTSAudioChunk(pcm16=chunk, sample_rate=sr, text=text)
 
+            self._inflight_request_ids.discard(req_id)
             if len(buf) >= 2:
                 if len(buf) % 2 == 1:
                     buf.pop()
@@ -260,7 +282,8 @@ class HTTPTTSClient:
             logger.info("TTS abort req=%s status=%d", request_id, resp.status_code)
             return resp.status_code < 400
         except httpx.HTTPError as exc:
-            logger.warning("TTS abort failed req=%s err=%s", request_id, exc)
+            err_detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            logger.warning("TTS abort failed req=%s err=%s", request_id, err_detail)
             return False
 
     async def abort_active(self, *, prefix: str | None = None) -> list[str]:
@@ -270,6 +293,8 @@ class HTTPTTSClient:
             for req_id in list(self._inflight_request_ids)
             if not prefix or req_id.startswith(prefix)
         ]
+        for req_id in active:
+            self._inflight_request_ids.discard(req_id)
         if not active or self._cfg.backend != "heylook_audio":
             return []
         cancelled: list[str] = []
@@ -317,6 +342,7 @@ class HTTPTTSClient:
             "/v1/audio/speech",
             json=payload,
             headers={"X-Request-ID": req_id},
+            timeout=self._timeout,
         )
         if resp.status_code >= 400:
             err_text = resp.text[:400]
@@ -331,7 +357,8 @@ class HTTPTTSClient:
         return pcm16_to_wav_bytes(raw, sample_rate=sr)
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._owns_client:
+            await self._client.aclose()
 
 
 class MockTTSClient:
@@ -509,9 +536,20 @@ async def probe_tts_stream(
     }
 
 
-def create_tts_client(config: TTSConfig, *, fallback_api_key: str = "") -> TTSClient:
-    """`fallback_api_key` is `[heylook].api_key`: used when `[tts]` has no key of its own
-    and the backend is the heylook server."""
+def create_tts_client(
+    config: TTSConfig,
+    *,
+    fallback_api_key: str = "",
+    fallback_api_key_file: str = "",
+    http_client: httpx.AsyncClient | None = None,
+) -> TTSClient:
+    """`fallback_api_key` / `fallback_api_key_file` come from `[heylook]` when `[tts]`
+    has no key of its own and the backend is `heylook_audio`."""
     if config.backend == "mock":
         return MockTTSClient(sample_rate=config.sample_rate)
-    return HTTPTTSClient(config, fallback_api_key=fallback_api_key)
+    return HTTPTTSClient(
+        config,
+        fallback_api_key=fallback_api_key,
+        fallback_api_key_file=fallback_api_key_file,
+        http_client=http_client,
+    )

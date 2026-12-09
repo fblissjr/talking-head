@@ -57,12 +57,23 @@ async def test_a_section_key_wins_and_other_servers_never_get_the_heylook_key() 
 def test_the_app_hands_the_heylook_key_to_both_speech_clients(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen: dict[str, str] = {}
+    seen: dict[str, tuple[str, str]] = {}
 
     def record(name: str, real: Any) -> Any:
-        def factory(config: Any, *, fallback_api_key: str = "") -> Any:
-            seen[name] = fallback_api_key
-            return real(config, fallback_api_key=fallback_api_key)
+        def factory(
+            config: Any,
+            *,
+            fallback_api_key: str = "",
+            fallback_api_key_file: str = "",
+            http_client: Any = None,
+        ) -> Any:
+            seen[name] = (fallback_api_key, fallback_api_key_file)
+            return real(
+                config,
+                fallback_api_key=fallback_api_key,
+                fallback_api_key_file=fallback_api_key_file,
+                http_client=http_client,
+            )
 
         return factory
 
@@ -70,5 +81,9 @@ def test_the_app_hands_the_heylook_key_to_both_speech_clients(
     monkeypatch.setattr(app_mod, "create_tts_client", record("tts", tts_mod.create_tts_client))
     cfg = AppConfig().with_mock_mode()
     cfg.heylook.api_key = "from-heylook-section"
+    cfg.heylook.api_key_file = "/tmp/fake-key-file"
     app_mod.create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
-    assert seen == {"stt": "from-heylook-section", "tts": "from-heylook-section"}
+    assert seen == {
+        "stt": ("from-heylook-section", "/tmp/fake-key-file"),
+        "tts": ("from-heylook-section", "/tmp/fake-key-file"),
+    }

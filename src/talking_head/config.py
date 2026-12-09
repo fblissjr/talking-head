@@ -54,6 +54,7 @@ class HeylookConfig(BaseModel):
     backend: Literal["heylook_messages", "mock"] = "heylook_messages"
     base_url: str = "http://127.0.0.1:8000"
     api_key: str = ""
+    api_key_file: str = ""
     model: str = ""
     thinking_enabled: bool = False
     thinking_budget_tokens: int = 128
@@ -86,6 +87,7 @@ class STTConfig(BaseModel):
     backend: Literal["heylook_audio", "openai_compat", "mock"] = "heylook_audio"
     base_url: str = "http://127.0.0.1:8081"
     api_key: str = ""
+    api_key_file: str = ""
     model: str = "mlx-community/parakeet-tdt-0.6b-v3"
     language: str = "en"
     timeout_seconds: float = 15.0
@@ -95,6 +97,7 @@ class TTSConfig(BaseModel):
     backend: Literal["heylook_audio", "openai_compat", "mock"] = "heylook_audio"
     base_url: str = "http://127.0.0.1:8081"
     api_key: str = ""
+    api_key_file: str = ""
     model: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
     voice: str = "default"
     # Default TTS language sent on `heylook_audio`: avoids Qwen3-TTS `spk_is_dialect`

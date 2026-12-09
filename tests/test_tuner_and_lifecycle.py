@@ -10,6 +10,7 @@ from talking_head.clients.heylook import (
     HeylookMessagesClient,
     HeylookModelInfo,
     MockHeylookClient,
+    build_heylook_headers,
     build_messages_payload,
     resolve_heylook_api_key,
     select_best_voice_model,
@@ -445,12 +446,42 @@ def test_parse_nvidia_smi_gpu_line() -> None:
     assert _parse_nvidia_smi_gpu_line("invalid") is None
 
 
-def test_resolve_heylook_api_key_supports_key_file_env(tmp_path: Path, monkeypatch) -> None:
-    key_file = tmp_path / "key"
-    key_file.write_text("test-token-value\n", encoding="utf-8")
-    monkeypatch.delenv("HEYLOOK_API_KEY", raising=False)
-    monkeypatch.setenv("HEYLOOK_API_KEY_FILE", str(key_file))
-    assert resolve_heylook_api_key() == "test-token-value"
+def test_resolve_heylook_api_key_reads_only_from_config(tmp_path: Path, monkeypatch) -> None:
+    key_file = tmp_path / "test_key"
+    key_file.write_text("file-token-value\n", encoding="utf-8")
+    env_file = tmp_path / "env_key"
+    env_file.write_text("env-file-token\n", encoding="utf-8")
+
+    # Environment variables must not be consulted when config fields are empty.
+    monkeypatch.setenv("HEYLOOK_API_KEY", "env-token")
+    monkeypatch.setenv("HEYLOOK_API_KEY_FILE", str(env_file))
+    assert resolve_heylook_api_key() is None
+
+    # Inline explicit key takes precedence over api_key_file.
+    assert resolve_heylook_api_key("inline-token", str(key_file)) == "inline-token"
+    assert resolve_heylook_api_key("", str(key_file)) == "file-token-value"
+
+    # Supports tilde expansion in explicit_key_file.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert resolve_heylook_api_key("", str(Path("~") / "test_key")) == "file-token-value"
+
+    # build_heylook_headers honors explicit_key_file and falls back for heylook_audio only.
+    assert build_heylook_headers(explicit_key_file=str(key_file)) == {
+        "x-api-key": "file-token-value"
+    }
+    assert build_heylook_headers(
+        backend="heylook_audio", fallback_api_key_file=str(key_file)
+    ) == {"x-api-key": "file-token-value"}
+    assert (
+        build_heylook_headers(
+            backend="openai_compat", fallback_api_key_file=str(key_file)
+        )
+        == {}
+    )
+
+    client = HeylookMessagesClient(HeylookConfig(api_key_file=str(key_file)))
+    assert client._client.headers.get("x-api-key") == "file-token-value"
+    asyncio.run(client.aclose())
 
 
 @pytest.mark.asyncio

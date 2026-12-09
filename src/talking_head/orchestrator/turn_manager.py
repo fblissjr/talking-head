@@ -431,6 +431,8 @@ class TurnManager:
         turn_id = self._active_turn_id
         stt_req_id = self._active_stt_req_id
         req_id = self._active_heylook_req_id
+        self._active_stt_req_id = None
+        self._active_heylook_req_id = None
         task = self._active_task
         was_playing = (
             self._media_bridge is not None and bool(self._media_bridge.is_playing(grace_ms=0))
@@ -455,37 +457,50 @@ class TurnManager:
         if self._active_metrics is not None and task is not None and not task.done():
             self._active_metrics.aborted = True
 
-        # Signal server-side TTS abort before task cancellation clears in-flight IDs
+        # Signal server-side aborts concurrently before task cancellation tears down streams.
         tts_aborted_ids: list[str] = []
-        if hasattr(self._tts, "abort_active"):
+
+        async def _abort_tts() -> list[str]:
+            if not hasattr(self._tts, "abort_active"):
+                return []
             try:
                 if turn_id:
                     try:
-                        tts_aborted_ids = await self._tts.abort_active(
-                            prefix=f"th-{turn_id}-tts-"
-                        )
+                        return await self._tts.abort_active(prefix=f"th-{turn_id}-tts-")
                     except TypeError:
-                        tts_aborted_ids = await self._tts.abort_active()
-                else:
-                    tts_aborted_ids = await self._tts.abort_active()
+                        return await self._tts.abort_active()
+                return await self._tts.abort_active()
             except Exception as exc:
                 logger.warning("TTS abort_active failed turn=%s: %s", turn_id, exc)
-                tts_aborted_ids = []
+                return []
+
+        async def _abort_stt() -> None:
+            if stt_req_id and hasattr(self._stt, "abort_request"):
+                try:
+                    await self._stt.abort_request(stt_req_id)
+                except Exception as exc:
+                    logger.warning("STT abort_request failed turn=%s: %s", turn_id, exc)
+
+        async def _abort_llm() -> None:
+            if req_id:
+                try:
+                    await self._llm.abort_request(req_id)
+                except Exception as exc:
+                    logger.warning("LLM abort_request failed turn=%s: %s", turn_id, exc)
+
+        tts_aborted_ids, _, _ = await asyncio.gather(
+            _abort_tts(),
+            _abort_stt(),
+            _abort_llm(),
+        )
 
         if task is not None and not task.done():
             task.cancel()
+        if task is not None:
             try:
                 await task
             except asyncio.CancelledError:
                 pass
-
-        if stt_req_id and hasattr(self._stt, "abort_request"):
-            try:
-                await self._stt.abort_request(stt_req_id)
-            except Exception as exc:
-                logger.warning("STT abort_request failed turn=%s: %s", turn_id, exc)
-        if req_id:
-            await self._llm.abort_request(req_id)
         if abort_target_id:
             await self._renderer.abort(abort_target_id)
             if notify:
@@ -761,6 +776,10 @@ class TurnManager:
                     stt_res = await self._stt.transcribe(
                         pcm16, sample_rate=sample_rate, request_id=stt_req_id
                     )
+                except Exception as exc:
+                    if self._abort_reason is not None:
+                        raise asyncio.CancelledError() from exc
+                    raise
                 finally:
                     self._active_stt_req_id = None
                 metrics.stt_ms = round(stt_res.latency_ms, 1)
@@ -770,6 +789,8 @@ class TurnManager:
                     # reply. That reply was dropped; answer both halves as one message.
                     user_text = f"{carry_text} {user_text}".strip() if user_text else carry_text
                     metrics.notes["merged_interrupted_utterance"] = True
+                if self._abort_reason is not None:
+                    raise asyncio.CancelledError()
                 await self._emit(
                     {
                         "type": "stt_result",
@@ -902,6 +923,8 @@ class TurnManager:
                     item = await tts_queue.get()
                     if item is None:
                         break
+                    if self._abort_reason is not None:
+                        raise asyncio.CancelledError()
                     clause_idx, clause_text, clause_mood = item
                     clause_has_audio = False
                     clause_ev: dict[str, Any] = {
@@ -1135,6 +1158,8 @@ class TurnManager:
             )
             try:
                 async for ev in llm_stream:
+                    if self._abort_reason is not None:
+                        raise asyncio.CancelledError()
                     if tts_worker_task.done():
                         # Surfaces a voice failure now instead of after the whole reply has
                         # been generated for nobody to hear.
@@ -1229,6 +1254,14 @@ class TurnManager:
                                 and cache_info.get("cached_tokens") is not None
                             ):
                                 metrics.llm_cache_read_tokens = int(cache_info["cached_tokens"])
+                    elif ev.kind == "done":
+                        self._active_heylook_req_id = None
+                else:
+                    self._active_heylook_req_id = None
+            except Exception as exc:
+                if self._abort_reason is not None:
+                    raise asyncio.CancelledError() from exc
+                raise
             finally:
                 if reasoning_watchdog is not None and not reasoning_watchdog.done():
                     reasoning_watchdog.cancel()
@@ -1242,6 +1275,9 @@ class TurnManager:
                         await closer()
                     except Exception as exc:
                         logger.debug("llm stream close failed turn=%s: %s", turn_id, exc)
+
+            if self._abort_reason is not None:
+                raise asyncio.CancelledError()
 
             if is_proactive and not pass_gate_open and not proactive_passed:
                 leftover = pass_prefix_buf.strip()
@@ -1261,6 +1297,7 @@ class TurnManager:
                         await self._llm.abort_request(self._active_heylook_req_id)
                     except Exception as exc:
                         logger.debug("proactive [PASS] abort_request failed: %s", exc)
+                    self._active_heylook_req_id = None
                 metrics.llm_total_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
                 await tts_queue.put(None)
                 await tts_worker_task
@@ -1288,18 +1325,22 @@ class TurnManager:
                         await self._llm.abort_request(self._active_heylook_req_id)
                     except Exception as exc:
                         logger.debug("reply cap abort_request failed: %s", exc)
+                    self._active_heylook_req_id = None
                 await self._emit(
                     {"type": "reply_truncated", "turn_id": turn_id, "spoken_chars": spoken_chars}
                 )
             elif use_chunking:
+                self._active_heylook_req_id = None
                 trailing = chunker.flush()
                 if trailing:
                     await queue_clauses([trailing])
             else:
+                self._active_heylook_req_id = None
                 # "Bad SaaS Mode": wait until the full LLM response finishes before starting TTS
                 whole = clean_for_speech("".join(assistant_chunks))
                 if whole:
                     await queue_clauses([whole])
+            self._active_heylook_req_id = None
 
             metrics.llm_total_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
             full_thinking = "".join(assistant_thinking_chunks).strip()
@@ -1311,6 +1352,8 @@ class TurnManager:
             # failure raises here, before the reply is recorded as something the caller heard.
             await tts_queue.put(None)
             await tts_worker_task
+            if self._abort_reason is not None:
+                raise asyncio.CancelledError()
 
             if full_reply:
                 self.last_assistant_reply = full_reply
@@ -1415,10 +1458,11 @@ class TurnManager:
                     self._carry_text, self._carry_pcm = user_text, b""
             raise
         except Exception as exc:
+            err_msg = str(exc) or type(exc).__name__
             final_status = "error"
             metrics.e2e_turn_ms = round((time.perf_counter() - self._turn_t0) * 1000.0, 1)
-            metrics.notes["error"] = str(exc)[:400]
-            logger.exception("turn_error turn=%s: %s", turn_id, exc)
+            metrics.notes["error"] = err_msg[:400]
+            logger.exception("turn_error turn=%s: %s", turn_id, err_msg)
             if tts_worker_task is not None and not tts_worker_task.done():
                 tts_worker_task.cancel()
             if self._active_heylook_req_id:
@@ -1440,7 +1484,7 @@ class TurnManager:
                 {
                     "type": "error",
                     "turn_id": turn_id,
-                    "message": str(exc),
+                    "message": err_msg,
                     "metrics": metrics.model_dump(),
                 }
             )

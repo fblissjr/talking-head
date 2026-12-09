@@ -48,7 +48,6 @@ from talking_head.clients.heylook import (
     HeylookMessagesClient,
     HeylookModelInfo,
     build_heylook_headers,
-    resolve_heylook_api_key,
     select_best_stt_model,
     select_best_tts_model,
     select_best_voice_model,
@@ -959,8 +958,10 @@ async def _probe_tts_ttfa(
         return None, None
     headers = build_heylook_headers(
         cfg.tts.api_key,
+        explicit_key_file=cfg.tts.api_key_file,
         backend=backend,
         fallback_api_key=cfg.heylook.api_key,
+        fallback_api_key_file=cfg.heylook.api_key_file,
     )
     base = (base_url_override or cfg.tts.base_url).rstrip("/")
     model = model_override or cfg.tts.model

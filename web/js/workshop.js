@@ -1378,41 +1378,151 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       });
     }
 
-    if (els.wsDraftBtn && els.wsIdeaInput) {
-      els.wsDraftBtn.addEventListener("click", async () => {
-        const idea = els.wsIdeaInput.value.trim();
-        if (!idea) {
-          setStatus("Type a short description first, then press Draft with AI.", "warn");
-          els.wsIdeaInput.focus();
-          return;
+    function collectCurrentCharacterSnapshot() {
+      const v = activeVersion();
+      return {
+        name: els.wsName.value.trim(),
+        tagline: els.wsTagline.value.trim(),
+        badge: els.wsBadge.value.trim(),
+        greeting: els.wsGreeting.value.trim(),
+        system_prompt: els.wsSystemPrompt.value,
+        voice_source: selectedSource,
+        voice_id:
+          selectedSource === "builtin"
+            ? (ui.speaker && ui.speaker.value) || v.voice_id || "default"
+            : v.voice_id || "default",
+        tts_instruct: els.wsTtsInstruct.value.trim(),
+        voice_design_description: (ui.voiceDesc && ui.voiceDesc.value.trim()) || "",
+        speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
+        speech_pitch_semitones: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
+        voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
+        dumb_mode: !!(els.wsDumbMode && els.wsDumbMode.checked),
+      };
+    }
+
+    async function runAiWorkshop(mode) {
+      if (!els.wsIdeaInput) return;
+      const idea = els.wsIdeaInput.value.trim();
+      if (!idea) {
+        setStatus(
+          mode === "edit"
+            ? "Describe what you'd like to change first, then press Edit with AI."
+            : "Type a character description first, then press Rewrite from scratch.",
+          "warn"
+        );
+        els.wsIdeaInput.focus();
+        return;
+      }
+      if (els.wsEditAiBtn) els.wsEditAiBtn.disabled = true;
+      if (els.wsDraftBtn) els.wsDraftBtn.disabled = true;
+      setStatus(mode === "edit" ? "Editing character attributes with AI..." : "Writing a draft...", "busy");
+      try {
+        const res = await draftCharacterIdea({
+          idea,
+          transcript: pendingVoiceTranscript,
+          current_name: els.wsName.value.trim(),
+          mode,
+          current_character: mode === "edit" ? collectCurrentCharacterSnapshot() : undefined,
+        });
+        const d = res.draft || {};
+        const applied = [];
+        let touchedDesignDesc = false;
+
+        if (d.name) {
+          els.wsName.value = d.name;
+          applied.push("name");
         }
-        els.wsDraftBtn.disabled = true;
-        setStatus("Writing a draft...", "busy");
-        try {
-          const res = await draftCharacterIdea({
-            idea,
-            transcript: pendingVoiceTranscript,
-            current_name: els.wsName.value.trim(),
-          });
-          const d = res.draft || {};
-          if (d.name) els.wsName.value = d.name;
-          if (d.tagline) els.wsTagline.value = d.tagline;
-          if (d.badge) els.wsBadge.value = d.badge;
-          if (d.greeting) els.wsGreeting.value = d.greeting;
-          if (d.tts_instruct) {
-            els.wsTtsInstruct.value = d.tts_instruct;
-            // Never overwrite the VoiceDesign description while an unsaved generated take
-            // is in the player, otherwise Save would lock an unrelated voice sample.
-            if (ui.voiceDesc && !designSample) ui.voiceDesc.value = d.tts_instruct;
+        if (d.tagline) {
+          els.wsTagline.value = d.tagline;
+          applied.push("tagline");
+        }
+        if (d.badge) {
+          els.wsBadge.value = d.badge;
+          applied.push("badge");
+        }
+        if (d.greeting) {
+          els.wsGreeting.value = d.greeting;
+          applied.push("greeting");
+        }
+        if (d.system_prompt) {
+          els.wsSystemPrompt.value = d.system_prompt;
+          applied.push("personality");
+        }
+        if (typeof d.dumb_mode === "boolean" && els.wsDumbMode) {
+          els.wsDumbMode.checked = d.dumb_mode;
+          applied.push(`dumb AI ${d.dumb_mode ? "on" : "off"}`);
+        }
+        if (d.tts_instruct) {
+          els.wsTtsInstruct.value = d.tts_instruct;
+          // Never overwrite the VoiceDesign description while an unsaved generated take
+          // is in the player, otherwise Save would lock an unrelated voice sample.
+          if (ui.voiceDesc && !designSample) {
+            ui.voiceDesc.value = d.tts_instruct;
+            if (selectedSource === "design") touchedDesignDesc = true;
           }
-          if (d.system_prompt) els.wsSystemPrompt.value = d.system_prompt;
+          applied.push("speaking style");
+        }
+        if (d.voice) {
+          if (mode === "edit") {
+            selectedSource = "builtin";
+            renderSpeakerOptions(d.voice);
+            applied.push(`speaker (${speakerLabel(d.voice)})`);
+          } else if (selectedSource === "builtin") {
+            renderSpeakerOptions(d.voice);
+            applied.push(`speaker (${speakerLabel(d.voice)})`);
+          }
+        }
+        if (typeof d.speech_speed === "number" && Number.isFinite(d.speech_speed)) {
+          els.wsSpeed.value = d.speech_speed;
+          applied.push(`speed ${d.speech_speed}x`);
+        }
+        if (
+          typeof d.speech_pitch_semitones === "number" &&
+          Number.isFinite(d.speech_pitch_semitones) &&
+          els.wsPitch
+        ) {
+          els.wsPitch.value = d.speech_pitch_semitones;
+          applied.push(`pitch ${d.speech_pitch_semitones}`);
+        }
+        if (d.voice_fx_preset && els.wsVoiceFx) {
+          els.wsVoiceFx.value = d.voice_fx_preset;
+          applied.push(`fx (${d.voice_fx_preset})`);
+        }
+
+        renderVoice();
+        renderDeliverySummary();
+        if (applied.length > 0) {
           markDirty();
-          setStatus("Draft written into the fields above. Read it over, then press Save to keep it.", "ok");
-          logEvent(`Drafted character persona from "${idea.slice(0, 48)}"`);
-        } catch (err) {
-          setStatus(`The draft failed and nothing was changed: ${explain(err)}`, "error");
-        } finally {
-          els.wsDraftBtn.disabled = false;
+          const detail = res.summary || `Updated ${applied.join(", ")}`;
+          const designNote = touchedDesignDesc
+            ? " Click 'Generate a sample' under Design a voice to preview it, then press Save."
+            : " Review the fields below, then press Save to keep.";
+          setStatus(`${detail}.${designNote}`, "ok");
+          logEvent(
+            `${mode === "edit" ? "AI-edited" : "Drafted"} ${selectedChar ? selectedChar.display_name : "character"}: ${detail}`
+          );
+        } else {
+          setStatus("AI did not suggest any changes for that instruction.", "warn");
+        }
+      } catch (err) {
+        setStatus(`The AI edit failed and nothing was changed: ${explain(err)}`, "error");
+      } finally {
+        if (els.wsEditAiBtn) els.wsEditAiBtn.disabled = false;
+        if (els.wsDraftBtn) els.wsDraftBtn.disabled = false;
+      }
+    }
+
+    if (els.wsEditAiBtn) {
+      els.wsEditAiBtn.addEventListener("click", () => runAiWorkshop("edit"));
+    }
+    if (els.wsDraftBtn) {
+      els.wsDraftBtn.addEventListener("click", () => runAiWorkshop("draft"));
+    }
+    if (els.wsIdeaInput) {
+      els.wsIdeaInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          runAiWorkshop("edit");
         }
       });
     }
@@ -1530,7 +1640,16 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
             tagline: (draft && draft.tagline) || "",
             badge: (draft && draft.badge) || `${name.toUpperCase().slice(0, 14)} · LIVE`,
             greeting: (draft && draft.greeting) || "",
+            voice_id: (draft && draft.voice) || "default",
             tts_instruct: (draft && draft.tts_instruct) || "",
+            speech_speed:
+              draft && typeof draft.speech_speed === "number" ? draft.speech_speed : 1.0,
+            speech_pitch_semitones:
+              draft && typeof draft.speech_pitch_semitones === "number"
+                ? draft.speech_pitch_semitones
+                : 0.0,
+            voice_fx_preset: (draft && draft.voice_fx_preset) || "none",
+            dumb_mode: !!(draft && draft.dumb_mode),
             system_prompt: (draft && draft.system_prompt) || `You are ${name}.${idea ? ` ${idea}` : ""}`,
             raw_idea_text: idea,
             change_note: "Created in Workshop",

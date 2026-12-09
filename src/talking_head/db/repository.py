@@ -350,7 +350,8 @@ class Repository:
             shipped_rows = conn.execute(
                 """
                 SELECT c.id, c.slug, c.row_version, c.heylook_preset_id, c.heylook_preset_name,
-                       v.change_note, v.name, v.tagline, v.badge, v.system_prompt, v.engine_overrides_json
+                       v.change_note, v.name, v.tagline, v.badge, v.system_prompt,
+                       v.voice_mode, v.voice_id, v.engine_overrides_json
                 FROM characters c
                 JOIN character_versions v ON v.id = c.active_version_id
                 WHERE c.is_builtin = 1 AND c.archived_at IS NULL
@@ -361,30 +362,40 @@ class Repository:
             p = DEFAULT_PERSONAS.get(row["slug"])
             untouched = row["change_note"] in _SHIPPED_SHEET_NOTES
             persona_unedited, style_unedited = states[row["id"]]
-            if not persona_unedited:
-                continue
             if p is None:
                 # Retiring is only for a character nobody has changed in any way.
-                if untouched:
+                if persona_unedited and untouched:
                     try:
                         self.archive_character(row["id"], row_version=int(row["row_version"]))
                     except (ConflictError, NotFoundError):
                         pass
                 continue
-            if row["heylook_preset_id"] or row["heylook_preset_name"]:
-                continue
-            active_sheet = _sheet_of(row)
-            shipped_persona = (p.name.strip(), p.tagline.strip(), p.badge.strip(), p.system_prompt.strip())
+            needs_default_voice = bool(
+                p.voice
+                and p.voice != "default"
+                and row["voice_mode"] == "custom_voice"
+                and (row["voice_id"] or "default") == "default"
+            )
             updates: dict[str, Any] = {}
-            if active_sheet[:4] != shipped_persona:
-                updates.update(
-                    name=p.name, tagline=p.tagline, badge=p.badge, system_prompt=p.system_prompt
-                )
-            if style_unedited and active_sheet[4] != (p.tts_instruct or "").strip():
-                updates["tts_instruct"] = p.tts_instruct
+            if needs_default_voice:
+                updates["voice_id"] = p.voice
+            follow_sheet = persona_unedited and not (
+                row["heylook_preset_id"] or row["heylook_preset_name"]
+            )
+            if follow_sheet:
+                active_sheet = _sheet_of(row)
+                shipped_persona = (p.name.strip(), p.tagline.strip(), p.badge.strip(), p.system_prompt.strip())
+                if active_sheet[:4] != shipped_persona:
+                    updates.update(
+                        name=p.name, tagline=p.tagline, badge=p.badge, system_prompt=p.system_prompt
+                    )
+                if style_unedited and active_sheet[4] != (p.tts_instruct or "").strip():
+                    updates["tts_instruct"] = p.tts_instruct
             if not updates:
                 continue
-            if untouched:
+            if not follow_sheet:
+                note = "Updated built-in default voice"
+            elif untouched:
                 note = _SHEET_UPDATE_NOTE
             elif style_unedited:
                 note = _SHEET_UPDATE_KEPT_NOTE

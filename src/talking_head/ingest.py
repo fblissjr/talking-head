@@ -477,9 +477,22 @@ def pick_clean_voice_clip(
     }
 
 
-def parse_cocreator_tags(raw_text: str) -> dict[str, str]:
+def parse_cocreator_tags(raw_text: str, *, partial: bool = False) -> dict[str, str]:
     """Leniently extract Workshop fields from free-form tagged LLM output (zero JSON grammar)."""
-    tags = ("name", "tagline", "badge", "greeting", "tts_instruct", "system_prompt")
+    tags = (
+        "name",
+        "tagline",
+        "badge",
+        "greeting",
+        "tts_instruct",
+        "system_prompt",
+        "voice",
+        "speech_speed",
+        "speech_pitch_semitones",
+        "voice_fx_preset",
+        "dumb_mode",
+        "summary",
+    )
     parsed: dict[str, str] = {}
     for tag in tags:
         pat = _TAG_RE_CACHE.get(tag)
@@ -490,7 +503,7 @@ def parse_cocreator_tags(raw_text: str) -> dict[str, str]:
         if m:
             parsed[tag] = m.group(1).strip()
 
-    if "system_prompt" not in parsed:
+    if not partial and "system_prompt" not in parsed:
         clean = raw_text.strip()
         if clean:
             parsed["system_prompt"] = clean

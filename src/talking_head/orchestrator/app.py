@@ -25,8 +25,9 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+import httpx
 import uvicorn
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -34,7 +35,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from talking_head.audio_dsp import AudioDSPConfig, apply_audio_dsp
+from talking_head.audio_dsp import AudioDSPConfig, VALID_VOICE_FX, apply_audio_dsp
 from talking_head.audio_utils import pcm16_to_wav_bytes, resample_pcm16_bytes
 from talking_head.auth import AuthError, RequestAuthResolver
 from talking_head.clients.heylook import (
@@ -42,6 +43,7 @@ from talking_head.clients.heylook import (
     VOICE_NAME_RE,
     HeylookHTTPStatusError,
     HeylookMessagesClient,
+    build_heylook_headers,
     create_llm_client,
 )
 from talking_head.clients.renderer_client import (
@@ -84,8 +86,11 @@ from talking_head.orchestrator.vad import (
 )
 from talking_head.prompts import (
     CHARACTER_DRAFT_MIN_TOKENS,
+    CHARACTER_EDIT_MIN_TOKENS,
+    KNOWN_TTS_SPEAKER_HINTS,
     build_banter_cue,
     build_character_draft_prompt,
+    build_character_edit_prompt,
     build_sfx_cue,
 )
 from talking_head.protocol import DEFAULT_PERSONAS
@@ -237,6 +242,8 @@ class WorkshopDraftRequest(BaseModel):
     idea: str
     transcript: str = ""
     current_name: str = ""
+    mode: Literal["draft", "edit"] = "draft"
+    current_character: dict[str, Any] | None = None
 
 
 class AuditionRequest(BaseModel):
@@ -433,9 +440,44 @@ def create_orchestrator_app(
     auth_resolver.validate_startup()
 
     llm = create_llm_client(config.heylook)
+
+    def _shared_http_client(
+        base_url: str, api_key: str, api_key_file: str, backend: str
+    ) -> httpx.AsyncClient | None:
+        if not isinstance(llm, HeylookMessagesClient):
+            return None
+        headers = build_heylook_headers(
+            api_key,
+            explicit_key_file=api_key_file,
+            backend=backend,
+            fallback_api_key=config.heylook.api_key,
+            fallback_api_key_file=config.heylook.api_key_file,
+        )
+        return llm.shared_client_for(base_url, headers)
+
     clients: dict[str, Any] = {
-        "stt": create_stt_client(config.stt, fallback_api_key=config.heylook.api_key),
-        "tts": create_tts_client(config.tts, fallback_api_key=config.heylook.api_key),
+        "stt": create_stt_client(
+            config.stt,
+            fallback_api_key=config.heylook.api_key,
+            fallback_api_key_file=config.heylook.api_key_file,
+            http_client=_shared_http_client(
+                config.stt.base_url,
+                config.stt.api_key,
+                config.stt.api_key_file,
+                config.stt.backend,
+            ),
+        ),
+        "tts": create_tts_client(
+            config.tts,
+            fallback_api_key=config.heylook.api_key,
+            fallback_api_key_file=config.heylook.api_key_file,
+            http_client=_shared_http_client(
+                config.tts.base_url,
+                config.tts.api_key,
+                config.tts.api_key_file,
+                config.tts.backend,
+            ),
+        ),
     }
     webrtc = WebRTCManager()
     active_sessions: dict[str, dict[str, Any]] = {}
@@ -857,6 +899,28 @@ def create_orchestrator_app(
         target_tts = await _resolve_tts_model_for_mode(voice_mode)
 
         if (
+            voice_mode == "custom_voice"
+            and voice_name != "default"
+            and isinstance(llm, HeylookMessagesClient)
+            and target_tts
+        ):
+            tts_info = llm.get_cached_model_info(target_tts)
+            if tts_info is not None and tts_info.audio_voices:
+                by_lower = {v.lower(): v for v in tts_info.audio_voices}
+                matched = by_lower.get(voice_name.lower())
+                if matched:
+                    voice_name = matched
+                else:
+                    fallback = by_lower.get((config.tts.voice or "").lower()) or tts_info.audio_voices[0]
+                    logger.warning(
+                        "TTS speaker %r is not offered by %s; falling back to %r",
+                        voice_name,
+                        target_tts,
+                        fallback,
+                    )
+                    voice_name = fallback
+
+        if (
             voice_mode == "cloned_voice"
             and getattr(persona, "voice_ref_sha256", None)
             and isinstance(llm, HeylookMessagesClient)
@@ -993,12 +1057,28 @@ def create_orchestrator_app(
                 if any(k.startswith("stt.") for k in changed_keys):
                     await clients["stt"].aclose()
                     clients["stt"] = create_stt_client(
-                        config.stt, fallback_api_key=config.heylook.api_key
+                        config.stt,
+                        fallback_api_key=config.heylook.api_key,
+                        fallback_api_key_file=config.heylook.api_key_file,
+                        http_client=_shared_http_client(
+                            config.stt.base_url,
+                            config.stt.api_key,
+                            config.stt.api_key_file,
+                            config.stt.backend,
+                        ),
                     )
                 if any(k.startswith("tts.") for k in changed_keys):
                     await clients["tts"].aclose()
                     clients["tts"] = create_tts_client(
-                        config.tts, fallback_api_key=config.heylook.api_key
+                        config.tts,
+                        fallback_api_key=config.heylook.api_key,
+                        fallback_api_key_file=config.heylook.api_key_file,
+                        http_client=_shared_http_client(
+                            config.tts.base_url,
+                            config.tts.api_key,
+                            config.tts.api_key_file,
+                            config.tts.backend,
+                        ),
                     )
 
                 if config.heylook.preload_on_start and isinstance(llm, HeylookMessagesClient):
@@ -2720,26 +2800,49 @@ def create_orchestrator_app(
         idea = req.idea.strip()
         if not idea:
             raise HTTPException(status_code=400, detail="Character idea must not be empty")
-        draft_prompt = build_character_draft_prompt(
-            idea, name_hint=req.current_name, speech_sample=req.transcript
+
+        effective_mode: Literal["draft", "edit"] = (
+            "edit" if (req.mode == "edit" and isinstance(req.current_character, dict)) else "draft"
         )
+        _tts_model, live_speakers, _verified = await _tts_voices_for_mode("custom_voice")
+        prompt_speakers = live_speakers if live_speakers else list(KNOWN_TTS_SPEAKER_HINTS.keys())
+
+        if effective_mode == "edit":
+            draft_prompt = build_character_edit_prompt(
+                idea,
+                current_character=req.current_character or {},
+                available_speakers=prompt_speakers,
+                speech_sample=req.transcript,
+            )
+            preset_key = "character_edit"
+            preset_label = "Talking Head System: Character Edit"
+            min_tokens = CHARACTER_EDIT_MIN_TOKENS
+        else:
+            draft_prompt = build_character_draft_prompt(
+                idea,
+                name_hint=req.current_name,
+                speech_sample=req.transcript,
+                available_speakers=prompt_speakers,
+            )
+            preset_key = "character_draft"
+            preset_label = "Talking Head System: Character Draft"
+            min_tokens = CHARACTER_DRAFT_MIN_TOKENS
 
         try:
             await _ensure_system_presets_synced()
         except Exception as exc:
             logger.debug("Lazy system preset sync on draft failed: %s", exc)
 
-        # A full sheet with example lines needs room; the live-call max_tokens is tuned for
-        # short spoken replies and would cut the draft off mid-tag.
-        draft_max_tokens = max(CHARACTER_DRAFT_MIN_TOKENS, int(config.heylook.max_tokens or 0))
-        draft_system, draft_params = app_presets.get_prompt_and_params("character_draft")
+        # Both drafting and surgical edits need room beyond the short live-call token cap.
+        draft_max_tokens = max(min_tokens, int(config.heylook.max_tokens or 0))
+        draft_system, draft_params = app_presets.get_prompt_and_params(preset_key)
         draft_stream_kwargs = translate_preset_params_for_stream_turn(
             draft_params,
-            preset_label="Talking Head System: Character Draft",
+            preset_label=preset_label,
             default_thinking_enabled=False,
             default_thinking_budget=int(config.heylook.thinking_budget_tokens or 0),
             default_max_tokens=draft_max_tokens,
-            min_max_tokens=CHARACTER_DRAFT_MIN_TOKENS,
+            min_max_tokens=min_tokens,
             default_temperature=config.heylook.temperature,
         )
         chunks: list[str] = []
@@ -2754,7 +2857,63 @@ def create_orchestrator_app(
             if ev.kind == "text" and ev.text:
                 chunks.append(ev.text)
         raw_text = "".join(chunks).strip()
-        return {"draft": parse_cocreator_tags(raw_text), "raw_text": raw_text}
+        parsed = parse_cocreator_tags(raw_text, partial=(effective_mode == "edit"))
+
+        cleaned: dict[str, Any] = {}
+        for k in ("name", "tagline", "badge", "greeting", "tts_instruct", "system_prompt"):
+            val = str(parsed.get(k) or "").strip()
+            if val:
+                cleaned[k] = val
+
+        raw_voice = str(parsed.get("voice") or "").strip()
+        if raw_voice:
+            allowed_map = {
+                v.lower(): v
+                for v in (live_speakers if live_speakers else KNOWN_TTS_SPEAKER_HINTS.keys())
+            }
+            if raw_voice.lower() == "default":
+                cleaned["voice"] = "default"
+            elif raw_voice.lower() in allowed_map:
+                cleaned["voice"] = allowed_map[raw_voice.lower()]
+            else:
+                logger.info("Ignoring unknown drafted TTS speaker %r", raw_voice)
+
+        raw_spd = str(parsed.get("speech_speed") or "").strip()
+        if raw_spd:
+            try:
+                spd_f = float(raw_spd)
+                if math.isfinite(spd_f):
+                    cleaned["speech_speed"] = round(max(0.75, min(1.35, spd_f)), 2)
+            except ValueError:
+                pass
+
+        raw_pitch = str(parsed.get("speech_pitch_semitones") or "").strip()
+        if raw_pitch:
+            try:
+                pitch_f = float(raw_pitch)
+                if math.isfinite(pitch_f):
+                    cleaned["speech_pitch_semitones"] = round(max(-6.0, min(6.0, pitch_f)), 1)
+            except ValueError:
+                pass
+
+        raw_fx = str(parsed.get("voice_fx_preset") or "").strip().lower()
+        if raw_fx in VALID_VOICE_FX:
+            cleaned["voice_fx_preset"] = raw_fx
+
+        raw_dumb = str(parsed.get("dumb_mode") or "").strip().lower()
+        if raw_dumb in ("true", "yes", "1"):
+            cleaned["dumb_mode"] = True
+        elif raw_dumb in ("false", "no", "0"):
+            cleaned["dumb_mode"] = False
+
+        summary = str(parsed.get("summary") or "").strip()
+        return {
+            "draft": cleaned,
+            "summary": summary,
+            "changed_fields": list(cleaned.keys()),
+            "mode": effective_mode,
+            "raw_text": raw_text,
+        }
 
     @app.post("/api/characters/{character_id}/audition")
     async def audition_character(character_id: str, req: AuditionRequest) -> Response:
@@ -4176,7 +4335,12 @@ def create_orchestrator_app(
     return app
 
 
-def main() -> None:
+# Caddy's default reverse_proxy upstream keepalive idle timeout is 2m (120s); stay above
+# it so uvicorn does not race Caddy closing an idle socket first.
+UVICORN_TIMEOUT_KEEP_ALIVE = 130
+
+
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="talking-head Mac orchestrator + X-Ray UI")
     parser.add_argument("--config", type=str, default=None, help="Path to talking-head.toml")
     parser.add_argument(
@@ -4193,7 +4357,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--log-level", type=str, default=None, help="DEBUG, INFO, WARNING, ERROR")
     parser.add_argument("--log-file", type=str, default=None, help="Optional rotating log file path")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     cfg = load_config(args.config, mock=args.mock)
     lvl = normalize_log_level(args.log_level or getattr(cfg.logging, "level", None))
@@ -4218,6 +4382,7 @@ def main() -> None:
         port=cfg.orchestrator.port,
         log_level=uvicorn_log_level(lvl),
         proxy_headers=False,
+        timeout_keep_alive=UVICORN_TIMEOUT_KEEP_ALIVE,
     )
 
 

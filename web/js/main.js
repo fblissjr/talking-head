@@ -131,6 +131,7 @@ const els = {
   wsIngestPanel: $("ws-ingest-panel"),
   wsIngestCandidates: $("ws-ingest-candidates"),
   wsIdeaInput: $("ws-idea-input"),
+  wsEditAiBtn: $("ws-edit-ai-btn"),
   wsDraftBtn: $("ws-draft-btn"),
   wsAuditionBtn: $("ws-audition-btn"),
   wsVoicePreviewBtn: $("ws-voice-preview-btn"),

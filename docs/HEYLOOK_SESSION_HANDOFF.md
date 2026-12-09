@@ -17,7 +17,7 @@ Share this document (or the copy-paste prompt at the bottom) with a coding sessi
 
 `talking-head`'s `HeylookMessagesClient` (`src/talking_head/clients/heylook.py`) and built-in auto-tuner (`src/talking_head/tuner.py`) align directly to **`heylookitsanllm 2.0.304+`** `/openapi.json`:
 
-- **Auth:** sends `x-api-key` resolved from `[heylook].api_key`, `HEYLOOK_API_KEY`, `HEYLOOK_API_KEY_FILE`, `~/.heylook/api_key`, or `/etc/heylook/api_key` (passes cleanly when the access gate is off).
+- **Auth:** sends `x-api-key` resolved from `[heylook].api_key` or `[heylook].api_key_file` (passes cleanly when the access gate is off).
 - **Discovery (`GET /v1/capabilities` + `GET /v1/models`):** reads `capabilities`, `sampler_defaults`, and the full `engine` object (`decoding.mode`, `thinking.depth`, `speculative.drafter`, `cache`, `template.prefix_stable`, `audio`), gating `vision`, `thinking`, `thinking_budget`, and valid per-model `reasoning_effort` values dynamically.
 - **Explicit warm loading (`GET /v1/system/metrics` + `POST /v1/models/{id}/load?warm=true`):** separates silent multi-GB cold loads from per-turn streaming timeouts, keeping `/v1/messages` read timeouts tight.
 - **Vision sizing (`POST /v1/models/{id}/image-plan`):** queries exact per-model token cost and engine resize targets once a vision model is resident instead of hardcoding webcam pixel dimensions.

@@ -18,7 +18,7 @@ from typing import Protocol
 import httpx
 
 from talking_head.audio_utils import pcm16_to_wav_bytes, resample_pcm16_bytes
-from talking_head.clients.heylook import build_heylook_headers
+from talking_head.clients.heylook import build_heylook_headers, build_http_async_client
 from talking_head.config import STTConfig
 
 logger = logging.getLogger(__name__)
@@ -46,16 +46,33 @@ class STTClient(Protocol):
 class HTTPSTTClient:
     """Calls POST {base_url}/v1/audio/transcriptions (heylook / mlx-audio / OpenAI)."""
 
-    def __init__(self, config: STTConfig, *, fallback_api_key: str = "") -> None:
+    def __init__(
+        self,
+        config: STTConfig,
+        *,
+        fallback_api_key: str = "",
+        fallback_api_key_file: str = "",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
         self._cfg = config
-        headers = build_heylook_headers(
-            config.api_key, backend=config.backend, fallback_api_key=fallback_api_key
-        )
-        self._client = httpx.AsyncClient(
-            base_url=config.base_url.rstrip("/"),
-            headers=headers,
-            timeout=httpx.Timeout(connect=5.0, read=config.timeout_seconds, write=10.0, pool=5.0),
-        )
+        self._timeout = httpx.Timeout(connect=5.0, read=config.timeout_seconds, write=10.0, pool=5.0)
+        if http_client is not None:
+            self._client = http_client
+            self._owns_client = False
+        else:
+            headers = build_heylook_headers(
+                config.api_key,
+                explicit_key_file=config.api_key_file,
+                backend=config.backend,
+                fallback_api_key=fallback_api_key,
+                fallback_api_key_file=fallback_api_key_file,
+            )
+            self._client = build_http_async_client(
+                base_url=config.base_url,
+                headers=headers,
+                timeout=self._timeout,
+            )
+            self._owns_client = True
 
     async def transcribe(
         self, pcm16: bytes, *, sample_rate: int = 16000, request_id: str | None = None
@@ -78,6 +95,7 @@ class HTTPSTTClient:
             files=files,
             data=data,
             headers={"X-Request-ID": req_id},
+            timeout=self._timeout,
         )
         if resp.status_code >= 400:
             logger.error("STT failed req=%s status=%d body=%s", req_id, resp.status_code, resp.text[:300])
@@ -106,11 +124,13 @@ class HTTPSTTClient:
             logger.info("STT abort req=%s status=%d", request_id, resp.status_code)
             return resp.status_code < 400
         except httpx.HTTPError as exc:
-            logger.warning("STT abort failed req=%s err=%s", request_id, exc)
+            err_detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            logger.warning("STT abort failed req=%s err=%s", request_id, err_detail)
             return False
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._owns_client:
+            await self._client.aclose()
 
 
 class MockSTTClient:
@@ -148,9 +168,20 @@ class MockSTTClient:
         return None
 
 
-def create_stt_client(config: STTConfig, *, fallback_api_key: str = "") -> STTClient:
-    """`fallback_api_key` is `[heylook].api_key`: used when `[stt]` has no key of its own
-    and the backend is the heylook server."""
+def create_stt_client(
+    config: STTConfig,
+    *,
+    fallback_api_key: str = "",
+    fallback_api_key_file: str = "",
+    http_client: httpx.AsyncClient | None = None,
+) -> STTClient:
+    """`fallback_api_key` / `fallback_api_key_file` come from `[heylook]` when `[stt]`
+    has no key of its own and the backend is `heylook_audio`."""
     if config.backend == "mock":
         return MockSTTClient()
-    return HTTPSTTClient(config, fallback_api_key=fallback_api_key)
+    return HTTPSTTClient(
+        config,
+        fallback_api_key=fallback_api_key,
+        fallback_api_key_file=fallback_api_key_file,
+        http_client=http_client,
+    )

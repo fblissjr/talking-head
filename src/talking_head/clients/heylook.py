@@ -1,10 +1,10 @@
 """Native client for fblissjr/heylookitsanllm (/v1/messages SSE + lifecycle + abort).
 
 Speaks heylook's exact Anthropic-Messages-conformant wire protocol (v2.0.304+):
-- Sends optional `x-api-key` (config -> HEYLOOK_API_KEY -> HEYLOOK_API_KEY_FILE ->
-  ~/.heylook/api_key -> /etc/heylook/api_key) and a fresh per-request `X-Request-ID`
-  UUID so in-flight calls are immediately cancellable via `DELETE /v1/requests/{id}`
-  or closed early during thinking via `POST /v1/requests/{id}/reasoning-end`.
+- Sends optional `x-api-key` resolved from config (`api_key` or `api_key_file`) and
+  a fresh per-request `X-Request-ID` UUID so in-flight calls are immediately cancellable
+  via `DELETE /v1/requests/{id}` or closed early during thinking via
+  `POST /v1/requests/{id}/reasoning-end`.
 - Reads full `/v1/models` metadata (`capabilities`, `sampler_defaults`, and the
   `engine` tree: `decoding`, `thinking.depth`, `speculative`, `cache`, `audio`)
   so model selection, `reasoning_effort`, vision planning (`/image-plan`), and
@@ -18,9 +18,9 @@ Speaks heylook's exact Anthropic-Messages-conformant wire protocol (v2.0.304+):
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import logging
-import os
 import re
 import time
 import uuid
@@ -431,54 +431,69 @@ class LLMClient(Protocol):
     async def aclose(self) -> None: ...
 
 
-def resolve_heylook_api_key(explicit_key: str = "") -> str | None:
-    """Resolve optional heylook access key.
-
-    Search order:
-      1. explicit_key (`[heylook].api_key`)
-      2. `HEYLOOK_API_KEY`
-      3. `HEYLOOK_API_KEY_FILE`
-      4. `~/.heylook/api_key`
-      5. `/etc/heylook/api_key`
-    """
+def resolve_heylook_api_key(
+    explicit_key: str = "",
+    explicit_key_file: str = "",
+) -> str | None:
+    """Resolve optional heylook access key from config (`api_key` or `api_key_file`)."""
     if explicit_key.strip():
         return explicit_key.strip()
-    env_key = os.environ.get("HEYLOOK_API_KEY", "").strip()
-    if env_key:
-        return env_key
-
-    candidates: list[Path] = []
-    file_env = os.environ.get("HEYLOOK_API_KEY_FILE", "").strip()
-    if file_env:
-        candidates.append(Path(file_env))
-    candidates.append(Path.home() / ".heylook" / "api_key")
-    candidates.append(Path("/etc/heylook/api_key"))
-
-    for candidate in candidates:
+    key_file = explicit_key_file.strip()
+    if key_file:
+        candidate = Path(key_file).expanduser()
         try:
             if candidate.is_file():
                 raw = candidate.read_text(encoding="utf-8").strip()
                 if raw:
                     return raw
-        except OSError:
-            continue
+        except OSError as exc:
+            logger.warning("heylook api_key_file %s could not be read: %s", candidate, exc)
+            return None
+        logger.warning("heylook api_key_file %s is missing or empty", candidate)
     return None
 
 
 def build_heylook_headers(
     explicit_key: str = "",
     *,
+    explicit_key_file: str = "",
     backend: str = "heylook_audio",
     fallback_api_key: str = "",
+    fallback_api_key_file: str = "",
 ) -> dict[str, str]:
-    """Resolve auth headers consistently for heylook LLM, STT, TTS, doctor, and tuner."""
-    if explicit_key.strip():
-        return {"x-api-key": explicit_key.strip()}
+    """Resolve auth headers from config for heylook LLM, STT, TTS, doctor, and tuner."""
+    key = resolve_heylook_api_key(explicit_key, explicit_key_file)
+    if key:
+        return {"x-api-key": key}
     if backend == "heylook_audio":
-        key = resolve_heylook_api_key(fallback_api_key)
+        key = resolve_heylook_api_key(fallback_api_key, fallback_api_key_file)
         if key:
             return {"x-api-key": key}
     return {}
+
+
+DEFAULT_HTTP_KEEPALIVE_EXPIRY_S = 60.0
+_HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
+
+
+def build_http_async_client(
+    *,
+    base_url: str,
+    headers: dict[str, str],
+    timeout: httpx.Timeout,
+) -> httpx.AsyncClient:
+    """Create a pooled httpx.AsyncClient with warm keep-alive and opportunistic HTTP/2."""
+    return httpx.AsyncClient(
+        base_url=base_url.rstrip("/"),
+        headers=headers,
+        timeout=timeout,
+        limits=httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=DEFAULT_HTTP_KEEPALIVE_EXPIRY_S,
+        ),
+        http2=_HTTP2_AVAILABLE,
+    )
 
 
 def build_messages_payload(
@@ -645,12 +660,12 @@ class HeylookMessagesClient:
 
     def __init__(self, config: HeylookConfig) -> None:
         self._cfg = config
-        self._api_key = resolve_heylook_api_key(config.api_key)
+        self._api_key = resolve_heylook_api_key(config.api_key, config.api_key_file)
         headers: dict[str, str] = {}
         if self._api_key:
             headers["x-api-key"] = self._api_key
-        self._client = httpx.AsyncClient(
-            base_url=config.base_url.rstrip("/"),
+        self._client = build_http_async_client(
+            base_url=config.base_url,
             headers=headers,
             timeout=httpx.Timeout(
                 connect=5.0,
@@ -662,6 +677,13 @@ class HeylookMessagesClient:
         self._cached_model: str | None = config.model or None
         self._warmed_model: str | None = None
         self._model_meta: dict[str, HeylookModelInfo] = {}
+
+    def shared_client_for(self, base_url: str, headers: dict[str, str]) -> httpx.AsyncClient | None:
+        """Return the pooled client if endpoint and auth headers match heylook's client."""
+        own_headers = {"x-api-key": self._api_key} if self._api_key else {}
+        if base_url.rstrip("/") == self._cfg.base_url.rstrip("/") and headers == own_headers:
+            return self._client
+        return None
 
     def get_cached_model_info(self, model_id: str | None) -> HeylookModelInfo | None:
         return self._model_meta.get(model_id) if model_id else None
@@ -985,8 +1007,8 @@ class HeylookMessagesClient:
 
         if status_code == 401:
             return HeylookHTTPStatusError(
-                f"heylook {path} returned 401 auth_required: set [heylook].api_key, "
-                "HEYLOOK_API_KEY, HEYLOOK_API_KEY_FILE, ~/.heylook/api_key, or /etc/heylook/api_key",
+                f"heylook {path} returned 401 auth_required: set [heylook].api_key "
+                "or [heylook].api_key_file in config",
                 status_code=status_code,
                 path=path,
                 body=snippet,
@@ -1180,7 +1202,8 @@ class HeylookMessagesClient:
             logger.info("heylook abort req=%s status=%d", request_id, resp.status_code)
             return resp.status_code < 400
         except httpx.HTTPError as exc:
-            logger.warning("heylook abort failed req=%s err=%s", request_id, exc)
+            err_detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            logger.warning("heylook abort failed req=%s err=%s", request_id, err_detail)
             return False
 
     async def end_reasoning(self, request_id: str) -> bool:

@@ -51,7 +51,7 @@ async def check_heylook(cfg: AppConfig) -> CheckResult:
     if h.backend == "mock":
         return CheckResult("LLM (heylook)", "MOCK", "mock backend configured (offline)")
 
-    key = resolve_heylook_api_key(h.api_key)
+    key = resolve_heylook_api_key(h.api_key, h.api_key_file)
     headers = {"x-api-key": key} if key else {}
     base = h.base_url.rstrip("/")
 
@@ -68,7 +68,7 @@ async def check_heylook(cfg: AppConfig) -> CheckResult:
                 return CheckResult(
                     "LLM (heylook)",
                     "FAIL",
-                    f"401 auth_required at {base} (set [heylook].api_key, HEYLOOK_API_KEY, or ~/.heylook/api_key)",
+                    f"401 auth_required at {base} (set [heylook].api_key or [heylook].api_key_file in config)",
                 )
             if caps_resp.status_code == 503:
                 return CheckResult(
@@ -136,7 +136,9 @@ async def check_audio_endpoint(
     base_url: str,
     model: str,
     api_key: str,
+    api_key_file: str = "",
     fallback_api_key: str = "",
+    fallback_api_key_file: str = "",
     probe_tts: bool = False,
     tts_voice: str = "default",
     tts_language: str = "",
@@ -144,7 +146,13 @@ async def check_audio_endpoint(
     if backend == "mock":
         return CheckResult(name, "MOCK", "mock backend configured (offline)")
 
-    headers = build_heylook_headers(api_key, backend=backend, fallback_api_key=fallback_api_key)
+    headers = build_heylook_headers(
+        api_key,
+        explicit_key_file=api_key_file,
+        backend=backend,
+        fallback_api_key=fallback_api_key,
+        fallback_api_key_file=fallback_api_key_file,
+    )
 
     base = base_url.rstrip("/")
     try:
@@ -275,7 +283,9 @@ async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckRe
                 base_url=cfg.stt.base_url,
                 model=cfg.stt.model,
                 api_key=cfg.stt.api_key,
+                api_key_file=cfg.stt.api_key_file,
                 fallback_api_key=cfg.heylook.api_key,
+                fallback_api_key_file=cfg.heylook.api_key_file,
             ),
             check_audio_endpoint(
                 "TTS",
@@ -283,7 +293,9 @@ async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckRe
                 base_url=cfg.tts.base_url,
                 model=cfg.tts.model,
                 api_key=cfg.tts.api_key,
+                api_key_file=cfg.tts.api_key_file,
                 fallback_api_key=cfg.heylook.api_key,
+                fallback_api_key_file=cfg.heylook.api_key_file,
                 probe_tts=probe_tts,
                 tts_voice=cfg.tts.voice,
                 tts_language=cfg.tts.language,

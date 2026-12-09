@@ -71,7 +71,7 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
         name="Dirk",
         tagline="Warm, funny, laid-back buddy in a grey suit and floral headscarf",
         system_prompt=DIRK_SHEET,
-        voice="default",
+        voice="ryan",
         tts_instruct=(
             "Speak in a warm, friendly, relaxed conversational tone with playful energy and natural timing."
         ),
@@ -82,7 +82,7 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
         name="Ms. Sterling",
         tagline="Cheerful, super-kind classroom teacher who loves curious and silly questions",
         system_prompt=TEACHER_SHEET,
-        voice="default",
+        voice="vivian",
         tts_instruct=(
             "Speak in a warm, bright, genuinely encouraging teacher tone with friendly enthusiasm."
         ),
@@ -93,7 +93,7 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
         name="Brad Miller",
         tagline="Friendly, earnest hiring manager running a fun mock video job interview",
         system_prompt=INTERVIEWER_SHEET,
-        voice="default",
+        voice="aiden",
         tts_instruct=(
             "Speak in a warm, upbeat, welcoming recruiter tone with genuine enthusiasm and easy pace."
         ),
@@ -104,7 +104,7 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
         name="Babushka Olga",
         tagline="Cozy, affectionate grandmother who wants to feed you and hear your stories",
         system_prompt=BABUSHKA_SHEET,
-        voice="default",
+        voice="serena",
         tts_instruct=(
             "Speak in a warm, affectionate, joyful grandmotherly tone with gentle warmth and unhurried cadence."
         ),
@@ -115,7 +115,7 @@ DEFAULT_PERSONAS: dict[str, Persona] = {
         name="Sam Patel",
         tagline="Friendly, upbeat engineer who loves chatting and explaining how this avatar works",
         system_prompt=SKEPTIC_SHEET,
-        voice="default",
+        voice="aiden",
         tts_instruct=(
             "Speak in a warm, upbeat, approachable conversational engineer tone with light humor."
         ),

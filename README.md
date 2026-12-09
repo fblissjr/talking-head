@@ -88,12 +88,7 @@ bash scripts/setup_4090.sh all
 
 Copy [`talking-head.example.toml`](talking-head.example.toml) to `talking-head.toml` (gitignored) and set:
 - **`[orchestrator]`**: set `host` (`127.0.0.1` for local/SSH tunnel, or your LAN IP behind a Caddy HTTPS reverse proxy), `default_persona` (`"dirk"`, `"babushka"`, `"teacher"`, etc.).
-- **`[heylook]`**: set `base_url` to your Mac `heylookitsanllm` URL (or omit and export `HEYLOOK_URL`). Leave `api_key = ""` — keys resolve automatically in order:
-  1. `[heylook].api_key`
-  2. `HEYLOOK_API_KEY`
-  3. `HEYLOOK_API_KEY_FILE`
-  4. `~/.heylook/api_key`
-  5. `/etc/heylook/api_key`
+- **`[heylook]`**: set `base_url` to your Mac `heylookitsanllm` URL (or omit and export `HEYLOOK_URL`). Leave `api_key = ""` and `api_key_file = ""` if auth is disabled, or set `[heylook].api_key` (inline) or `[heylook].api_key_file` (path to a readable key file) in `talking-head.toml`.
 - **`[stt]` & `[tts]`**: default to `backend = "heylook_audio"`. Leave `base_url` and `model` unset — they automatically inherit `[heylook].base_url` and discover your server's install-local Parakeet STT and `CustomVoice` streaming TTS models from `/v1/models` (or set `voice = "ryan"` / `"aiden"` / `"uncle_fu"` / `"serena"` / `"default"`). For standalone `mlx_audio.server`, switch to `backend = "openai_compat"` with `base_url = "http://<mac-ip>:8081"`.
 - **`[renderer]`**: set `backend = "flashhead_lite"`, `host = "127.0.0.1"` (loopback only so raw video frames stay off LAN), checkpoint paths under `vendor/`, and `flashhead_portrait = "assets/uploads/<your_portrait>.jpg"`.
 - **`[storage]`, `[auth]`, `[logging]`**: SQLite3 WAL + blob store root (`data_dir = "data"`), profile auth (`mode = "none"` locally or fail-closed `"trusted_proxy"` with `trusted_proxy_ips` + `X-Proxy-Secret` behind Caddy + Authelia `forward_auth`), and unified console + rotating file log defaults (`level = "INFO"`, `log_file = ""`).

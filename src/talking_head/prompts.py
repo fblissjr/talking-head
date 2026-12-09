@@ -39,7 +39,7 @@ When managing character sheets in Markdown and pushing them to `heylook` with
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from typing import Any, Iterable
 
 # Upper bound on remembered facts appended to the system prompt.
 MAX_MEMORY_FACTS = 12
@@ -422,10 +422,41 @@ def build_banter_cue(*, other_name: str, previous_line: str = "", topic: str = "
     return scene + "Open with one short, playful line aimed at them.]"
 
 
-# ── Workshop: drafting a character from an idea ──────────────────────────────
+# ── Workshop: drafting & editing a character ─────────────────────────────────
 
-# Output budget for a character draft: six tagged sections including a two-paragraph sheet.
+# Output budget for a character draft: tagged sections including a two-paragraph sheet.
 CHARACTER_DRAFT_MIN_TOKENS = 900
+CHARACTER_EDIT_MIN_TOKENS = 600
+
+KNOWN_TTS_SPEAKER_HINTS: dict[str, str] = {
+    "ryan": "male, native English, warm friendly conversational rhythm",
+    "aiden": "male, native English, relaxed sunny upbeat clarity",
+    "eric": "male, fluent English (Chinese native), playful lively energy",
+    "dylan": "male, fluent English (Chinese native), warm crisp grounded tone",
+    "uncle_fu": "male, fluent English (Chinese native), deeper seasoned elder warmth",
+    "serena": "female, fluent English (Chinese native), warm gentle affectionate cadence",
+    "vivian": "female, fluent English (Chinese native), bright expressive lively voice",
+    "ono_anna": "female, fluent English (Japanese native), light playful brisk timbre",
+    "sohee": "female, fluent English (Korean native), warm rich expressive tone",
+}
+
+
+def format_speaker_catalog_for_prompt(speakers: Iterable[str]) -> list[str]:
+    """Render built-in TTS speaker choices with gender/timbre hints when known."""
+    lines: list[str] = []
+    seen: set[str] = set()
+    for raw in speakers:
+        clean = str(raw or "").strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        hint = KNOWN_TTS_SPEAKER_HINTS.get(low)
+        lines.append(f"- {clean} ({hint})" if hint else f"- {clean}")
+    return lines
+
 
 CHARACTER_DRAFT_SYSTEM = """\
 You write character sheets for a voice and video calling app. A caller talks out loud with \
@@ -434,7 +465,7 @@ character sheet as its instructions, and they are spoken by a speech synthesiser
 adds its own rules about reply length and spoken formatting, so a character sheet covers \
 only who the character is and how they sound.
 
-Reply with only the six XML sections requested in the user prompt and no extra prose \
+Reply with only the XML sections requested in the user prompt and no extra prose \
 outside those tags:
 - <name>: The display name shown on screen. A few words at most.
 - <tagline>: One short line telling a caller what talking to this character is like.
@@ -449,12 +480,41 @@ temperament and how it shows in word choice, rhythm, and verbal habits; what the
 talk about; and how they treat the caller. Then write the line "You sound like this:" \
 followed by three short example lines this character might say, each in double quotes on \
 its own line and each no longer than one sentence. Leave out rules about reply length, \
-spoken formatting, or being an AI, because the app supplies those.\
+spoken formatting, or being an AI, because the app supplies those.
+- Optional voice & delivery tags when requested in the user prompt: <voice> picks the best \
+matching speaker from the supplied list (matching gender and overall vibe); only emit \
+<speech_speed>, <speech_pitch_semitones>, or <voice_fx_preset> when the character clearly \
+calls for a non-default delivery adjustment.\
+"""
+
+CHARACTER_EDIT_SYSTEM = """\
+You are a surgical editor for an existing character in a live voice and video calling app. \
+You are given <current_character> and an <instruction> describing what the creator wants \
+to change about the character's personality, voice, or delivery attributes.
+
+Rules:
+- Keep everything untouched unless the instruction clearly calls for changing it.
+- Emit ONLY the XML tags that should change, plus a brief one-sentence <summary> describing \
+the edit. Never emit prose outside XML tags.
+- Preserve the character sheet craft: plain prose in <system_prompt> starting with "You are", \
+ending with `You sound like this:` and three short one-sentence example lines in double quotes, \
+with no reply-length, formatting, or AI disclaimers (the app injects call rules separately).
+- Respect the character's current `voice_source`:
+  - If `voice_source` is `clone` or `design`, do NOT emit <voice> unless the user explicitly \
+asks to switch to a built-in speaker.
+  - If the user asks to reshape a `design` voice (accent, age, texture, timbre), emit an \
+updated vivid <tts_instruct> describing how the voice should sound.
+  - If switching or choosing a built-in speaker, pick strictly from <available_speakers> in \
+<voice>...</voice>, matching gender and vibe.\
 """
 
 
 def build_character_draft_prompt(
-    idea: str, *, name_hint: str = "", speech_sample: str = ""
+    idea: str,
+    *,
+    name_hint: str = "",
+    speech_sample: str = "",
+    available_speakers: Iterable[str] = (),
 ) -> str:
     """User message asking the model for a tagged character draft (parsed by `parse_cocreator_tags`)."""
     parts = [
@@ -470,6 +530,15 @@ def build_character_draft_prompt(
             "Speech sample from this voice (match its rhythm and vocabulary in the example lines):",
             f"<speech_sample>{speech_sample.strip()}</speech_sample>",
         ]
+    speaker_lines = format_speaker_catalog_for_prompt(available_speakers)
+    if speaker_lines:
+        parts += [
+            "",
+            "Built-in speakers (pick the single best gender/vibe fit in <voice>, matching speaker ID exactly):",
+            "<available_speakers>",
+            *speaker_lines,
+            "</available_speakers>",
+        ]
     parts += [
         "",
         "Required XML output format (replace each placeholder with your text):",
@@ -480,7 +549,85 @@ def build_character_draft_prompt(
         "<tts_instruct>...</tts_instruct>",
         "<system_prompt>...</system_prompt>",
     ]
+    if speaker_lines:
+        parts.append("<voice>exact_speaker_id_from_available_speakers</voice>")
+    parts += [
+        "Optional audio adjustment tags (omit if default 1.0 / 0.0 / none fits best):",
+        "<speech_speed>0.75-1.35</speech_speed>",
+        "<speech_pitch_semitones>-6.0 to 6.0</speech_pitch_semitones>",
+        "<voice_fx_preset>none|warm|radio|robot|phone|whisper</voice_fx_preset>",
+    ]
     return "\n".join(parts)
+
+
+def build_character_edit_prompt(
+    instruction: str,
+    *,
+    current_character: dict[str, Any],
+    available_speakers: Iterable[str] = (),
+    speech_sample: str = "",
+) -> str:
+    """User message asking for minimal-delta XML edits to an existing character & its voice/delivery."""
+    cur = current_character or {}
+
+    def _s(key: str, default: str = "") -> str:
+        val = cur.get(key)
+        return str(val).strip() if val is not None else default
+
+    lines = [
+        "Edit the existing character below according to the instruction. Return ONLY the XML tags that need to change plus <summary>.",
+        "",
+        "<current_character>",
+        f"name: {_s('name')}",
+        f"tagline: {_s('tagline')}",
+        f"badge: {_s('badge')}",
+        f"greeting: {_s('greeting')}",
+        f"voice_source: {_s('voice_source', 'builtin')}",
+        f"voice_id: {_s('voice_id', 'default')}",
+        f"tts_instruct: {_s('tts_instruct')}",
+        f"voice_design_description: {_s('voice_design_description')}",
+        f"speech_speed: {cur.get('speech_speed', 1.0)}",
+        f"speech_pitch_semitones: {cur.get('speech_pitch_semitones', 0.0)}",
+        f"voice_fx_preset: {_s('voice_fx_preset', 'none')}",
+        f"dumb_mode: {'true' if cur.get('dumb_mode') else 'false'}",
+        "system_prompt:",
+        _s("system_prompt"),
+        "</current_character>",
+        "",
+        f"<instruction>{instruction.strip()}</instruction>",
+    ]
+    if speech_sample.strip():
+        lines += [
+            "",
+            "Speech sample on file:",
+            f"<speech_sample>{speech_sample.strip()}</speech_sample>",
+        ]
+    speaker_lines = format_speaker_catalog_for_prompt(available_speakers)
+    if speaker_lines:
+        lines += [
+            "",
+            "Built-in speakers (emit <voice> only if choosing/changing a built-in speaker):",
+            "<available_speakers>",
+            *speaker_lines,
+            "</available_speakers>",
+        ]
+    lines += [
+        "",
+        "Allowed XML tags (emit ONLY tags that change, plus <summary>):",
+        "<name>...</name>",
+        "<tagline>...</tagline>",
+        "<badge>...</badge>",
+        "<greeting>...</greeting>",
+        "<tts_instruct>...</tts_instruct>",
+        "<system_prompt>...</system_prompt>",
+        "<voice>exact_speaker_id</voice>",
+        "<speech_speed>0.75 to 1.35</speech_speed>",
+        "<speech_pitch_semitones>-6.0 to 6.0</speech_pitch_semitones>",
+        "<voice_fx_preset>none|warm|radio|robot|phone|whisper</voice_fx_preset>",
+        "<dumb_mode>true|false</dumb_mode>",
+        "<summary>One concise sentence summarizing what changed.</summary>",
+    ]
+    return "\n".join(lines)
 
 
 # ── Memory Dreaming: durable facts about a caller ────────────────────────────

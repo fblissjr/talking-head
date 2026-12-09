@@ -199,11 +199,14 @@ def test_startup_seeds_system_presets_and_reports_status(
     with TestClient(app) as client:
         names = {p["name"] for p in state["presets"].values()}
         assert f"{APP_PRESET_PREFIX}Character Draft" in names
+        assert f"{APP_PRESET_PREFIX}Character Edit" in names
         assert f"{APP_PRESET_PREFIX}Memory Dream" in names
 
         draft_seed = repo.get_app_preset_seed("character_draft")
+        edit_seed = repo.get_app_preset_seed("character_edit")
         dream_seed = repo.get_app_preset_seed("memory_dream")
         assert draft_seed is not None and draft_seed["seeded_sha256"] == preset_prompt_sha256(CHARACTER_DRAFT_SYSTEM)
+        assert edit_seed is not None and edit_seed["seeded_sha256"] is not None
         assert dream_seed is not None and dream_seed["seeded_sha256"] == preset_prompt_sha256(MEMORY_DREAM_SYSTEM)
 
         sys_res = client.get("/api/heylook/system-presets").json()
@@ -211,7 +214,7 @@ def test_startup_seeds_system_presets_and_reports_status(
         assert {p["source"] for p in sys_res["presets"]} == {"heylook_seeded"}
 
         st = client.get("/api/status").json()
-        assert len(st["system_presets"]) == 2
+        assert len(st["system_presets"]) == 3
         assert {p["source"] for p in st["system_presets"]} == {"heylook_seeded"}
 
 
@@ -254,6 +257,8 @@ def test_repo_prompt_update_updates_unedited_preset_only_never_user_edited_or_ma
                 ),
                 allow_params=s.allow_params,
             )
+            if s.key in ("memory_dream", "character_draft")
+            else s
             for s in app_presets_mod.APP_PRESET_SPECS
         )
         monkeypatch.setattr(app_presets_mod, "APP_PRESET_SPECS", updated_specs)

@@ -364,6 +364,22 @@ export function draftCharacterIdea(payload) {
   });
 }
 
+export function mirrorCharacterPortrait(characterId, payload = {}) {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}/mirror`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export function mirrorWorkshopPortrait(payload = {}) {
+  return reqJson("/api/workshop/mirror", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
+}
+
 export function fetchSystemPresets() {
   return reqJson("/api/heylook/system-presets");
 }

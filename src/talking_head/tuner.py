@@ -428,6 +428,10 @@ class RuntimeProfile:
     recommended_reasoning_effort: str | None = None
     recommended_vision_max_edge: int = 512
     vision_tokens_est: int | None = None
+    vision_patch_align_px: int = 32
+    vision_min_pixels: int = 65536
+    supports_system_media: bool = False
+    supports_video: bool = False
     gpu: GPUInfo = field(default_factory=GPUInfo)
     recommended_renderer: dict[str, Any] = field(default_factory=dict)
     fingerprint: str = ""
@@ -657,6 +661,10 @@ async def resolve_runtime_profile(
             profile.cache_reuse = chosen.cache_reuse
             profile.thinking_depth_values = list(chosen.thinking_depth_values)
             profile.thinking_depth_changes_prefix = chosen.thinking_depth_changes_prefix
+            profile.vision_patch_align_px = chosen.vision_patch_align_px
+            profile.vision_min_pixels = chosen.vision_min_pixels
+            profile.supports_system_media = chosen.supports_system_media
+            profile.supports_video = chosen.supports_video
             # The tier to use IF thinking is on, whatever the configured thinking state.
             # It is safe to hold while thinking is off: `stream_turn` re-resolves the
             # effort per request and drops a non-off tier when thinking is disabled.

@@ -939,6 +939,8 @@ class Repository:
             voice_fx_preset=str(v.get("voice_fx_preset") or "none"),
             badge=v["badge"] or "LIVE",
             dumb_mode=bool(extras.get("dumb_mode", False)),
+            appearance_summary=str(extras.get("appearance_summary") or "").strip(),
+            show_own_portrait=bool(extras.get("show_own_portrait", True)),
         )
 
     @staticmethod
@@ -947,6 +949,7 @@ class Repository:
         qtts = overrides.get("qwen3_tts") if isinstance(overrides, dict) else {}
         tts_instruct = str((qtts or {}).get("instruct") or "")
         portrait_sha = row["primary_portrait_sha256"]
+        extras = _json_loads_safe(row["extras_json"], {})
         return {
             "id": row["id"],
             "slug": row["slug"],
@@ -987,7 +990,9 @@ class Repository:
                 "engine_overrides": overrides,
                 "vision_policy": _json_loads_safe(row["vision_policy_json"], {}),
                 "starter_hooks": _json_loads_safe(row["starter_hooks_json"], []),
-                "extras": _json_loads_safe(row["extras_json"], {}),
+                "extras": extras,
+                "appearance_summary": str(extras.get("appearance_summary") or "").strip(),
+                "show_own_portrait": bool(extras.get("show_own_portrait", True)),
             }
             if row["active_version_id"]
             else None,
@@ -2617,6 +2622,60 @@ class Repository:
     def get_derived_cache(self, cache_key: str) -> dict[str, Any] | None:
         with self._db.read_conn() as conn:
             row = conn.execute("SELECT * FROM derived_caches WHERE cache_key = ?", (cache_key,)).fetchone()
+        if row is None:
+            return None
+        return {
+            "cache_key": row["cache_key"],
+            "source_blob_sha256": row["source_blob_sha256"],
+            "backend_id": row["backend_id"],
+            "backend_version": row["backend_version"],
+            "external_ref": row["external_ref"],
+            "status": row["status"],
+            "meta": _json_loads_safe(row["meta_json"], {}),
+            "created_at": row["created_at"],
+            "last_used_at": row["last_used_at"],
+        }
+
+    def find_derived_cache_for_blob(
+        self,
+        source_blob_sha256: str,
+        *,
+        backend_id: str,
+        preferred_version: str = "",
+    ) -> dict[str, Any] | None:
+        """Find a ready derived_cache entry for a blob, preferring `preferred_version`."""
+        if not source_blob_sha256:
+            return None
+        with self._db.read_conn() as conn:
+            if preferred_version:
+                row = conn.execute(
+                    """
+                    SELECT * FROM derived_caches
+                    WHERE source_blob_sha256 = ? AND backend_id = ? AND backend_version = ? AND status = 'ready'
+                    ORDER BY last_used_at DESC LIMIT 1
+                    """,
+                    (source_blob_sha256, backend_id, preferred_version),
+                ).fetchone()
+                if row is not None:
+                    return {
+                        "cache_key": row["cache_key"],
+                        "source_blob_sha256": row["source_blob_sha256"],
+                        "backend_id": row["backend_id"],
+                        "backend_version": row["backend_version"],
+                        "external_ref": row["external_ref"],
+                        "status": row["status"],
+                        "meta": _json_loads_safe(row["meta_json"], {}),
+                        "created_at": row["created_at"],
+                        "last_used_at": row["last_used_at"],
+                    }
+            row = conn.execute(
+                """
+                SELECT * FROM derived_caches
+                WHERE source_blob_sha256 = ? AND backend_id = ? AND status = 'ready'
+                ORDER BY last_used_at DESC LIMIT 1
+                """,
+                (source_blob_sha256, backend_id),
+            ).fetchone()
         if row is None:
             return None
         return {

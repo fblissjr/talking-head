@@ -63,6 +63,8 @@ class Persona(BaseModel):
     voice_fx_preset: str = "none"
     badge: str = "WIDE · 1.00x"
     dumb_mode: bool = False
+    appearance_summary: str = ""
+    show_own_portrait: bool = True
 
 
 DEFAULT_PERSONAS: dict[str, Persona] = {
@@ -149,6 +151,9 @@ class TurnMetrics(BaseModel):
     e2e_turn_ms: float | None = None
     aborted: bool = False
     vision_attached: bool = False
+    vision_media_tier: str | None = None
+    vision_cached: int | None = None
+    vision_total: int | None = None
     chunking_enabled: bool = True
     heylook_request_id: str | None = None
     heylook_stt_req_id: str | None = None

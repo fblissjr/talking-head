@@ -16,8 +16,9 @@ Browser (Zero-Build ES Modules: Call | Workshop | X-Ray Lab)
          ▼
 Ubuntu Linux + RTX 4090 (24 GiB SM89) — talking-head
   ├── Orchestrator FastAPI (:8765)
-  │     ├── TurnDetector: Silero VAD v6.3 + Smart Turn v3.2 + 2-Stage Soft-Duck
-  │     ├── VisionObserver: cv2 Motion/Settle + Smart KV Reuse + [PASS] Watch
+  │     ├── TurnDetector: Silero VAD v6.3 + Smart Turn v3.2 + 2-Stage Soft-Duck + Gaze Pause Scaling
+  │     ├── VisionObserver: DecisionsVisionObserver (RTX 4090 EmbeddingGemma 2 ~33 ms / 0.88 GiB,
+  │     │     auto-failover to coreai-ane / SmartVisionObserver) + Patch-Aligned Sizing + [PASS] Watch
   │     ├── Pre-Renderer Audio DSP: PyAV atempo / Pitch / FX (before renderer!)
   │     ├── MP4 Ingest Worker: ffmpeg + pluggable voice isolator + face/pose picker
   │     ├── RequestAuthResolver: none (profile switcher) | trusted_proxy (Caddy forward_auth)
@@ -27,11 +28,12 @@ Ubuntu Linux + RTX 4090 (24 GiB SM89) — talking-head
          │
          │ HTTPS / LAN (X-Request-ID: th-<turn_id>-{stt,llm,tts-c<idx>})
          ▼
-Mac Studio M2 Ultra (192 GB) — heylookitsanllm
-  ├── POST /v1/audio/transcriptions (Parakeet-TDT-0.6B BF16, ~65–95 ms)
-  ├── POST /v1/messages (Qwen4-35B-A3B, free-form / no JSON grammar, MTP + CoW KV)
+Mac Studio M2 Ultra (192 GB) — heylookitsanllm (v2.0.347+)
+  ├── POST /v1/audio/transcriptions (ANE Cohere / Parakeet-TDT-0.6B)
+  ├── POST /v1/cache/warm (system-only prewarm on connect/switch + open_final_user_turn overlap during STT)
+  ├── POST /v1/messages (Qwen4-35B-A3B, native system_media + prefix-scoped APC + per-image VisionFeatureCache + MTP)
   ├── POST /v1/audio/speech + /v1/audio/voices (Qwen3-TTS Base + CustomVoice, ~65–95 ms TTFA)
-  └── Optional 2026 Parallel Sidecars (R&D): d1-Omni-2B / LFM3-VL-2B / PersonaPlex
+  └── Optional non-evicting CoreAI ANE /v1/embeddings failover & 2026 sidecars
 ```
 
 ### Hard LLM Constraint (Zero Constrained JSON)
@@ -45,7 +47,7 @@ Every `heylook` `/v1/messages` call (live turns, Workshop character drafting, me
 |---|---|---|
 | **`ConversationEngine`** | `CascadeEngine` (`heylook` STT → `Qwen4-35B` → `SpeechChunker` → `Qwen3-TTS`) | `FullDuplexEngine` (`kyutai/personaplex-rl-seamless` 8B Mimi audio-to-audio) |
 | **`TurnDetector`** | `Silero VAD v6.3` + `Smart Turn v3.2` + **2-Stage Soft-Duck** + 4 Audio Env Presets + PTT | `nemotron-3.5-asr-streaming-0.6b` (Jun 2026 streaming STT + early semantic endpointing) |
-| **`VisionObserver`** | `cv2` motion/settle + 4 modes (`Off`, `Show & Tell`, `Smart KV Reuse`, `[PASS]` Watch) | `LiquidAI/d1-Omni-2B-MLX-8bit` (~15–30 ms non-autoregressive audio+video classifier) + `LiquidAI/LFM3-VL-2B` / `LFM3-Omni-2B` |
+| **`VisionObserver`** | `DecisionsVisionObserver` (`LocalCudaEmbeddingGemma2` on RTX 4090 `bfloat16`, `audio_config=None`, ~33 ms / `0.88 GiB`, automatic failover to non-evicting `coreai-ane` -> `SmartVisionObserver`) + 32 px/48 px patch-aligned stills & video-burst ring buffer | Linear probe / Platt calibration over `EmbeddingGemma 2`, `LiquidAI/d1-Omni-2B-MLX-8bit`, `LiquidAI/LFM3-VL-2B` |
 | **`AvatarBackend`** | `FlashHead Lite` (2-chunk warmup, VRAM multi-pose `ref_img_latent_dict`) | `FlashHead Pro` (SM89: `SageAttention2++` + `INT8 ConvRot` + `LightVAE` / `lighttaew2_1` / `TAEHV` + `frame_num=13/17`), `kyutai/AURA-1.3B`, optional `MuseTalk 1.5` / `IMTalker` / `LiveTalk-1.3B` |
 
 ---
@@ -85,7 +87,15 @@ Every `heylook` `/v1/messages` call (live turns, Workshop character drafting, me
   - `DELETE /v1/audio/voices/{model}/{name}`
   - Discovered via `GET /v1/models` (`engine.audio.voices`).
 - **Streaming TTS (`POST /v1/audio/speech`):** Supports `voice="<name>"`, `response_format="pcm"`, `stream=true`, optional capability-gated `instruct`, and optional bounded `language`, `temperature`, `top_p`, `repetition_penalty`, `streaming_interval`. `HTTPTTSClient` yields chunk 1 eagerly (`>=80 ms`) and steady chunks at `160 ms`.
-- **Warmups (`POST /v1/models/{id}/load?warm=true&warm_vision=true`):** Explicitly awaited on startup/switch.
+- **Warmups & Prefill-Only Cache Warm (`heylook v2.0.347+`):**
+  - `POST /v1/models/{id}/load?warm=true&warm_vision=true` explicitly awaited on startup/switch.
+  - `POST /v1/cache/warm` (`X-Request-ID` + `DELETE /v1/requests/{id}` cancellation):
+    - System-only warm (`messages: []`, `open_final_user_turn: false`) on session connect and character switch (pre-warms `[system + system_media]`, cutting Turn 1 TTFT from ~1 s to ~146 ms).
+    - Open user-turn warm (`open_final_user_turn: true`, trailing user media block with no text) overlapped in parallel with ANE STT so live post-STT webcam turns land at ~215 ms TTFT with `vision_cached_images: 2/2`.
+- **Avatar Self-Awareness & Vision Geometry (`engine.vision`):**
+  - `GET /v1/models` advertises `capabilities: ["system_media"]` and `engine.vision` (`patch_align_px`, `min_pixels`, `native_grid_px`, `temporal_patch_size`, `supports_system_media`, `supports_video`).
+  - `avatar_awareness_mode = "auto"` sends interleaved `system: [text, image, text]` when `supports_system_media` is true, else cached Mirror Pass text (`POST /api/characters/{id}/mirror` backed by SQLite `derived_caches`).
+  - `performance.cache` surfaces `vision_cached_images` / `vision_total_images` into `TurnMetrics` and X-Ray HUD (`v-hit X/Y`).
 
 ---
 

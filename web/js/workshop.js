@@ -19,6 +19,8 @@ import {
   importCharactersZip,
   ingestMediaFile,
   linkCharacterPreset,
+  mirrorCharacterPortrait,
+  mirrorWorkshopPortrait,
   patchCharacter,
   patchMemory,
   previewDesignedVoice,
@@ -110,6 +112,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     newForm: byId("ws-new-form"),
     newName: byId("ws-new-name"),
     newIdea: byId("ws-new-idea"),
+    newPortrait: byId("ws-new-portrait"),
     newCreateBtn: byId("ws-new-create-btn"),
     newCancelBtn: byId("ws-new-cancel-btn"),
     newStatus: byId("ws-new-status"),
@@ -601,6 +604,17 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     els.wsBadge.value = v.badge || "CUSTOM · LIVE";
     els.wsSystemPrompt.value = v.system_prompt || "";
     if (els.wsDumbMode) els.wsDumbMode.checked = !!(v.extras && v.extras.dumb_mode);
+    if (els.wsAppearanceSummary) {
+      els.wsAppearanceSummary.value =
+        v.appearance_summary || (v.extras && v.extras.appearance_summary) || "";
+    }
+    if (els.wsShowOwnPortrait) {
+      const showOwn =
+        v.show_own_portrait != null
+          ? !!v.show_own_portrait
+          : !(v.extras && v.extras.show_own_portrait === false);
+      els.wsShowOwnPortrait.checked = showOwn;
+    }
     els.wsTtsInstruct.value = v.tts_instruct || "";
     els.wsSpeed.value = v.speech_speed ?? 1.0;
     if (els.wsPitch) els.wsPitch.value = v.speech_pitch_semitones ?? 0.0;
@@ -1058,10 +1072,60 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
 
   function bindEvents() {
     // Plain form fields: anything typed here is kept by Save.
-    [els.wsName, els.wsTagline, els.wsGreeting, els.wsBadge, els.wsSystemPrompt, els.wsTtsInstruct].forEach((el) => {
+    [
+      els.wsName,
+      els.wsTagline,
+      els.wsGreeting,
+      els.wsBadge,
+      els.wsSystemPrompt,
+      els.wsTtsInstruct,
+      els.wsAppearanceSummary,
+    ].forEach((el) => {
       if (el) el.addEventListener("input", markDirty);
     });
     if (els.wsDumbMode) els.wsDumbMode.addEventListener("change", markDirty);
+    if (els.wsShowOwnPortrait) els.wsShowOwnPortrait.addEventListener("change", markDirty);
+    if (els.wsMirrorBtn) {
+      els.wsMirrorBtn.addEventListener("click", async () => {
+        const curVer = activeVersion();
+        const sha = pendingPortraitSha || curVer.primary_portrait_sha256 || null;
+        if (!pendingPortraitB64 && !sha) {
+          setStatus("Upload or pick a portrait first so the model can inspect it.", "warn");
+          return;
+        }
+        els.wsMirrorBtn.disabled = true;
+        setStatus("Inspecting portrait with vision model (Mirror Pass)...", "busy");
+        try {
+          const body = {
+            portrait_b64: pendingPortraitB64 || undefined,
+            portrait_sha256: !pendingPortraitB64 && sha ? sha : undefined,
+            character_name: els.wsName ? els.wsName.value.trim() : "",
+            force: false,
+            save: false,
+          };
+          const res = selectedChar
+            ? await mirrorCharacterPortrait(selectedChar.id, body)
+            : await mirrorWorkshopPortrait(body);
+          if (els.wsAppearanceSummary && res && res.appearance_summary) {
+            els.wsAppearanceSummary.value = res.appearance_summary;
+            markDirty();
+          }
+          setStatus(
+            res && res.cached
+              ? "Loaded cached portrait description. Press Save to keep it on this character."
+              : "Described portrait. Review or tweak it, then press Save to keep.",
+            "ok"
+          );
+          logEvent(
+            `Mirror Pass ${res && res.cached ? "(cached)" : "(fresh)"} via ${(res && res.model) || "VLM"}`
+          );
+        } catch (err) {
+          setStatus(`Could not describe portrait: ${explain(err)}`, "error");
+        } finally {
+          els.wsMirrorBtn.disabled = false;
+        }
+      });
+    }
     [els.wsSpeed, els.wsPitch, els.wsVoiceFx].forEach((el) => {
       if (!el) return;
       el.addEventListener("input", () => {
@@ -1417,12 +1481,16 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       if (els.wsDraftBtn) els.wsDraftBtn.disabled = true;
       setStatus(mode === "edit" ? "Editing character attributes with AI..." : "Writing a draft...", "busy");
       try {
+        const curVer = activeVersion();
+        const portraitSha = pendingPortraitSha || curVer.primary_portrait_sha256 || undefined;
         const res = await draftCharacterIdea({
           idea,
           transcript: pendingVoiceTranscript,
           current_name: els.wsName.value.trim(),
           mode,
           current_character: mode === "edit" ? collectCurrentCharacterSnapshot() : undefined,
+          portrait_b64: pendingPortraitB64 || undefined,
+          portrait_sha256: !pendingPortraitB64 ? portraitSha : undefined,
         });
         const d = res.draft || {};
         const applied = [];
@@ -1597,6 +1665,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       ui.newForm.classList.add("hidden");
       ui.newName.value = "";
       ui.newIdea.value = "";
+      if (ui.newPortrait) ui.newPortrait.value = "";
       setLocalStatus(ui.newStatus, "");
     };
     els.wsNewBtn.addEventListener("click", () => {
@@ -1624,11 +1693,26 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         ui.newCreateBtn.disabled = true;
         let draft = null;
         let draftError = "";
+        let newPortraitB64 = null;
         try {
+          const pFile = ui.newPortrait && ui.newPortrait.files && ui.newPortrait.files[0];
+          if (pFile) {
+            newPortraitB64 = await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
+              reader.onerror = () => reject(new Error("Could not read selected portrait"));
+              reader.readAsDataURL(pFile);
+            });
+          }
           if (idea) {
             setLocalStatus(ui.newStatus, "Writing a first draft...", "busy");
             try {
-              const res = await draftCharacterIdea({ idea, transcript: "", current_name: name });
+              const res = await draftCharacterIdea({
+                idea,
+                transcript: "",
+                current_name: name,
+                portrait_b64: newPortraitB64 || undefined,
+              });
               draft = res.draft || null;
             } catch (err) {
               draftError = explain(err);
@@ -1650,6 +1734,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
                 : 0.0,
             voice_fx_preset: (draft && draft.voice_fx_preset) || "none",
             dumb_mode: !!(draft && draft.dumb_mode),
+            portrait_b64: newPortraitB64 || undefined,
             system_prompt: (draft && draft.system_prompt) || `You are ${name}.${idea ? ` ${idea}` : ""}`,
             raw_idea_text: idea,
             change_note: "Created in Workshop",
@@ -1694,6 +1779,8 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           badge: els.wsBadge.value.trim(),
           system_prompt: els.wsSystemPrompt.value,
           dumb_mode: els.wsDumbMode ? !!els.wsDumbMode.checked : false,
+          appearance_summary: els.wsAppearanceSummary ? els.wsAppearanceSummary.value.trim() : undefined,
+          show_own_portrait: els.wsShowOwnPortrait ? !!els.wsShowOwnPortrait.checked : true,
           speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
           speech_pitch_semitones: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
           voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",

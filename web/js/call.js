@@ -20,6 +20,35 @@ function downsampleTo16kPcm16(float32, inputRate) {
   return int16BufferToBase64(pcm.buffer);
 }
 
+function snapDimensionsForVision(vw, vh, { maxEdge = 512, alignPx = 32, minPixels = 65536 } = {}) {
+  const align = Math.max(1, Math.round(alignPx) || 32);
+  const srcW = Math.max(1, vw || 640);
+  const srcH = Math.max(1, vh || 480);
+  const edgeCap = Math.max(align, Math.floor((maxEdge || 512) / align) * align);
+  const scale = Math.min(1.0, edgeCap / Math.max(srcW, srcH));
+  let gw = Math.max(1, Math.round((srcW * scale) / align));
+  let gh = Math.max(1, Math.round((srcH * scale) / align));
+  const maxGrid = Math.max(1, Math.floor(edgeCap / align));
+  gw = Math.min(gw, maxGrid);
+  gh = Math.min(gh, maxGrid);
+  const minTokens = Math.ceil(Math.max(align * align, minPixels || 65536) / (align * align));
+  const aspect = srcW / srcH;
+  while (gw * gh < minTokens) {
+    const canW = gw < maxGrid;
+    const canH = gh < maxGrid;
+    if (!canW && !canH) break;
+    if (canW && !canH) gw += 1;
+    else if (canH && !canW) gh += 1;
+    else {
+      const errW = Math.abs((gw + 1) / gh - aspect);
+      const errH = Math.abs(gw / (gh + 1) - aspect);
+      if (errW <= errH) gw += 1;
+      else gh += 1;
+    }
+  }
+  return [gw * align, gh * align];
+}
+
 export function createCallController({
   els,
   audioCtrl,
@@ -29,6 +58,7 @@ export function createCallController({
   getSessionId,
   getWebrtcSupported,
   getVisionMaxEdge,
+  getVisionGeometry,
   clipRecorder,
   onUserInteracted,
   onOpenWorkshop,
@@ -41,6 +71,8 @@ export function createCallController({
   let webcamStream = null;
   let webcamTimer = null;
   let pushWebcamFrameFn = null;
+  let captureWebcamDataUrlFn = null;
+  let cueFadeTimer = null;
   let visionMode = "off";
   let lastMotionGray = null;
   let lastMotionSentAt = 0;
@@ -131,6 +163,49 @@ export function createCallController({
       ui.camBtn.setAttribute("aria-pressed", on ? "true" : "false");
     }
     if (ui.camLabel) ui.camLabel.textContent = on ? "Camera on" : "Camera off";
+    if (els.showTellBtn) els.showTellBtn.classList.toggle("hidden", !on);
+    if (!on && els.webcamCues) {
+      els.webcamCues.innerHTML = "";
+      els.webcamCues.classList.add("hidden");
+    }
+  }
+
+  function renderVisionCues(msg) {
+    if (!els.webcamCues) return;
+    if (!webcamStream || !msg || !msg.ready) {
+      els.webcamCues.classList.add("hidden");
+      return;
+    }
+    const pills = [];
+    const binaries = msg.binaries || {};
+    if (binaries.waving && binaries.waving.active) pills.push("waving");
+    if (binaries.thumbs_up && binaries.thumbs_up.active) pills.push("thumbs up");
+    if (binaries.holding_up_object && binaries.holding_up_object.active) pills.push("showing item");
+    if (binaries.pet_visible && binaries.pet_visible.active) pills.push("pet");
+    const affect = msg.choices && msg.choices.affect;
+    if (pills.length < 2 && affect && affect.top && affect.top !== "neutral" && Number(affect.confidence) >= 0.6) {
+      pills.push(affect.top);
+    }
+    const pres = msg.choices && msg.choices.presence;
+    if (pills.length === 0 && pres && pres.top === "away" && Number(pres.confidence) >= 0.65) {
+      pills.push("away");
+    }
+    if (pills.length === 0) {
+      els.webcamCues.classList.add("hidden");
+      return;
+    }
+    els.webcamCues.innerHTML = "";
+    pills.slice(0, 2).forEach((label) => {
+      const span = document.createElement("span");
+      span.className = "webcam-cue-pill";
+      span.textContent = label;
+      els.webcamCues.appendChild(span);
+    });
+    els.webcamCues.classList.remove("hidden");
+    clearTimeout(cueFadeTimer);
+    cueFadeTimer = setTimeout(() => {
+      if (els.webcamCues) els.webcamCues.classList.add("hidden");
+    }, 3500);
   }
 
   function setSoundUi(muted) {
@@ -419,16 +494,32 @@ export function createCallController({
     }
   }
 
+  function currentVisionGeom() {
+    const g = typeof getVisionGeometry === "function" ? getVisionGeometry() : null;
+    return {
+      patchAlignPx: (g && g.patchAlignPx) || 32,
+      minPixels: (g && g.minPixels) || 65536,
+      classifierPollMs: (g && g.classifierPollMs) || 400,
+      classifierMaxEdge: (g && g.classifierMaxEdge) || 384,
+      classifierBackend: (g && g.classifierBackend) || "pixel_diff",
+    };
+  }
+
   function configureWebcamTimer() {
     if (webcamTimer) {
       clearInterval(webcamTimer);
       webcamTimer = null;
     }
     if (!webcamStream) return;
-    if (visionMode === "smart_kv" || visionMode === "proactive") {
+    if (visionMode === "smart_kv" || visionMode === "proactive" || visionMode === "show_and_tell") {
+      const geom = currentVisionGeom();
+      const pollMs =
+        geom.classifierBackend && geom.classifierBackend !== "pixel_diff"
+          ? Math.max(250, Math.min(2000, geom.classifierPollMs))
+          : 1000;
       webcamTimer = setInterval(() => {
-        if (pushWebcamFrameFn) pushWebcamFrameFn({ force: false });
-      }, 1500);
+        if (pushWebcamFrameFn) pushWebcamFrameFn({ force: false, detail: false });
+      }, pollMs);
     }
   }
 
@@ -439,6 +530,7 @@ export function createCallController({
       webcamTimer = null;
       webcamStream = null;
       pushWebcamFrameFn = null;
+      captureWebcamDataUrlFn = null;
       lastMotionGray = null;
       lastMotionSentAt = 0;
       visionMode = "off";
@@ -471,10 +563,34 @@ export function createCallController({
       motionCanvas.height = 32;
       const motionCtx = motionCanvas.getContext("2d", { willReadFrequently: true });
 
-      const pushFrame = ({ force = true } = {}) => {
+      const captureAligned = ({ detail = false } = {}) => {
+        if (!webcamStream || els.webcamVideo.readyState < 2) return null;
+        const vw = els.webcamVideo.videoWidth || 640;
+        const vh = els.webcamVideo.videoHeight || 480;
+        const geom = currentVisionGeom();
+        const edge = detail || visionMode === "show_and_tell"
+          ? getVisionMaxEdge()
+          : Math.min(getVisionMaxEdge(), geom.classifierMaxEdge);
+        const [cw, ch] = snapDimensionsForVision(vw, vh, {
+          maxEdge: edge,
+          alignPx: geom.patchAlignPx,
+          minPixels: geom.minPixels,
+        });
+        if (canvas.width !== cw || canvas.height !== ch) {
+          canvas.width = cw;
+          canvas.height = ch;
+        }
+        ctx.drawImage(els.webcamVideo, 0, 0, cw, ch);
+        return canvas.toDataURL("image/jpeg", 0.85);
+      };
+      captureWebcamDataUrlFn = captureAligned;
+
+      const pushFrame = ({ force = true, detail = false } = {}) => {
         if (!webcamStream || els.webcamVideo.readyState < 2) return;
         const now = performance.now();
         let graySample = null;
+        const geom = currentVisionGeom();
+        const hasTier1 = geom.classifierBackend && geom.classifierBackend !== "pixel_diff";
         if (motionCtx) {
           motionCtx.drawImage(els.webcamVideo, 0, 0, 32, 32);
           const rgba = motionCtx.getImageData(0, 0, 32, 32).data;
@@ -487,31 +603,19 @@ export function createCallController({
               diffSum += Math.abs(luma - lastMotionGray[i]);
             }
           }
-          if (
-            !force &&
-            lastMotionGray &&
-            (visionMode === "smart_kv" || visionMode === "proactive")
-          ) {
+          if (!force && lastMotionGray) {
             const meanDiff = diffSum / (1024 * 255);
             const elapsedMs = now - lastMotionSentAt;
-            if (meanDiff < 0.035 && elapsedMs < 25000) {
+            const minDiff = hasTier1 ? 0.012 : 0.03;
+            const hbMs = hasTier1 ? 4000 : 18000;
+            if (meanDiff < minDiff && elapsedMs < hbMs) {
               return;
             }
           }
         }
 
-        const vw = els.webcamVideo.videoWidth || 640;
-        const vh = els.webcamVideo.videoHeight || 480;
-        const maxEdge = getVisionMaxEdge();
-        const scale = Math.min(1.0, maxEdge / Math.max(vw, vh));
-        const cw = Math.max(2, Math.round(vw * scale));
-        const ch = Math.max(2, Math.round(vh * scale));
-        if (canvas.width !== cw || canvas.height !== ch) {
-          canvas.width = cw;
-          canvas.height = ch;
-        }
-        ctx.drawImage(els.webcamVideo, 0, 0, cw, ch);
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+        const dataUrl = captureAligned({ detail: detail || force });
+        if (!dataUrl) return;
         if (graySample) {
           lastMotionGray = graySample;
           lastMotionSentAt = now;
@@ -519,7 +623,7 @@ export function createCallController({
         sendJson({ type: "webcam_frame", jpeg_b64: dataUrl });
       };
       pushWebcamFrameFn = pushFrame;
-      pushFrame({ force: true });
+      pushFrame({ force: true, detail: true });
       configureWebcamTimer();
       sendJson({ type: "set_config", vision_enabled: true, vision_mode: visionMode });
       setCamUi(true);
@@ -893,6 +997,19 @@ export function createCallController({
       sendJson({ type: "text_turn", text });
     });
 
+    if (els.showTellBtn) {
+      els.showTellBtn.addEventListener("click", () => {
+        onUserInteracted();
+        if (!webcamStream || !captureWebcamDataUrlFn) return;
+        const dataUrl = captureWebcamDataUrlFn({ detail: true });
+        if (!dataUrl) return;
+        const typed = els.textInput ? els.textInput.value.trim() : "";
+        if (typed && els.textInput) els.textInput.value = "";
+        sendJson({ type: "show_and_tell", jpeg_b64: dataUrl, text: typed });
+        logEvent(typed ? `Show & Tell sent with prompt: "${typed}"` : "Show & Tell detail frame sent");
+      });
+    }
+
     els.portraitInput.addEventListener("change", () => {
       const file = els.portraitInput.files?.[0];
       if (!file) return;
@@ -909,6 +1026,8 @@ export function createCallController({
     bindEvents,
     toggleWebcam,
     setVisionMode,
+    renderVisionCues,
+    refreshWebcamTimer: configureWebcamTimer,
     pushWebcamFrame: (opts = { force: true }) => {
       if (pushWebcamFrameFn) pushWebcamFrameFn(opts);
     },

@@ -136,6 +136,39 @@ smart_turn_onnx_path = ""
 smart_turn_threshold = 0.5
 max_incomplete_silence_ms = 2200
 
+[vision]
+# Tier-1 continuous Decisions visual observer (actions, gestures, props, gaze, affect):
+#   "local_cuda"  -> run google/embeddinggemma-2 locally on RTX 4090 (audio_config=None, bfloat16, ~0.88 GiB VRAM)
+#   "heylook_ane" -> call non-evicting CoreAI ANE POST /v1/embeddings on heylook (never evicts MLX LLM)
+#   "pixel_diff"  -> CPU-only 32x32 luminance frame-diff fallback (used automatically in --mock mode)
+classifier_backend = "local_cuda"
+embedding_model_path = "models/google_embeddinggemma-2"
+embedding_device = "cuda"
+# Prompt preset from config_sentence_transformers.json for text probes ("Retrieval-query" or "Classification").
+embedding_prompt_name = "Retrieval-query"
+embedding_dimensions = 768
+# Low-res browser poll cadence (ms) and edge cap for Tier-1 perception when camera is active.
+classifier_poll_ms = 400
+classifier_max_edge = 384
+# Aspect-aware VLM token budgets (snapped to engine.vision.patch_align_px, default 32 px for Qwen4 / 48 px for Gemma 4).
+ambient_max_tokens = 128
+detail_max_tokens = 260
+avatar_portrait_max_tokens = 144
+# How the avatar knows what it looks like:
+#   "auto"          -> native system media when heylook supports_system_media, else Mirror Pass text summary
+#   "system_media"  -> native system media when supported, else pinned Turn-0 bootstrap
+#   "turn0_prefill" -> always pin Turn-0 avatar portrait outside history (caches cleanly on heylook v2.0.346+)
+#   "mirror_pass"   -> cached text-only visual self-description in system prompt
+#   "off"           -> disabled
+avatar_awareness_mode = "auto"
+# Overlap POST /v1/cache/warm (open_final_user_turn=true) on Mac Metal while ANE STT runs (auto-disables on 404).
+speculative_warm_on_stt = true
+# Allow zero-MP4 2-4 frame video bursts when heylook advertises engine.vision.supports_video.
+allow_video_bursts = true
+video_burst_fps = 2.0
+# Optional: pause Tier-1 classifier inference while avatar speech is actively playing (ring buffer still updates).
+pause_classifier_during_speech = false
+
 [renderer]
 # WebSocket URL of talking-head-renderer (run on your RTX 4090 box over LAN, or locally in mock mode)
 ws_url = "ws://127.0.0.1:8766/ws/render"

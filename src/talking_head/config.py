@@ -173,6 +173,44 @@ class RendererConfig(BaseModel):
     ] = "default"
 
 
+class VisionConfig(BaseModel):
+    """Tier-1 Decisions visual observer, Qwen4 patch-aligned sizing, and avatar self-awareness."""
+
+    # Tier-1 classifier backend:
+    #   "local_cuda": run google/embeddinggemma-2 locally on RTX 4090 (audio_config=None, bfloat16)
+    #   "heylook_ane": call non-evicting CoreAI ANE POST /v1/embeddings on heylook
+    #   "pixel_diff": CPU-only 32x32 luminance frame-diff (SmartVisionObserver legacy fallback)
+    classifier_backend: Literal["local_cuda", "heylook_ane", "pixel_diff"] = "local_cuda"
+    embedding_model_path: str = "models/google_embeddinggemma-2"
+    embedding_device: str = "cuda"
+    # Cross-modal text probe prefix from config_sentence_transformers.json ("Retrieval-query" or "Classification").
+    embedding_prompt_name: str = "Retrieval-query"
+    embedding_dimensions: int = Field(default=768, ge=128, le=768)
+    # Browser low-res classifier poll cadence (ms) and edge cap when webcam vision is active.
+    classifier_poll_ms: int = Field(default=400, ge=150, le=5000)
+    classifier_max_edge: int = Field(default=384, ge=128, le=1024)
+    # Aspect-aware VLM token budgets (snapped to engine.vision.patch_align_px, default 32 px).
+    ambient_max_tokens: int = Field(default=128, ge=64, le=1024)
+    detail_max_tokens: int = Field(default=260, ge=64, le=2048)
+    avatar_portrait_max_tokens: int = Field(default=144, ge=64, le=512)
+    # How the avatar knows what it looks like:
+    #   "auto": native system media when heylook supports_system_media, else Mirror Pass text summary
+    #   "system_media": native system media when supported, else pinned Turn-0 bootstrap
+    #   "turn0_prefill": always prepend pinned Turn-0 portrait outside history (vision models only)
+    #   "mirror_pass": cached text-only visual self-description in system prompt
+    #   "off": disabled
+    avatar_awareness_mode: Literal[
+        "auto", "system_media", "turn0_prefill", "mirror_pass", "off"
+    ] = "auto"
+    # Overlap POST /v1/cache/warm (open_final_user_turn=True) on Mac Metal while ANE STT runs.
+    speculative_warm_on_stt: bool = True
+    # Allow zero-MP4 2-4 frame video bursts when heylook advertises engine.vision.supports_video.
+    allow_video_bursts: bool = True
+    video_burst_fps: float = Field(default=2.0, ge=0.5, le=8.0)
+    # Optional: skip Tier-1 classifier inference during active avatar speech playback.
+    pause_classifier_during_speech: bool = False
+
+
 class StorageConfig(BaseModel):
     data_dir: str = "data"
     store_vision_snapshots: bool = False
@@ -202,6 +240,7 @@ class AppConfig(BaseModel):
     stt: STTConfig = Field(default_factory=STTConfig)
     tts: TTSConfig = Field(default_factory=TTSConfig)
     vad: VADConfig = Field(default_factory=VADConfig)
+    vision: VisionConfig = Field(default_factory=VisionConfig)
     renderer: RendererConfig = Field(default_factory=RendererConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
@@ -242,6 +281,8 @@ class AppConfig(BaseModel):
         copy.stt.backend = "mock"
         copy.tts.backend = "mock"
         copy.renderer.backend = "mock"
+        copy.vision.classifier_backend = "pixel_diff"
+        copy.vision.speculative_warm_on_stt = False
         copy.orchestrator.sync_system_presets = False
         copy._explicit_fields = {k: set(v) for k, v in self._explicit_fields.items()}
         copy._config_path = self._config_path

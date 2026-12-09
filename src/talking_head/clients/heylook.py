@@ -32,6 +32,7 @@ from urllib.parse import quote
 import httpx
 
 from talking_head.config import HeylookConfig
+from talking_head.vision_geometry import VisionGeometry
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,8 @@ class HeylookModelInfo:
     thinking_depth_changes_prefix: bool = False
     thinking_depth_off_rejects_depth: bool = False
     audio_engine: dict[str, Any] | None = None
+    vision_engine: dict[str, Any] | None = None
+    embedding_engine: dict[str, Any] | None = None
     engine_runtime: str = ""
 
     @classmethod
@@ -124,6 +127,12 @@ class HeylookModelInfo:
         audio_engine = (
             dict(engine["audio"]) if isinstance(engine.get("audio"), dict) else None
         )
+        vision_engine = (
+            dict(engine["vision"]) if isinstance(engine.get("vision"), dict) else None
+        )
+        embedding_engine = (
+            dict(engine["embedding"]) if isinstance(engine.get("embedding"), dict) else None
+        )
         engine_runtime = str(_fact_value(engine.get("runtime")) or "").strip().lower()
 
         return cls(
@@ -146,6 +155,8 @@ class HeylookModelInfo:
             thinking_depth_changes_prefix=bool(depth.get("changes_prefix", False)),
             thinking_depth_off_rejects_depth=bool(depth.get("off_rejects_depth", False)),
             audio_engine=audio_engine,
+            vision_engine=vision_engine,
+            embedding_engine=embedding_engine,
             engine_runtime=engine_runtime,
         )
 
@@ -157,6 +168,106 @@ class HeylookModelInfo:
     @property
     def supports_vision(self) -> bool:
         return not self.capabilities or "vision" in self.capabilities
+
+    @property
+    def supports_system_media(self) -> bool:
+        if "system_media" in self.capabilities:
+            return True
+        raw = _fact_value((self.vision_engine or {}).get("supports_system_media"))
+        return bool(raw) if isinstance(raw, bool) else False
+
+    @property
+    def supports_video(self) -> bool:
+        if "video" in self.capabilities and self.supports_chat:
+            return True
+        raw = _fact_value((self.vision_engine or {}).get("supports_video"))
+        return bool(raw) if isinstance(raw, bool) else False
+
+    @property
+    def vision_patch_align_px(self) -> int:
+        raw = _fact_value((self.vision_engine or {}).get("patch_align_px"))
+        if isinstance(raw, (int, float)) and raw > 0:
+            return int(raw)
+        # Sensible model-family defaults before heylook Phase 3 exposes engine.vision:
+        # Gemma 4 uses 16x3=48 px alignment; Qwen3/Qwen4 VL uses 16x2=32 px alignment.
+        low = self.id.lower()
+        if "gemma-4" in low or "gemma4" in low:
+            return 48
+        return 32
+
+    @property
+    def vision_min_pixels(self) -> int:
+        raw = _fact_value((self.vision_engine or {}).get("min_pixels"))
+        if isinstance(raw, (int, float)) and raw > 0:
+            return int(raw)
+        return 65536
+
+    @property
+    def vision_max_pixels(self) -> int:
+        raw = _fact_value((self.vision_engine or {}).get("max_pixels"))
+        if isinstance(raw, (int, float)) and raw > 0:
+            return int(raw)
+        return 16777216
+
+    @property
+    def vision_native_grid_px(self) -> int:
+        raw = _fact_value((self.vision_engine or {}).get("native_grid_px"))
+        if isinstance(raw, (int, float)) and raw > 0:
+            return int(raw)
+        return 768
+
+    @property
+    def vision_temporal_patch_size(self) -> int:
+        raw = _fact_value((self.vision_engine or {}).get("temporal_patch_size"))
+        if isinstance(raw, (int, float)) and raw > 0:
+            return int(raw)
+        return 2
+
+    def vision_geometry(self) -> VisionGeometry:
+        return VisionGeometry(
+            patch_align_px=self.vision_patch_align_px,
+            min_pixels=self.vision_min_pixels,
+            max_pixels=self.vision_max_pixels,
+            native_grid_px=self.vision_native_grid_px,
+            temporal_patch_size=self.vision_temporal_patch_size,
+            supports_system_media=self.supports_system_media,
+            supports_video=self.supports_video,
+        )
+
+    @property
+    def supports_embedding(self) -> bool:
+        return (
+            "embedding" in self.capabilities
+            or "embeddings" in self.capabilities
+            or self.embedding_engine is not None
+        )
+
+    @property
+    def embedding_compute(self) -> str:
+        return str(_fact_value((self.embedding_engine or {}).get("compute")) or "").strip().lower()
+
+    @property
+    def is_ane_embedding(self) -> bool:
+        """True only for non-evicting CoreAI ANE embedding models (never MLX/GGUF LRU models)."""
+        return self.supports_embedding and (
+            self.engine_runtime == "coreai-ane" or self.embedding_compute == "ane"
+        )
+
+    @property
+    def embedding_modalities(self) -> set[str]:
+        raw = (self.embedding_engine or {}).get("modalities")
+        if isinstance(raw, list):
+            return {str(x).lower() for x in raw}
+        return {str(x).lower() for x in self.modalities}
+
+    @property
+    def embedding_prompts(self) -> list[str]:
+        raw = (self.embedding_engine or {}).get("prompts")
+        if isinstance(raw, dict):
+            return [str(k) for k in raw.keys()]
+        if isinstance(raw, list):
+            return [str(k) for k in raw]
+        return []
 
     @property
     def supports_thinking(self) -> bool:
@@ -389,6 +500,40 @@ def select_best_stt_model(
     return max(enumerate(stt_models), key=_score)[1]
 
 
+def select_best_ane_embedding_model(
+    infos: list[HeylookModelInfo],
+    *,
+    resident: list[str] | None = None,
+) -> HeylookModelInfo | None:
+    """Strictly select a non-evicting ANE multimodal embedding model from `/v1/models`.
+
+    Refuses MLX/GGUF embedding rows because those share heylook's 1-model LLM LRU and
+    would evict the active chat model on every webcam frame.
+    """
+    candidates = [
+        m
+        for m in infos
+        if m.is_ane_embedding and (not m.embedding_modalities or "image" in m.embedding_modalities)
+    ]
+    if not candidates:
+        return None
+    resident_set = set(resident or [])
+
+    def _score(idx_model: tuple[int, HeylookModelInfo]) -> tuple[float, int]:
+        idx, m = idx_model
+        low = m.id.lower()
+        score = 0.0
+        if "embeddinggemma" in low:
+            score += 30.0
+        if "video" in m.embedding_modalities:
+            score += 10.0
+        if m.id in resident_set:
+            score += 15.0
+        return (score, -idx)
+
+    return max(enumerate(candidates), key=_score)[1]
+
+
 @dataclass
 class LLMStreamEvent:
     kind: str  # "request_id" | "prefill_progress" | "thinking" | "text" | "usage" | "performance" | "done"
@@ -421,6 +566,11 @@ class LLMClient(Protocol):
         layer_contrast: float | None = UNSET,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
+        avatar_portrait_b64: str | None = None,
+        avatar_portrait_label: str = "",
+        avatar_portrait_mode: str = "auto",
+        video_frames_b64: list[str] | None = None,
+        video_fps: float = 2.0,
         request_id: str | None = None,
     ) -> AsyncIterator[LLMStreamEvent]: ...
 
@@ -514,10 +664,18 @@ def build_messages_payload(
     reasoning_effort: str | None = None,
     image_b64: str | None = None,
     image_media_type: str = "image/jpeg",
+    avatar_portrait_b64: str | None = None,
+    avatar_portrait_label: str = "",
+    avatar_portrait_mode: str = "auto",
+    video_frames_b64: list[str] | None = None,
+    video_fps: float = 2.0,
     include_thinking: bool = True,
     include_thinking_budget: bool = True,
     include_layer_contrast: bool = True,
     allow_images: bool = True,
+    supports_system_media: bool = False,
+    allow_video: bool = False,
+    open_final_user_turn: bool = False,
 ) -> dict[str, Any]:
     """Construct a schema-valid heylookitsanllm POST /v1/messages body.
 
@@ -526,13 +684,107 @@ def build_messages_payload(
     When thinking is enabled with a budget and `max_tokens` is tight, expands
     `max_tokens` so the thinking budget does not starve the spoken reply.
     """
+    system_field: str | list[dict[str, Any]] = system_prompt
     wire_messages: list[dict[str, Any]] = []
+
+    mode = (avatar_portrait_mode or "auto").strip().lower()
+    if avatar_portrait_b64 and allow_images and mode not in ("off", "mirror_pass"):
+        label = avatar_portrait_label.strip() or (
+            "This image shows your own appearance on this video call. Stay consistent with "
+            "it if the caller asks; otherwise do not describe yourself unprompted."
+        )
+        portrait_block: dict[str, Any] = {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": image_media_type,
+                "data": avatar_portrait_b64,
+            },
+        }
+        if supports_system_media and mode in ("auto", "system_media"):
+            # Native system-turn media (heylook Phase 2): place portrait first so APC
+            # checkpoints cleanly right after [system + system_media].
+            sys_blocks: list[dict[str, Any]] = [
+                {"type": "text", "text": label},
+                portrait_block,
+            ]
+            if system_prompt:
+                sys_blocks.append({"type": "text", "text": system_prompt})
+            system_field = sys_blocks
+        elif mode in ("turn0_prefill", "system_media"):
+            # Pinned visual bootstrap turn outside caller history (never touched by
+            # TurnManager._attach_image or _trim_history).
+            wire_messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        portrait_block,
+                        {"type": "text", "text": label},
+                    ],
+                }
+            )
+            wire_messages.append(
+                {
+                    "role": "assistant",
+                    "content": "Got it, I know what I look like and will stay consistent with my appearance.",
+                }
+            )
+
+    def _norm_frames(raw_frames: list[str] | None) -> list[str]:
+        if not raw_frames:
+            return []
+        cleaned = [f for f in raw_frames if f]
+        if len(cleaned) < 2:
+            return []
+        if len(cleaned) % 2 == 1:
+            cleaned.append(cleaned[-1])
+        return cleaned
+
+    # Normalize zero-MP4 video burst frames (even frame count for temporal_patch_size=2).
+    norm_video_frames = _norm_frames(video_frames_b64)
+
     for idx, msg in enumerate(messages):
         is_last_user = idx == len(messages) - 1 and msg["role"] == "user"
+        msg_video_frames = (
+            norm_video_frames
+            if (is_last_user and norm_video_frames)
+            else (
+                _norm_frames(msg.get("video_frames_b64"))
+                if (msg["role"] == "user" and isinstance(msg.get("content"), str))
+                else []
+            )
+        )
+        msg_video_fps = (
+            float(video_fps)
+            if (is_last_user and norm_video_frames)
+            else float(msg.get("video_fps") or video_fps)
+        )
+        if msg_video_frames and allow_video:
+            blocks: list[dict[str, Any]] = [
+                {
+                    "type": "video",
+                    "source": {
+                        "type": "frames",
+                        "frames": [
+                            {"media_type": image_media_type, "data": f}
+                            for f in msg_video_frames
+                        ],
+                        "fps": msg_video_fps,
+                    },
+                }
+            ]
+            if msg.get("content") or not (is_last_user and open_final_user_turn):
+                if msg.get("content"):
+                    blocks.append({"type": "text", "text": msg["content"]})
+            wire_messages.append({"role": "user", "content": blocks})
+            continue
+
         # An earlier user message may carry the camera frame it was sent with (`image_b64`).
         # Re-sending it in place keeps the request's image set, and so heylook's prefix-cache
         # key, the same from turn to turn until a new frame replaces it.
         msg_image = image_b64 if (is_last_user and image_b64) else None
+        if msg_image is None and msg_video_frames and allow_images:
+            msg_image = msg_video_frames[-1]
         if (
             msg_image is None
             and allow_images
@@ -541,22 +793,19 @@ def build_messages_payload(
         ):
             msg_image = msg.get("image_b64") or None
         if msg_image:
-            wire_messages.append(
+            blocks = [
                 {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": image_media_type,
-                                "data": msg_image,
-                            },
-                        },
-                        {"type": "text", "text": msg["content"]},
-                    ],
-                }
-            )
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image_media_type,
+                        "data": msg_image,
+                    },
+                },
+            ]
+            if msg.get("content") or not open_final_user_turn:
+                blocks.append({"type": "text", "text": msg.get("content", "")})
+            wire_messages.append({"role": "user", "content": blocks})
         else:
             wire_messages.append({"role": msg["role"], "content": msg["content"]})
 
@@ -573,10 +822,12 @@ def build_messages_payload(
 
     body: dict[str, Any] = {
         "model": model,
-        "system": system_prompt,
+        "system": system_field,
         "messages": wire_messages,
         "stream": True,
     }
+    if open_final_user_turn:
+        body["open_final_user_turn"] = True
     if effective_max_tokens is not None:
         body["max_tokens"] = effective_max_tokens
     if temperature is not None:
@@ -678,6 +929,7 @@ class HeylookMessagesClient:
         self._cached_model: str | None = config.model or None
         self._warmed_model: str | None = None
         self._model_meta: dict[str, HeylookModelInfo] = {}
+        self._cache_warm_supported: bool | None = None
 
     def shared_client_for(self, base_url: str, headers: dict[str, str]) -> httpx.AsyncClient | None:
         """Return the pooled client if endpoint and auth headers match heylook's client."""
@@ -952,13 +1204,18 @@ class HeylookMessagesClient:
         self,
         model_id: str,
         sizes: list[tuple[int, int]],
+        *,
+        max_tokens: int | None = None,
     ) -> dict[str, Any] | None:
         """Query POST /v1/models/{id}/image-plan (resident vision models only)."""
         encoded = quote(model_id, safe="")
+        body: dict[str, Any] = {"sizes": [[int(w), int(h)] for w, h in sizes]}
+        if max_tokens is not None and int(max_tokens) > 0:
+            body["max_tokens"] = int(max_tokens)
         try:
             resp = await self._client.post(
                 f"/v1/models/{encoded}/image-plan",
-                json={"sizes": [[int(w), int(h)] for w, h in sizes]},
+                json=body,
                 timeout=10.0,
             )
             if resp.status_code == 200:
@@ -1043,6 +1300,120 @@ class HeylookMessagesClient:
             body=snippet,
         )
 
+    async def embed(
+        self,
+        *,
+        model: str,
+        inputs: list[dict[str, Any]],
+        dimensions: int | None = None,
+        request_id: str | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> dict[str, Any]:
+        """Call POST /v1/embeddings (strict body: model, input, optional dimensions)."""
+        body: dict[str, Any] = {"model": model, "input": inputs}
+        if dimensions is not None:
+            body["dimensions"] = int(dimensions)
+        req_id = request_id or f"th-emb-{uuid.uuid4().hex[:10]}"
+        resp = await self._client.post(
+            "/v1/embeddings",
+            json=body,
+            headers={"X-Request-ID": req_id},
+            timeout=float(timeout_seconds),
+        )
+        if resp.status_code >= 400:
+            raise self._format_http_error("/v1/embeddings", resp.status_code, resp.text)
+        data = resp.json()
+        return data if isinstance(data, dict) else {"data": []}
+
+    async def warm_cache(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        model: str | None = None,
+        thinking_enabled: bool | None = None,
+        thinking_budget_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        image_b64: str | None = None,
+        image_media_type: str = "image/jpeg",
+        avatar_portrait_b64: str | None = None,
+        avatar_portrait_label: str = "",
+        avatar_portrait_mode: str = "auto",
+        video_frames_b64: list[str] | None = None,
+        video_fps: float = 2.0,
+        open_final_user_turn: bool = True,
+        request_id: str | None = None,
+        timeout_seconds: float = 4.0,
+    ) -> dict[str, Any] | None:
+        """Prefill KV/DeltaNet + vision features into heylook's PrefixCacheStore without decoding.
+
+        Auto-disables cleanly on 404/405 against older heylook builds lacking POST /v1/cache/warm.
+        """
+        if self._cache_warm_supported is False:
+            return None
+        resolved_model, meta = await self._resolve_model(model)
+        if meta is not None and not meta.supports_vision and (image_b64 or video_frames_b64):
+            return None
+        want_thinking = (
+            self._cfg.thinking_enabled if thinking_enabled is None else thinking_enabled
+        )
+        budget = (
+            self._cfg.thinking_budget_tokens
+            if thinking_budget_tokens is None
+            else thinking_budget_tokens
+        )
+        requested_effort = (
+            self._cfg.reasoning_effort if reasoning_effort is None else reasoning_effort
+        )
+        resolved_effort = (
+            meta.pick_voice_reasoning_effort(requested_effort, thinking_enabled=want_thinking)
+            if meta is not None
+            else (requested_effort if want_thinking else None)
+        )
+        payload = build_messages_payload(
+            model=resolved_model,
+            system_prompt=system_prompt,
+            messages=messages,
+            thinking_enabled=want_thinking,
+            thinking_budget_tokens=budget,
+            reasoning_effort=resolved_effort,
+            image_b64=image_b64,
+            image_media_type=image_media_type,
+            avatar_portrait_b64=avatar_portrait_b64,
+            avatar_portrait_label=avatar_portrait_label,
+            avatar_portrait_mode=avatar_portrait_mode,
+            video_frames_b64=video_frames_b64,
+            video_fps=video_fps,
+            include_thinking=(meta.supports_thinking if meta is not None else True),
+            include_thinking_budget=(meta.supports_thinking_budget if meta is not None else True),
+            include_layer_contrast=False,
+            allow_images=(meta.supports_vision if meta is not None else True),
+            supports_system_media=(meta.supports_system_media if meta is not None else False),
+            allow_video=(meta.supports_video if meta is not None else False),
+            open_final_user_turn=open_final_user_turn,
+        )
+        payload.pop("stream", None)
+        req_id = request_id or f"th-warm-{uuid.uuid4().hex[:10]}"
+        try:
+            resp = await self._client.post(
+                "/v1/cache/warm",
+                json=payload,
+                headers={"X-Request-ID": req_id},
+                timeout=float(timeout_seconds),
+            )
+            if resp.status_code in (404, 405):
+                self._cache_warm_supported = False
+                return None
+            if resp.status_code >= 400:
+                logger.debug("heylook /v1/cache/warm status=%d req=%s", resp.status_code, req_id)
+                return None
+            self._cache_warm_supported = True
+            out = resp.json() if resp.content else {}
+            return out if isinstance(out, dict) else {}
+        except Exception as exc:
+            logger.debug("heylook /v1/cache/warm skipped req=%s: %s", req_id, exc)
+            return None
+
     async def stream_turn(
         self,
         *,
@@ -1061,10 +1432,15 @@ class HeylookMessagesClient:
         layer_contrast: float | None = UNSET,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
+        avatar_portrait_b64: str | None = None,
+        avatar_portrait_label: str = "",
+        avatar_portrait_mode: str = "auto",
+        video_frames_b64: list[str] | None = None,
+        video_fps: float = 2.0,
         request_id: str | None = None,
     ) -> AsyncIterator[LLMStreamEvent]:
         resolved_model, meta = await self._resolve_model(model)
-        if image_b64 and meta is not None and not meta.supports_vision:
+        if (image_b64 or video_frames_b64) and meta is not None and not meta.supports_vision:
             raise RuntimeError(
                 f"Model {resolved_model!r} does not advertise 'vision' capability; "
                 "disable webcam vision or switch to a vision model."
@@ -1075,7 +1451,12 @@ class HeylookMessagesClient:
             await self.ensure_model_loaded(
                 resolved_model,
                 warm=True,
-                warm_vision=bool(image_b64 or (meta is not None and meta.supports_vision)),
+                warm_vision=bool(
+                    image_b64
+                    or video_frames_b64
+                    or avatar_portrait_b64
+                    or (meta is not None and meta.supports_vision)
+                ),
             )
             meta = self._model_meta.get(resolved_model, meta)
 
@@ -1114,10 +1495,17 @@ class HeylookMessagesClient:
             reasoning_effort=resolved_effort,
             image_b64=image_b64,
             image_media_type=image_media_type,
+            avatar_portrait_b64=avatar_portrait_b64,
+            avatar_portrait_label=avatar_portrait_label,
+            avatar_portrait_mode=avatar_portrait_mode,
+            video_frames_b64=video_frames_b64,
+            video_fps=video_fps,
             include_thinking=(meta.supports_thinking if meta is not None else True),
             include_thinking_budget=(meta.supports_thinking_budget if meta is not None else True),
             include_layer_contrast=(meta.supports_layer_contrast if meta is not None else False),
             allow_images=(meta.supports_vision if meta is not None else True),
+            supports_system_media=(meta.supports_system_media if meta is not None else False),
+            allow_video=(meta.supports_video if meta is not None else False),
         )
 
         # Fresh per-request X-Request-ID enables DELETE /v1/requests/{id} and /reasoning-end.
@@ -1305,6 +1693,9 @@ class MockHeylookClient:
     ) -> dict[str, Any] | None:
         return None
 
+    async def warm_cache(self, **_kwargs: Any) -> dict[str, Any] | None:
+        return {"warmed": True, "mock": True}
+
     async def stream_turn(
         self,
         *,
@@ -1323,10 +1714,16 @@ class MockHeylookClient:
         layer_contrast: float | None = UNSET,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
+        avatar_portrait_b64: str | None = None,
+        avatar_portrait_label: str = "",
+        avatar_portrait_mode: str = "auto",
+        video_frames_b64: list[str] | None = None,
+        video_fps: float = 2.0,
         request_id: str | None = None,
     ) -> AsyncIterator[LLMStreamEvent]:
         self.last_call = {
             "system_prompt": system_prompt,
+            "messages": list(messages),
             "model": model,
             "thinking_enabled": thinking_enabled,
             "thinking_budget_tokens": thinking_budget_tokens,
@@ -1339,6 +1736,10 @@ class MockHeylookClient:
             "presence_penalty": None if presence_penalty is UNSET else presence_penalty,
             "layer_contrast": None if layer_contrast is UNSET else layer_contrast,
             "has_image": bool(image_b64),
+            "has_avatar_portrait": bool(avatar_portrait_b64),
+            "avatar_portrait_mode": avatar_portrait_mode,
+            "video_frame_count": len(video_frames_b64 or []),
+            "video_fps": video_fps,
             "request_id": request_id,
         }
         req_id = request_id or f"mock-req-{abs(hash((len(messages), system_prompt[:16]))) % 100000:05d}"

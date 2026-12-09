@@ -27,7 +27,9 @@ const els = {
   frameBadge: $("frame-badge"),
   videoStats: $("video-stats"),
   caption: $("caption-overlay"),
+  webcamCues: $("webcam-cues"),
   webcamVideo: $("webcam-video"),
+  showTellBtn: $("show-tell-btn"),
   micBtn: $("mic-btn"),
   pttBtn: $("ptt-btn"),
   interruptBtn: $("interrupt-btn"),
@@ -56,10 +58,14 @@ const els = {
   valE2e: $("val-e2e"),
   chipTps: $("chip-tps"),
   chipCache: $("chip-cache"),
+  chipVisionTier: $("chip-vision-tier"),
   chipRenderMs: $("chip-render-ms"),
   chipVram: $("chip-vram"),
   chipClauses: $("chip-clauses"),
   chipMood: $("chip-mood"),
+  vdBackend: $("vd-backend"),
+  vdGeom: $("vd-geom"),
+  vdBars: $("vd-bars"),
   personaSelect: $("persona-select"),
   llmModelSelect: $("llm-model-select"),
   llmModelHint: $("llm-model-hint"),
@@ -98,6 +104,8 @@ const els = {
   thinkingToggle: $("thinking-toggle"),
   visionToggle: $("vision-toggle"),
   visionModeSelect: $("vision-mode-select"),
+  avatarAwarenessSelect: $("avatar-awareness-select"),
+  pauseVisionSpeechToggle: $("pause-vision-speech-toggle"),
   inpaintBoxToggle: $("inpaint-box-toggle"),
   dumbModeToggle: $("dumb-mode-toggle"),
   moodSteeringToggle: $("mood-steering-toggle"),
@@ -146,6 +154,9 @@ const els = {
   wsTtsInstruct: $("ws-tts-instruct"),
   wsSystemPrompt: $("ws-system-prompt"),
   wsDumbMode: $("ws-dumb-mode"),
+  wsAppearanceSummary: $("ws-appearance-summary"),
+  wsMirrorBtn: $("ws-mirror-btn"),
+  wsShowOwnPortrait: $("ws-show-own-portrait"),
   wsSaveBtn: $("ws-save-btn"),
   wsDeleteBtn: $("ws-delete-btn"),
   wsExportBtn: $("ws-export-btn"),
@@ -315,10 +326,17 @@ const wsClient = createWsClient({
       case "model_ready":
         els.controlsStatus.textContent = "changes apply next turn";
         if (msg.vision_max_edge) xrayCtrl.setVisionMaxEdge(msg.vision_max_edge);
+        xrayCtrl.updateVisionGeometry(msg);
+        callCtrl.refreshWebcamTimer();
         xrayCtrl.logEvent(
           `${msg.kind === "tts" ? "TTS" : "Model"} ready: ${msg.model} (${msg.loaded_now ? `${msg.elapsed_ms} ms` : "resident"})`
         );
         xrayCtrl.refreshModelsCatalog();
+        break;
+
+      case "vision_cues":
+        callCtrl.renderVisionCues(msg);
+        xrayCtrl.renderVisionDecisions(msg);
         break;
 
       case "config_updated":
@@ -402,9 +420,9 @@ const wsClient = createWsClient({
         } else {
           els.wireVisionImg.classList.add("hidden");
         }
-        xrayCtrl.updateMetrics({});
+        xrayCtrl.updateMetrics({ vision_media_tier: msg.vision_media_tier });
         xrayCtrl.logEvent(
-          `turn_start ${msg.turn_id} (${msg.trigger_kind || "turn"}${msg.vision_reason ? ", " + msg.vision_reason : ""})`
+          `turn_start ${msg.turn_id} (${msg.trigger_kind || "turn"}${msg.vision_media_tier && msg.vision_media_tier !== "none" ? ", " + msg.vision_media_tier : ""}${msg.vision_reason ? ", " + msg.vision_reason : ""})`
         );
         break;
       }
@@ -578,6 +596,7 @@ callCtrl = createCallController({
   getSessionId: () => sessionId,
   getWebrtcSupported: () => webrtcSupportedOnServer,
   getVisionMaxEdge: () => xrayCtrl.getVisionMaxEdge(),
+  getVisionGeometry: () => xrayCtrl.getVisionGeometry(),
   clipRecorder,
   onUserInteracted: () => {
     userInteracted = true;

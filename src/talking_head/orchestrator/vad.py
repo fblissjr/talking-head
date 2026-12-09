@@ -327,6 +327,7 @@ class TurnEndpointDetector:
         self._barge_in_chunks: list[bytes] = []
         self._soft_ducked = False
         self._confirmed = False
+        self._pause_scale: float = 1.0
         self._last_smart_turn_eval_ms = 0.0
         self._buffer = bytearray()
         self._pre_roll: deque[bytes] = deque()
@@ -364,6 +365,10 @@ class TurnEndpointDetector:
     def is_speaking(self) -> bool:
         return self._speaking
 
+    def set_pause_scale(self, scale: float) -> None:
+        """Gently scale end-of-speech silence window (e.g. 1.25x when caller looks away thinking)."""
+        self._pause_scale = max(0.85, min(1.5, float(scale)))
+
     def reset(self) -> None:
         self._speaking = False
         self._speech_ms = 0.0
@@ -373,6 +378,7 @@ class TurnEndpointDetector:
         self._barge_in_chunks.clear()
         self._soft_ducked = False
         self._confirmed = False
+        self._pause_scale: float = 1.0
         self._last_smart_turn_eval_ms = 0.0
         self._buffer.clear()
         self._pre_roll.clear()
@@ -516,7 +522,8 @@ class TurnEndpointDetector:
         elif self._speaking:
             self._buffer.extend(pcm16)
             self._silence_ms += chunk_ms
-            if self._silence_ms >= self._cfg.silence_ms:
+            effective_silence_ms = self._cfg.silence_ms * self._pause_scale
+            if self._silence_ms >= effective_silence_ms:
                 turn_prob: float | None = None
                 should_finalize = True
 

@@ -44,6 +44,7 @@
           <video id="avatar-video" autoplay playsinline webkit-playsinline muted></video>
 
           <div class="caption-overlay" id="caption-overlay"></div>
+          <div class="webcam-cues hidden" id="webcam-cues" aria-live="polite"></div>
           <video id="webcam-video" autoplay playsinline muted class="webcam-pip hidden"></video>
         </div>
 
@@ -57,6 +58,10 @@
           <button class="call-btn" id="cam-btn" type="button" aria-pressed="false" title="Let the character see you through your camera">
             <svg class="call-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10a2 2 0 0 1 2 2v1.6l4-2.4v9.6l-4-2.4V16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/></svg>
             <span class="call-btn-label" id="cam-btn-label">Camera off</span>
+          </button>
+          <button class="call-btn hidden" id="show-tell-btn" type="button" title="Send a crisp close-up frame right now and ask the character to look closely">
+            <svg class="call-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5C7 5 2.7 8.1 1 12c1.7 3.9 6 7 11 7s9.3-3.1 11-7c-1.7-3.9-6-7-11-7zm0 11a4 4 0 1 1 0-8 4 4 0 0 1 0 8zm0-6.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"/></svg>
+            <span class="call-btn-label">Look at this</span>
           </button>
           <button class="call-btn on" id="mute-btn" type="button" aria-pressed="true" title="Turn the character's voice on or off">
             <svg class="call-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 4V5L7 9H3zm12.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM13 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg>
@@ -180,6 +185,10 @@
                 <span>Who are they? <em class="ws-optional">optional</em></span>
                 <textarea id="ws-new-idea" rows="3" placeholder="A cheerful pirate astrophysicist who answers bedtime questions"></textarea>
               </label>
+              <label class="field">
+                <span>Portrait <em class="ws-optional">optional · also guides AI draft</em></span>
+                <input type="file" id="ws-new-portrait" accept="image/*" />
+              </label>
               <p class="ws-hint">
                 With a description, the language model writes a first draft of the personality, greeting and
                 speaking style. You can change all of it afterwards.
@@ -292,6 +301,17 @@
                 <input type="checkbox" id="ws-clip-use" />
                 <span id="ws-clip-offer-text">This video has clear speech in it. Use it as this character's voice too.</span>
               </label>
+              <div class="wire-block ws-appearance-box" id="ws-appearance-box">
+                <div class="ws-appearance-head">
+                  <div class="wire-title">Avatar self-awareness (Mirror Pass)</div>
+                  <button class="btn btn-ghost btn-sm" id="ws-mirror-btn" type="button" title="Ask the active vision model to describe this portrait in 2 short sentences">Describe from portrait</button>
+                </div>
+                <textarea id="ws-appearance-summary" rows="2" placeholder="Optional 1-2 sentence description of what this character visibly looks like and wears on calls."></textarea>
+                <label class="toggle" title="Attach this portrait in system media when supported by heylook">
+                  <input type="checkbox" id="ws-show-own-portrait" checked />
+                  <span>Show avatar its own portrait on supported models</span>
+                </label>
+              </div>
             </div>
 
             <!-- Personality -->
@@ -585,11 +605,21 @@
           <div class="metric-chips" id="metric-chips">
             <span class="chip">tok/s: <strong id="chip-tps">--</strong></span>
             <span class="chip">KV cache: <strong id="chip-cache">--</strong></span>
+            <span class="chip">vision: <strong id="chip-vision-tier">--</strong></span>
             <span class="chip">render: <strong id="chip-render-ms">--</strong></span>
             <span class="chip">VRAM: <strong id="chip-vram">--</strong></span>
             <span class="chip">clauses: <strong id="chip-clauses">0</strong></span>
             <span class="chip">mood: <strong id="chip-mood">--</strong></span>
           </div>
+        </section>
+
+        <section class="card" id="vision-decisions-card">
+          <div class="card-head">
+            <h2>Tier-1 Vision Decisions</h2>
+            <span class="mono muted" id="vd-backend">idle</span>
+          </div>
+          <div class="vd-meta mono muted" id="vd-geom">32 px grid · cues ready when camera is on</div>
+          <div class="vd-bars" id="vd-bars"></div>
         </section>
 
         <section class="card">
@@ -638,12 +668,22 @@
             </label>
           </div>
           <label class="field">
-            <span>Camera: when the character is shown a new frame</span>
+            <span>Camera: live perception &amp; VLM frame policy</span>
             <select id="vision-mode-select">
               <option value="off">Off</option>
-              <option value="smart_kv">When the scene changes (recommended, fastest)</option>
-              <option value="show_and_tell">Every turn (slower: re-reads the whole call each time)</option>
-              <option value="proactive">When the scene changes, and may speak up unprompted</option>
+              <option value="smart_kv">Smart Perception + KV Cache (recommended, fastest)</option>
+              <option value="show_and_tell">Show &amp; Tell (detail frame every turn)</option>
+              <option value="proactive">Proactive Companion (live cues + unprompted reactions)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Avatar Self-Awareness (own portrait)</span>
+            <select id="avatar-awareness-select">
+              <option value="auto">Auto (system media if supported, else Mirror Pass)</option>
+              <option value="system_media">Native System Media / Turn-0 fallback</option>
+              <option value="turn0_prefill">Pinned Turn-0 Portrait Bootstrap</option>
+              <option value="mirror_pass">Mirror Pass Text Summary Only</option>
+              <option value="off">Off</option>
             </select>
           </label>
           <label class="field">
@@ -703,6 +743,10 @@
                 <label class="field"><span>Clause Max</span><input type="number" id="chunk-max" min="16" max="1000" step="10" /></label>
                 <label class="field"><span>Vision Edge (px)</span><input type="number" id="vision-max-edge" min="128" max="2048" step="64" /></label>
               </div>
+              <label class="toggle" title="Skip local Tier-1 EmbeddingGemma 2 inference while avatar speech is actively rendering (keeps ring buffer fresh)">
+                <input type="checkbox" id="pause-vision-speech-toggle" />
+                <span>Pause Tier-1 vision classifier during avatar speech</span>
+              </label>
             </div>
           </details>
         </section>

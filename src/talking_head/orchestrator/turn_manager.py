@@ -26,10 +26,16 @@ from talking_head.clients.renderer_client import RendererClient
 from talking_head.clients.stt import STTClient
 from talking_head.clients.tts import TTSClient
 from talking_head.interfaces import VisionDecision, VisionObserver
+from talking_head.orchestrator.decisions_vision import (
+    DecisionsVisionObserver,
+    _DETAIL_DEIXIS_RE,
+    _MOTION_DEIXIS_RE,
+)
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
 from talking_head.prompts import (
     PROACTIVE_PASS_TOKEN,
     MoodPrefixParser,
+    build_avatar_portrait_label,
     build_proactive_cue,
     build_system_prompt,
     compose_tts_instruct,
@@ -41,6 +47,11 @@ from talking_head.protocol import (
     RenderedFrameEvent,
     RenderedIdleClipEvent,
     TurnMetrics,
+)
+from talking_head.vision_geometry import (
+    VisionGeometry,
+    prepare_aligned_jpeg_b64,
+    strip_data_url_prefix,
 )
 
 EventSink = Callable[[dict[str, Any]], Awaitable[None]]
@@ -160,6 +171,15 @@ class TurnManager:
         on_turn_finished: TurnFinishedCallback | None = None,
         memories_provider: Callable[[], list[str]] | None = None,
         on_before_turn_start: Callable[[], Awaitable[Any]] | None = None,
+        avatar_portrait_b64: str | None = None,
+        avatar_awareness_mode: str = "auto",
+        vision_geometry: VisionGeometry | None = None,
+        ambient_vision_max_tokens: int = 128,
+        detail_vision_max_tokens: int = 260,
+        avatar_portrait_max_tokens: int = 144,
+        speculative_warm_on_stt: bool = False,
+        allow_video_bursts: bool = True,
+        video_burst_fps: float = 2.0,
     ) -> None:
         self._llm = llm
         self._stt = stt
@@ -207,6 +227,18 @@ class TurnManager:
         self._on_turn_finished = on_turn_finished
         self._memories_provider = memories_provider
         self._on_before_turn_start = on_before_turn_start
+        self.avatar_awareness_mode: str = (avatar_awareness_mode or "auto").strip().lower()
+        self.vision_geometry: VisionGeometry = vision_geometry or VisionGeometry()
+        self.ambient_vision_max_tokens: int = max(64, int(ambient_vision_max_tokens))
+        self.detail_vision_max_tokens: int = max(64, int(detail_vision_max_tokens))
+        self.avatar_portrait_max_tokens: int = max(64, int(avatar_portrait_max_tokens))
+        self.speculative_warm_on_stt: bool = bool(speculative_warm_on_stt)
+        self.allow_video_bursts: bool = bool(allow_video_bursts)
+        self.video_burst_fps: float = max(0.5, min(8.0, float(video_burst_fps)))
+        self._avatar_portrait_raw_b64: str | None = None
+        self._avatar_portrait_aligned_b64: str | None = None
+        if avatar_portrait_b64:
+            self.set_avatar_portrait(avatar_portrait_b64)
 
         self.history: list[dict[str, Any]] = []
         self.last_assistant_reply: str = ""
@@ -215,6 +247,11 @@ class TurnManager:
         self._last_turn_id: str | None = None
         self._active_stt_req_id: str | None = None
         self._active_heylook_req_id: str | None = None
+        self._active_warm_req_id: str | None = None
+        self._active_warm_task: asyncio.Task[Any] | None = None
+        self._prewarm_req_id: str | None = None
+        self._prewarm_task: asyncio.Task[Any] | None = None
+        self._prewarmed_signature: tuple[Any, ...] | None = None
         self._active_metrics: TurnMetrics | None = None
         self._turn_seq: int = 0
         self._turn_t0: float = 0.0
@@ -337,7 +374,173 @@ class TurnManager:
     def update_webcam_frame(self, jpeg_b64: str) -> None:
         self._last_webcam_b64 = jpeg_b64.split(",", 1)[-1] if jpeg_b64 else None
 
+    def set_avatar_portrait(self, portrait_b64: str | None) -> None:
+        """Store and patch-align the active avatar's own portrait for self-awareness turns."""
+        clean = strip_data_url_prefix(portrait_b64 or "")
+        if not clean:
+            self._avatar_portrait_raw_b64 = None
+            self._avatar_portrait_aligned_b64 = None
+            return
+        self._avatar_portrait_raw_b64 = clean
+        try:
+            aligned, _w, _h, _tok = prepare_aligned_jpeg_b64(
+                clean,
+                max_tokens=self.avatar_portrait_max_tokens,
+                patch_align_px=self.vision_geometry.patch_align_px,
+                min_pixels=self.vision_geometry.min_pixels,
+                quality=85,
+            )
+            self._avatar_portrait_aligned_b64 = aligned
+        except Exception:
+            self._avatar_portrait_aligned_b64 = clean
+
+    def set_vision_geometry(self, geometry: VisionGeometry) -> None:
+        """Update VLM patch geometry (e.g. after model discovery or model switch)."""
+        prev_align = (self.vision_geometry.patch_align_px, self.vision_geometry.min_pixels)
+        self.vision_geometry = geometry
+        if self._avatar_portrait_raw_b64 and (
+            geometry.patch_align_px,
+            geometry.min_pixels,
+        ) != prev_align:
+            self.set_avatar_portrait(self._avatar_portrait_raw_b64)
+
+    def _effective_avatar_awareness(self) -> tuple[str, str | None, str]:
+        """Resolve `(system_appearance_text, portrait_b64, portrait_mode)` for the current turn."""
+        mode = (self.avatar_awareness_mode or "auto").strip().lower()
+        if mode == "off":
+            return "", None, "off"
+        summary = (self.persona.appearance_summary or "").strip()
+        portrait = (
+            self._avatar_portrait_aligned_b64
+            if (self.persona.show_own_portrait and self._avatar_portrait_aligned_b64)
+            else None
+        )
+        if mode == "mirror_pass":
+            return summary, None, "mirror_pass"
+        if mode == "system_media":
+            if portrait:
+                return "", portrait, "system_media"
+            return summary, None, "mirror_pass"
+        if mode == "turn0_prefill":
+            if portrait:
+                return "", portrait, "turn0_prefill"
+            return summary, None, "mirror_pass"
+        # "auto": prefer native system media when supported by heylook; otherwise use cached
+        # Mirror Pass text summary (0 image tokens, 0 KV churn on current heylook).
+        if portrait and self.vision_geometry.supports_system_media:
+            return "", portrait, "system_media"
+        if summary:
+            return summary, None, "mirror_pass"
+        return "", None, "off"
+
+    async def _inspect_vision_turn(
+        self,
+        *,
+        user_text: str = "",
+        force_detail: bool = False,
+    ) -> VisionDecision:
+        if isinstance(self.vision_observer, DecisionsVisionObserver):
+            return await self.vision_observer.inspect_turn(
+                latest_jpeg_b64=self._last_webcam_b64,
+                vision_enabled=self.vision_enabled,
+                mode=self.vision_mode,
+                user_text=user_text,
+                allow_video=bool(self.allow_video_bursts and self.vision_geometry.supports_video),
+                force_detail=force_detail,
+                geometry=self.vision_geometry,
+                ambient_max_tokens=self.ambient_vision_max_tokens,
+                detail_max_tokens=self.detail_vision_max_tokens,
+                video_burst_fps=self.video_burst_fps,
+            )
+        return await self.vision_observer.inspect_turn(
+            latest_jpeg_b64=self._last_webcam_b64,
+            vision_enabled=self.vision_enabled,
+            mode="show_and_tell" if force_detail else self.vision_mode,
+        )
+
+    def schedule_system_prewarm(self) -> None:
+        """Fire-and-forget [system + native avatar portrait] cache warm ahead of Turn 1.
+
+        Runs `POST /v1/cache/warm` (`messages=[]`, `open_final_user_turn=False`) in the
+        background when a session connects or switches character so Turn 1 lands hot
+        (~150 ms TTFT instead of ~1 s) with zero impact on older servers (auto-disables on 404).
+        """
+        if (
+            not self.speculative_warm_on_stt
+            or self.is_busy
+            or self.history
+            or not hasattr(self._llm, "warm_cache")
+        ):
+            return
+        self.cancel_system_prewarm()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._prewarm_task = loop.create_task(self._run_system_prewarm())
+
+    def cancel_system_prewarm(self) -> None:
+        """Cancel any pending background system-prefix warm task."""
+        task = self._prewarm_task
+        self._prewarm_task = None
+        self._prewarmed_signature = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _run_system_prewarm(self) -> Any:
+        raw_facts: list[str] = []
+        if self._memories_provider is not None:
+            try:
+                raw_facts = list(self._memories_provider() or [])
+            except Exception:
+                raw_facts = []
+        avatar_sys_text, avatar_portrait_b64, avatar_portrait_mode = (
+            self._effective_avatar_awareness()
+        )
+        avatar_portrait_label = (
+            build_avatar_portrait_label(self.persona.name) if avatar_portrait_b64 else ""
+        )
+        effective_system = build_system_prompt(
+            self.persona.system_prompt,
+            memories=raw_facts,
+            camera_on=self.vision_enabled and self.vision_mode != "off",
+            dumb_mode=self.dumb_mode,
+            expressive_voice=self.supports_dynamic_emotion(),
+            avatar_appearance=avatar_sys_text,
+        )
+        sig = (self.model, effective_system, avatar_portrait_b64, avatar_portrait_mode)
+        req_id = f"th-prewarm-{uuid.uuid4().hex[:8]}"
+        self._prewarm_req_id = req_id
+        try:
+            res = await self._llm.warm_cache(
+                system_prompt=effective_system,
+                messages=[],
+                model=self.model,
+                avatar_portrait_b64=avatar_portrait_b64,
+                avatar_portrait_label=avatar_portrait_label,
+                avatar_portrait_mode=avatar_portrait_mode,
+                open_final_user_turn=False,
+                request_id=req_id,
+                timeout_seconds=12.0,
+            )
+            if res:
+                self._prewarmed_signature = sig
+            return res
+        except asyncio.CancelledError:
+            try:
+                await self._llm.abort_request(req_id)
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            logger.debug("Background system prewarm skipped: %s", exc)
+            return None
+        finally:
+            if self._prewarm_req_id == req_id:
+                self._prewarm_req_id = None
+
     def set_persona(self, persona: Persona) -> None:
+        self.cancel_system_prewarm()
         self.persona = persona.model_copy(deep=True)
         # A new or re-saved character gets a fresh chance at its own voice.
         self._tts_failed_key = None
@@ -376,6 +579,7 @@ class TurnManager:
         return raw[:limit] if raw else ""
 
     def clear_history(self) -> None:
+        self.cancel_system_prewarm()
         self.history.clear()
         self._carry_text, self._carry_pcm = "", b""
         self._last_reply_entry = None
@@ -431,8 +635,15 @@ class TurnManager:
         turn_id = self._active_turn_id
         stt_req_id = self._active_stt_req_id
         req_id = self._active_heylook_req_id
+        warm_req_id = self._active_warm_req_id
+        warm_task = self._active_warm_task
+        prewarm_req_id = self._prewarm_req_id
+        self.cancel_system_prewarm()
         self._active_stt_req_id = None
         self._active_heylook_req_id = None
+        self._active_warm_req_id = None
+        self._active_warm_task = None
+        self._prewarm_req_id = None
         task = self._active_task
         was_playing = (
             self._media_bridge is not None and bool(self._media_bridge.is_playing(grace_ms=0))
@@ -488,11 +699,26 @@ class TurnManager:
                 except Exception as exc:
                     logger.warning("LLM abort_request failed turn=%s: %s", turn_id, exc)
 
-        tts_aborted_ids, _, _ = await asyncio.gather(
+        async def _abort_warm() -> None:
+            for wid in (warm_req_id, prewarm_req_id):
+                if wid:
+                    try:
+                        await self._llm.abort_request(wid)
+                    except Exception as exc:
+                        logger.debug("Warm abort_request failed turn=%s: %s", turn_id, exc)
+
+        tts_aborted_ids, _, _, _ = await asyncio.gather(
             _abort_tts(),
             _abort_stt(),
             _abort_llm(),
+            _abort_warm(),
         )
+        if warm_task is not None and not warm_task.done():
+            warm_task.cancel()
+            try:
+                await warm_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
         if task is not None and not task.done():
             task.cancel()
@@ -628,7 +854,13 @@ class TurnManager:
         )
         return turn_id
 
-    async def start_proactive_vision_turn(self, *, reason: str = "scene_change") -> str | None:
+    async def start_proactive_vision_turn(
+        self,
+        *,
+        reason: str = "scene_change",
+        cues: list[str] | None = None,
+        escalate_media: str | None = None,
+    ) -> str | None:
         """Optionally speak on a visual scene change; drops silently if busy or [PASS]."""
         if (
             self.is_busy
@@ -649,6 +881,37 @@ class TurnManager:
                 sample_rate=16000,
                 user_text=None,
                 proactive_reason=reason,
+                proactive_cues=list(cues or []),
+                proactive_escalate_media=escalate_media,
+            )
+        )
+        return turn_id
+
+    async def start_show_and_tell_turn(
+        self,
+        *,
+        jpeg_b64: str | None = None,
+        prompt_text: str = "",
+    ) -> str:
+        """Explicit Show & Tell trigger: forces a detail still (or burst) and starts a turn."""
+        await self._notify_before_turn_start()
+        if self.is_busy:
+            await self.abort_active_turn(reason="show_and_tell")
+        if jpeg_b64:
+            self.update_webcam_frame(jpeg_b64)
+            if isinstance(self.vision_observer, DecisionsVisionObserver):
+                self.vision_observer.push_frame(jpeg_b64)
+        text = (prompt_text or "").strip() or "Take a look at what I'm showing you on camera!"
+        turn_id = uuid.uuid4().hex[:10]
+        self._active_turn_id = turn_id
+        self._last_turn_id = turn_id
+        self._active_task = asyncio.create_task(
+            self._run_turn(
+                turn_id=turn_id,
+                pcm16=None,
+                sample_rate=16000,
+                user_text=text,
+                force_detail_vision=True,
             )
         )
         return turn_id
@@ -669,6 +932,9 @@ class TurnManager:
         sample_rate: int,
         user_text: str | None,
         proactive_reason: str | None = None,
+        proactive_cues: list[str] | None = None,
+        proactive_escalate_media: str | None = None,
+        force_detail_vision: bool = False,
         trigger_kind_override: str | None = None,
         assistant_history_prefix: str = "",
         carry_text: str = "",
@@ -710,37 +976,77 @@ class TurnManager:
             return assistant_history_prefix
 
         if is_proactive:
+            pro_video_frames: list[str] = []
+            pro_img = self._last_webcam_b64
+            pro_tier = "still_detail" if pro_img else "none"
+            if (
+                proactive_escalate_media == "video_burst"
+                and self.allow_video_bursts
+                and self.vision_geometry.supports_video
+                and isinstance(self.vision_observer, DecisionsVisionObserver)
+            ):
+                burst = self.vision_observer.get_ring_frames(max_frames=4)
+                if len(burst) >= 2:
+                    pro_video_frames = [
+                        DecisionsVisionObserver._safe_align_jpeg(
+                            f,
+                            max_tokens=108,
+                            geometry=self.vision_geometry,
+                            max_edge=384,
+                        )
+                        for f in burst
+                    ]
+                    pro_img = None
+                    pro_tier = "video_burst"
+            elif pro_img and isinstance(self.vision_observer, DecisionsVisionObserver):
+                pro_img = DecisionsVisionObserver._safe_align_jpeg(
+                    pro_img,
+                    max_tokens=self.detail_vision_max_tokens,
+                    geometry=self.vision_geometry,
+                )
+            if (pro_img or pro_video_frames) and hasattr(self.vision_observer, "mark_vlm_sent"):
+                self.vision_observer.mark_vlm_sent(
+                    jpeg_b64=pro_img or (pro_video_frames[-1] if pro_video_frames else None)
+                )
             vision_decision = VisionDecision(
-                attach_image_b64=self._last_webcam_b64,
+                attach_image_b64=pro_img,
                 reason=proactive_reason or "proactive",
+                attach_video_frames_b64=pro_video_frames,
+                attach_video_fps=self.video_burst_fps,
+                media_tier=pro_tier,
+                cues=list(proactive_cues or []),
             )
         else:
-            vision_decision = await self.vision_observer.inspect_turn(
-                latest_jpeg_b64=self._last_webcam_b64,
-                vision_enabled=self.vision_enabled,
-                mode=self.vision_mode,
+            vision_decision = await self._inspect_vision_turn(
+                user_text=user_text or "",
+                force_detail=force_detail_vision,
             )
         image_b64 = vision_decision.attach_image_b64
+        video_frames_b64 = list(vision_decision.attach_video_frames_b64 or [])
+        video_fps = float(vision_decision.attach_video_fps or self.video_burst_fps)
         use_chunking = self.chunking_enabled
         metrics = TurnMetrics(
             turn_id=turn_id,
             started_at_ms=round(time.time() * 1000.0, 1),
-            vision_attached=image_b64 is not None,
+            vision_attached=bool(image_b64 or video_frames_b64),
+            vision_media_tier=vision_decision.media_tier or ("still_ambient" if image_b64 else "none"),
             chunking_enabled=use_chunking,
         )
         self._active_metrics = metrics
         logger.info(
-            "turn_start turn=%s persona=%s trigger=%s vision=%s mode=%s reason=%s chunking=%s think=%s",
+            "turn_start turn=%s persona=%s trigger=%s vision=%s tier=%s mode=%s reason=%s chunking=%s think=%s",
             turn_id,
             self.persona.id,
             trigger_kind,
             metrics.vision_attached,
+            metrics.vision_media_tier,
             self.vision_mode,
             vision_decision.reason,
             use_chunking,
             self.thinking_enabled,
         )
 
+        preview_b64 = image_b64 or (video_frames_b64[-1] if video_frames_b64 else "")
         await self._emit(
             {
                 "type": "turn_start",
@@ -749,10 +1055,12 @@ class TurnManager:
                 "trigger_kind": trigger_kind,
                 "thinking_enabled": self.thinking_enabled,
                 "vision_attached": metrics.vision_attached,
+                "vision_media_tier": metrics.vision_media_tier,
                 "vision_mode": self.vision_mode,
                 "vision_reason": vision_decision.reason,
+                "vision_cues": list(vision_decision.cues or []),
                 "chunking_enabled": use_chunking,
-                "vision_preview_b64": image_b64 or "",
+                "vision_preview_b64": preview_b64,
             }
         )
 
@@ -760,28 +1068,140 @@ class TurnManager:
         tts_worker_task: asyncio.Task[None] | None = None
         spoken_clauses: list[str] = []
 
+        # Assemble system prompt & avatar awareness once per turn (used by both speculative
+        # warm during STT and the main LLM call so prefixes are byte-identical).
+        raw_facts: list[str] = []
+        if self._memories_provider is not None:
+            try:
+                raw_facts = list(self._memories_provider() or [])
+            except Exception as exc:
+                logger.debug("memories_provider failed: %s", exc)
+        avatar_sys_text, avatar_portrait_b64, avatar_portrait_mode = (
+            self._effective_avatar_awareness()
+        )
+        avatar_portrait_label = (
+            build_avatar_portrait_label(self.persona.name) if avatar_portrait_b64 else ""
+        )
+        effective_system = build_system_prompt(
+            self.persona.system_prompt,
+            memories=raw_facts,
+            camera_on=self.vision_enabled and self.vision_mode != "off",
+            dumb_mode=self.dumb_mode,
+            expressive_voice=use_mood_steering,
+            avatar_appearance=avatar_sys_text,
+        )
+
         try:
-            # ── Stage 1: STT ────────────────────────────────────────────────
+            # ── Stage 1: STT (+ optional parallel Mac Metal prefix/visual warm) ──
             proactive_cue = ""
             if is_proactive:
                 metrics.stt_ms = 0.0
-                proactive_cue = build_proactive_cue(proactive_reason or "scene change")
+                proactive_cue = build_proactive_cue(
+                    proactive_reason or "scene change",
+                    visual_cues=proactive_cues or vision_decision.cues,
+                )
             elif user_text is None:
                 assert pcm16 is not None
                 stt_req_id = f"th-{turn_id}-stt"
                 metrics.heylook_stt_req_id = stt_req_id
                 await self._emit({"type": "stage", "turn_id": turn_id, "stage": "stt"})
                 self._active_stt_req_id = stt_req_id
+
+                # Launch speculative prefix/visual warm on Mac Metal in parallel with ANE STT
+                # (capability-gated; silently auto-disables on 404/405 against current heylook).
+                # - Pending webcam image/burst -> warm open user turn ending right after vision_end.
+                # - Cold Turn 1 with no media  -> warm [system + system_media] only (messages=[]).
+                # - Warm Turn 2+ with no media -> prefix is already cached; skip redundant call.
+                warm_task: asyncio.Task[Any] | None = None
+                has_pending_media = bool(image_b64 or video_frames_b64)
+                prewarm_inflight = self._prewarm_task is not None and not self._prewarm_task.done()
+                cur_sys_sig = (
+                    self.model,
+                    effective_system,
+                    avatar_portrait_b64,
+                    avatar_portrait_mode,
+                )
+                prewarm_already_done = self._prewarmed_signature == cur_sys_sig
+                should_warm = has_pending_media or (
+                    len(self.history) == 0 and not prewarm_inflight and not prewarm_already_done
+                )
+                if (
+                    self.speculative_warm_on_stt
+                    and not has_pending_media
+                    and prewarm_inflight
+                ):
+                    warm_task = self._prewarm_task
+                elif (
+                    self.speculative_warm_on_stt
+                    and should_warm
+                    and hasattr(self._llm, "warm_cache")
+                ):
+                    warm_req_id = f"th-{turn_id}-warm"
+                    self._active_warm_req_id = warm_req_id
+                    if has_pending_media:
+                        warm_messages: list[dict[str, Any]] = [
+                            {
+                                k: v
+                                for k, v in m.items()
+                                if k not in ("image_b64", "video_frames_b64", "video_fps")
+                            }
+                            for m in self.history
+                        ]
+                        warm_messages.append({"role": "user", "content": ""})
+                        warm_open_user = True
+                    else:
+                        warm_messages = []
+                        warm_open_user = False
+
+                    async def _do_warm() -> Any:
+                        try:
+                            return await self._llm.warm_cache(
+                                system_prompt=effective_system,
+                                messages=warm_messages,
+                                model=self.model,
+                                image_b64=image_b64,
+                                avatar_portrait_b64=avatar_portrait_b64,
+                                avatar_portrait_label=avatar_portrait_label,
+                                avatar_portrait_mode=avatar_portrait_mode,
+                                video_frames_b64=video_frames_b64 or None,
+                                video_fps=video_fps,
+                                open_final_user_turn=warm_open_user,
+                                request_id=warm_req_id,
+                            )
+                        except Exception as exc:
+                            logger.debug("Speculative warm skipped turn=%s: %s", turn_id, exc)
+                            return None
+                        finally:
+                            if self._active_warm_req_id == warm_req_id:
+                                self._active_warm_req_id = None
+
+                    warm_task = asyncio.create_task(_do_warm())
+                    self._active_warm_task = warm_task
+
                 try:
                     stt_res = await self._stt.transcribe(
                         pcm16, sample_rate=sample_rate, request_id=stt_req_id
                     )
                 except Exception as exc:
+                    if warm_task is not None and not warm_task.done():
+                        warm_task.cancel()
                     if self._abort_reason is not None:
                         raise asyncio.CancelledError() from exc
                     raise
                 finally:
                     self._active_stt_req_id = None
+                    if warm_task is not None:
+                        if self._abort_reason is not None and not warm_task.done():
+                            warm_task.cancel()
+                        else:
+                            try:
+                                warm_res = await asyncio.wait_for(warm_task, timeout=1.5)
+                                if warm_res:
+                                    metrics.notes["speculative_warm"] = True
+                            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                                pass
+                        if self._active_warm_task is warm_task:
+                            self._active_warm_task = None
                 metrics.stt_ms = round(stt_res.latency_ms, 1)
                 user_text = stt_res.text
                 if carry_text:
@@ -791,6 +1211,23 @@ class TurnManager:
                     metrics.notes["merged_interrupted_utterance"] = True
                 if self._abort_reason is not None:
                     raise asyncio.CancelledError()
+                # If the caller used visual deixis ("look at this", "watch this") during speech,
+                # upgrade cues-only / ambient attachment to a detail still or motion video burst.
+                if (
+                    user_text
+                    and self.vision_enabled
+                    and self.vision_mode != "off"
+                    and self._last_webcam_b64
+                    and isinstance(self.vision_observer, DecisionsVisionObserver)
+                    and vision_decision.media_tier in ("none", "cues_only", "still_ambient")
+                    and (_DETAIL_DEIXIS_RE.search(user_text) or _MOTION_DEIXIS_RE.search(user_text))
+                ):
+                    vision_decision = await self._inspect_vision_turn(user_text=user_text)
+                    image_b64 = vision_decision.attach_image_b64
+                    video_frames_b64 = list(vision_decision.attach_video_frames_b64 or [])
+                    video_fps = float(vision_decision.attach_video_fps or self.video_burst_fps)
+                    metrics.vision_attached = bool(image_b64 or video_frames_b64)
+                    metrics.vision_media_tier = vision_decision.media_tier
                 await self._emit(
                     {
                         "type": "stt_result",
@@ -827,18 +1264,35 @@ class TurnManager:
                 return
 
             if is_proactive:
-                # A new frame replaces the one the model was looking at (see _attach_image).
+                # A new frame/burst replaces the one the model was looking at (see _attach_image).
+                has_new_media = bool(image_b64 or video_frames_b64)
                 base = (
-                    [{k: v for k, v in m.items() if k != "image_b64"} for m in self.history]
-                    if image_b64
+                    [
+                        {
+                            k: v
+                            for k, v in m.items()
+                            if k not in ("image_b64", "video_frames_b64", "video_fps")
+                        }
+                        for m in self.history
+                    ]
+                    if has_new_media
                     else list(self.history)
                 )
                 llm_messages = base + [{"role": "user", "content": proactive_cue}]
             else:
                 assert user_text is not None
-                user_entry = {"role": "user", "content": user_text}
+                # Inject live Tier-1 camera cues into the USER turn (never system_prompt!) and
+                # store the exact string in history so Turn N+1 keeps 100% KV prefix cache reuse.
+                cue_prefix = (vision_decision.visual_summary or "").strip()
+                if cue_prefix.startswith("[Live camera cues:"):
+                    llm_user_text = f"{cue_prefix}\n{user_text}"
+                else:
+                    llm_user_text = user_text
+                user_entry = {"role": "user", "content": llm_user_text}
                 if image_b64:
                     self._attach_image(user_entry, image_b64)
+                elif video_frames_b64:
+                    self._attach_video(user_entry, video_frames_b64, video_fps)
                 self.history.append(user_entry)
                 self._trim_history()
                 llm_messages = list(self.history)
@@ -1070,20 +1524,6 @@ class TurnManager:
                         return True
                 return False
 
-            raw_facts: list[str] = []
-            if self._memories_provider is not None:
-                try:
-                    raw_facts = list(self._memories_provider() or [])
-                except Exception as exc:
-                    logger.debug("memories_provider failed: %s", exc)
-            effective_system = build_system_prompt(
-                self.persona.system_prompt,
-                memories=raw_facts,
-                camera_on=self.vision_enabled and self.vision_mode != "off",
-                dumb_mode=self.dumb_mode,
-                expressive_voice=use_mood_steering,
-            )
-
             eff_thinking = False if (is_proactive or self.dumb_mode) else self.thinking_enabled
             eff_reasoning = None if (is_proactive or self.dumb_mode) else self.reasoning_effort
             eff_layer_contrast = None if self.dumb_mode else self.layer_contrast
@@ -1154,6 +1594,11 @@ class TurnManager:
                 presence_penalty=self.presence_penalty,
                 layer_contrast=eff_layer_contrast,
                 image_b64=image_b64,
+                avatar_portrait_b64=avatar_portrait_b64,
+                avatar_portrait_label=avatar_portrait_label,
+                avatar_portrait_mode=avatar_portrait_mode,
+                video_frames_b64=video_frames_b64 or None,
+                video_fps=video_fps,
                 request_id=llm_req_id,
             )
             try:
@@ -1254,6 +1699,16 @@ class TurnManager:
                                 and cache_info.get("cached_tokens") is not None
                             ):
                                 metrics.llm_cache_read_tokens = int(cache_info["cached_tokens"])
+                            v_cached = cache_info.get("vision_cached_images")
+                            if v_cached is None:
+                                v_cached = cache_info.get("vision_cached")
+                            if v_cached is not None:
+                                metrics.vision_cached = int(v_cached)
+                            v_total = cache_info.get("vision_total_images")
+                            if v_total is None:
+                                v_total = cache_info.get("vision_total")
+                            if v_total is not None:
+                                metrics.vision_total = int(v_total)
                     elif ev.kind == "done":
                         self._active_heylook_req_id = None
                 else:
@@ -1370,6 +1825,8 @@ class TurnManager:
                     }
                     if image_b64:
                         self._attach_image(observation, image_b64)
+                    elif video_frames_b64:
+                        self._attach_video(observation, video_frames_b64, video_fps)
                     self.history.append(observation)
                 if full_thinking:
                     # Replay thinking blocks in multi-turn history so heylook preserves KV prefixes
@@ -1503,7 +1960,7 @@ class TurnManager:
                             "thinking_text": full_thinking,
                             "status": final_status,
                             "abort_reason": self._abort_reason,
-                            "vision_b64": image_b64,
+                            "vision_b64": image_b64 or (video_frames_b64[-1] if video_frames_b64 else None),
                             "vocal_cues": dict(vocal_cues),
                             "metrics": metrics,
                         }
@@ -1516,17 +1973,32 @@ class TurnManager:
 
     # ── History, captions and voice helpers ───────────────────────────────
 
+    def _clear_history_media(self) -> None:
+        for msg in self.history:
+            msg.pop("image_b64", None)
+            msg.pop("video_frames_b64", None)
+            msg.pop("video_fps", None)
+
     def _attach_image(self, entry: dict[str, Any], image_b64: str) -> None:
         """Make `entry` the one history message that carries a camera frame.
 
-        heylook's prompt-prefix cache is keyed on a request's whole image set. Keeping the
-        latest frame attached to the message it arrived with means the turns after it send
-        the same image set and reuse the prefix; dropping it (the old behaviour) changed the
-        image set on every turn and reprocessed the entire conversation each time.
+        Keeping the latest frame attached to the message it arrived with lets subsequent
+        cues-only turns reuse 100% of the prefix cache until a newer frame replaces it.
         """
-        for msg in self.history:
-            msg.pop("image_b64", None)
+        self._clear_history_media()
         entry["image_b64"] = image_b64
+
+    def _attach_video(
+        self, entry: dict[str, Any], video_frames_b64: list[str], video_fps: float
+    ) -> None:
+        """Make `entry` the one history message that carries a zero-MP4 video burst.
+
+        Replaying the exact same video burst in history on subsequent cues-only turns keeps
+        heylook v2.0.349's mixed image+video PrefixMediaSalt and ViT cache 100% hot.
+        """
+        self._clear_history_media()
+        entry["video_frames_b64"] = list(video_frames_b64)
+        entry["video_fps"] = float(video_fps)
 
     def _trim_history(self) -> None:
         if len(self.history) <= HISTORY_MAX_MESSAGES:
@@ -1536,17 +2008,21 @@ class TurnManager:
             keep_from += 1
         dropped = self.history[:keep_from]
         self.history = self.history[keep_from:]
-        if any(m.get("image_b64") for m in dropped) and hasattr(self.vision_observer, "reset"):
-            # The frame the model was looking at just left the window: send a fresh one.
+        if any(m.get("image_b64") or m.get("video_frames_b64") for m in dropped) and hasattr(
+            self.vision_observer, "reset"
+        ):
+            # The frame/clip the model was looking at just left the window: send a fresh one.
             self.vision_observer.reset()
 
     def _drop_unanswered(self, user_entry: dict[str, Any] | None) -> None:
         """Remove this turn's caller message when no reply followed it."""
         if user_entry is not None and self.history and self.history[-1] is user_entry:
             dropped = self.history.pop()
-            if dropped.get("image_b64") and hasattr(self.vision_observer, "reset"):
-                # `_attach_image` moved the only camera frame onto this message, so it just
-                # left the conversation: have the next turn send a fresh one.
+            if (dropped.get("image_b64") or dropped.get("video_frames_b64")) and hasattr(
+                self.vision_observer, "reset"
+            ):
+                # `_attach_image` / `_attach_video` moved the only camera media onto this message,
+                # so it just left the conversation: have the next turn send a fresh one.
                 self.vision_observer.reset()
 
 

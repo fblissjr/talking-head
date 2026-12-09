@@ -75,6 +75,13 @@ from talking_head.orchestrator.app_presets import (
     is_app_system_preset_name,
     translate_preset_params_for_stream_turn,
 )
+from talking_head.orchestrator.decisions_vision import (
+    DecisionsVisionObserver,
+    FailoverVisionEmbedder,
+    HeylookAneEmbeddingAdapter,
+    LocalCudaEmbeddingGemma2,
+    VisionEmbedder,
+)
 from talking_head.orchestrator.dreamer import DreamBusyError, MemoryDreamer
 from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
@@ -85,15 +92,18 @@ from talking_head.orchestrator.vad import (
     load_shared_vad_sessions,
 )
 from talking_head.prompts import (
+    AVATAR_MIRROR_SYSTEM,
     CHARACTER_DRAFT_MIN_TOKENS,
     CHARACTER_EDIT_MIN_TOKENS,
     KNOWN_TTS_SPEAKER_HINTS,
+    build_avatar_mirror_prompt,
     build_banter_cue,
     build_character_draft_prompt,
     build_character_edit_prompt,
     build_sfx_cue,
 )
 from talking_head.protocol import DEFAULT_PERSONAS
+from talking_head.vision_geometry import VisionGeometry, prepare_aligned_jpeg_b64
 from talking_head.renderer.base import create_renderer_backend
 from talking_head.transport.webrtc import MediaSyncBridge, WebRTCManager
 from talking_head.tuner import (
@@ -169,6 +179,8 @@ class CharacterCreateRequest(BaseModel):
     raw_idea_text: str = ""
     change_note: str = "Created in Workshop"
     dumb_mode: bool = False
+    appearance_summary: str = ""
+    show_own_portrait: bool = True
     heylook_preset_id: str | None = None
     heylook_preset_name: str | None = None
 
@@ -212,6 +224,8 @@ class CharacterPatchRequest(BaseModel):
     tags: list[str] | None = None
     memory_enabled: bool | None = None
     dumb_mode: bool | None = None
+    appearance_summary: str | None = None
+    show_own_portrait: bool | None = None
     change_note: str = "Updated in Workshop"
 
 
@@ -244,6 +258,17 @@ class WorkshopDraftRequest(BaseModel):
     current_name: str = ""
     mode: Literal["draft", "edit"] = "draft"
     current_character: dict[str, Any] | None = None
+    portrait_b64: str | None = None
+    portrait_sha256: str | None = None
+
+
+class CharacterMirrorRequest(BaseModel):
+    portrait_b64: str | None = None
+    portrait_sha256: str | None = None
+    character_name: str = ""
+    force: bool = False
+    save: bool = False
+    row_version: int | None = None
 
 
 class AuditionRequest(BaseModel):
@@ -397,6 +422,7 @@ def create_orchestrator_app(
     *,
     in_process_renderer: bool = False,
     data_dir: str | Path | None = None,
+    vision_embedder: VisionEmbedder | None = None,
 ) -> FastAPI:
     web_dir = _find_web_dir()
     temp_data_dir: Path | None = None
@@ -493,6 +519,32 @@ def create_orchestrator_app(
     }
     dream_tasks: set[asyncio.Task[Any]] = set()
     shared_vad: dict[str, Any] = {"silero_session": None, "smart_turn": None}
+    shared_vision_embedder: VisionEmbedder | None = vision_embedder
+    if shared_vision_embedder is None:
+        if config.vision.classifier_backend == "local_cuda":
+            local_emb = LocalCudaEmbeddingGemma2(
+                config.vision.embedding_model_path,
+                device=config.vision.embedding_device,
+                prompt_name=config.vision.embedding_prompt_name,
+                dimensions=config.vision.embedding_dimensions,
+            )
+            if isinstance(llm, HeylookMessagesClient):
+                ane_emb = HeylookAneEmbeddingAdapter(
+                    llm,
+                    prompt_name=config.vision.embedding_prompt_name,
+                    dimensions=config.vision.embedding_dimensions,
+                )
+                shared_vision_embedder = FailoverVisionEmbedder(local_emb, ane_emb)
+            else:
+                shared_vision_embedder = local_emb
+        elif config.vision.classifier_backend == "heylook_ane" and isinstance(
+            llm, HeylookMessagesClient
+        ):
+            shared_vision_embedder = HeylookAneEmbeddingAdapter(
+                llm,
+                prompt_name=config.vision.embedding_prompt_name,
+                dimensions=config.vision.embedding_dimensions,
+            )
     app_presets = AppPresetRegistry(repo=repo)
 
     def _want_system_presets_sync() -> bool:
@@ -796,10 +848,153 @@ def create_orchestrator_app(
         return char, _public_preset_sync(info)
 
     def _supports_vision_model(model_id: str) -> bool:
+        if config.heylook.backend == "mock":
+            return True
         if not isinstance(llm, HeylookMessagesClient):
             return False
         info = llm.get_cached_model_info(model_id)
         return bool(info is not None and info.supports_vision)
+
+    def _active_llm_model_id(model_id: str | None = None) -> str:
+        if model_id and str(model_id).strip():
+            return str(model_id).strip()
+        if config.heylook.model and str(config.heylook.model).strip():
+            return str(config.heylook.model).strip()
+        prof_now: RuntimeProfile | None = runtime_state.get("profile")
+        if prof_now is not None and prof_now.selected_model:
+            return str(prof_now.selected_model).strip()
+        return ""
+
+    def _active_vision_geometry(model_id: str | None = None) -> VisionGeometry:
+        mid = _active_llm_model_id(model_id)
+        if isinstance(llm, HeylookMessagesClient) and mid:
+            info = llm.get_cached_model_info(mid)
+            if info is not None:
+                return info.vision_geometry()
+        prof_now: RuntimeProfile | None = runtime_state.get("profile")
+        if prof_now is not None:
+            return VisionGeometry(
+                patch_align_px=int(prof_now.vision_patch_align_px or 32),
+                min_pixels=int(prof_now.vision_min_pixels or 65536),
+                supports_system_media=bool(prof_now.supports_system_media),
+                supports_video=bool(prof_now.supports_video),
+            )
+        return VisionGeometry()
+
+    def _cached_mirror_summary(
+        portrait_sha: str | None, *, model_id: str | None = None
+    ) -> str:
+        if not portrait_sha:
+            return ""
+        mid = _active_llm_model_id(model_id)
+        row = repo.find_derived_cache_for_blob(
+            portrait_sha,
+            backend_id="heylook_mirror",
+            preferred_version=mid or "default",
+        )
+        if row is None:
+            return ""
+        meta = row.get("meta") or {}
+        text = str(meta.get("appearance_summary") or row.get("external_ref") or "").strip()
+        return text
+
+    def _resolve_portrait_bytes(
+        portrait_b64: str | None,
+        portrait_sha256: str | None,
+    ) -> tuple[bytes, str] | None:
+        if portrait_b64 and portrait_b64.strip():
+            raw, mime = _decode_data_url(portrait_b64)
+            sha = blobs.put_bytes(raw, kind="portrait", mime_type=mime, ext=_ext_for_mime(mime))
+            return raw, sha
+        clean_sha = (portrait_sha256 or "").strip()
+        if clean_sha:
+            raw = blobs.read_bytes(clean_sha)
+            if raw is not None:
+                return raw, clean_sha
+        return None
+
+    async def _get_or_compute_mirror_description(
+        raw_bytes: bytes,
+        portrait_sha: str,
+        *,
+        character_name: str = "",
+        force: bool = False,
+        model_id: str | None = None,
+    ) -> tuple[str, bool, str]:
+        mid = _active_llm_model_id(model_id) or ("mock-llm" if config.heylook.backend == "mock" else "default")
+        cache_key = f"mirror:{portrait_sha}:{mid}"
+        if not force:
+            cached = repo.get_derived_cache(cache_key)
+            if cached is not None and cached.get("status") == "ready":
+                summary = str(
+                    (cached.get("meta") or {}).get("appearance_summary")
+                    or cached.get("external_ref")
+                    or ""
+                ).strip()
+                if summary:
+                    return summary, True, mid
+
+        geom = _active_vision_geometry(mid)
+        aligned_b64, w, h, est_tokens = prepare_aligned_jpeg_b64(
+            raw_bytes,
+            max_tokens=config.vision.avatar_portrait_max_tokens,
+            patch_align_px=geom.patch_align_px,
+            min_pixels=geom.min_pixels,
+            quality=85,
+        )
+
+        if config.heylook.backend == "mock":
+            who = f" as {character_name.strip()}" if character_name.strip() else ""
+            summary = (
+                f"You appear{who} facing the camera in a studio video-call portrait ({w}x{h}). "
+                "Your outfit and expression stay warm, composed, and ready for conversation."
+            )
+        else:
+            if isinstance(llm, HeylookMessagesClient):
+                if llm.get_cached_model_info(mid) is None:
+                    try:
+                        await llm.list_model_info()
+                    except Exception:
+                        pass
+                if not _supports_vision_model(mid):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Active model {mid!r} does not advertise vision capability for Mirror Pass",
+                    )
+            chunks: list[str] = []
+            async for ev in llm.stream_turn(
+                system_prompt=AVATAR_MIRROR_SYSTEM,
+                messages=[{"role": "user", "content": build_avatar_mirror_prompt(character_name)}],
+                image_b64=aligned_b64,
+                model=mid if mid != "default" else None,
+                max_tokens=160,
+                temperature=0.2,
+                thinking_enabled=False,
+                request_id=f"th-mirror-{uuid.uuid4().hex[:8]}",
+            ):
+                if ev.kind == "text" and ev.text:
+                    chunks.append(ev.text)
+            summary = " ".join("".join(chunks).split()).strip()
+            if not summary:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Mirror Pass returned an empty appearance description",
+                )
+
+        repo.upsert_derived_cache(
+            cache_key,
+            source_blob_sha256=portrait_sha,
+            backend_id="heylook_mirror",
+            backend_version=mid,
+            external_ref=summary,
+            meta={
+                "appearance_summary": summary,
+                "width": w,
+                "height": h,
+                "est_tokens": est_tokens,
+            },
+        )
+        return summary, False, mid
 
     def _request_profile(request: Request) -> dict[str, Any]:
         return getattr(request.state, "profile", None) or auth_resolver.resolve_profile(request)
@@ -985,6 +1180,11 @@ def create_orchestrator_app(
             applied = apply_runtime_profile(config, profile)
             runtime_state["profile"] = profile
             runtime_state["auto_applied"].update(applied)
+            geom = _active_vision_geometry(model_id)
+            for sess in list(active_sessions.values()):
+                mgr = sess.get("manager")
+                if mgr is not None and hasattr(mgr, "set_vision_geometry"):
+                    mgr.set_vision_geometry(geom)
             await _broadcast(
                 {
                     "type": "model_ready",
@@ -992,6 +1192,10 @@ def create_orchestrator_app(
                     "loaded_now": loaded_now,
                     "elapsed_ms": round(elapsed_ms, 1),
                     "vision_max_edge": config.orchestrator.vision_max_edge,
+                    "vision_patch_align_px": geom.patch_align_px,
+                    "vision_min_pixels": geom.min_pixels,
+                    "supports_system_media": geom.supports_system_media,
+                    "supports_video": geom.supports_video,
                     "reasoning_effort": config.heylook.reasoning_effort,
                 }
             )
@@ -1133,6 +1337,11 @@ def create_orchestrator_app(
                 except asyncio.CancelledError:
                     pass
         await webrtc.aclose()
+        if shared_vision_embedder is not None:
+            try:
+                await shared_vision_embedder.aclose()
+            except Exception as exc:
+                logger.debug("shared_vision_embedder.aclose failed: %s", exc)
         await llm.aclose()
         await clients["stt"].aclose()
         await clients["tts"].aclose()
@@ -1199,6 +1408,15 @@ def create_orchestrator_app(
             },
             "thinking_enabled": config.heylook.thinking_enabled,
             "vision_max_edge": config.orchestrator.vision_max_edge,
+            "vision": {
+                "classifier_backend": (
+                    shared_vision_embedder.backend_name
+                    if shared_vision_embedder is not None
+                    else "pixel_diff"
+                ),
+                "avatar_awareness_mode": config.vision.avatar_awareness_mode,
+                "geometry": _active_vision_geometry().to_dict(),
+            },
             "loading_model": runtime_state.get("loading_model"),
             "drift_reasons": prof.drift_reasons if prof is not None else [],
             "profile_error": runtime_state.get("profile_error"),
@@ -1216,6 +1434,7 @@ def create_orchestrator_app(
         chat_rows: list[dict[str, Any]] = []
         tts_rows: list[dict[str, Any]] = []
         stt_rows: list[dict[str, Any]] = []
+        embedding_rows: list[dict[str, Any]] = []
         if hasattr(llm, "list_model_info"):
             infos = await llm.list_model_info()
             for m in infos:
@@ -1226,6 +1445,12 @@ def create_orchestrator_app(
                             "provider": m.provider,
                             "capabilities": sorted(m.capabilities),
                             "supports_vision": m.supports_vision,
+                            "supports_system_media": m.supports_system_media,
+                            "supports_video": m.supports_video,
+                            "vision_patch_align_px": m.vision_patch_align_px,
+                            "vision_min_pixels": m.vision_min_pixels,
+                            "vision_native_grid_px": m.vision_native_grid_px,
+                            "vision_temporal_patch_size": m.vision_temporal_patch_size,
                             "supports_thinking": m.supports_thinking,
                             "supports_thinking_budget": m.supports_thinking_budget,
                             "supports_reasoning_effort": m.supports_reasoning_effort,
@@ -1266,6 +1491,19 @@ def create_orchestrator_app(
                             "resident": m.id in resident,
                         }
                     )
+                if m.supports_embedding:
+                    embedding_rows.append(
+                        {
+                            "id": m.id,
+                            "provider": m.provider,
+                            "runtime": m.engine_runtime,
+                            "compute": m.embedding_compute,
+                            "is_ane_embedding": m.is_ane_embedding,
+                            "modalities": sorted(m.embedding_modalities),
+                            "prompts": sorted(m.embedding_prompts),
+                            "resident": m.id in resident,
+                        }
+                    )
         else:
             chat_rows = [{"id": mid, "resident": mid in resident} for mid in await llm.list_models()]
         return {
@@ -1277,6 +1515,7 @@ def create_orchestrator_app(
             "models": chat_rows,
             "tts_models": tts_rows,
             "stt_models": stt_rows,
+            "embedding_models": embedding_rows,
         }
 
     @app.get("/api/profile")
@@ -1724,6 +1963,13 @@ def create_orchestrator_app(
             portrait_sha = blobs.put_bytes(
                 raw, kind="portrait", mime_type=mime, ext=_ext_for_mime(mime)
             )
+        init_extras: dict[str, Any] = {}
+        if req.dumb_mode:
+            init_extras["dumb_mode"] = True
+        if req.appearance_summary.strip():
+            init_extras["appearance_summary"] = req.appearance_summary.strip()
+        if not req.show_own_portrait:
+            init_extras["show_own_portrait"] = False
         created = repo.create_character(
             name=req.name,
             system_prompt=req.system_prompt,
@@ -1742,7 +1988,7 @@ def create_orchestrator_app(
             speech_pitch_semitones=req.speech_pitch_semitones,
             voice_fx_preset=req.voice_fx_preset,
             starter_hooks=req.starter_hooks,
-            extras={"dumb_mode": True} if req.dumb_mode else {},
+            extras=init_extras,
             raw_idea_text=req.raw_idea_text,
             change_note=req.change_note,
             character_id=char_id,
@@ -2135,10 +2381,26 @@ def create_orchestrator_app(
         caller = _request_profile(request)
         updates = req.model_dump(
             exclude_none=True,
-            exclude={"row_version", "change_note", "portrait_b64", "full_frame_sha256", "portrait_crop", "dumb_mode"},
+            exclude={
+                "row_version",
+                "change_note",
+                "portrait_b64",
+                "full_frame_sha256",
+                "portrait_crop",
+                "dumb_mode",
+                "appearance_summary",
+                "show_own_portrait",
+            },
         )
+        extras_patch: dict[str, Any] = {}
         if req.dumb_mode is not None:
-            updates["extras"] = {"dumb_mode": bool(req.dumb_mode)}
+            extras_patch["dumb_mode"] = bool(req.dumb_mode)
+        if req.appearance_summary is not None:
+            extras_patch["appearance_summary"] = req.appearance_summary.strip()
+        if req.show_own_portrait is not None:
+            extras_patch["show_own_portrait"] = bool(req.show_own_portrait)
+        if extras_patch:
+            updates["extras"] = extras_patch
         existing_ver = existing.get("active_version") or {}
         prev_prompt = str(existing_ver.get("system_prompt") or "")
         prev_synced_sha = str(existing.get("heylook_preset_synced_sha256") or "").strip()
@@ -2795,6 +3057,84 @@ def create_orchestrator_app(
         await _sync_live_sessions_for_character(char["id"])
         return updated
 
+    @app.post("/api/characters/{character_id}/mirror")
+    async def mirror_character_portrait(
+        character_id: str,
+        request: Request,
+        req: CharacterMirrorRequest | None = None,
+    ) -> dict[str, Any]:
+        body = req or CharacterMirrorRequest()
+        char = repo.get_character(character_id)
+        if char is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        cur_ver = char.get("active_version") or {}
+        try:
+            resolved = _resolve_portrait_bytes(
+                body.portrait_b64,
+                body.portrait_sha256 or cur_ver.get("primary_portrait_sha256"),
+            )
+        except ValueError as exc:
+            status = 413 if "exceeds maximum" in str(exc) else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        if resolved is None:
+            raise HTTPException(status_code=400, detail="Character has no portrait to inspect")
+        raw_bytes, portrait_sha = resolved
+        char_name = body.character_name.strip() or str(cur_ver.get("name") or char.get("display_name") or "")
+        summary, was_cached, model_used = await _get_or_compute_mirror_description(
+            raw_bytes,
+            portrait_sha,
+            character_name=char_name,
+            force=body.force,
+        )
+        saved = False
+        updated_char: dict[str, Any] | None = None
+        if body.save:
+            if char.get("is_builtin"):
+                _require_admin(request, "Built-in characters can only be edited by admins")
+            try:
+                updated_char = repo.patch_character(
+                    char["id"],
+                    row_version=int(body.row_version if body.row_version is not None else char["row_version"]),
+                    updates={"extras": {"appearance_summary": summary}},
+                    change_note="Updated appearance summary via Mirror Pass",
+                )
+                saved = True
+                await _sync_live_sessions_for_character(char["id"])
+            except ConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "appearance_summary": summary,
+            "cached": was_cached,
+            "portrait_sha256": portrait_sha,
+            "model": model_used,
+            "saved": saved,
+            "character": updated_char,
+        }
+
+    @app.post("/api/workshop/mirror")
+    async def mirror_workshop_portrait(req: CharacterMirrorRequest) -> dict[str, Any]:
+        try:
+            resolved = _resolve_portrait_bytes(req.portrait_b64, req.portrait_sha256)
+        except ValueError as exc:
+            status = 413 if "exceeds maximum" in str(exc) else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        if resolved is None:
+            raise HTTPException(status_code=400, detail="Provide portrait_b64 or portrait_sha256 to describe")
+        raw_bytes, portrait_sha = resolved
+        summary, was_cached, model_used = await _get_or_compute_mirror_description(
+            raw_bytes,
+            portrait_sha,
+            character_name=req.character_name,
+            force=req.force,
+        )
+        return {
+            "appearance_summary": summary,
+            "cached": was_cached,
+            "portrait_sha256": portrait_sha,
+            "model": model_used,
+            "saved": False,
+        }
+
     @app.post("/api/workshop/draft")
     async def draft_character(req: WorkshopDraftRequest) -> dict[str, Any]:
         idea = req.idea.strip()
@@ -2807,12 +3147,31 @@ def create_orchestrator_app(
         _tts_model, live_speakers, _verified = await _tts_voices_for_mode("custom_voice")
         prompt_speakers = live_speakers if live_speakers else list(KNOWN_TTS_SPEAKER_HINTS.keys())
 
+        active_mid = _active_llm_model_id()
+        aligned_portrait_b64: str | None = None
+        if (req.portrait_b64 or req.portrait_sha256) and _supports_vision_model(active_mid):
+            try:
+                resolved_p = _resolve_portrait_bytes(req.portrait_b64, req.portrait_sha256)
+                if resolved_p is not None:
+                    geom = _active_vision_geometry(active_mid)
+                    aligned_portrait_b64, _pw, _ph, _ptok = prepare_aligned_jpeg_b64(
+                        resolved_p[0],
+                        max_tokens=config.vision.avatar_portrait_max_tokens,
+                        patch_align_px=geom.patch_align_px,
+                        min_pixels=geom.min_pixels,
+                        quality=85,
+                    )
+            except Exception as exc:
+                logger.debug("Workshop draft portrait alignment skipped: %s", exc)
+                aligned_portrait_b64 = None
+
         if effective_mode == "edit":
             draft_prompt = build_character_edit_prompt(
                 idea,
                 current_character=req.current_character or {},
                 available_speakers=prompt_speakers,
                 speech_sample=req.transcript,
+                has_portrait=bool(aligned_portrait_b64),
             )
             preset_key = "character_edit"
             preset_label = "Talking Head System: Character Edit"
@@ -2823,6 +3182,7 @@ def create_orchestrator_app(
                 name_hint=req.current_name,
                 speech_sample=req.transcript,
                 available_speakers=prompt_speakers,
+                has_portrait=bool(aligned_portrait_b64),
             )
             preset_key = "character_draft"
             preset_label = "Talking Head System: Character Draft"
@@ -2850,6 +3210,7 @@ def create_orchestrator_app(
         async for ev in llm.stream_turn(
             system_prompt=draft_system,
             messages=[{"role": "user", "content": draft_prompt}],
+            image_b64=aligned_portrait_b64,
             model=config.heylook.model or None,
             request_id=f"th-draft-{uuid.uuid4().hex[:8]}",
             **draft_stream_kwargs,
@@ -2912,6 +3273,7 @@ def create_orchestrator_app(
             "summary": summary,
             "changed_fields": list(cleaned.keys()),
             "mode": effective_mode,
+            "used_portrait": bool(aligned_portrait_b64),
             "raw_text": raw_text,
         }
 
@@ -3246,6 +3608,12 @@ def create_orchestrator_app(
                 default_persona = default_persona.model_copy(update={"voice": init_voice})
             elif default_persona.voice and default_persona.voice != "default":
                 initial_tts_voice = init_voice
+            if not default_persona.appearance_summary and init_sha:
+                cached_app = _cached_mirror_summary(init_sha)
+                if cached_app:
+                    default_persona = default_persona.model_copy(
+                        update={"appearance_summary": cached_app}
+                    )
 
         session_completed_turns = 0
 
@@ -3296,7 +3664,8 @@ def create_orchestrator_app(
             rows = repo.list_memories(str(char_id), profile_id=str(profile["id"]), active_only=True)
             return [str(r["fact_text"]) for r in rows[:12] if str(r.get("fact_text") or "").strip()]
 
-        vision_observer = SmartVisionObserver()
+        vision_observer = DecisionsVisionObserver(shared_vision_embedder)
+        init_geom = _active_vision_geometry()
         manager = TurnManager(
             llm=llm,
             stt=clients["stt"],
@@ -3335,8 +3704,18 @@ def create_orchestrator_app(
             on_turn_finished=_persist_turn,
             memories_provider=_memories_for_turn,
             on_before_turn_start=dreamer.abort_active,
+            avatar_portrait_b64=initial_portrait_b64,
+            avatar_awareness_mode=config.vision.avatar_awareness_mode,
+            vision_geometry=init_geom,
+            ambient_vision_max_tokens=config.vision.ambient_max_tokens,
+            detail_vision_max_tokens=config.vision.detail_max_tokens,
+            avatar_portrait_max_tokens=config.vision.avatar_portrait_max_tokens,
+            speculative_warm_on_stt=config.vision.speculative_warm_on_stt,
+            allow_video_bursts=config.vision.allow_video_bursts,
+            video_burst_fps=config.vision.video_burst_fps,
         )
         session_vision_max_edge = config.orchestrator.vision_max_edge
+        session_pause_classifier_during_speech = bool(config.vision.pause_classifier_during_speech)
         session_dumb_override: bool | None = None
         session_overrides: dict[str, Any] = {}
 
@@ -3400,6 +3779,15 @@ def create_orchestrator_app(
                 "vision_enabled": manager.vision_enabled,
                 "vision_mode": manager.vision_mode,
                 "vision_max_edge": session_vision_max_edge,
+                "vision_patch_align_px": manager.vision_geometry.patch_align_px,
+                "vision_min_pixels": manager.vision_geometry.min_pixels,
+                "supports_system_media": manager.vision_geometry.supports_system_media,
+                "supports_video": manager.vision_geometry.supports_video,
+                "classifier_backend": vision_observer.active_backend,
+                "classifier_poll_ms": config.vision.classifier_poll_ms,
+                "classifier_max_edge": config.vision.classifier_max_edge,
+                "pause_classifier_during_speech": session_pause_classifier_during_speech,
+                "avatar_awareness_mode": manager.avatar_awareness_mode,
                 "chunking_enabled": manager.chunking_enabled,
                 "first_chunk_min_chars": manager.first_chunk_min_chars,
                 "chunk_min_chars": manager.chunk_min_chars,
@@ -3445,6 +3833,13 @@ def create_orchestrator_app(
             )
 
             new_p_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
+            if not next_persona.appearance_summary and new_p_sha:
+                cached_app = _cached_mirror_summary(new_p_sha, model_id=manager.model)
+                if cached_app:
+                    next_persona = next_persona.model_copy(
+                        update={"appearance_summary": cached_app}
+                    )
+                    manager.set_persona(next_persona)
             if (
                 not session_state.get("custom_portrait_b64")
                 and new_p_sha != session_state.get("portrait_sha256")
@@ -3458,7 +3853,10 @@ def create_orchestrator_app(
                     persona_id=manager.persona.id,
                     portrait_b64=portrait_b64,
                 )
+                manager.set_avatar_portrait(portrait_b64)
                 session_state["portrait_sha256"] = new_p_sha
+            if not manager.history:
+                manager.schedule_system_prewarm()
 
             await _emit_config_updated()
             return True
@@ -3476,6 +3874,13 @@ def create_orchestrator_app(
         cal_target_bytes = 48000
         cal_buf = bytearray()
         banter_task: asyncio.Task[None] | None = None
+        reflex_revert_task: asyncio.Task[None] | None = None
+
+        def _cancel_reflex_revert() -> None:
+            nonlocal reflex_revert_task
+            if reflex_revert_task is not None and not reflex_revert_task.done():
+                reflex_revert_task.cancel()
+            reflex_revert_task = None
 
         async def _cancel_banter() -> None:
             nonlocal banter_task
@@ -3628,6 +4033,7 @@ def create_orchestrator_app(
                     portrait_b64=initial_portrait_b64,
                     show_inpaint_box=manager.show_inpaint_box,
                 )
+                manager.schedule_system_prewarm()
             except Exception as exc:
                 await emit({"type": "error", "message": f"Renderer setup failed: {exc}"})
                 await ws.close()
@@ -3701,6 +4107,7 @@ def create_orchestrator_app(
                                 if raw_p is not None:
                                     portrait_b64 = base64.b64encode(raw_p).decode("ascii")
                         await renderer.configure(persona_id=persona_obj.id, portrait_b64=portrait_b64)
+                        manager.set_avatar_portrait(portrait_b64)
                         await emit(
                             {
                                 "type": "banter_speaker",
@@ -3838,6 +4245,7 @@ def create_orchestrator_app(
                                         persona_id=restored_persona.id,
                                         portrait_b64=restored_portrait_b64,
                                     )
+                                    manager.set_avatar_portrait(restored_portrait_b64)
                                     session_state["portrait_sha256"] = restored_p_sha
                                 except Exception as exc:
                                     logger.warning(
@@ -3929,16 +4337,107 @@ def create_orchestrator_app(
                 elif mtype == "webcam_frame":
                     b64 = msg.get("jpeg_b64") or ""
                     manager.update_webcam_frame(b64)
-                    if (
-                        not manager.is_busy
-                        and not manager.is_speaking_playback()
-                        and (banter_task is None or banter_task.done())
+                    if not manager.vision_enabled or manager.vision_mode == "off":
+                        vision_observer.push_frame(b64)
+                    elif (
+                        session_pause_classifier_during_speech
+                        and manager.is_audio_playing(grace_ms=0)
                     ):
-                        should_trigger, _diff, v_reason = vision_observer.observe_frame(
-                            b64, mode=manager.vision_mode
+                        vision_observer.push_frame(b64)
+                    else:
+                        obs = await vision_observer.process_frame(
+                            b64,
+                            mode=manager.vision_mode,
+                            allow_video=bool(
+                                manager.allow_video_bursts
+                                and manager.vision_geometry.supports_video
+                            ),
                         )
-                        if should_trigger:
-                            await manager.start_proactive_vision_turn(reason=v_reason)
+                        vad.set_pause_scale(obs.vad_pause_scale)
+                        if obs.snapshot:
+                            await emit({"type": "vision_cues", **obs.snapshot})
+                        if (
+                            obs.reflex_pose_hint
+                            and not manager.is_busy
+                            and not manager.is_speaking_playback()
+                            and session_state.get("character_id")
+                            and not session_state.get("custom_portrait_b64")
+                        ):
+                            cur_char = repo.get_character(str(session_state["character_id"]))
+                            poses = (cur_char or {}).get("poses") or []
+                            match_pose = next(
+                                (
+                                    p
+                                    for p in poses
+                                    if str(p.get("pose_key") or "").lower()
+                                    == obs.reflex_pose_hint.lower()
+                                    and str(p.get("pose_key") or "").lower()
+                                    not in ("default", "full_frame")
+                                ),
+                                None,
+                            )
+                            if match_pose and match_pose.get("blob_sha256"):
+                                pose_bytes = blobs.read_bytes(str(match_pose["blob_sha256"]))
+                                if pose_bytes is not None:
+                                    _cancel_reflex_revert()
+                                    expected_char_id = session_state.get("character_id")
+                                    default_p_sha = session_state.get("portrait_sha256")
+                                    await renderer.configure(
+                                        persona_id=manager.persona.id,
+                                        portrait_b64=base64.b64encode(pose_bytes).decode("ascii"),
+                                    )
+
+                                    async def _revert_reflex_pose(
+                                        char_id_snap: Any = expected_char_id,
+                                        sha_snap: Any = default_p_sha,
+                                    ) -> None:
+                                        try:
+                                            await asyncio.sleep(2.5)
+                                            if (
+                                                disconnected
+                                                or session_state.get("character_id") != char_id_snap
+                                                or session_state.get("custom_portrait_b64")
+                                            ):
+                                                return
+                                            def_b64 = None
+                                            if sha_snap:
+                                                raw_def = blobs.read_bytes(str(sha_snap))
+                                                if raw_def is not None:
+                                                    def_b64 = base64.b64encode(raw_def).decode("ascii")
+                                            await renderer.configure(
+                                                persona_id=manager.persona.id,
+                                                portrait_b64=def_b64,
+                                            )
+                                        except asyncio.CancelledError:
+                                            return
+                                        except Exception as exc:
+                                            logger.debug("Reflex pose revert failed: %s", exc)
+
+                                    reflex_revert_task = asyncio.create_task(_revert_reflex_pose())
+                        if (
+                            obs.should_trigger_proactive
+                            and not manager.is_busy
+                            and not manager.is_speaking_playback()
+                            and (banter_task is None or banter_task.done())
+                        ):
+                            await manager.start_proactive_vision_turn(
+                                reason=obs.proactive_reason,
+                                cues=obs.proactive_cues,
+                                escalate_media=obs.escalate_media,
+                            )
+
+                elif mtype == "show_and_tell":
+                    b64 = msg.get("jpeg_b64") or ""
+                    prompt_text = str(msg.get("text") or "").strip()
+                    if not manager.vision_enabled:
+                        manager.vision_enabled = True
+                        if manager.vision_mode == "off":
+                            manager.vision_mode = "smart_kv"
+                    await _cancel_banter()
+                    await manager.start_show_and_tell_turn(
+                        jpeg_b64=b64 or None,
+                        prompt_text=prompt_text,
+                    )
 
                 elif mtype == "abort":
                     await _cancel_banter()
@@ -4032,9 +4531,20 @@ def create_orchestrator_app(
                                 manager.vision_mode = "smart_kv"
                             elif not manager.vision_enabled and "vision_mode" not in msg:
                                 manager.vision_mode = "off"
+                            if not manager.vision_enabled:
+                                vad.set_pause_scale(1.0)
                             repo.update_session(
                                 session_id,
                                 vision_mode=manager.vision_mode,
+                            )
+                        if "avatar_awareness_mode" in msg:
+                            req_aa = str(msg["avatar_awareness_mode"] or "auto").strip().lower()
+                            if req_aa not in ("auto", "system_media", "turn0_prefill", "mirror_pass", "off"):
+                                raise ValueError(f"Unsupported avatar_awareness_mode: {req_aa}")
+                            manager.avatar_awareness_mode = req_aa
+                        if "pause_classifier_during_speech" in msg:
+                            session_pause_classifier_during_speech = bool(
+                                msg["pause_classifier_during_speech"]
                             )
                         if "vision_max_edge" in msg:
                             edge = _parse_opt_int(msg["vision_max_edge"], lo=128, hi=2048)
@@ -4080,6 +4590,7 @@ def create_orchestrator_app(
                             manager.dynamic_emotion_instruct = bool(msg["dynamic_emotion_instruct"])
                         char_lookup = msg.get("character_id") or msg.get("persona_id")
                         if char_lookup:
+                            _cancel_reflex_revert()
                             await _cancel_banter()
                             session_overrides.clear()
                             session_state["custom_portrait_b64"] = None
@@ -4116,6 +4627,14 @@ def create_orchestrator_app(
                                         active_tts_model=manager.tts_model or "",
                                     )
                                     p_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
+                                    if not manager.persona.appearance_summary and p_sha:
+                                        cached_app = _cached_mirror_summary(p_sha, model_id=manager.model)
+                                        if cached_app:
+                                            manager.set_persona(
+                                                manager.persona.model_copy(
+                                                    update={"appearance_summary": cached_app}
+                                                )
+                                            )
                                     portrait_b64 = None
                                     if p_sha:
                                         raw_p = blobs.read_bytes(p_sha)
@@ -4125,16 +4644,20 @@ def create_orchestrator_app(
                                         persona_id=manager.persona.id,
                                         portrait_b64=portrait_b64,
                                     )
+                                    manager.set_avatar_portrait(portrait_b64)
                                     session_state["portrait_sha256"] = p_sha
+                                    manager.schedule_system_prewarm()
                             elif str(char_lookup) in DEFAULT_PERSONAS:
                                 fallback_p = DEFAULT_PERSONAS[str(char_lookup)]
                                 session_state["character_id"] = fallback_p.id
                                 session_state["character_version_id"] = None
                                 session_state["portrait_sha256"] = None
                                 manager.set_persona(fallback_p)
+                                manager.set_avatar_portrait(None)
                                 if "dumb_mode" not in msg:
                                     manager.dumb_mode = bool(fallback_p.dumb_mode or session_dumb_override)
                                 await renderer.configure(persona_id=manager.persona.id)
+                                manager.schedule_system_prewarm()
                         if "system_prompt" in msg and isinstance(msg["system_prompt"], str):
                             session_overrides["system_prompt"] = msg["system_prompt"]
                             updated = manager.persona.model_copy(
@@ -4235,9 +4758,11 @@ def create_orchestrator_app(
                                         manager.tts_voice = "default"
                                         session_overrides.pop("tts_voice", None)
                         if "portrait_b64" in msg and isinstance(msg["portrait_b64"], str) and msg["portrait_b64"].strip():
+                            _cancel_reflex_revert()
                             raw_p, _ = _decode_data_url(msg["portrait_b64"])
                             custom_b64 = base64.b64encode(raw_p).decode("ascii")
                             await renderer.configure(portrait_b64=custom_b64)
+                            manager.set_avatar_portrait(custom_b64)
                             session_state["custom_portrait_b64"] = custom_b64
                         if (
                             "model" in msg
@@ -4275,6 +4800,9 @@ def create_orchestrator_app(
                                             session_vision_max_edge = (
                                                 sw_prof.recommended_vision_max_edge
                                             )
+                                        sw_geom = _active_vision_geometry(new_model)
+                                        manager.set_vision_geometry(sw_geom)
+                                        manager.schedule_system_prewarm()
                                         await emit(
                                             {
                                                 "type": "model_ready",
@@ -4283,6 +4811,10 @@ def create_orchestrator_app(
                                                 "loaded_now": loaded_now,
                                                 "elapsed_ms": round(elapsed_ms, 1),
                                                 "vision_max_edge": session_vision_max_edge,
+                                                "vision_patch_align_px": sw_geom.patch_align_px,
+                                                "vision_min_pixels": sw_geom.min_pixels,
+                                                "supports_system_media": sw_geom.supports_system_media,
+                                                "supports_video": sw_geom.supports_video,
                                                 "reasoning_effort": manager.reasoning_effort,
                                             }
                                         )
@@ -4300,6 +4832,7 @@ def create_orchestrator_app(
             pass
         finally:
             disconnected = True
+            _cancel_reflex_revert()
             active_sessions.pop(session_id, None)
             manager.set_media_bridge(None)
             await _cancel_banter()

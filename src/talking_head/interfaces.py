@@ -39,12 +39,25 @@ class VisionDecision:
         self,
         *,
         attach_image_b64: str | None = None,
+        attach_video_frames_b64: list[str] | None = None,
+        attach_video_fps: float = 2.0,
         visual_summary: str = "",
         reason: str = "",
+        media_tier: str = "none",
+        cues: list[str] | dict[str, Any] | None = None,
     ) -> None:
         self.attach_image_b64 = attach_image_b64
+        self.attach_video_frames_b64 = list(attach_video_frames_b64) if attach_video_frames_b64 else None
+        self.attach_video_fps = float(attach_video_fps)
         self.visual_summary = visual_summary
         self.reason = reason
+        self.media_tier = media_tier
+        if isinstance(cues, dict):
+            self.cues: list[str] = [str(k) for k, v in cues.items() if v]
+        elif cues:
+            self.cues = [str(c).strip() for c in cues if str(c).strip()]
+        else:
+            self.cues = []
 
 
 class VisionObserver(Protocol):

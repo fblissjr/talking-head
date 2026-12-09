@@ -12,6 +12,15 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
   let currentConfig = {};
   let forceNextConfigSync = false;
   let visionMaxEdge = 512;
+  let visionGeometry = {
+    patchAlignPx: 32,
+    minPixels: 65536,
+    supportsSystemMedia: false,
+    supportsVideo: false,
+    classifierPollMs: 400,
+    classifierMaxEdge: 384,
+    classifierBackend: "pixel_diff",
+  };
   const traceBuffer = [];
 
   function logEvent(msg) {
@@ -49,14 +58,132 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     if (m.llm_cache_outcome) {
       const tok = m.llm_cache_read_tokens != null ? ` (${m.llm_cache_read_tokens} tok)` : "";
       const cause = m.llm_cache_cause ? ` · ${m.llm_cache_cause}` : "";
-      els.chipCache.textContent = `${m.llm_cache_outcome}${tok}${cause}`;
+      const vhit =
+        m.vision_cached != null && m.vision_total != null && m.vision_total > 0
+          ? ` · v-hit ${m.vision_cached}/${m.vision_total}`
+          : "";
+      els.chipCache.textContent = `${m.llm_cache_outcome}${tok}${cause}${vhit}`;
     } else if (m.llm_cache_read_tokens != null) {
       els.chipCache.textContent = `${m.llm_cache_read_tokens} tok`;
     } else {
       els.chipCache.textContent = "--";
     }
+    if (els.chipVisionTier) {
+      const tier = m.vision_media_tier && m.vision_media_tier !== "none" ? m.vision_media_tier : "--";
+      els.chipVisionTier.textContent = tier;
+    }
     els.chipRenderMs.textContent = m.renderer_avg_frame_ms != null ? `${m.renderer_avg_frame_ms} ms` : "--";
     els.chipVram.textContent = m.renderer_vram_mb != null ? `${Math.round(m.renderer_vram_mb)} MiB` : "CPU/mock";
+  }
+
+  function updateVisionGeometry(msg) {
+    if (!msg) return;
+    if (msg.vision_patch_align_px != null) {
+      visionGeometry.patchAlignPx = Number(msg.vision_patch_align_px) || 32;
+    }
+    if (msg.vision_min_pixels != null) {
+      visionGeometry.minPixels = Number(msg.vision_min_pixels) || 65536;
+    }
+    if (msg.supports_system_media != null) {
+      visionGeometry.supportsSystemMedia = !!msg.supports_system_media;
+    }
+    if (msg.supports_video != null) {
+      visionGeometry.supportsVideo = !!msg.supports_video;
+    }
+    if (msg.classifier_poll_ms != null) {
+      visionGeometry.classifierPollMs = Number(msg.classifier_poll_ms) || 400;
+    }
+    if (msg.classifier_max_edge != null) {
+      visionGeometry.classifierMaxEdge = Number(msg.classifier_max_edge) || 384;
+    }
+    if (msg.classifier_backend != null) {
+      visionGeometry.classifierBackend = String(msg.classifier_backend || "pixel_diff");
+    }
+    if (els.vdGeom) {
+      const sysLabel = visionGeometry.supportsSystemMedia ? "sys-media: on" : "sys-media: off";
+      const vidLabel = visionGeometry.supportsVideo ? "video: on" : "video: off";
+      els.vdGeom.textContent = `${visionGeometry.patchAlignPx}px grid · ${sysLabel} · ${vidLabel} · ${visionGeometry.classifierBackend}`;
+    }
+  }
+
+  function renderVisionDecisions(msg) {
+    if (!els.vdBars || !els.vdBackend) return;
+    if (!msg || !msg.ready) {
+      els.vdBackend.textContent = (msg && msg.backend) || "idle";
+      return;
+    }
+    const msPart = msg.embed_ms != null ? ` · ${msg.embed_ms} ms` : "";
+    const deltaPart = msg.scene_delta != null ? ` · Δ ${Number(msg.scene_delta).toFixed(2)}` : "";
+    const retryPart = msg.retry_in_s != null ? ` (retry ${msg.retry_in_s}s)` : "";
+    els.vdBackend.textContent = `${msg.backend || "tier1"}${msPart}${deltaPart}${retryPart}`;
+    if (els.vdGeom && msg.disabled_reason) {
+      els.vdGeom.textContent = `fallback: ${String(msg.disabled_reason).slice(0, 96)}`;
+      els.vdGeom.title = String(msg.disabled_reason);
+    }
+
+    const rows = [];
+    const choices = msg.choices || {};
+    Object.entries(choices).forEach(([name, info]) => {
+      if (!info || !info.top) return;
+      rows.push({
+        label: `${name}: ${info.top}`,
+        prob: Number(info.confidence) || 0,
+        valText: `${Math.round((Number(info.confidence) || 0) * 100)}%`,
+        title: Object.entries(info.probs || {})
+          .map(([k, v]) => `${k}=${Math.round(Number(v) * 100)}%`)
+          .join(" · "),
+        active: name !== "presence" ? info.top !== "neutral" && info.top !== "at_camera" && Number(info.confidence) >= 0.6 : info.top !== "present",
+      });
+    });
+    const binaries = msg.binaries || {};
+    Object.entries(binaries).forEach(([name, info]) => {
+      if (!info) return;
+      const prob = Number(info.prob) || 0;
+      const hasMargin = info.margin != null && Number.isFinite(Number(info.margin));
+      const mVal = hasMargin ? Number(info.margin) : 0;
+      const mStr = hasMargin ? ` ${mVal >= 0 ? "+" : ""}${mVal.toFixed(3)}` : "";
+      rows.push({
+        label: name.replaceAll("_", " "),
+        prob,
+        valText: `${Math.round(prob * 100)}%${mStr}`,
+        title: `prob=${prob.toFixed(3)}${hasMargin ? ` · margin=${mVal.toFixed(4)}` : ""} · active=${!!info.active}`,
+        active: !!info.active,
+      });
+    });
+    const scores = msg.scores || {};
+    if (scores.engagement != null) {
+      const eng = Number(scores.engagement);
+      rows.push({
+        label: `engagement (${eng.toFixed(1)}/5)`,
+        prob: Math.max(0, Math.min(1, (eng - 1) / 4)),
+        valText: `${eng.toFixed(1)}/5`,
+        title: `engagement score ${eng.toFixed(2)} / 5.0`,
+        active: eng >= 4.0,
+      });
+    }
+
+    els.vdBars.innerHTML = "";
+    rows.forEach((r) => {
+      const row = document.createElement("div");
+      row.className = "vd-row";
+      if (r.title) row.title = r.title;
+      const lbl = document.createElement("span");
+      lbl.className = "vd-label";
+      lbl.textContent = r.label;
+      const track = document.createElement("div");
+      track.className = "vd-track";
+      const fill = document.createElement("div");
+      fill.className = "vd-fill" + (r.active ? " active" : "");
+      fill.style.width = `${Math.max(2, Math.min(100, r.prob * 100)).toFixed(0)}%`;
+      track.appendChild(fill);
+      const val = document.createElement("span");
+      val.className = "vd-val mono";
+      val.textContent = r.valText;
+      row.appendChild(lbl);
+      row.appendChild(track);
+      row.appendChild(val);
+      els.vdBars.appendChild(row);
+    });
   }
 
   function findActiveLlmInfo() {
@@ -267,6 +394,13 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     if (msg.vision_mode != null && els.visionModeSelect) {
       els.visionModeSelect.value = msg.vision_mode;
     }
+    if (msg.avatar_awareness_mode != null && els.avatarAwarenessSelect) {
+      els.avatarAwarenessSelect.value = msg.avatar_awareness_mode;
+    }
+    if (msg.pause_classifier_during_speech != null && els.pauseVisionSpeechToggle) {
+      els.pauseVisionSpeechToggle.checked = !!msg.pause_classifier_during_speech;
+    }
+    updateVisionGeometry(msg);
     if (msg.chunking_enabled != null) els.chunkingToggle.checked = !!msg.chunking_enabled;
     if (msg.show_inpaint_box != null) els.inpaintBoxToggle.checked = !!msg.show_inpaint_box;
     if (msg.vision_max_edge != null) {
@@ -559,6 +693,22 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
         }
       });
     }
+    if (els.avatarAwarenessSelect) {
+      els.avatarAwarenessSelect.addEventListener("change", () => {
+        sendJson({
+          type: "set_config",
+          avatar_awareness_mode: els.avatarAwarenessSelect.value || "auto",
+        });
+      });
+    }
+    if (els.pauseVisionSpeechToggle) {
+      els.pauseVisionSpeechToggle.addEventListener("change", () => {
+        sendJson({
+          type: "set_config",
+          pause_classifier_during_speech: els.pauseVisionSpeechToggle.checked,
+        });
+      });
+    }
     els.inpaintBoxToggle.addEventListener("change", () => {
       sendJson({ type: "set_config", show_inpaint_box: els.inpaintBoxToggle.checked });
     });
@@ -638,6 +788,9 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     refreshSystemPresets,
     refreshTelemetryHistory,
     bindEvents,
+    renderVisionDecisions,
+    updateVisionGeometry,
+    getVisionGeometry: () => ({ ...visionGeometry }),
     getVisionMaxEdge: () => visionMaxEdge,
     setVisionMaxEdge: (v) => {
       visionMaxEdge = Number(v) || 512;

@@ -115,6 +115,38 @@ MEMORY_HEADER = (
     "relevant; do not recite it."
 )
 
+AVATAR_APPEARANCE_HEADER = (
+    "What you look like on this video call (use naturally if the caller mentions or asks "
+    "about your look; otherwise do not describe yourself unprompted):"
+)
+
+AVATAR_MIRROR_SYSTEM = """\
+You write brief, factual self-descriptions for a video-call avatar looking at its own portrait. \
+Describe ONLY what is clearly visible in the portrait in 2 short plain sentences (second-person \
+"You ..."): clothing, notable accessories (hat, scarf, glasses, jewelry), hair/facial hair, \
+overall style/vibe, and visible background if distinctive. No bullet lists, no speculation, no \
+mentions of being an image or an AI.\
+"""
+
+
+def build_avatar_mirror_prompt(character_name: str = "") -> str:
+    """User prompt asking the VLM to distill a character's portrait into a short appearance note."""
+    who = f" ({character_name.strip()})" if character_name.strip() else ""
+    return (
+        f"Describe what this video-call character{who} visibly looks like and is wearing, "
+        "in 2 concise sentences addressed to them as 'You ...'."
+    )
+
+
+def build_avatar_portrait_label(character_name: str = "") -> str:
+    """Short text label paired with the avatar's own portrait in system media or Turn-0 bootstrap."""
+    who = f" as {character_name.strip()}" if character_name.strip() else ""
+    return (
+        f"This image shows your own appearance{who} on this video call. "
+        "Stay consistent with what you are wearing and how you look if the caller brings it up; "
+        "otherwise do not describe yourself unprompted."
+    )
+
 
 def build_voice_call_rules(*, expressive_voice: bool = False) -> str:
     """Return shared live-call rules, optionally carving out the opening mood tag."""
@@ -264,6 +296,7 @@ def build_system_prompt(
     camera_on: bool = False,
     dumb_mode: bool = False,
     expressive_voice: bool = False,
+    avatar_appearance: str = "",
 ) -> str:
     """Assemble the layered system prompt for one live turn.
 
@@ -271,6 +304,9 @@ def build_system_prompt(
     are unchanged, which keeps the LLM's prompt-prefix cache valid across a call.
     """
     parts = [character_sheet.strip()]
+    clean_appearance = (avatar_appearance or "").strip()
+    if clean_appearance:
+        parts.append(f"{AVATAR_APPEARANCE_HEADER}\n{clean_appearance}")
     if dumb_mode:
         parts.append(DUMB_AI_MODE_RULES)
     parts.append(build_voice_call_rules(expressive_voice=expressive_voice))
@@ -389,14 +425,20 @@ You sound like this:
 PROACTIVE_PASS_TOKEN = "[PASS]"
 
 
-def build_proactive_cue(reason: str) -> str:
+def build_proactive_cue(reason: str, *, visual_cues: str | Iterable[str] = "") -> str:
     """User-role cue for a turn the character may take when the camera view changes."""
+    if isinstance(visual_cues, str):
+        clean_cues = visual_cues.strip()
+    else:
+        clean_cues = ", ".join(str(c).strip() for c in visual_cues if str(c).strip())
+    cues_note = f" Visual cues detected: {clean_cues}." if clean_cues else ""
     return (
-        f"[The caller has not said anything. Their camera view just changed ({reason}). "
+        f"[The caller has not said anything. Their camera view just changed ({reason}).{cues_note} "
         "If you can clearly see something new that the caller would enjoy you noticing, such "
-        "as something they are holding up to show you or someone arriving, say one short "
-        "friendly sentence about it. Do not comment on how anyone looks. If there is nothing "
-        f"like that, reply with exactly {PROACTIVE_PASS_TOKEN} and nothing else.]"
+        "as waving, giving a thumbs up, something they are holding up to show you, a pet, or "
+        "someone arriving, say one short friendly sentence about it. Do not comment on how "
+        f"anyone looks. If there is nothing like that, reply with exactly {PROACTIVE_PASS_TOKEN} "
+        "and nothing else.]"
     )
 
 
@@ -515,6 +557,7 @@ def build_character_draft_prompt(
     name_hint: str = "",
     speech_sample: str = "",
     available_speakers: Iterable[str] = (),
+    has_portrait: bool = False,
 ) -> str:
     """User message asking the model for a tagged character draft (parsed by `parse_cocreator_tags`)."""
     parts = [
@@ -522,6 +565,12 @@ def build_character_draft_prompt(
         "",
         f"<idea>{idea.strip()}</idea>",
     ]
+    if has_portrait:
+        parts.append(
+            "The attached portrait shows what this character visibly looks like on video calls; "
+            "weave any fun, distinctive outfit, accessory, or visual vibe naturally into their "
+            "character sheet without over-describing it."
+        )
     if name_hint.strip():
         parts.append(f"<name_hint>{name_hint.strip()}</name_hint>")
     if speech_sample.strip():
@@ -566,6 +615,7 @@ def build_character_edit_prompt(
     current_character: dict[str, Any],
     available_speakers: Iterable[str] = (),
     speech_sample: str = "",
+    has_portrait: bool = False,
 ) -> str:
     """User message asking for minimal-delta XML edits to an existing character & its voice/delivery."""
     cur = current_character or {}
@@ -601,6 +651,11 @@ def build_character_edit_prompt(
             "",
             "Speech sample on file:",
             f"<speech_sample>{speech_sample.strip()}</speech_sample>",
+        ]
+    if has_portrait:
+        lines += [
+            "",
+            "The attached portrait shows this character's current visual appearance on video calls.",
         ]
     speaker_lines = format_speaker_catalog_for_prompt(available_speakers)
     if speaker_lines:

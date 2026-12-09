@@ -1,0 +1,172 @@
+"""Vision-tower geometry helpers for patch-exact image and video-frame sizing.
+
+Avoids server-side double resampling on dynamic-resolution VLMs such as Qwen4
+(`patch_size=16`, `merge_size=2` -> `32 px` grid, `min_pixels=65536` = 64 tokens,
+`temporal_patch_size=2`) and Gemma 4 (`48 px` grid).
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import math
+from dataclasses import dataclass
+from typing import Any
+
+from PIL import Image, ImageOps
+
+
+@dataclass(frozen=True)
+class VisionGeometry:
+    """Derived or default patch-alignment geometry for the active VLM."""
+
+    patch_align_px: int = 32
+    min_pixels: int = 65536
+    max_pixels: int = 16777216
+    native_grid_px: int = 768
+    temporal_patch_size: int = 2
+    supports_system_media: bool = False
+    supports_video: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "patch_align_px": self.patch_align_px,
+            "min_pixels": self.min_pixels,
+            "max_pixels": self.max_pixels,
+            "native_grid_px": self.native_grid_px,
+            "temporal_patch_size": self.temporal_patch_size,
+            "supports_system_media": self.supports_system_media,
+            "supports_video": self.supports_video,
+        }
+
+
+def estimate_vision_tokens(width: int, height: int, *, patch_align_px: int = 32) -> int:
+    """Estimate spatial vision tokens for one image snapped to `patch_align_px`."""
+    align = max(1, int(patch_align_px))
+    gw = max(1, round(max(1, int(width)) / align))
+    gh = max(1, round(max(1, int(height)) / align))
+    return gw * gh
+
+
+def snap_dimensions_for_vision(
+    width: int,
+    height: int,
+    *,
+    max_tokens: int = 260,
+    patch_align_px: int = 32,
+    min_pixels: int = 65536,
+    max_edge: int | None = None,
+) -> tuple[int, int, int]:
+    """Return `(target_w, target_h, est_tokens)` aligned to exact multiples of `patch_align_px`.
+
+    Preserves the source aspect ratio, enforces the VLM's `min_pixels` floor (so the
+    server's image processor never upscales and blurs tiny inputs), stays within
+    `max_tokens` and optional `max_edge`, and never requires a second resample on the server.
+    """
+    src_w = max(1, int(width))
+    src_h = max(1, int(height))
+    align = max(1, int(patch_align_px))
+    token_budget = max(1, int(max_tokens))
+    pixel_floor = max(align * align, int(min_pixels))
+
+    # Start from the tightest scale constraint: never upscale above source unless needed for min_pixels.
+    target_area = min(src_w * src_h, token_budget * align * align)
+    if target_area < pixel_floor:
+        target_area = min(pixel_floor, max(pixel_floor, token_budget * align * align))
+
+    scale = math.sqrt(target_area / float(src_w * src_h))
+    if max_edge is not None and max_edge > 0:
+        edge_cap = max(align, (int(max_edge) // align) * align)
+        scale = min(scale, edge_cap / float(max(src_w, src_h)))
+
+    gw = max(1, round((src_w * scale) / align))
+    gh = max(1, round((src_h * scale) / align))
+
+    if max_edge is not None and max_edge > 0:
+        max_grid = max(1, int(max_edge) // align)
+        gw = min(gw, max_grid)
+        gh = min(gh, max_grid)
+
+    # Trim grid down until within token_budget, preferring the axis that stays closest to aspect.
+    aspect = src_w / float(src_h)
+    while gw * gh > token_budget and (gw > 1 or gh > 1):
+        if gw == 1:
+            gh -= 1
+        elif gh == 1:
+            gw -= 1
+        else:
+            err_w = abs(((gw - 1) / float(gh)) - aspect)
+            err_h = abs((gw / float(gh - 1)) - aspect)
+            if err_w <= err_h:
+                gw -= 1
+            else:
+                gh -= 1
+
+    # Honor min_pixels floor if the token budget allows it (avoid server-side upscaling).
+    min_tokens = math.ceil(pixel_floor / float(align * align))
+    if min_tokens <= token_budget:
+        max_grid = max(1, int(max_edge) // align) if (max_edge is not None and max_edge > 0) else 10**6
+        while gw * gh < min_tokens:
+            can_w = gw < max_grid and (gw + 1) * gh <= token_budget
+            can_h = gh < max_grid and gw * (gh + 1) <= token_budget
+            if not can_w and not can_h:
+                break
+            if can_w and not can_h:
+                gw += 1
+            elif can_h and not can_w:
+                gh += 1
+            else:
+                err_w = abs(((gw + 1) / float(gh)) - aspect)
+                err_h = abs((gw / float(gh + 1)) - aspect)
+                if err_w <= err_h:
+                    gw += 1
+                else:
+                    gh += 1
+
+    return gw * align, gh * align, gw * gh
+
+
+def strip_data_url_prefix(b64_or_data_url: str) -> str:
+    """Return raw base64 payload without any `data:<mime>;base64,` prefix."""
+    raw = (b64_or_data_url or "").strip()
+    if "," in raw and raw.lower().startswith("data:"):
+        return raw.split(",", 1)[1].strip()
+    return raw
+
+
+def prepare_aligned_jpeg_b64(
+    raw_or_b64: bytes | str,
+    *,
+    max_tokens: int = 144,
+    patch_align_px: int = 32,
+    min_pixels: int = 65536,
+    max_edge: int | None = None,
+    quality: int = 85,
+) -> tuple[str, int, int, int]:
+    """Decode bytes/base64, EXIF-transpose, snap to `patch_align_px`, and encode clean JPEG.
+
+    Returns `(raw_b64, width, height, est_tokens)`.
+    """
+    if isinstance(raw_or_b64, str):
+        raw_bytes = base64.b64decode(strip_data_url_prefix(raw_or_b64), validate=False)
+    else:
+        raw_bytes = bytes(raw_or_b64)
+    if not raw_bytes:
+        raise ValueError("Empty image payload")
+
+    with Image.open(io.BytesIO(raw_bytes)) as opened:
+        img = ImageOps.exif_transpose(opened)
+        rgb = img.convert("RGB")
+        tw, th, tokens = snap_dimensions_for_vision(
+            rgb.width,
+            rgb.height,
+            max_tokens=max_tokens,
+            patch_align_px=patch_align_px,
+            min_pixels=min_pixels,
+            max_edge=max_edge,
+        )
+        if (rgb.width, rgb.height) != (tw, th):
+            rgb = rgb.resize((tw, th), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=max(50, min(95, int(quality))), optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), tw, th, tokens

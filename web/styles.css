@@ -1741,3 +1741,96 @@ select:disabled {
     font-size: 14px;
   }
 }
+
+/* Tier-1 Vision Decisions & PiP Perception Pills */
+.webcam-cues {
+  position: absolute;
+  right: 12px;
+  bottom: 140px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  pointer-events: none;
+}
+
+.webcam-cue-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(12, 18, 28, 0.78);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.03em;
+  text-transform: lowercase;
+}
+
+.vd-meta {
+  font-size: 11px;
+  margin-bottom: 8px;
+}
+
+.vd-bars {
+  display: grid;
+  gap: 5px;
+}
+
+.vd-row {
+  display: grid;
+  grid-template-columns: 122px 1fr 84px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.vd-label {
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vd-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+
+.vd-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: rgba(96, 165, 250, 0.65);
+  transition: width 160ms ease, background-color 160ms ease;
+}
+
+.vd-fill.active {
+  background: var(--accent);
+}
+
+.vd-val {
+  text-align: right;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.ws-appearance-box {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ws-appearance-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ws-appearance-box textarea {
+  width: 100%;
+  resize: vertical;
+}

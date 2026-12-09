@@ -560,6 +560,7 @@ async def test_heylook_shared_http_client_pool_and_keepalive_expiry() -> None:
     try:
         for client_obj in (llm, stt_standalone, tts_standalone):
             assert client_obj._client._transport._pool._keepalive_expiry == 60.0
+            assert client_obj._client._transport._pool._http2 is True
 
         assert (
             llm.shared_client_for("http://heylook.test/", {"x-api-key": "secret"})

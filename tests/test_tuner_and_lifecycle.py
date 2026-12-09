@@ -562,9 +562,66 @@ def test_select_best_tts_model_prefers_custom_voice_and_deterministic_voices() -
     assert picked.audio_sample_rate == 24000
     assert "serena" in picked.audio_voices
 
-    # With ref_audio cloning requested, Base (supports_ref_audio=True) wins
+    # With ref_audio cloning requested, Base (supports_ref_audio=True) wins on legacy servers
     cloner = select_best_tts_model([base_no_voices, custom_voice], prefer_voice_cloning=True)
     assert cloner is not None and cloner.id == "Qwen3-TTS-12Hz-1.7B-Base-bf16"
+
+    # On heylook v2.0.351+, dual-capable CustomVoice (voice_cloning + tts_instruct) beats Base even if Base is resident
+    dual_custom = HeylookModelInfo.from_api_dict(
+        {
+            "id": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "provider": "mlx",
+            "capabilities": ["tts", "tts_streaming", "voice_cloning", "tts_instruct"],
+            "engine": {
+                "audio": {
+                    "kind": "tts",
+                    "tts_model_type": "custom_voice",
+                    "sample_rate": 24000,
+                    "supports_streaming_pcm": True,
+                    "supports_ref_audio": True,
+                    "supports_instruct": True,
+                    "voices": ["aiden", "ryan", "serena", "my_clone"],
+                    "builtin_voices": ["aiden", "ryan", "serena"],
+                    "registered_voices": ["my_clone"],
+                }
+            },
+        }
+    )
+    assert dual_custom.supports_voice_cloning is True
+    assert dual_custom.supports_tts_instruct is True
+    assert dual_custom.audio_builtin_voices == ["aiden", "ryan", "serena"]
+    assert dual_custom.audio_registered_voices == ["my_clone"]
+    dual_pick = select_best_tts_model(
+        [base_no_voices, dual_custom],
+        resident=[base_no_voices.id],
+        prefer_voice_cloning=True,
+    )
+    assert dual_pick is not None and dual_pick.id == dual_custom.id
+
+    # 0.6B CustomVoice with voice_cloning=True but tts_instruct=False does NOT outrank Base
+    small_custom_no_instruct = HeylookModelInfo.from_api_dict(
+        {
+            "id": "Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16",
+            "provider": "mlx",
+            "capabilities": ["tts", "tts_streaming", "voice_cloning"],
+            "engine": {
+                "audio": {
+                    "kind": "tts",
+                    "tts_model_type": "custom_voice",
+                    "supports_streaming_pcm": True,
+                    "supports_ref_audio": True,
+                    "supports_instruct": False,
+                    "builtin_voices": ["ryan"],
+                    "registered_voices": [],
+                }
+            },
+        }
+    )
+    no_instruct_pick = select_best_tts_model(
+        [base_no_voices, small_custom_no_instruct],
+        prefer_voice_cloning=True,
+    )
+    assert no_instruct_pick is not None and no_instruct_pick.id == base_no_voices.id
 
 
 def test_heylook_audio_inherits_heylook_base_url_when_unset(tmp_path: Path) -> None:

@@ -1051,15 +1051,50 @@ def create_orchestrator_app(
             return None
         return decoded
 
+    def _avoid_builtin_voice_collision(
+        tts_model_id: str | None, name: str, fallback_sha: str
+    ) -> str:
+        """Suffix clone name if it collides with a built-in speaker (CustomVoice v2.0.351 rejects 422)."""
+        if not isinstance(llm, HeylookMessagesClient) or not tts_model_id:
+            return name
+        info = llm.get_cached_model_info(tts_model_id)
+        if info is None:
+            return name
+        builtin_lower = {v.lower() for v in info.audio_builtin_voices}
+        if name.lower() in builtin_lower:
+            return f"{name}_{str(fallback_sha)[:6]}"
+        return name
+
     def _match_tts_model_from_cache(voice_mode: str) -> str | None:
         if not isinstance(llm, HeylookMessagesClient):
             return config.tts.model or None
         infos = [info for info in llm._model_meta.values() if info.supports_tts]
+        if voice_mode == "cloned_voice":
+            # Prefer dual-capable models (voice_cloning + tts_instruct, e.g. CustomVoice v2.0.351+)
+            # so built-in and cloned characters run on one hot TTS model with live style steering.
+            dual = [i for i in infos if i.supports_voice_cloning and i.supports_tts_instruct]
+            if dual:
+                custom_dual = [
+                    i
+                    for i in dual
+                    if (i.tts_model_type or "").lower() in ("custom_voice", "customvoice")
+                    or "customvoice" in i.id.lower()
+                ]
+                return (custom_dual or dual)[0].id
+            base_models = [
+                i
+                for i in infos
+                if (i.tts_model_type or "").lower() == "base"
+                or "-base" in i.id.lower()
+                or "base-" in i.id.lower()
+            ]
+            if base_models:
+                return base_models[0].id
+            cloners = [i for i in infos if i.supports_voice_cloning]
+            return cloners[0].id if cloners else None
         for info in infos:
             mt = (info.tts_model_type or "").lower()
             low = info.id.lower()
-            if voice_mode == "cloned_voice" and (mt == "base" or "-base" in low or "base-" in low):
-                return info.id
             if voice_mode == "voice_design" and (
                 mt in ("voice_design", "voicedesign") or "voicedesign" in low
             ):
@@ -1100,13 +1135,14 @@ def create_orchestrator_app(
             and target_tts
         ):
             tts_info = llm.get_cached_model_info(target_tts)
-            if tts_info is not None and tts_info.audio_voices:
-                by_lower = {v.lower(): v for v in tts_info.audio_voices}
+            builtin_list = tts_info.audio_builtin_voices if tts_info is not None else []
+            if builtin_list:
+                by_lower = {v.lower(): v for v in builtin_list}
                 matched = by_lower.get(voice_name.lower())
                 if matched:
                     voice_name = matched
                 else:
-                    fallback = by_lower.get((config.tts.voice or "").lower()) or tts_info.audio_voices[0]
+                    fallback = by_lower.get((config.tts.voice or "").lower()) or builtin_list[0]
                     logger.warning(
                         "TTS speaker %r is not offered by %s; falling back to %r",
                         voice_name,
@@ -1128,11 +1164,18 @@ def create_orchestrator_app(
                     tts_info = llm.get_cached_model_info(target_tts)
                 except Exception:
                     tts_info = None
-            known_voices = set(tts_info.audio_voices) if tts_info is not None else set()
+            audio_eng = (tts_info.audio_engine or {}) if tts_info is not None else {}
+            if tts_info is not None and isinstance(audio_eng.get("registered_voices"), list):
+                known_voices = set(tts_info.audio_registered_voices)
+            else:
+                known_voices = set(tts_info.audio_voices) if tts_info is not None else set()
             if voice_name not in known_voices:
                 wav_bytes = blobs.read_bytes(str(persona.voice_ref_sha256))
                 if wav_bytes:
                     safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", voice_name)[:60].strip("._-") or f"v_{str(persona.voice_ref_sha256)[:8]}"
+                    safe_name = _avoid_builtin_voice_collision(
+                        target_tts, safe_name, str(persona.voice_ref_sha256)
+                    )
                     try:
                         await llm.register_voice(
                             target_tts,
@@ -1471,9 +1514,12 @@ def create_orchestrator_app(
                             "id": m.id,
                             "provider": m.provider,
                             "voices": m.audio_voices,
+                            "builtin_voices": m.audio_builtin_voices,
+                            "registered_voices": m.audio_registered_voices,
                             "sample_rate": m.audio_sample_rate,
                             "tts_model_type": m.tts_model_type,
                             "supports_streaming": m.supports_tts_streaming,
+                            "supports_voice_cloning": m.supports_voice_cloning,
                             "supports_ref_audio": bool(
                                 (m.audio_engine or {}).get("supports_ref_audio")
                             ),
@@ -1727,7 +1773,15 @@ def create_orchestrator_app(
         info = llm.get_cached_model_info(model_id) if model_id else None
         if info is None:
             return model_id, [], False
-        voices = [str(v) for v in (info.audio_voices or []) if str(v).strip()]
+        if voice_mode == "custom_voice":
+            raw_list = info.audio_builtin_voices
+        elif voice_mode == "cloned_voice" and isinstance(
+            (info.audio_engine or {}).get("registered_voices"), list
+        ):
+            raw_list = info.audio_registered_voices
+        else:
+            raw_list = info.audio_voices
+        voices = [str(v) for v in (raw_list or []) if str(v).strip()]
         return model_id, voices, bool(voices)
 
     def _is_generated_clone_name(char: dict[str, Any], voice_id: str, ref: str | None) -> bool:
@@ -1914,6 +1968,9 @@ def create_orchestrator_app(
                     clone_reason = "The speech server has no voice-cloning model."
                 if not design_ok:
                     design_reason = "The speech server has no voice-design model."
+        clone_supports_style, clone_max_style_chars = (
+            _tts_instruct_policy(clone_model) if clone_ok else (False, 512)
+        )
         _, max_description_chars = _tts_instruct_policy(design_model)
         return {
             "reachable": reachable,
@@ -1926,7 +1983,13 @@ def create_orchestrator_app(
                 "supports_style": supports_style,
                 "max_style_chars": max_style_chars,
             },
-            "clone": {"available": clone_ok, "model": clone_model, "reason": clone_reason},
+            "clone": {
+                "available": clone_ok,
+                "model": clone_model,
+                "supports_style": clone_supports_style,
+                "max_style_chars": clone_max_style_chars,
+                "reason": clone_reason,
+            },
             "design": {
                 "available": design_ok,
                 "model": design_model,
@@ -2872,8 +2935,9 @@ def create_orchestrator_app(
             if not reg_model:
                 raise HTTPException(
                     status_code=503,
-                    detail="No Base voice-cloning TTS model available on heylook",
+                    detail="No voice-cloning TTS model available on heylook",
                 )
+            safe_name = _avoid_builtin_voice_collision(reg_model, safe_name, voice_sha)
             await llm.register_voice(
                 reg_model,
                 safe_name,
@@ -3015,8 +3079,9 @@ def create_orchestrator_app(
             if not reg_model:
                 raise HTTPException(
                     status_code=503,
-                    detail="No Base voice-cloning TTS model available on heylook",
+                    detail="No voice-cloning TTS model available on heylook",
                 )
+            safe_name = _avoid_builtin_voice_collision(reg_model, safe_name, voice_sha)
             await llm.register_voice(
                 reg_model,
                 safe_name,

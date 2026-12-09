@@ -48,7 +48,13 @@ const FALLBACK_CATALOG = {
   reachable: false,
   default_voice: "default",
   builtin: { available: true, model: null, voices: [], verified: false, supports_style: true, max_style_chars: 512 },
-  clone: { available: false, model: null, reason: "Voice options could not be loaded." },
+  clone: {
+    available: false,
+    model: null,
+    supports_style: false,
+    max_style_chars: 512,
+    reason: "Voice options could not be loaded.",
+  },
   design: { available: false, model: null, max_description_chars: 512, reason: "Voice options could not be loaded." },
 };
 
@@ -143,6 +149,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     },
     speaker: byId("ws-voice-speaker"),
     styleField: byId("ws-style-field"),
+    styleNote: byId("ws-style-note"),
     builtinNote: byId("ws-builtin-note"),
     cloneUnavailable: byId("ws-clone-unavailable"),
     cloneOnFile: byId("ws-clone-onfile"),
@@ -763,22 +770,45 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       renderSpeakerOptions(savedSource === "builtin" ? v.voice_id || "default" : "default");
     }
     const builtin = voiceCatalog.builtin;
-    const styleOk = builtin.supports_style !== false;
-    els.wsTtsInstruct.disabled = !styleOk;
-    els.wsTtsInstruct.maxLength = builtin.max_style_chars || 512;
-    if (ui.styleField) ui.styleField.classList.toggle("is-disabled", !styleOk);
-    const notes = [];
+    const builtinNotes = [];
     if (!builtin.voices || builtin.voices.length === 0) {
-      notes.push(
+      builtinNotes.push(
         voiceCatalog.reachable
           ? "The speech model did not list its speakers, so only the default voice is offered."
           : "The speech server could not be reached, so only the default voice is offered. Reopen the Workshop once it is running to see every speaker."
       );
     }
-    if (!styleOk) notes.push("This speech model ignores a speaking style.");
     if (ui.builtinNote) {
-      ui.builtinNote.textContent = notes.join(" ");
-      ui.builtinNote.classList.toggle("hidden", notes.length === 0);
+      ui.builtinNote.textContent = builtinNotes.join(" ");
+      ui.builtinNote.classList.toggle("hidden", builtinNotes.length === 0);
+    }
+
+    // Shared speaking-style input: enabled for Built-in when builtin supports style, and for
+    // Clone / Design when the active voice-cloning model supports style (e.g. CustomVoice v2.0.351+).
+    const isCloneSource = selectedSource === "clone" || selectedSource === "design";
+    const styleOk = isCloneSource
+      ? !!voiceCatalog.clone.supports_style
+      : builtin.supports_style !== false;
+    const styleMaxChars = isCloneSource
+      ? voiceCatalog.clone.max_style_chars || 512
+      : builtin.max_style_chars || 512;
+    els.wsTtsInstruct.disabled = !styleOk;
+    els.wsTtsInstruct.maxLength = styleMaxChars;
+    if (ui.styleField) ui.styleField.classList.toggle("is-disabled", !styleOk);
+    if (ui.styleNote) {
+      let styleMsg = "";
+      let styleWarn = false;
+      if (!styleOk) {
+        styleMsg = isCloneSource
+          ? "The active voice-cloning model ignores a speaking style."
+          : "This speech model ignores a speaking style.";
+        styleWarn = true;
+      } else if (isCloneSource) {
+        styleMsg = "Optional delivery style applied on top of the cloned voice (also unlocks dynamic mood steering).";
+      }
+      ui.styleNote.textContent = styleMsg;
+      ui.styleNote.classList.toggle("ws-warn", styleWarn);
+      ui.styleNote.classList.toggle("hidden", !styleMsg);
     }
 
     // Clone panel.
@@ -1616,6 +1646,8 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           payload.voice_id = ui.speaker.value || "default";
           payload.tts_instruct = els.wsTtsInstruct.value.trim();
           what = `Built-in speaker: ${speakerLabel(ui.speaker.value)}${builtinChoiceIsPending() ? " (not saved yet)" : ""}`;
+        } else if (voiceCatalog.clone.supports_style) {
+          payload.tts_instruct = els.wsTtsInstruct.value.trim();
         }
         els.wsAuditionBtn.disabled = true;
         setStatus(`Generating a test line. ${what}...`, "busy");
@@ -1794,6 +1826,11 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         } else if (plan.kind === "switch") {
           payload.voice_mode = "cloned_voice";
           payload.change_note = `Workshop save, switched to the ${plan.label} voice`;
+          if (voiceCatalog.clone.supports_style) {
+            payload.tts_instruct = els.wsTtsInstruct.value.trim();
+          }
+        } else if (voiceCatalog.clone.supports_style && plan.kind !== "design") {
+          payload.tts_instruct = els.wsTtsInstruct.value.trim();
         }
         if (
           selectedSource !== "builtin" &&

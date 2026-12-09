@@ -420,24 +420,12 @@
 
               <div class="wire-block ws-voice-panel" id="ws-voice-panel-builtin">
                 <p class="ws-hint">
-                  The speech model comes with a set of speakers. Choose one and, if you like, describe how lines
-                  should be delivered. Your choice is kept when you press Save.
+                  The speech model comes with a set of built-in speakers. Choose one and press Save to keep it.
                 </p>
-                <div class="control-primary-grid ws-grid-2">
-                  <label class="field">
-                    <span>Speaker</span>
-                    <select id="ws-voice-speaker"></select>
-                  </label>
-                  <label class="field" id="ws-style-field">
-                    <span>Speaking style <em class="ws-optional">optional</em></span>
-                    <input
-                      type="text"
-                      id="ws-tts-instruct"
-                      maxlength="512"
-                      placeholder="Warm and unhurried, with a dry sense of humour"
-                    />
-                  </label>
-                </div>
+                <label class="field">
+                  <span>Speaker</span>
+                  <select id="ws-voice-speaker"></select>
+                </label>
                 <p class="ws-hint ws-warn hidden" id="ws-builtin-note"></p>
               </div>
 
@@ -486,6 +474,19 @@
                   <span id="ws-design-onfile-text"></span>
                   <audio id="ws-design-onfile-audio" controls playsinline preload="none" class="audition-audio"></audio>
                 </div>
+              </div>
+
+              <div class="wire-block" id="ws-style-block">
+                <label class="field" id="ws-style-field">
+                  <span>Speaking style <em class="ws-optional">optional</em></span>
+                  <input
+                    type="text"
+                    id="ws-tts-instruct"
+                    maxlength="512"
+                    placeholder="Warm and unhurried, with a dry sense of humour"
+                  />
+                </label>
+                <p class="ws-hint hidden" id="ws-style-note"></p>
               </div>
 
 

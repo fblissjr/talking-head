@@ -306,6 +306,12 @@ class HeylookModelInfo:
         )
 
     @property
+    def supports_voice_cloning(self) -> bool:
+        return "voice_cloning" in self.capabilities or bool(
+            (self.audio_engine or {}).get("supports_ref_audio")
+        )
+
+    @property
     def tts_max_instruct_chars(self) -> int:
         limits = (self.audio_engine or {}).get("limits")
         raw = limits.get("max_instruct_chars") if isinstance(limits, dict) else None
@@ -314,6 +320,20 @@ class HeylookModelInfo:
     @property
     def audio_voices(self) -> list[str]:
         raw = (self.audio_engine or {}).get("voices")
+        return [str(v) for v in raw] if isinstance(raw, list) else []
+
+    @property
+    def audio_builtin_voices(self) -> list[str]:
+        """Preset built-in speakers, excluding user-registered clones (heylook v2.0.351+)."""
+        raw = (self.audio_engine or {}).get("builtin_voices")
+        if isinstance(raw, list):
+            return [str(v) for v in raw]
+        return self.audio_voices
+
+    @property
+    def audio_registered_voices(self) -> list[str]:
+        """Server-side registered clone voices in `<model_dir>/voices/` (heylook v2.0.351+)."""
+        raw = (self.audio_engine or {}).get("registered_voices")
         return [str(v) for v in raw] if isinstance(raw, list) else []
 
     @property
@@ -447,14 +467,21 @@ def select_best_tts_model(
         if m.supports_tts_streaming:
             score += 20.0
         if prefer_voice_cloning:
-            if "voice_cloning" in m.capabilities or bool((m.audio_engine or {}).get("supports_ref_audio")):
+            if m.supports_voice_cloning:
                 score += 40.0
+                # Prefer dual-capable CustomVoice (voice_cloning + tts_instruct, heylook v2.0.351+)
+                # over Base-only so built-in and cloned characters share one hot TTS model and
+                # cloned voices unlock dynamic prosody/instruct steering.
+                if m.supports_tts_instruct:
+                    score += 15.0
         else:
             # Deterministic voice across SpeechChunker clauses is critical for avatars
-            if m.audio_voices:
+            if m.audio_builtin_voices or m.audio_voices:
                 score += 30.0
             if m.tts_model_type == "custom_voice":
                 score += 10.0
+            if m.supports_voice_cloning and m.supports_tts_instruct:
+                score += 5.0
         if m.id in resident_set:
             score += 10.0
         return (score, -idx)

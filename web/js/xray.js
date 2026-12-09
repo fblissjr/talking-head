@@ -285,10 +285,16 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
 
     const ttsInfo = findActiveTtsInfo();
     const voices = ttsInfo && Array.isArray(ttsInfo.voices) ? ttsInfo.voices : [];
+    const builtinVoices = ttsInfo && Array.isArray(ttsInfo.builtin_voices) ? ttsInfo.builtin_voices : null;
+    const regVoices = ttsInfo && Array.isArray(ttsInfo.registered_voices) ? ttsInfo.registered_voices : [];
     els.ttsModelHint.textContent = ttsInfo
-      ? `${ttsInfo.resident ? "resident" : "cold"}${ttsInfo.sample_rate ? ` · ${Math.round(ttsInfo.sample_rate / 1000)}kHz` : ""}`
+      ? `${ttsInfo.resident ? "resident" : "cold"}${ttsInfo.sample_rate ? ` · ${Math.round(ttsInfo.sample_rate / 1000)}kHz` : ""}${ttsInfo.supports_voice_cloning && ttsInfo.supports_instruct ? " · clone+style" : ""}`
       : "";
-    els.ttsVoiceHint.textContent = voices.length > 0 ? `${voices.length} speakers` : "";
+    if (builtinVoices && regVoices.length > 0) {
+      els.ttsVoiceHint.textContent = `${builtinVoices.length} built-in · ${regVoices.length} cloned`;
+    } else {
+      els.ttsVoiceHint.textContent = voices.length > 0 ? `${voices.length} speakers` : "";
+    }
 
     const instructSupported = ttsInfo ? !!ttsInfo.supports_instruct : true;
     const maxInstruct = (ttsInfo && ttsInfo.max_instruct_chars) || 512;

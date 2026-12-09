@@ -476,7 +476,13 @@ def test_voice_catalog_lists_speakers_and_explains_missing_sources(tmp_path: Pat
         assert cat["default_voice"] == "ryan"
         assert cat["builtin"]["voices"] == SPEAKERS and cat["builtin"]["verified"] is True
         assert cat["builtin"]["model"] == CUSTOM_MODEL
-        assert cat["clone"] == {"available": True, "model": BASE_MODEL, "reason": ""}
+        assert cat["clone"] == {
+            "available": True,
+            "model": BASE_MODEL,
+            "supports_style": True,
+            "max_style_chars": 512,
+            "reason": "",
+        }
         assert cat["design"]["available"] is True and cat["design"]["model"] == DESIGN_MODEL
 
     bare = _heylook_app(tmp_path / "bare", with_base=False, with_design=False)
@@ -665,3 +671,205 @@ def test_external_mode_cannot_name_another_characters_cloned_voice(tmp_path: Pat
             json={"row_version": owner_now["row_version"], "voice_mode": "external", "voice_id": "nova_v1"},
         )
         assert own.status_code == 200, own.text
+
+
+def test_dual_capable_custom_voice_routes_clones_keeps_builtins_clean_and_exposes_style(
+    tmp_path: Path,
+) -> None:
+    """heylook v2.0.351 CustomVoice handles clones + instruct without Base swaps or leaking clones into built-ins."""
+    registered_by_model: list[tuple[str, str]] = []
+    custom_registered: list[str] = ["existing_clone"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "Qwen4-test", "provider": "mlx", "capabilities": ["chat"]},
+                        {
+                            "id": BASE_MODEL,
+                            "provider": "mlx",
+                            "capabilities": ["tts", "tts_streaming", "voice_cloning"],
+                            "engine": {
+                                "audio": {
+                                    "kind": "tts",
+                                    "tts_model_type": "base",
+                                    "supports_ref_audio": True,
+                                    "supports_instruct": False,
+                                    "voices": [],
+                                    "builtin_voices": [],
+                                    "registered_voices": [],
+                                }
+                            },
+                        },
+                        {
+                            "id": CUSTOM_MODEL,
+                            "provider": "mlx",
+                            "capabilities": ["tts", "tts_streaming", "voice_cloning", "tts_instruct"],
+                            "engine": {
+                                "audio": {
+                                    "kind": "tts",
+                                    "tts_model_type": "custom_voice",
+                                    "supports_ref_audio": True,
+                                    "supports_instruct": True,
+                                    "limits": {"max_instruct_chars": 400},
+                                    "voices": [*SPEAKERS, *custom_registered],
+                                    "builtin_voices": SPEAKERS,
+                                    "registered_voices": list(custom_registered),
+                                }
+                            },
+                        },
+                    ]
+                },
+            )
+        if path == "/v1/audio/voices" and request.method == "POST":
+            body = request.content.decode("latin-1")
+            model_m = body.split('name="model"\r\n\r\n', 1)[1].split("\r\n", 1)[0]
+            name_m = body.split('name="name"\r\n\r\n', 1)[1].split("\r\n", 1)[0]
+            assert name_m.lower() not in {s.lower() for s in SPEAKERS}, "Collided with built-in speaker"
+            registered_by_model.append((model_m, name_m))
+            custom_registered.append(name_m)
+            return httpx.Response(200, json={"ok": True})
+        if path == "/v1/system/metrics":
+            return httpx.Response(200, json={"models": {}})
+        return httpx.Response(404)
+
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(auto_tune_runtime=False, auto_dream_on_close=False),
+        heylook=HeylookConfig(
+            backend="heylook_messages",
+            base_url="http://heylook.test",
+            model="Qwen4-test",
+            preload_on_start=False,
+        ),
+        stt=STTConfig(backend="mock"),
+        tts=TTSConfig(backend="heylook_audio", model=CUSTOM_MODEL, voice="ryan"),
+        renderer=RendererConfig(backend="mock"),
+    )
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    hl = _find_closure_obj(app, "/api/models", lambda x: isinstance(x, HeylookMessagesClient))
+    hl._client = httpx.AsyncClient(
+        base_url="http://heylook.test", transport=httpx.MockTransport(handler)
+    )
+
+    with TestClient(app) as client:
+        # 1) /api/voices keeps built-in speakers clean (no 'existing_clone') and routes clones to CustomVoice with style enabled
+        vc = client.get("/api/voices").json()
+        assert vc["builtin"]["model"] == CUSTOM_MODEL
+        assert vc["builtin"]["voices"] == SPEAKERS
+        assert "existing_clone" not in vc["builtin"]["voices"]
+        assert vc["clone"]["available"] is True
+        assert vc["clone"]["model"] == CUSTOM_MODEL
+        assert vc["clone"]["supports_style"] is True
+        assert vc["clone"]["max_style_chars"] == 400
+
+        # 2) /api/models exposes builtin_voices, registered_voices, and supports_voice_cloning
+        models_body = client.get("/api/models").json()
+        cv_row = next(m for m in models_body["tts_models"] if m["id"] == CUSTOM_MODEL)
+        assert cv_row["builtin_voices"] == SPEAKERS
+        assert cv_row["registered_voices"] == ["existing_clone"]
+        assert cv_row["supports_voice_cloning"] is True
+        assert cv_row["supports_instruct"] is True
+
+        # 3) Cloning a voice registers directly on CustomVoice (not Base) and avoids built-in name collision ('ryan')
+        char = _create(client, name="Mira")
+        cloned = client.post(
+            f"/api/characters/{char['id']}/voice",
+            json={"row_version": char["row_version"], "voice_name": "ryan", "wav_b64": _wav_b64(7)},
+        )
+        assert cloned.status_code == 200, cloned.text
+        c_body = cloned.json()
+        assert c_body["registered_model"] == CUSTOM_MODEL
+        assert registered_by_model and registered_by_model[0][0] == CUSTOM_MODEL
+        assert registered_by_model[0][1].startswith("ryan_")
+
+        # 4) Saving a custom_voice character with 'existing_clone' rejects it as not a built-in speaker
+        bad_builtin = client.patch(
+            f"/api/characters/{char['id']}",
+            json={
+                "row_version": c_body["row_version"],
+                "voice_mode": "custom_voice",
+                "voice_id": "existing_clone",
+            },
+        )
+        assert bad_builtin.status_code == 200, bad_builtin.text
+        assert _voice(bad_builtin.json())[:2] == ("custom_voice", "default")
+        assert bad_builtin.json()["voice_notice"]
+
+
+def test_non_instruct_custom_voice_falls_back_to_base_for_cloning(tmp_path: Path) -> None:
+    """0.6B CustomVoice (voice_cloning=True, supports_instruct=False) does not hijack cloning from Base."""
+    small_cv = "Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16"
+    small_base = "Qwen3-TTS-12Hz-0.6B-Base-bf16"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "Qwen4-test", "provider": "mlx", "capabilities": ["chat"]},
+                        {
+                            "id": small_cv,
+                            "provider": "mlx",
+                            "capabilities": ["tts", "tts_streaming", "voice_cloning"],
+                            "engine": {
+                                "audio": {
+                                    "kind": "tts",
+                                    "tts_model_type": "custom_voice",
+                                    "supports_ref_audio": True,
+                                    "supports_instruct": False,
+                                    "voices": ["ryan"],
+                                    "builtin_voices": ["ryan"],
+                                    "registered_voices": [],
+                                }
+                            },
+                        },
+                        {
+                            "id": small_base,
+                            "provider": "mlx",
+                            "capabilities": ["tts", "tts_streaming", "voice_cloning"],
+                            "engine": {
+                                "audio": {
+                                    "kind": "tts",
+                                    "tts_model_type": "base",
+                                    "supports_ref_audio": True,
+                                    "supports_instruct": False,
+                                    "voices": [],
+                                    "builtin_voices": [],
+                                    "registered_voices": [],
+                                }
+                            },
+                        },
+                    ]
+                },
+            )
+        if request.url.path == "/v1/system/metrics":
+            return httpx.Response(200, json={"models": {}})
+        return httpx.Response(404)
+
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(auto_tune_runtime=False, auto_dream_on_close=False),
+        heylook=HeylookConfig(
+            backend="heylook_messages",
+            base_url="http://heylook.test",
+            model="Qwen4-test",
+            preload_on_start=False,
+        ),
+        stt=STTConfig(backend="mock"),
+        tts=TTSConfig(backend="heylook_audio", model=small_cv, voice="ryan"),
+        renderer=RendererConfig(backend="mock"),
+    )
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    hl = _find_closure_obj(app, "/api/models", lambda x: isinstance(x, HeylookMessagesClient))
+    hl._client = httpx.AsyncClient(
+        base_url="http://heylook.test", transport=httpx.MockTransport(handler)
+    )
+
+    with TestClient(app) as client:
+        vc = client.get("/api/voices").json()
+        assert vc["clone"]["model"] == small_base
+        assert vc["clone"]["supports_style"] is False
+

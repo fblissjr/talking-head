@@ -402,6 +402,42 @@ def test_cloned_voice_or_unsupported_model_disables_mood_steering() -> None:
     asyncio.run(_run())
 
 
+def test_cloned_voice_unlocks_mood_steering_on_dual_capable_model() -> None:
+    """On CustomVoice v2.0.351+ (voice_cloning + tts_instruct), cloned voices get dynamic mood steering."""
+
+    async def _run() -> None:
+        cloned = DEFAULT_PERSONAS["teacher"].model_copy(
+            update={
+                "voice_mode": "cloned_voice",
+                "voice": "teacher_clone_1",
+                "tts_instruct": "Warm, patient classroom voice.",
+            }
+        )
+        llm = _DeltaLLM(["[whisper] Keep this secret between us."])
+        tts = _SpyTTS()
+        mgr, ren, ev = await _make_mgr(
+            llm,
+            tts=tts,
+            persona=cloned,
+            dynamic_emotion_instruct=True,
+            tts_instruct_policy=lambda _m: (True, 512),
+        )
+        try:
+            assert mgr.supports_dynamic_emotion() is True
+            await mgr.start_text_turn("Tell me a secret")
+            await mgr.wait_active_turn()
+        finally:
+            await ren.aclose()
+
+        expected = compose_tts_instruct("Warm, patient classroom voice.", "whisper")
+        assert "Start every reply with one mood tag" in llm.calls[0]["system_prompt"]
+        assert tts.calls == [("Keep this secret between us.", expected)]
+        cue = [e for e in ev if e["type"] == "vocal_cue"]
+        assert cue and cue[0]["mood"] == "whisper" and cue[0]["steered"] is True
+
+    asyncio.run(_run())
+
+
 def test_ws_set_config_toggles_dynamic_emotion_instruct(tmp_path: Path) -> None:
     cfg = AppConfig().with_mock_mode()
     cfg.tts.dynamic_emotion_instruct = False

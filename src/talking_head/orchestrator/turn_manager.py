@@ -553,10 +553,8 @@ class TurnManager:
         return self.persona.voice or "default"
 
     def supports_dynamic_emotion(self, tts_model: str | None = None) -> bool:
-        """True when per-reply vocal mood steering is enabled and supported by the active voice."""
+        """True when per-reply vocal mood steering is enabled and supported by the active TTS model."""
         if not self.dynamic_emotion_instruct:
-            return False
-        if self.persona.voice_mode == "cloned_voice":
             return False
         if self._tts_instruct_policy is not None:
             supported, _ = self._tts_instruct_policy(tts_model or self.tts_model)

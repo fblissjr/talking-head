@@ -640,7 +640,9 @@ async def resolve_runtime_profile(
         if best_tts is not None:
             profile.recommended_tts_model = best_tts.id
             profile.recommended_tts_sample_rate = best_tts.audio_sample_rate
-            profile.recommended_tts_voices = list(best_tts.audio_voices)
+            profile.recommended_tts_voices = list(
+                best_tts.audio_builtin_voices or best_tts.audio_voices
+            )
 
         requested = model_override or cfg.heylook.model
         chosen: HeylookModelInfo | None = None

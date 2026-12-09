@@ -1109,8 +1109,8 @@ class Repository:
         slug_hint: str,
         exclude_character_id: str = "",
     ) -> str:
-        """Ensure imported cloned voice_id never collides with another active character's clone."""
-        if preferred_voice_id == "default" or not self.is_voice_owned_by_other_character(
+        """Ensure imported cloned voice_id never collides with another character's clone."""
+        if preferred_voice_id == "default" or not self._is_foreign_clone_voice(
             preferred_voice_id, exclude_character_id=exclude_character_id
         ):
             return preferred_voice_id
@@ -1123,7 +1123,7 @@ class Repository:
 
         while True:
             candidate = f"{base}_{uuid.uuid4().hex[:6]}"
-            if not self.is_voice_owned_by_other_character(
+            if not self._is_foreign_clone_voice(
                 candidate, exclude_character_id=exclude_character_id
             ) and not self.is_known_clone_name(candidate):
                 return candidate
@@ -1131,7 +1131,18 @@ class Repository:
     def _is_foreign_clone_voice(
         self, voice_id: str, *, exclude_character_id: str = ""
     ) -> bool:
-        """True when `voice_id` belongs to another character's clone or an unrelated clone."""
+        """True when `voice_id` belongs to another character's active or historical clone."""
+        with self._db.read_conn() as conn:
+            hist = conn.execute(
+                """
+                SELECT 1 FROM character_versions
+                WHERE character_id != ? AND voice_mode = 'cloned_voice' AND voice_id = ?
+                LIMIT 1
+                """,
+                (exclude_character_id, voice_id),
+            ).fetchone()
+        if hist is not None:
+            return True
         return self.is_voice_owned_by_other_character(
             voice_id, exclude_character_id=exclude_character_id
         ) or (
@@ -1933,22 +1944,39 @@ class Repository:
         exclude_id = str(active_existing["id"]) if is_update else ""
         warnings: list[str] = []
 
-        # Read media bytes only after manifest & conflict checks pass.
-        portrait_sha: str | None = None
+        # Read candidate media into memory first without persisting blobs until all checks pass.
+        portrait_bytes: bytes | None = None
+        portrait_ext = "png"
+        portrait_mime = "image/png"
+        portrait_digest: str | None = None
         portrait_rel = str(raw.get("portrait") or "").strip()
         pfile = safe_bundle_path(root, portrait_rel) if portrait_rel else None
-        if pfile is not None:
-            ext = pfile.suffix.lstrip(".").lower() or "png"
-            mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
-            portrait_sha = self._blobs.put_bytes(pfile.read_bytes(), kind="portrait", mime_type=mime, ext=ext)
+        if portrait_rel and pfile is None:
+            warnings.append(f"Portrait file {portrait_rel!r} missing in bundle")
+        elif pfile is not None:
+            portrait_ext = pfile.suffix.lstrip(".").lower() or "png"
+            portrait_mime = "image/jpeg" if portrait_ext in ("jpg", "jpeg") else f"image/{portrait_ext}"
+            try:
+                portrait_bytes = pfile.read_bytes()
+                portrait_digest = hashlib.sha256(portrait_bytes).hexdigest()
+            except OSError as exc:
+                warnings.append(f"Portrait file {portrait_rel!r} unreadable: {exc}")
 
-        voice_sha: str | None = None
+        voice_bytes: bytes | None = None
+        voice_digest: str | None = None
         voice_rel = str(voice_sec.get("ref_audio") or "").strip()
         vfile = safe_bundle_path(root, voice_rel) if voice_rel else None
-        if vfile is not None:
-            voice_sha = self._blobs.put_bytes(
-                vfile.read_bytes(), kind="audio_isolated", mime_type="audio/wav", ext="wav"
-            )
+        missing_voice_ref = False
+        if voice_rel and vfile is None:
+            missing_voice_ref = True
+            warnings.append(f"Voice sample file {voice_rel!r} missing in bundle")
+        elif vfile is not None:
+            try:
+                voice_bytes = vfile.read_bytes()
+                voice_digest = hashlib.sha256(voice_bytes).hexdigest()
+            except OSError as exc:
+                missing_voice_ref = True
+                warnings.append(f"Voice sample file {voice_rel!r} unreadable: {exc}")
 
         pose_entries: list[tuple[str, bytes, str, str]] = []
         poses_dir = root / "poses"
@@ -1969,7 +1997,17 @@ class Repository:
                     warnings.append(f"Skipped unreadable pose {pose_cand.name}: {exc}")
 
         existing_ver = (active_existing.get("active_version") or {}) if is_update else {}
-        effective_voice_ref = voice_sha if voice_sha is not None else existing_ver.get("voice_ref_sha256")
+        if is_update and missing_voice_ref and existing_ver.get("voice_ref_sha256"):
+            # Keeping the old recording on disk: keep its matching transcript and clone voice ID too.
+            voice_ref_text = str(existing_ver.get("voice_ref_text") or "")
+            if (
+                voice_mode == "cloned_voice"
+                and existing_ver.get("voice_mode") == "cloned_voice"
+                and existing_ver.get("voice_id")
+            ):
+                voice_id = str(existing_ver["voice_id"])
+
+        effective_voice_ref = voice_digest if voice_digest is not None else existing_ver.get("voice_ref_sha256")
         if voice_mode == "cloned_voice":
             if effective_voice_ref is None:
                 voice_mode = "custom_voice"
@@ -2012,6 +2050,100 @@ class Repository:
                 change_note = _SHEET_UPDATE_KEPT_NOTE
             else:
                 change_note = _PERSONA_UPDATE_KEPT_NOTE
+
+        if is_update and active_existing is not None:
+            eff_portrait_sha = (
+                portrait_digest
+                if portrait_digest is not None
+                else existing_ver.get("primary_portrait_sha256")
+            )
+            eff_voice_sha = (
+                voice_digest
+                if voice_digest is not None
+                else existing_ver.get("voice_ref_sha256")
+            )
+            eff_voice_ref_text = (
+                voice_ref_text
+                if (voice_digest is not None or voice_ref_text or not existing_ver.get("voice_ref_sha256"))
+                else str(existing_ver.get("voice_ref_text") or "")
+            )
+            cur_extras = {
+                k: v
+                for k, v in (existing_ver.get("extras") or {}).items()
+                if not (k == "dumb_mode" and not v)
+            }
+            next_extras = {
+                k: v
+                for k, v in {**cur_extras, **extras}.items()
+                if not (k == "dumb_mode" and not v)
+            }
+            existing_poses = {
+                str(p["pose_key"]): str(p["blob_sha256"])
+                for p in (active_existing.get("poses") or [])
+            }
+            poses_match = all(
+                hashlib.sha256(pbytes).hexdigest() == existing_poses.get(pkey)
+                for pkey, pbytes, _, _ in pose_entries
+            )
+            unchanged = (
+                poses_match
+                and name.strip() == str(existing_ver.get("name") or "").strip()
+                and tagline.strip() == str(existing_ver.get("tagline") or "").strip()
+                and badge.strip() == str(existing_ver.get("badge") or "").strip()
+                and greeting.strip() == str(existing_ver.get("greeting") or "").strip()
+                and system_prompt == str(existing_ver.get("system_prompt") or "")
+                and eff_portrait_sha == existing_ver.get("primary_portrait_sha256")
+                and voice_mode == str(existing_ver.get("voice_mode") or "custom_voice")
+                and voice_id == (str(existing_ver.get("voice_id") or "default").strip() or "default")
+                and tts_instruct.strip() == str(existing_ver.get("tts_instruct") or "").strip()
+                and eff_voice_sha == existing_ver.get("voice_ref_sha256")
+                and eff_voice_ref_text == str(existing_ver.get("voice_ref_text") or "")
+                and abs(speech_speed - float(existing_ver.get("speech_speed") or 1.0)) <= 1e-6
+                and abs(speech_pitch - float(existing_ver.get("speech_pitch_semitones") or 0.0)) <= 1e-6
+                and voice_fx == str(existing_ver.get("voice_fx_preset") or "none")
+                and tags == list(active_existing.get("tags") or [])
+                and bool(memory_enabled) == bool(active_existing.get("memory_enabled", True))
+                and raw_preset_id == active_existing.get("heylook_preset_id")
+                and raw_preset_name == active_existing.get("heylook_preset_name")
+                and active_existing.get("heylook_preset_synced_sha256") is None
+                and next_extras == cur_extras
+            )
+            if unchanged:
+                added_memories = 0
+                if include_memories:
+                    try:
+                        added_memories = self._restore_bundle_memories(
+                            active_existing["id"],
+                            root,
+                            default_profile_id=profile_id,
+                            warnings=warnings,
+                        )
+                    except Exception as exc:
+                        msg = f"Memories restore failed: {exc}"
+                        logger.warning("Bundle memory restore warning for %s: %s", slug, msg)
+                        warnings.append(msg)
+                refreshed = self.get_character(active_existing["id"]) or active_existing
+                if added_memories > 0:
+                    return {**refreshed, "import_action": "updated", "import_warnings": warnings}
+                return {
+                    **refreshed,
+                    "import_action": "skipped",
+                    "skip_reason": "unchanged",
+                    "import_warnings": warnings,
+                }
+
+        portrait_sha: str | None = None
+        if portrait_bytes is not None:
+            portrait_sha = self._blobs.put_bytes(
+                portrait_bytes, kind="portrait", mime_type=portrait_mime, ext=portrait_ext
+            )
+
+        voice_sha: str | None = None
+        if voice_bytes is not None:
+            voice_sha = self._blobs.put_bytes(
+                voice_bytes, kind="audio_isolated", mime_type="audio/wav", ext="wav"
+            )
+
         if is_update and active_existing is not None:
             updates: dict[str, Any] = {
                 "name": name,
@@ -2036,6 +2168,8 @@ class Repository:
             if voice_sha is not None:
                 updates["voice_ref_sha256"] = voice_sha
                 updates["voice_ref_text"] = voice_ref_text
+            elif missing_voice_ref and existing_ver.get("voice_ref_sha256"):
+                updates["voice_ref_text"] = str(existing_ver.get("voice_ref_text") or "")
             elif voice_ref_text or not existing_ver.get("voice_ref_sha256"):
                 updates["voice_ref_text"] = voice_ref_text
             if extras:
@@ -2152,6 +2286,26 @@ class Repository:
         )
         return {"exported_dir": str(out_dir), "count": len(slugs), "slugs": slugs}
 
+    @staticmethod
+    def _extract_and_claim_bundle_slug(
+        bdir: Path,
+        *,
+        dir_label: str,
+        on_conflict: str,
+        seen_slugs: dict[str, str],
+    ) -> tuple[dict[str, Any], str]:
+        """Parse `character.toml` and reject duplicate slugs within an archive under update/skip."""
+        raw = tomllib.loads((bdir / "character.toml").read_text(encoding="utf-8"))
+        slug = _slugify(str(raw.get("slug") or bdir.name))
+        if on_conflict != "create":
+            prior = seen_slugs.get(slug)
+            if prior is not None:
+                raise ValueError(
+                    f"Duplicate slug {slug!r} in archive (already defined by {prior})"
+                )
+            seen_slugs[slug] = dir_label
+        return raw, slug
+
     def preview_characters_bundle(
         self,
         src_dir: str | Path,
@@ -2171,13 +2325,15 @@ class Repository:
         will_update: list[dict[str, Any]] = []
         will_skip: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
+        seen_slugs: dict[str, str] = {}
 
         for bdir in bundle_dirs:
             dir_label = bdir.name if bdir != root else "character.toml"
             try:
-                raw = tomllib.loads((bdir / "character.toml").read_text(encoding="utf-8"))
+                raw, slug = self._extract_and_claim_bundle_slug(
+                    bdir, dir_label=dir_label, on_conflict=on_conflict, seen_slugs=seen_slugs
+                )
                 voice_sec = raw.get("voice") if isinstance(raw.get("voice"), dict) else {}
-                slug = _slugify(str(raw.get("slug") or bdir.name))
                 name = str(raw.get("name") or bdir.name).strip() or bdir.name
                 _parse_bundle_finite_float(
                     voice_sec.get("speed"), field="voice.speed", default=1.0, lo=0.75, hi=1.35
@@ -2252,10 +2408,14 @@ class Repository:
         skipped = 0
         characters: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
+        seen_slugs: dict[str, str] = {}
 
         for bdir in bundle_dirs:
             dir_label = bdir.name if bdir != root else "character.toml"
             try:
+                self._extract_and_claim_bundle_slug(
+                    bdir, dir_label=dir_label, on_conflict=on_conflict, seen_slugs=seen_slugs
+                )
                 res = self.import_character_bundle(
                     bdir,
                     on_conflict=on_conflict,
@@ -2471,7 +2631,7 @@ class Repository:
                 """
                 SELECT cursor_turn_id FROM dream_jobs
                 WHERE character_id = ? AND profile_id = ?
-                  AND status = 'succeeded' AND cursor_turn_id IS NOT NULL
+                  AND cursor_turn_id IS NOT NULL
                 ORDER BY started_at DESC
                 LIMIT 1
                 """,

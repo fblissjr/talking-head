@@ -237,7 +237,8 @@ def test_bulk_export_and_import_updates_builtins_in_place_and_deduplicates_memor
             headers={"Content-Type": "application/zip"},
         ).json()
         assert first_imp["created"] >= 1
-        assert first_imp["updated"] >= 5
+        assert first_imp["updated"] >= 1
+        assert first_imp["skipped"] >= 4
         assert first_imp["errors"] == []
 
         slugs = [c["slug"] for c in dst_repo.list_characters()]
@@ -248,13 +249,16 @@ def test_bulk_export_and_import_updates_builtins_in_place_and_deduplicates_memor
         assert restored_teacher["active_version"]["voice_id"] == "teacher_vd_48d57c"
         assert restored_teacher["active_version"]["voice_mode"] == "cloned_voice"
 
-        # Repeated import deduplicates memories
+        # Repeated identical import is a no-op (no extra version) and deduplicates memories
+        teacher_vcount = dst_repo.get_character("teacher")["version_count"]
         second_imp = dst_client.post(
             "/api/characters/import?on_conflict=update",
             content=archive_bytes,
             headers={"Content-Type": "application/zip"},
         ).json()
-        assert second_imp["updated"] >= 6
+        assert second_imp["updated"] == 0
+        assert second_imp["skipped"] >= 6
+        assert dst_repo.get_character("teacher")["version_count"] == teacher_vcount
         assert len(dst_repo.list_memories("teacher", profile_id="family")) == 1
 
         # Built-in overwrite can be blocked when allow_builtin_overwrite=False
@@ -410,9 +414,18 @@ def test_import_reregisters_cloned_voice_on_heylook_and_survives_offline(
         assert len(state["register_calls"]) == 1
         assert "carrier_v1" in state["register_calls"][0]
 
-        # Import still succeeds when heylook is offline
+        # Modified import still succeeds when heylook is offline
         state["offline"] = True
-        imp_off = dst_c.post("/api/characters/import", content=carrier_zip)
+        mod_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(carrier_zip), "r") as zin, zipfile.ZipFile(mod_buf, "w") as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "character.toml":
+                    data = data.decode("utf-8").replace(
+                        "You carry a cloned voice.", "You carry an updated cloned voice."
+                    ).encode("utf-8")
+                zout.writestr(item, data)
+        imp_off = dst_c.post("/api/characters/import", content=mod_buf.getvalue())
         assert imp_off.status_code == 200
         assert imp_off.json()["updated"] == 1
 
@@ -925,3 +938,196 @@ def test_unedited_backup_restored_over_locally_edited_builtin_resumes_shipped_up
     assert r2.get_character("dirk")["active_version"]["system_prompt"] == "Dirk edition 3."
     assert r2.get_character("dirk")["active_version"]["voice_id"] == "aiden"
     db2.close()
+
+
+def test_import_checks_historical_clone_ownership_and_avoids_orphan_blobs(tmp_path: Path) -> None:
+    db = Database(tmp_path / "th.db")
+    db.migrate()
+    blobs = BlobStore(tmp_path, db)
+    repo = Repository(db, blobs)
+    repo.ensure_default_profile()
+
+    voice_sha = blobs.put_bytes(_FAKE_WAV, kind="audio_isolated", mime_type="audio/wav", ext="wav")
+    owner = repo.create_character(
+        name="Historic Owner",
+        slug="historic-owner",
+        system_prompt="Was cloned.",
+        voice_mode="cloned_voice",
+        voice_id="hist_clone_1",
+        voice_ref_sha256=voice_sha,
+    )
+    # Switch owner away to a built-in speaker in v2; hist_clone_1 stays in v1 history
+    repo.patch_character(
+        owner["id"],
+        row_version=owner["row_version"],
+        updates={"voice_mode": "custom_voice", "voice_id": "ryan"},
+    )
+
+    new_bundle = tmp_path / "borrow_hist"
+    new_bundle.mkdir(parents=True, exist_ok=True)
+    (new_bundle / "voice_ref.wav").write_bytes(_FAKE_WAV + b"\x00\x00")
+    (new_bundle / "character.toml").write_text(
+        (
+            'slug = "borrower"\n'
+            'name = "Borrower"\n'
+            'system_prompt = "Borrows voice."\n'
+            '[voice]\n'
+            'mode = "cloned_voice"\n'
+            'voice_id = "hist_clone_1"\n'
+            'ref_audio = "voice_ref.wav"\n'
+        ),
+        encoding="utf-8",
+    )
+    res = repo.import_character_bundle(new_bundle, on_conflict="update")
+    assert res["active_version"]["voice_id"] != "hist_clone_1"
+    assert res["active_version"]["voice_id"].startswith("hist_clone_1_")
+
+    # Refused external import must leave zero new blobs on disk or in media_blobs
+    with db.read_conn() as conn:
+        blobs_before = conn.execute("SELECT COUNT(*) AS n FROM media_blobs").fetchone()["n"]
+    refused_dir = tmp_path / "refused_external"
+    refused_dir.mkdir(parents=True, exist_ok=True)
+    unique_png = _PNG_1X1 + b"\x00extra_marker"
+    (refused_dir / "portrait.png").write_bytes(unique_png)
+    (refused_dir / "character.toml").write_text(
+        (
+            'slug = "steal-hist"\n'
+            'name = "Steal"\n'
+            'system_prompt = "No."\n'
+            'portrait = "portrait.png"\n'
+            '[voice]\n'
+            'mode = "external"\n'
+            'voice_id = "hist_clone_1"\n'
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="belongs to another character"):
+        repo.import_character_bundle(refused_dir, on_conflict="update")
+    with db.read_conn() as conn:
+        blobs_after = conn.execute("SELECT COUNT(*) AS n FROM media_blobs").fetchone()["n"]
+    assert blobs_after == blobs_before
+    db.close()
+
+
+def test_import_warns_on_missing_ref_audio_without_clobbering_transcript_or_voice_id(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "th.db")
+    db.migrate()
+    blobs = BlobStore(tmp_path, db)
+    repo = Repository(db, blobs)
+    repo.ensure_default_profile()
+
+    voice_sha = blobs.put_bytes(_FAKE_WAV, kind="audio_isolated", mime_type="audio/wav", ext="wav")
+    repo.create_character(
+        name="Mina",
+        slug="mina",
+        system_prompt="Mina v1.",
+        voice_mode="cloned_voice",
+        voice_id="mina_clip_orig",
+        voice_ref_sha256=voice_sha,
+        voice_ref_text="Original preserved transcript.",
+    )
+
+    bdir = tmp_path / "mina_broken_ref"
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / "character.toml").write_text(
+        (
+            'slug = "mina"\n'
+            'name = "Mina"\n'
+            'system_prompt = "Mina v2."\n'
+            '[voice]\n'
+            'mode = "cloned_voice"\n'
+            'voice_id = "mismatched_new_id"\n'
+            'ref_audio = "missing.wav"\n'
+            'ref_text = "Wrong transcript for old wav"\n'
+        ),
+        encoding="utf-8",
+    )
+    res = repo.import_character_bundle(bdir, on_conflict="update")
+    ver = res["active_version"]
+    assert ver["system_prompt"] == "Mina v2."
+    assert ver["voice_ref_sha256"] == voice_sha
+    assert ver["voice_ref_text"] == "Original preserved transcript."
+    assert ver["voice_id"] == "mina_clip_orig"
+    assert any("missing.wav" in w for w in res["import_warnings"])
+    db.close()
+
+
+def test_duplicate_slugs_in_bulk_zip_rejected_for_update_and_skip_but_allowed_for_create(
+    tmp_path: Path,
+) -> None:
+    zbuf2 = io.BytesIO()
+    with zipfile.ZipFile(zbuf2, "w") as zf:
+        zf.writestr(
+            "characters/a/character.toml",
+            'slug = "dup-char"\nname = "First"\nsystem_prompt = "First wins."\n',
+        )
+        zf.writestr(
+            "characters/b/character.toml",
+            'slug = "Dup-Char"\nname = "Second"\nsystem_prompt = "Second."\n',
+        )
+    dup_zip = zbuf2.getvalue()
+
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(), in_process_renderer=True, data_dir=tmp_path / "dup_data"
+    )
+    repo = _find_repo(app)
+    with TestClient(app) as client:
+        prev = client.post("/api/characters/import?on_conflict=update&dry_run=true", content=dup_zip)
+        assert prev.status_code == 200
+        pb = prev.json()
+        assert [c["slug"] for c in pb["will_create"]] == ["dup-char"]
+        assert len(pb["errors"]) == 1 and pb["errors"][0]["dir"] == "b"
+
+        imp = client.post("/api/characters/import?on_conflict=update", content=dup_zip)
+        assert imp.status_code == 200
+        ib = imp.json()
+        assert ib["created"] == 1
+        assert len(ib["errors"]) == 1 and ib["errors"][0]["dir"] == "b"
+        assert repo.get_character("dup-char")["active_version"]["system_prompt"] == "First wins."
+
+        # Same archive under on_conflict=skip also rejects duplicate b by name
+        imp_skip = client.post("/api/characters/import?on_conflict=skip", content=dup_zip).json()
+        assert imp_skip["skipped"] == 1
+        assert len(imp_skip["errors"]) == 1 and imp_skip["errors"][0]["dir"] == "b"
+
+        # Under on_conflict=create, both are created cleanly
+        imp_create = client.post("/api/characters/import?on_conflict=create", content=dup_zip).json()
+        assert imp_create["created"] == 2
+        assert imp_create["errors"] == []
+
+
+def test_safe_extract_zip_propagates_disk_write_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+    import errno
+    from talking_head.db.bundles import BundleError, safe_extract_zip
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("character.toml", 'slug = "x"\nname = "X"\nsystem_prompt = "Hi."\n')
+
+    real_open = builtins.open
+
+    class _FullDiskFile:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def write(self, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    def _fake_open(file, mode="r", *args, **kwargs):
+        if "wb" in str(mode) and "character.toml" in str(file):
+            return _FullDiskFile()
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _fake_open)
+    with pytest.raises(OSError) as exc_info:
+        safe_extract_zip(zbuf.getvalue(), tmp_path / "out")
+    assert not isinstance(exc_info.value, BundleError)
+    assert exc_info.value.errno == errno.ENOSPC

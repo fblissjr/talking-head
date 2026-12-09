@@ -262,13 +262,20 @@ class AppPresetRegistry:
         return ids
 
     def is_reserved_preset(
-        self, *, preset_id: str | None = None, name: str | None = None
+        self,
+        *,
+        preset_id: str | None = None,
+        name: str | None = None,
+        reserved_ids: set[str] | frozenset[str] | None = None,
     ) -> bool:
         """True if preset name uses the reserved prefix OR its ID is tracked as a system preset."""
         if is_app_system_preset_name(name):
             return True
         clean_id = str(preset_id or "").strip()
-        return bool(clean_id and clean_id in self.reserved_preset_ids())
+        if not clean_id:
+            return False
+        ids = self.reserved_preset_ids() if reserved_ids is None else reserved_ids
+        return clean_id in ids
 
     async def ensure_synced(
         self,

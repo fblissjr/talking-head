@@ -20,6 +20,8 @@ from talking_head.prompts import MEMORY_DREAM_SYSTEM, build_memory_dream_prompt
 
 logger = logging.getLogger(__name__)
 
+MAX_UNPARSEABLE_DREAM_RETRIES = 3
+
 VALID_MEMORY_CATEGORIES: tuple[str, ...] = (
     "fact",
     "preference",
@@ -103,6 +105,7 @@ class MemoryDreamer:
         prompt_getter: Callable[[], tuple[str, dict[str, Any]]] | None = None,
         before_dream_sync: Callable[[], Awaitable[None]] | None = None,
         default_thinking_budget: int = 0,
+        max_unparseable_retries: int = MAX_UNPARSEABLE_DREAM_RETRIES,
     ) -> None:
         self._repo = repo
         self._llm = llm
@@ -111,6 +114,7 @@ class MemoryDreamer:
         self._prompt_getter = prompt_getter
         self._before_dream_sync = before_dream_sync
         self._default_thinking_budget = int(default_thinking_budget or 0)
+        self._max_unparseable_retries = max(1, int(max_unparseable_retries or 1))
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_req_ids: set[str] = set()
         self._aborted_req_ids: set[str] = set()
@@ -194,6 +198,24 @@ class MemoryDreamer:
                     "turns_scanned": 0,
                 }
 
+            if self._before_dream_sync is not None:
+                try:
+                    await self._before_dream_sync()
+                except Exception as exc:
+                    logger.debug("Pre-dream system preset sync retry failed: %s", exc)
+                if self._is_busy_fn():
+                    if skip_if_busy:
+                        return {
+                            "skipped": True,
+                            "reason": "live_turn_active",
+                            "added": [],
+                            "skipped_duplicates": 0,
+                            "turns_scanned": 0,
+                        }
+                    raise DreamBusyError(
+                        "Cannot dream memories while a live conversation turn is active"
+                    )
+
             model_id = self._model_getter()
             job = self._repo.create_dream_job(
                 character_id=char["id"],
@@ -221,12 +243,6 @@ class MemoryDreamer:
                 existing_lines=existing_lines,
                 transcript_lines=transcript_lines,
             )
-
-            if self._before_dream_sync is not None:
-                try:
-                    await self._before_dream_sync()
-                except Exception as exc:
-                    logger.debug("Pre-dream system preset sync retry failed: %s", exc)
 
             dream_system = MEMORY_DREAM_SYSTEM
             dream_params: dict[str, Any] = {}
@@ -300,6 +316,50 @@ class MemoryDreamer:
             raw_reply = "".join(chunks)
             parsed = parse_dream_memories(raw_reply)
             if not parsed and not is_explicit_no_memories(raw_reply):
+                recent_jobs = self._repo.list_dream_jobs(
+                    char["id"], profile_id, limit=self._max_unparseable_retries + 2
+                )
+                prior_unparseable = 0
+                for prev in recent_jobs:
+                    if str(prev.get("id")) == str(job["id"]):
+                        continue
+                    if prev.get("cursor_turn_id"):
+                        break
+                    if (
+                        prev.get("status") == "failed"
+                        and prev.get("error_text") == "unparseable_dream_reply"
+                    ):
+                        prior_unparseable += 1
+                    else:
+                        break
+
+                if prior_unparseable + 1 >= self._max_unparseable_retries:
+                    finished = self._repo.finish_dream_job(
+                        job["id"],
+                        status="failed",
+                        cursor_turn_id=str(turns[-1]["id"]),
+                        error_text="unparseable_dream_reply_skipped",
+                    )
+                    logger.warning(
+                        "Dream job %s produced unparseable output %d consecutive times (%d chars); advancing cursor past %d turns.",
+                        job["id"],
+                        prior_unparseable + 1,
+                        len(raw_reply),
+                        len(turns),
+                    )
+                    return {
+                        "job": finished,
+                        "deferred": False,
+                        "skipped_unparseable": True,
+                        "error": (
+                            f"Model reply did not contain valid <memory> entries or <none/> "
+                            f"after {self._max_unparseable_retries} attempts; advancing cursor."
+                        ),
+                        "added": [],
+                        "skipped_duplicates": 0,
+                        "turns_scanned": len(turns),
+                    }
+
                 finished = self._repo.finish_dream_job(
                     job["id"],
                     status="failed",

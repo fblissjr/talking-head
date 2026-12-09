@@ -708,3 +708,144 @@ def test_dream_unparseable_reply_does_not_advance_cursor(tmp_path: Path) -> None
     assert len(second["added"]) == 1
     assert repo.get_last_dream_cursor(char["id"], prof["id"]) == "turn-u1"
     db.close()
+
+
+def test_dream_unparseable_retries_cap_and_advance_cursor(tmp_path: Path) -> None:
+    from talking_head.clients.heylook import LLMStreamEvent, MockHeylookClient
+    from talking_head.orchestrator.dreamer import MemoryDreamer
+    from talking_head.protocol import TurnMetrics
+
+    db = Database(tmp_path / "th.db")
+    db.migrate()
+    blobs = BlobStore(tmp_path, db)
+    repo = Repository(db, blobs)
+    prof = repo.ensure_default_profile()
+    repo.seed_defaults()
+    char = repo.get_character("teacher")
+    assert char is not None
+    repo.create_session(session_id="sess-cap", profile_id=prof["id"], character_id=char["id"])
+    repo.record_turn(
+        turn_id="turn-c1",
+        session_id="sess-cap",
+        seq_num=1,
+        character_version_id=char["active_version_id"],
+        trigger_kind="text",
+        user_text="Turn one",
+        assistant_text="Reply one",
+        thinking_text="",
+        status="completed",
+        abort_reason=None,
+        metrics=TurnMetrics(turn_id="turn-c1", started_at_ms=0.0),
+    )
+
+    # First 3 attempts fail to parse (including an over-long >240-char memory tag)
+    too_long = "<memory category=\"fact\">" + ("x" * 260) + "</memory>"
+    replies = [
+        "No tags here.",
+        too_long,
+        "Still malformed output.",
+        '<memory category="fact">Caller collects fountain pens.</memory>',
+    ]
+
+    class _SeqLLM(MockHeylookClient):
+        async def stream_turn(self, **kwargs: Any):  # type: ignore[override]
+            reply = replies.pop(0)
+            yield LLMStreamEvent(kind="text", text=reply)
+            yield LLMStreamEvent(kind="done", stop_reason="end_turn")
+
+    dreamer = MemoryDreamer(
+        repo=repo,
+        llm=_SeqLLM(),
+        model_getter=lambda: "mock",
+        is_busy_fn=lambda: False,
+        max_unparseable_retries=3,
+    )
+
+    r1 = asyncio.run(dreamer.dream(char["id"], profile_id=prof["id"]))
+    assert r1["job"]["error_text"] == "unparseable_dream_reply"
+    assert repo.get_last_dream_cursor(char["id"], prof["id"]) is None
+
+    r2 = asyncio.run(dreamer.dream(char["id"], profile_id=prof["id"]))
+    assert r2["job"]["error_text"] == "unparseable_dream_reply"
+    assert repo.get_last_dream_cursor(char["id"], prof["id"]) is None
+
+    r3 = asyncio.run(dreamer.dream(char["id"], profile_id=prof["id"]))
+    assert r3.get("skipped_unparseable") is True
+    assert r3["job"]["error_text"] == "unparseable_dream_reply_skipped"
+    assert repo.get_last_dream_cursor(char["id"], prof["id"]) == "turn-c1"
+
+    # Newer turn is now reached cleanly instead of being stuck on turn-c1 forever
+    repo.record_turn(
+        turn_id="turn-c2",
+        session_id="sess-cap",
+        seq_num=2,
+        character_version_id=char["active_version_id"],
+        trigger_kind="text",
+        user_text="I collect fountain pens.",
+        assistant_text="Nice!",
+        thinking_text="",
+        status="completed",
+        abort_reason=None,
+        metrics=TurnMetrics(turn_id="turn-c2", started_at_ms=10.0),
+    )
+    r4 = asyncio.run(dreamer.dream(char["id"], profile_id=prof["id"]))
+    assert r4["job"]["status"] == "succeeded"
+    assert len(r4["added"]) == 1
+    assert repo.get_last_dream_cursor(char["id"], prof["id"]) == "turn-c2"
+    db.close()
+
+
+def test_dream_rechecks_busy_after_before_dream_sync(tmp_path: Path) -> None:
+    from talking_head.clients.heylook import LLMStreamEvent, MockHeylookClient
+    from talking_head.orchestrator.dreamer import MemoryDreamer
+    from talking_head.protocol import TurnMetrics
+
+    db = Database(tmp_path / "th.db")
+    db.migrate()
+    blobs = BlobStore(tmp_path, db)
+    repo = Repository(db, blobs)
+    prof = repo.ensure_default_profile()
+    repo.seed_defaults()
+    char = repo.get_character("teacher")
+    assert char is not None
+    repo.create_session(session_id="sess-busy-sync", profile_id=prof["id"], character_id=char["id"])
+    repo.record_turn(
+        turn_id="turn-bs1",
+        session_id="sess-busy-sync",
+        seq_num=1,
+        character_version_id=char["active_version_id"],
+        trigger_kind="text",
+        user_text="Hi",
+        assistant_text="Hello!",
+        thinking_text="",
+        status="completed",
+        abort_reason=None,
+        metrics=TurnMetrics(turn_id="turn-bs1", started_at_ms=0.0),
+    )
+
+    state = {"busy": False, "llm_called": False}
+
+    class _WatchLLM(MockHeylookClient):
+        async def stream_turn(self, **kwargs: Any):  # type: ignore[override]
+            state["llm_called"] = True
+            yield LLMStreamEvent(kind="text", text="<none/>")
+            yield LLMStreamEvent(kind="done", stop_reason="end_turn")
+
+    async def _sync_and_start_live_turn() -> None:
+        # Simulate a live voice turn starting while system preset sync awaits
+        state["busy"] = True
+
+    dreamer = MemoryDreamer(
+        repo=repo,
+        llm=_WatchLLM(),
+        model_getter=lambda: "mock",
+        is_busy_fn=lambda: state["busy"],
+        before_dream_sync=_sync_and_start_live_turn,
+    )
+
+    res = asyncio.run(dreamer.dream(char["id"], profile_id=prof["id"], skip_if_busy=True))
+    assert res["skipped"] is True
+    assert res["reason"] == "live_turn_active"
+    assert state["llm_called"] is False
+    assert repo.list_dream_jobs(char["id"], prof["id"]) == []
+    db.close()

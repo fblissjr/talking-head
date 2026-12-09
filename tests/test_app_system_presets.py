@@ -682,3 +682,70 @@ def test_reload_respects_sync_system_presets_false_and_clamps_out_of_range_param
         for dropped in ("top_p", "min_p", "presence_penalty", "layer_contrast", "top_k"):
             assert dropped not in wire
         assert "Ignoring out-of-range preset param" in caplog.text
+
+
+def test_list_heylook_presets_queries_seed_table_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial = [
+        {"id": f"p_{i}", "name": f"User Preset {i}", "system_prompt": "Prompt", "params": {}}
+        for i in range(6)
+    ]
+    initial.append(
+        {
+            "id": "p_sys_renamed",
+            "name": "Renamed System Draft",
+            "system_prompt": CHARACTER_DRAFT_SYSTEM,
+            "params": {},
+        }
+    )
+    transport, _state = _make_system_preset_transport(initial_presets=initial)
+
+    def _fake_create_llm(cfg: HeylookConfig) -> HeylookMessagesClient:
+        c = HeylookMessagesClient(cfg)
+        c._client = httpx.AsyncClient(base_url="http://heylook.test", transport=transport)
+        return c
+
+    monkeypatch.setattr("talking_head.orchestrator.app.create_llm_client", _fake_create_llm)
+
+    cfg = AppConfig().with_mock_mode()
+    cfg.heylook.backend = "heylook_messages"
+    cfg.heylook.base_url = "http://heylook.test"
+    cfg.heylook.model = "Qwen4-test"
+    cfg.heylook.preload_on_start = False
+    cfg.orchestrator.auto_tune_runtime = False
+    cfg.orchestrator.sync_system_presets = False
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "presets_once")
+
+    with TestClient(app) as client:
+        # Grab repo closure cleanly via /api/characters route
+        repo = None
+        for route in app.routes:
+            if getattr(route, "path", None) == "/api/characters":
+                for cell in route.endpoint.__closure__ or ():
+                    if isinstance(cell.cell_contents, Repository):
+                        repo = cell.cell_contents
+                        break
+        assert repo is not None
+        repo.upsert_app_preset_seed(
+            "character_draft",
+            preset_name="Talking Head System: Character Draft",
+            preset_id="p_sys_renamed",
+            seeded_sha256="abc",
+        )
+
+        orig_list = repo.list_app_preset_seeds
+        calls = 0
+
+        def _counting_list():
+            nonlocal calls
+            calls += 1
+            return orig_list()
+
+        monkeypatch.setattr(repo, "list_app_preset_seeds", _counting_list)
+        resp = client.get("/api/heylook/presets")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["available"] is True
+        assert {p["id"] for p in body["presets"]} == {f"p_{i}" for i in range(6)}
+        assert calls == 1

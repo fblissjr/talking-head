@@ -1787,10 +1787,15 @@ def create_orchestrator_app(
             return {"available": False, "presets": [], "reason": "heylook backend is not active."}
         try:
             presets = await llm.list_presets(timeout_seconds=5.0)
+            reserved_ids = app_presets.reserved_preset_ids()
             visible = [
                 p
                 for p in presets
-                if not app_presets.is_reserved_preset(preset_id=p.get("id"), name=p.get("name"))
+                if not app_presets.is_reserved_preset(
+                    preset_id=p.get("id"),
+                    name=p.get("name"),
+                    reserved_ids=reserved_ids,
+                )
             ]
             return {"available": True, "presets": visible, "reason": None}
         except Exception as exc:

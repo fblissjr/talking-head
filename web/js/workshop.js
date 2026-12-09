@@ -1759,8 +1759,47 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         els.wsImportInput.value = "";
         if (!file) return;
         els.wsImportBtn.disabled = true;
-        setStatus(`Importing ${file.name}...`, "busy");
+        setStatus(`Inspecting ${file.name}...`, "busy");
         try {
+          const preview = await importCharactersZip(file, {
+            onConflict: "update",
+            includeMemories: true,
+            dryRun: true,
+          });
+          const willUpdate = Array.isArray(preview.will_update) ? preview.will_update : [];
+          const willCreate = Array.isArray(preview.will_create) ? preview.will_create : [];
+          const previewErrors = Array.isArray(preview.errors) ? preview.errors : [];
+          const fmtErr = (e) => `${e.dir || "entry"}: ${e.error || "invalid"}`;
+
+          if (willUpdate.length === 0 && willCreate.length === 0) {
+            const errNames = previewErrors.map(fmtErr).join("; ");
+            const msg = errNames || "No valid characters found in bundle.";
+            setStatus(`Import failed: ${msg}`, "error");
+            logEvent(`Import ${file.name} aborted: ${msg}`);
+            return;
+          }
+
+          if (willUpdate.length > 0 || previewErrors.length > 0) {
+            const lines = [`Import "${file.name}"?`];
+            if (willUpdate.length > 0) {
+              const names = willUpdate.map((c) => c.existing_name || c.name || c.slug).join(", ");
+              lines.push("", `Replace existing (${willUpdate.length}): ${names}`);
+            }
+            if (willCreate.length > 0) {
+              const names = willCreate.map((c) => c.name || c.slug).join(", ");
+              lines.push("", `Create new (${willCreate.length}): ${names}`);
+            }
+            if (previewErrors.length > 0) {
+              const badList = previewErrors.map((e) => `${e.dir || "entry"} (${e.error || "invalid"})`).join(", ");
+              lines.push("", `Invalid entries to skip (${previewErrors.length}): ${badList}`);
+            }
+            if (!window.confirm(lines.join("\n"))) {
+              setStatus("Import cancelled.", "warn");
+              return;
+            }
+          }
+
+          setStatus(`Importing ${file.name}...`, "busy");
           const res = await importCharactersZip(file, { onConflict: "update", includeMemories: true });
           fieldsDirty = false;
           const importedList = Array.isArray(res.characters) ? res.characters : [];
@@ -1769,14 +1808,27 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
               ? importedList[0].id
               : (selectedChar && selectedChar.id) || (importedList[0] && importedList[0].id) || null;
           await refreshCatalog(nextSelect);
+
           const parts = [];
           if (res.created) parts.push(`${res.created} created`);
           if (res.updated) parts.push(`${res.updated} updated`);
           if (res.skipped) parts.push(`${res.skipped} skipped`);
-          const errCount = Array.isArray(res.errors) ? res.errors.length : 0;
-          if (errCount) parts.push(`${errCount} failed`);
+          const errors = Array.isArray(res.errors) ? res.errors : [];
+          const warnedChars = importedList.filter(
+            (c) => Array.isArray(c.warnings) && c.warnings.length > 0
+          );
+          if (errors.length) {
+            parts.push(`${errors.length} failed (${errors.map(fmtErr).join("; ")})`);
+          }
+          if (warnedChars.length) {
+            const wSummary = warnedChars
+              .map((c) => `${c.display_name || c.slug}: ${c.warnings.join("; ")}`)
+              .join("; ");
+            parts.push(`warnings: ${wSummary}`);
+          }
           const summary = parts.length ? parts.join(", ") : "no changes";
-          setStatus(`Import complete: ${summary}.`, errCount ? "warn" : "ok");
+          const tone = errors.length || warnedChars.length ? "warn" : "ok";
+          setStatus(`Import complete: ${summary}.`, tone);
           logEvent(`Imported ${file.name}: ${summary}`);
         } catch (err) {
           setStatus(`Import failed: ${explain(err)}`, "error");

@@ -1710,6 +1710,7 @@ def create_orchestrator_app(
         request: Request,
         on_conflict: str = "update",
         include_memories: bool = True,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         _require_admin(request, "Importing character bundles requires admin role")
         mode = on_conflict.strip().lower()
@@ -1740,6 +1741,12 @@ def create_orchestrator_app(
         def _extract_and_import() -> dict[str, Any]:
             with tempfile.TemporaryDirectory(prefix="th_import_") as tmpdir:
                 bundle_root = safe_extract_zip(raw_zip, Path(tmpdir))
+                if dry_run:
+                    return repo.preview_characters_bundle(
+                        bundle_root,
+                        on_conflict=mode,
+                        allow_builtin_overwrite=True,
+                    )
                 return repo.import_characters_bundle(
                     bundle_root,
                     on_conflict=mode,
@@ -1755,6 +1762,9 @@ def create_orchestrator_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if dry_run:
+            return summary
 
         for item in summary.get("characters") or []:
             if item.get("action") in ("created", "updated"):

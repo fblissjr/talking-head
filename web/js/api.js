@@ -207,11 +207,17 @@ export async function downloadAllCharactersZip({ includeBuiltins = true, include
   };
 }
 
-export async function importCharactersZip(file, { onConflict = "update", includeMemories = true } = {}) {
+export async function importCharactersZip(
+  file,
+  { onConflict = "update", includeMemories = true, dryRun = false } = {}
+) {
   const qs = new URLSearchParams({
     on_conflict: onConflict,
     include_memories: includeMemories ? "true" : "false",
   });
+  if (dryRun) {
+    qs.set("dry_run", "true");
+  }
   const resp = await fetch(`/api/characters/import?${qs.toString()}`, {
     method: "POST",
     redirect: "manual",

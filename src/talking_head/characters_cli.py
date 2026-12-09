@@ -12,7 +12,7 @@ from typing import Any, Sequence
 
 from talking_head.config import StorageConfig, load_config
 from talking_head.db import BlobStore, Database, NotFoundError, Repository
-from talking_head.db.bundles import safe_extract_zip, zip_directory_to_file
+from talking_head.db.bundles import BundleError, safe_extract_zip, zip_directory_to_file
 
 
 def _resolve_data_dir(config_path: str | None, explicit_data_dir: str | None) -> Path:
@@ -123,6 +123,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         except NotFoundError as exc:
             print(f"Error: character not found: {exc}", file=sys.stderr)
             return 1
+        except OSError as exc:
+            print(f"Error: failed to export bundle: {exc}", file=sys.stderr)
+            return 1
         finally:
             db.close()
 
@@ -151,6 +154,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 )
             print(json.dumps(summary, indent=2))
             return 1 if summary.get("errors") else 0
+        except (BundleError, FileNotFoundError, ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         finally:
             db.close()
 

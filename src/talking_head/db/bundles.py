@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import stat
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 MAX_IMPORT_ZIP_BYTES = 200 * 1024 * 1024
@@ -95,50 +96,63 @@ def safe_extract_zip(
 
     file_count = 0
     total_bytes = 0
-    with zf_ctx as zf:
-        for info in zf.infolist():
-            raw_name = info.filename
-            if "\x00" in raw_name or "\\" in raw_name:
-                raise BundleError(f"Unsafe entry path in zip: {raw_name!r}")
-            if raw_name.startswith("/") or (len(raw_name) >= 2 and raw_name[1] == ":"):
-                raise BundleError(f"Absolute entry path in zip is not allowed: {raw_name!r}")
+    try:
+        with zf_ctx as zf:
+            for info in zf.infolist():
+                raw_name = info.filename
+                if "\x00" in raw_name or "\\" in raw_name:
+                    raise BundleError(f"Unsafe entry path in zip: {raw_name!r}")
+                if raw_name.startswith("/") or (len(raw_name) >= 2 and raw_name[1] == ":"):
+                    raise BundleError(f"Absolute entry path in zip is not allowed: {raw_name!r}")
 
-            mode = (info.external_attr >> 16) & 0o170000
-            if stat.S_ISLNK(mode):
-                raise BundleError(f"Symlink entry in zip is not allowed: {raw_name!r}")
+                mode = (info.external_attr >> 16) & 0o170000
+                if stat.S_ISLNK(mode):
+                    raise BundleError(f"Symlink entry in zip is not allowed: {raw_name!r}")
 
-            parts = [p for p in raw_name.split("/") if p]
-            if not parts:
-                continue
-            if any(p in (".", "..") for p in parts):
-                raise BundleError(f"Path traversal entry in zip is not allowed: {raw_name!r}")
-            if parts[0] == "__MACOSX":
-                continue
+                parts = [p for p in raw_name.split("/") if p]
+                if not parts:
+                    continue
+                if any(p in (".", "..") for p in parts):
+                    raise BundleError(f"Path traversal entry in zip is not allowed: {raw_name!r}")
+                if parts[0] == "__MACOSX":
+                    continue
 
-            target = dest_root.joinpath(*parts)
-            if not target.resolve().is_relative_to(dest_root):
-                raise BundleError(f"Entry escapes extraction directory: {raw_name!r}")
+                target = dest_root.joinpath(*parts)
+                if not target.resolve().is_relative_to(dest_root):
+                    raise BundleError(f"Entry escapes extraction directory: {raw_name!r}")
 
-            if info.is_dir() or raw_name.endswith("/"):
-                target.mkdir(parents=True, exist_ok=True)
-                continue
+                if info.is_dir() or raw_name.endswith("/"):
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
 
-            file_count += 1
-            if file_count > max_files:
-                raise BundleError(f"Zip exceeds maximum file count ({max_files})")
-            if info.file_size > max_bytes or total_bytes + info.file_size > max_bytes:
-                raise BundleError(f"Zip exceeds maximum extracted size ({max_bytes} bytes)")
+                file_count += 1
+                if file_count > max_files:
+                    raise BundleError(f"Zip exceeds maximum file count ({max_files})")
+                if info.file_size > max_bytes or total_bytes + info.file_size > max_bytes:
+                    raise BundleError(f"Zip exceeds maximum extracted size ({max_bytes} bytes)")
 
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, mode="r") as src_f, open(target, "wb") as out_f:
-                while True:
-                    chunk = src_f.read(_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    total_bytes += len(chunk)
-                    if total_bytes > max_bytes:
-                        raise BundleError(f"Zip exceeds maximum extracted size ({max_bytes} bytes)")
-                    out_f.write(chunk)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, mode="r") as src_f, open(target, "wb") as out_f:
+                    while True:
+                        chunk = src_f.read(_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > max_bytes:
+                            raise BundleError(f"Zip exceeds maximum extracted size ({max_bytes} bytes)")
+                        out_f.write(chunk)
+    except BundleError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        EOFError,
+        RuntimeError,
+        NotImplementedError,
+        OSError,
+    ) as exc:
+        raise BundleError(f"Corrupted or unreadable .zip bundle: {exc}") from exc
 
     # Unwrap a single top-level wrapper folder (common from Finder / `zip -r`).
     if not (dest_root / "character.toml").is_file() and not (dest_root / "characters").is_dir():

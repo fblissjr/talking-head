@@ -15,6 +15,7 @@ from talking_head.clients.heylook import VOICE_NAME_RE, HeylookMessagesClient
 from talking_head.config import AppConfig, AuthConfig, HeylookConfig, TTSConfig
 from talking_head.db import BlobStore, Database, Repository
 from talking_head.orchestrator.app import create_orchestrator_app
+from talking_head.protocol import DEFAULT_PERSONAS
 
 _PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
@@ -567,3 +568,308 @@ def test_import_strips_reserved_system_preset_by_id(tmp_path: Path) -> None:
         res = repo.import_character_bundle(live_dir, reserved_preset_ids={"sys_live_only_42"})
         assert res["heylook_preset_id"] is None
         assert res["heylook_preset_name"] is None
+
+
+def test_import_preserves_existing_media_and_guards_missing_clone_wav(tmp_path: Path) -> None:
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(), in_process_renderer=True, data_dir=tmp_path / "media_keep"
+    )
+    repo = _find_repo(app)
+    with TestClient(app) as client:
+        portrait_sha = repo._blobs.put_bytes(_PNG_1X1, kind="portrait", mime_type="image/png", ext="png")
+        voice_sha = repo._blobs.put_bytes(_FAKE_WAV, kind="audio_isolated", mime_type="audio/wav", ext="wav")
+        repo.create_character(
+            name="Mina",
+            slug="mina",
+            system_prompt="Original Mina.",
+            primary_portrait_sha256=portrait_sha,
+            voice_mode="cloned_voice",
+            voice_id="mina_clip_1",
+            voice_ref_sha256=voice_sha,
+            voice_ref_text="Original ref text.",
+        )
+
+        # Updating Mina without portrait/ref_audio preserves existing portrait, WAV, and transcript
+        update_toml = (
+            'slug = "mina"\n'
+            'name = "Mina"\n'
+            'system_prompt = "Updated Mina prompt."\n'
+            'portrait = ""\n'
+            '[voice]\n'
+            'mode = "cloned_voice"\n'
+            'voice_id = "mina_clip_1"\n'
+            'ref_audio = ""\n'
+            'ref_text = ""\n'
+        )
+        z_upd = io.BytesIO()
+        with zipfile.ZipFile(z_upd, "w") as zf:
+            zf.writestr("character.toml", update_toml)
+        r_upd = client.post("/api/characters/import?on_conflict=update", content=z_upd.getvalue())
+        assert r_upd.status_code == 200
+        mina = repo.get_character("mina")
+        assert mina is not None
+        ver = mina["active_version"]
+        assert ver["system_prompt"] == "Updated Mina prompt."
+        assert ver["primary_portrait_sha256"] == portrait_sha
+        assert ver["voice_mode"] == "cloned_voice"
+        assert ver["voice_id"] == "mina_clip_1"
+        assert ver["voice_ref_sha256"] == voice_sha
+        assert ver["voice_ref_text"] == "Original ref text."
+
+        # Creating a cloned_voice character with no sample falls back to built-in voice with warning
+        orphan_toml = (
+            'slug = "orphan-clone"\n'
+            'name = "Orphan Clone"\n'
+            'system_prompt = "Hello."\n'
+            '[voice]\n'
+            'mode = "cloned_voice"\n'
+            'voice_id = "orphan_clip"\n'
+            'ref_audio = ""\n'
+        )
+        z_new = io.BytesIO()
+        with zipfile.ZipFile(z_new, "w") as zf:
+            zf.writestr("character.toml", orphan_toml)
+        r_new = client.post("/api/characters/import?on_conflict=update", content=z_new.getvalue())
+        assert r_new.status_code == 200
+        body = r_new.json()
+        assert body["created"] == 1
+        assert body["characters"][0].get("warnings")
+        orphan = repo.get_character("orphan-clone")
+        assert orphan is not None
+        assert orphan["active_version"]["voice_mode"] == "custom_voice"
+        assert orphan["active_version"]["voice_id"] == "default"
+
+
+def test_import_rejects_non_finite_speed_and_pitch_and_clamps_bounds(tmp_path: Path) -> None:
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(), in_process_renderer=True, data_dir=tmp_path / "float_bounds"
+    )
+    repo = _find_repo(app)
+    with TestClient(app) as client:
+        for idx, expr in enumerate(("speed = inf", "speed = nan", "pitch_semitones = inf"), start=1):
+            bad_toml = (
+                f'slug = "bad-num-{idx}"\n'
+                f'name = "Bad Num {idx}"\n'
+                'system_prompt = "Test."\n'
+                '[voice]\n'
+                'mode = "custom_voice"\n'
+                'voice_id = "ryan"\n'
+                f'{expr}\n'
+            )
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w") as zf:
+                zf.writestr("character.toml", bad_toml)
+            resp = client.post("/api/characters/import", content=zbuf.getvalue())
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["created"] == 0
+            assert len(data["errors"]) == 1
+            assert repo.get_character(f"bad-num-{idx}") is None
+
+        # Catalog endpoint must still serialize valid JSON
+        assert client.get("/api/characters").status_code == 200
+
+        # Out-of-bounds finite speed/pitch and unknown fx_preset clamp safely
+        clamp_toml = (
+            'slug = "clamped-voice"\n'
+            'name = "Clamped"\n'
+            'system_prompt = "Clamp test."\n'
+            '[voice]\n'
+            'mode = "custom_voice"\n'
+            'voice_id = "ryan"\n'
+            'speed = 2.5\n'
+            'pitch_semitones = -12.0\n'
+            'fx_preset = "bogus"\n'
+        )
+        z_clamp = io.BytesIO()
+        with zipfile.ZipFile(z_clamp, "w") as zf:
+            zf.writestr("character.toml", clamp_toml)
+        r_clamp = client.post("/api/characters/import", content=z_clamp.getvalue())
+        assert r_clamp.status_code == 200
+        assert r_clamp.json()["created"] == 1
+        clamped = repo.get_character("clamped-voice")
+        assert clamped is not None
+        assert clamped["active_version"]["speech_speed"] == pytest.approx(1.35)
+        assert clamped["active_version"]["speech_pitch_semitones"] == pytest.approx(-6.0)
+        assert clamped["active_version"]["voice_fx_preset"] == "none"
+
+
+def test_import_corrupted_zip_returns_400_and_cli_exits_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    zbuf = io.BytesIO()
+    payload = ("slug = \"bad\"\nname = \"Bad\"\nsystem_prompt = \"" + ("abc " * 200) + "\"\n")
+    with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("character.toml", payload)
+    corrupted = bytearray(zbuf.getvalue())
+    marker = corrupted.index(b"character.toml") + len(b"character.toml") + 2
+    corrupted[marker : marker + 8] = b"\xff" * 8
+    corrupted_bytes = bytes(corrupted)
+
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(), in_process_renderer=True, data_dir=tmp_path / "corrupt_api"
+    )
+    with TestClient(app) as client:
+        r = client.post("/api/characters/import", content=corrupted_bytes)
+        assert r.status_code == 400
+        assert "bundle" in r.json()["detail"].lower()
+
+    corrupt_path = tmp_path / "corrupt.zip"
+    corrupt_path.write_bytes(corrupted_bytes)
+    cli_data = tmp_path / "corrupt_cli"
+    rc = run_cli(["import", str(corrupt_path), "--data-dir", str(cli_data)])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "Error:" in captured.err
+
+
+def test_import_capitalized_slug_updates_existing_character(tmp_path: Path) -> None:
+    db = Database(tmp_path / "th.db")
+    db.migrate()
+    repo = Repository(db, BlobStore(tmp_path, db))
+    repo.ensure_default_profile()
+    repo.create_character(name="Barry", slug="barry", system_prompt="Barry v1.")
+
+    bdir = tmp_path / "BarryBundle"
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / "character.toml").write_text(
+        'slug = "Barry"\nname = "Barry"\nsystem_prompt = "Barry v2."\n',
+        encoding="utf-8",
+    )
+    res = repo.import_characters_bundle(bdir, on_conflict="update")
+    assert res["updated"] == 1
+    assert res["created"] == 0
+    assert [c["slug"] for c in repo.list_characters()] == ["barry"]
+    assert repo.get_character("barry")["active_version"]["system_prompt"] == "Barry v2."
+    db.close()
+
+
+def test_old_backup_of_unedited_stock_character_keeps_newer_shipped_sheet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Edition 1 machine: dirk has custom voice only (unedited sheet), babushka has edited prompt
+    db1 = Database(tmp_path / "ed1" / "talking_head.db")
+    db1.migrate()
+    r1 = Repository(db1, BlobStore(tmp_path / "ed1", db1))
+    r1.ensure_default_profile()
+    r1.seed_defaults()
+
+    d_row = r1.get_character("dirk")
+    b_row = r1.get_character("babushka")
+    r1.patch_character("dirk", row_version=d_row["row_version"], updates={"voice_id": "aiden"})
+    r1.patch_character("babushka", row_version=b_row["row_version"], updates={"system_prompt": "My custom Babushka."})
+
+    backup_dir = tmp_path / "ed1_backup"
+    r1.export_all_characters_bundle(backup_dir)
+    dirk_toml = (backup_dir / "characters" / "dirk" / "character.toml").read_text(encoding="utf-8")
+    bab_toml = (backup_dir / "characters" / "babushka" / "character.toml").read_text(encoding="utf-8")
+    assert "sheet_unedited = true" in dirk_toml
+    assert "sheet_unedited = false" in bab_toml
+    db1.close()
+
+    # Edition 2 release ships improved sheets
+    monkeypatch.setitem(DEFAULT_PERSONAS, "dirk", DEFAULT_PERSONAS["dirk"].model_copy(update={"system_prompt": "Dirk edition 2."}))
+    monkeypatch.setitem(DEFAULT_PERSONAS, "babushka", DEFAULT_PERSONAS["babushka"].model_copy(update={"system_prompt": "Babushka edition 2."}))
+
+    db2 = Database(tmp_path / "ed2" / "talking_head.db")
+    db2.migrate()
+    r2 = Repository(db2, BlobStore(tmp_path / "ed2", db2))
+    r2.ensure_default_profile()
+    r2.seed_defaults()
+
+    imp = r2.import_characters_bundle(backup_dir, on_conflict="update")
+    assert imp["errors"] == []
+    assert r2.get_character("dirk")["active_version"]["system_prompt"] == "Dirk edition 2."
+    assert r2.get_character("dirk")["active_version"]["voice_id"] == "aiden"
+    assert r2.get_character("babushka")["active_version"]["system_prompt"] == "My custom Babushka."
+
+    # Edition 3 release updates dirk (keeping voice) and leaves babushka alone
+    monkeypatch.setitem(DEFAULT_PERSONAS, "dirk", DEFAULT_PERSONAS["dirk"].model_copy(update={"system_prompt": "Dirk edition 3."}))
+    monkeypatch.setitem(DEFAULT_PERSONAS, "babushka", DEFAULT_PERSONAS["babushka"].model_copy(update={"system_prompt": "Babushka edition 3."}))
+    r2.seed_defaults()
+    assert r2.get_character("dirk")["active_version"]["system_prompt"] == "Dirk edition 3."
+    assert r2.get_character("dirk")["active_version"]["voice_id"] == "aiden"
+    assert r2.get_character("babushka")["active_version"]["system_prompt"] == "My custom Babushka."
+    db2.close()
+
+
+def test_import_voice_ownership_parity_and_malformed_memories_isolation(tmp_path: Path) -> None:
+    db = Database(tmp_path / "th.db")
+    db.migrate()
+    repo = Repository(db, BlobStore(tmp_path, db))
+    repo.ensure_default_profile()
+    voice_sha = repo._blobs.put_bytes(_FAKE_WAV, kind="audio_isolated", mime_type="audio/wav", ext="wav")
+    repo.create_character(
+        name="Owner",
+        slug="owner",
+        system_prompt="Owns a clone.",
+        voice_mode="cloned_voice",
+        voice_id="owner_clip_v1",
+        voice_ref_sha256=voice_sha,
+    )
+
+    ext_dir = tmp_path / "ext_thief"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    (ext_dir / "character.toml").write_text(
+        'slug = "ext-thief"\nname = "Thief"\nsystem_prompt = "Hi."\n[voice]\nmode = "external"\nvoice_id = "owner_clip_v1"\n',
+        encoding="utf-8",
+    )
+    ext_res = repo.import_characters_bundle(ext_dir, on_conflict="update")
+    assert ext_res["created"] == 0
+    assert len(ext_res["errors"]) == 1
+    assert repo.get_character("ext-thief") is None
+
+    cust_dir = tmp_path / "cust_bad_mem"
+    cust_dir.mkdir(parents=True, exist_ok=True)
+    (cust_dir / "character.toml").write_text(
+        'slug = "cust-ok"\nname = "Cust OK"\nsystem_prompt = "Hi."\n[voice]\nmode = "custom_voice"\nvoice_id = "owner_clip_v1"\n',
+        encoding="utf-8",
+    )
+    (cust_dir / "memories.json").write_text('["not", "an", "object"]', encoding="utf-8")
+    cust_res = repo.import_characters_bundle(cust_dir, on_conflict="update")
+    assert cust_res["created"] == 1
+    assert cust_res["errors"] == []
+    assert len(cust_res["characters"][0]["warnings"]) == 2
+    cust = repo.get_character("cust-ok")
+    assert cust is not None
+    assert cust["active_version"]["voice_id"] == "default"
+    db.close()
+
+
+def test_import_dry_run_preview_lists_changes_without_mutating(tmp_path: Path) -> None:
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(), in_process_renderer=True, data_dir=tmp_path / "dry_run_data"
+    )
+    repo = _find_repo(app)
+    with TestClient(app) as client:
+        before_dirk = repo.get_character("dirk")
+        assert before_dirk is not None
+        before_rv = before_dirk["row_version"]
+
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr(
+                "characters/dirk/character.toml",
+                'slug = "dirk"\nname = "Dirk"\nsystem_prompt = "Updated."\n',
+            )
+            zf.writestr(
+                "characters/preview-new/character.toml",
+                'slug = "preview-new"\nname = "Preview New"\nsystem_prompt = "New."\n',
+            )
+            zf.writestr(
+                "characters/bad-entry/character.toml",
+                'slug = "bad-entry"\nname = "Bad"\nsystem_prompt = "Oops."\n[voice]\nspeed = inf\n',
+            )
+
+        r = client.post("/api/characters/import?dry_run=true", content=zbuf.getvalue())
+        assert r.status_code == 200
+        preview = r.json()
+        assert preview["dry_run"] is True
+        assert [c["slug"] for c in preview["will_update"]] == ["dirk"]
+        assert [c["slug"] for c in preview["will_create"]] == ["preview-new"]
+        assert len(preview["errors"]) == 1 and preview["errors"][0]["dir"] == "bad-entry"
+
+        # DB must be completely untouched
+        assert repo.get_character("preview-new") is None
+        after_dirk = repo.get_character("dirk")
+        assert after_dirk is not None and after_dirk["row_version"] == before_rv

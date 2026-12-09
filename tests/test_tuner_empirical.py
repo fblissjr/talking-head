@@ -1002,4 +1002,45 @@ async def test_tuner_v20356_multimodal_capabilities_budget_image_plan_and_prefix
     assert "system_media, video, cache_warm, metal_keep_alive=120s" in lines
     assert "embeddinggemma-2-ane" in lines
     assert "prosody(4 axes)" in lines
+    assert "320 tok reused" in lines
+    assert f'heylook.model="{LLM_ID}"' in lines
+    assert "orchestrator.vision_max_edge=576" in lines
+
+
+@pytest.mark.asyncio
+async def test_tts_probe_populates_voice_cache_meta_without_changing_return_tuple(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _probe(**_kw: Any) -> dict[str, Any]:
+        return {"ok": True, "ttfa_ms": 172.0, "raw_pcm": True, "voice_cache": "prefix_hit"}
+
+    monkeypatch.setattr(tuner, "probe_tts_stream", _probe)
+    meta: dict[str, Any] = {}
+    assert await tuner._probe_tts_ttfa(_tts_cfg(), meta_out=meta) == (172.0, True)
+    assert meta["voice_cache"] == "prefix_hit"
+
+    rep = TuneReport(
+        tuned_at="2026-12-09T00:00:00+00:00",
+        profile=RuntimeProfile(server_version="2.0.360", selected_model=LLM_ID),
+        metrics=EmpiricalMetrics(
+            tts_ttfa_ms=172.0,
+            tts_raw_pcm=True,
+            tts_voice_cache="prefix_hit",
+            renderer_backend="flashhead_lite",
+            renderer_vram_mb=4200.0,
+            vision_followup_ttft_ms=210.0,
+            vision_followup_cache_outcome="reused",
+            vision_followup_cache_read_tokens=260,
+            vision_followup_cached_images=2,
+            vision_followup_total_images=2,
+        ),
+        tuned_sections={"heylook": {"model": LLM_ID}},
+    )
+    text = "\n".join(tuner.format_report_lines(rep))
+    assert "voice_cache=prefix_hit" in text
+    assert "raw PCM16" in text
+    assert "v-hit 2/2" in text
+    assert "renderer: flashhead_lite (4200 MiB VRAM)" in text
+    assert f'heylook.model="{LLM_ID}"' in text
+
 

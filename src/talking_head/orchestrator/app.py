@@ -111,7 +111,9 @@ from talking_head.tuner import (
     apply_runtime_profile,
     apply_tuned_sections_live,
     discard_tuned_overlay,
+    format_report_lines,
     overlay_stale_reasons,
+    render_tuned_toml,
     resolve_runtime_profile,
     run_empirical_tune,
 )
@@ -1645,6 +1647,8 @@ def create_orchestrator_app(
         runtime_state["profile"] = report.profile
         runtime_state["profile_error"] = None
         payload = report.to_dict()
+        payload["report_lines"] = format_report_lines(report)
+        payload["rendered_toml"] = render_tuned_toml(report)
 
         # `written_path` is unset for a dry run and in mock mode, where nothing was measured.
         if report.written_path:

@@ -749,8 +749,14 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
         });
         const m = report.metrics || {};
         logEvent(`Re-tune complete: warm_ttft=${m.warm_ttft_ms ?? "--"} ms, gen=${m.warm_generation_tps ?? "--"} tok/s`);
-        for (const rec of report.recommendations || []) {
-          logEvent(`Tuner: ${typeof rec === "string" ? rec : JSON.stringify(rec)}`);
+        if (Array.isArray(report.report_lines) && report.report_lines.length > 0) {
+          for (const line of report.report_lines) {
+            if (line && line.trim()) logEvent(`Tune: ${line}`);
+          }
+        } else {
+          for (const rec of report.recommendations || []) {
+            logEvent(`Tuner: ${typeof rec === "string" ? rec : JSON.stringify(rec)}`);
+          }
         }
         const live = report.live_apply || {};
         for (const key of ["live", "new_sessions", "restart", "kept_explicit"]) {

@@ -834,12 +834,17 @@ class EmpiricalMetrics:
     vision_followup_cache_outcome: str | None = None
     vision_followup_cache_cause: str | None = None
     vision_followup_cache_read_tokens: int | None = None
+    vision_followup_cached_images: int | None = None
+    vision_followup_total_images: int | None = None
     text_after_vision_ttft_ms: float | None = None
     text_after_vision_cache_outcome: str | None = None
     text_after_vision_cache_cause: str | None = None
     text_after_vision_cache_read_tokens: int | None = None
+    text_after_vision_cached_images: int | None = None
+    text_after_vision_total_images: int | None = None
     tts_ttfa_ms: float | None = None
     tts_raw_pcm: bool | None = None
+    tts_voice_cache: str | None = None
     renderer_backend: str | None = None
     renderer_vram_mb: float | None = None
     # Optional probes that failed. The tune still completes without their measurements.
@@ -896,6 +901,8 @@ class _TurnProbe:
     cache_outcome: str | None = None
     cache_cause: str | None = None
     cache_read_tokens: int | None = None
+    vision_cached_images: int | None = None
+    vision_total_images: int | None = None
     draft_share: float | None = None
 
 
@@ -951,6 +958,16 @@ async def _probe_turn(
         cached_tok = cache_obj.get("cached_tokens")
     if isinstance(cached_tok, (int, float)):
         probe.cache_read_tokens = int(cached_tok)
+    v_cached = cache_obj.get("vision_cached_images")
+    if v_cached is None:
+        v_cached = cache_obj.get("vision_cached")
+    if isinstance(v_cached, (int, float)):
+        probe.vision_cached_images = int(v_cached)
+    v_total = cache_obj.get("vision_total_images")
+    if v_total is None:
+        v_total = cache_obj.get("vision_total")
+    if isinstance(v_total, (int, float)):
+        probe.vision_total_images = int(v_total)
     spec_obj = perf.get("speculative") if isinstance(perf.get("speculative"), dict) else {}
     if isinstance(spec_obj.get("draft_share"), (int, float)):
         probe.draft_share = round(float(spec_obj["draft_share"]), 3)
@@ -1006,6 +1023,7 @@ async def _probe_tts_ttfa(
     backend_override: str | None = None,
     base_url_override: str | None = None,
     model_override: str | None = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> tuple[float | None, bool | None]:
     backend = backend_override or cfg.tts.backend
     if backend == "mock":
@@ -1025,6 +1043,7 @@ async def _probe_tts_ttfa(
     # changed. Calls reuse a warm connection, so the median of a few probes is what they see.
     samples: list[float] = []
     raw_pcm: bool | None = None
+    voice_caches: list[str] = []
     for _ in range(_TTS_PROBE_SAMPLES):
         try:
             res = await probe_tts_stream(
@@ -1042,8 +1061,13 @@ async def _probe_tts_ttfa(
             continue
         if res.get("raw_pcm") is not None:
             raw_pcm = res.get("raw_pcm")
+        if res.get("voice_cache"):
+            voice_caches.append(str(res["voice_cache"]))
         if res.get("ttfa_ms") is not None:
             samples.append(float(res["ttfa_ms"]))
+    if meta_out is not None and voice_caches:
+        meta_out["voice_cache"] = voice_caches[-1]
+        meta_out["voice_caches"] = list(voice_caches)
     if not samples:
         return None, raw_pcm
     return round(statistics.median(samples), 1), raw_pcm
@@ -1261,10 +1285,14 @@ async def run_empirical_tune(
                     metrics.vision_followup_cache_outcome = vis[1].cache_outcome
                     metrics.vision_followup_cache_cause = vis[1].cache_cause
                     metrics.vision_followup_cache_read_tokens = vis[1].cache_read_tokens
+                    metrics.vision_followup_cached_images = vis[1].vision_cached_images
+                    metrics.vision_followup_total_images = vis[1].vision_total_images
                     metrics.text_after_vision_ttft_ms = vis[2].first_text_ms
                     metrics.text_after_vision_cache_outcome = vis[2].cache_outcome
                     metrics.text_after_vision_cache_cause = vis[2].cache_cause
                     metrics.text_after_vision_cache_read_tokens = vis[2].cache_read_tokens
+                    metrics.text_after_vision_cached_images = vis[2].vision_cached_images
+                    metrics.text_after_vision_total_images = vis[2].vision_total_images
                 except Exception as exc:
                     metrics.probe_errors.append(f"vision probe failed: {str(exc)[:200]}")
 
@@ -1280,6 +1308,7 @@ async def run_empirical_tune(
                                 break
 
         if probe_tts:
+            tts_meta: dict[str, Any] = {}
             # If heylook exposes native audio and user did not force a different non-mock server,
             # warm-load the audio model (non-evicting in heylook v2.0.312+) and measure real TTFA.
             if (
@@ -1306,9 +1335,15 @@ async def run_empirical_tune(
                     backend_override="heylook_audio",
                     base_url_override=cfg.heylook.base_url,
                     model_override=tts_model_used,
+                    meta_out=tts_meta,
                 )
             else:
-                metrics.tts_ttfa_ms, metrics.tts_raw_pcm = await _probe_tts_ttfa(cfg)
+                metrics.tts_ttfa_ms, metrics.tts_raw_pcm = await _probe_tts_ttfa(
+                    cfg,
+                    meta_out=tts_meta,
+                )
+            if tts_meta.get("voice_cache"):
+                metrics.tts_voice_cache = str(tts_meta["voice_cache"])
         metrics.renderer_backend, metrics.renderer_vram_mb = await _probe_renderer_health(cfg)
     finally:
         if client is not None:
@@ -1454,6 +1489,7 @@ async def run_empirical_tune(
         "cold_load_ms": metrics.cold_load_ms,
         "vision_tokens_est": profile.vision_tokens_est,
         "tts_ttfa_ms": metrics.tts_ttfa_ms,
+        "tts_voice_cache": metrics.tts_voice_cache,
         "supports_system_media": profile.supports_system_media or None,
         "supports_video": profile.supports_video or None,
         "supports_cache_warm": profile.supports_cache_warm or None,
@@ -1672,19 +1708,49 @@ def format_report_lines(report: TuneReport) -> list[str]:
     if m.vision_ttft_ms is not None:
         out.append(f"first word, first frame:  {_fmt_ms(m.vision_ttft_ms)}")
     if m.vision_followup_ttft_ms is not None or m.vision_followup_cache_outcome is not None:
+        tok_s = (
+            f" ({m.vision_followup_cache_read_tokens} tok reused)"
+            if m.vision_followup_cache_read_tokens is not None
+            else ""
+        )
+        vhit_s = (
+            f" | v-hit {m.vision_followup_cached_images}/{m.vision_followup_total_images}"
+            if m.vision_followup_cached_images is not None and m.vision_followup_total_images
+            else ""
+        )
         out.append(
             f"follow-up with new frame: {_fmt_ms(m.vision_followup_ttft_ms)} | "
-            f"cache={m.vision_followup_cache_outcome or '?'}"
+            f"cache={m.vision_followup_cache_outcome or '?'}{tok_s}"
             f"{' (' + m.vision_followup_cache_cause + ')' if m.vision_followup_cache_cause else ''}"
+            f"{vhit_s}"
         )
     if m.text_after_vision_ttft_ms is not None or m.text_after_vision_cache_outcome is not None:
+        tok_s = (
+            f" ({m.text_after_vision_cache_read_tokens} tok reused)"
+            if m.text_after_vision_cache_read_tokens is not None
+            else ""
+        )
+        vhit_s = (
+            f" | v-hit {m.text_after_vision_cached_images}/{m.text_after_vision_total_images}"
+            if m.text_after_vision_cached_images is not None and m.text_after_vision_total_images
+            else ""
+        )
         out.append(
             f"text turn after a frame:  {_fmt_ms(m.text_after_vision_ttft_ms)} | "
-            f"cache={m.text_after_vision_cache_outcome or '?'}"
+            f"cache={m.text_after_vision_cache_outcome or '?'}{tok_s}"
             f"{' (' + m.text_after_vision_cache_cause + ')' if m.text_after_vision_cache_cause else ''}"
+            f"{vhit_s}"
         )
     if m.tts_ttfa_ms is not None:
-        out.append(f"TTS first audio:          {_fmt_ms(m.tts_ttfa_ms)}")
+        tts_bits: list[str] = [_fmt_ms(m.tts_ttfa_ms)]
+        if m.tts_raw_pcm is not None:
+            tts_bits.append("raw PCM16" if m.tts_raw_pcm else "WAV")
+        if m.tts_voice_cache:
+            tts_bits.append(f"voice_cache={m.tts_voice_cache}")
+        out.append("TTS first audio:          " + " | ".join(tts_bits))
+    if m.renderer_backend:
+        vram_s = f" ({m.renderer_vram_mb:.0f} MiB VRAM)" if m.renderer_vram_mb is not None else ""
+        out.append(f"renderer: {m.renderer_backend}{vram_s}")
     if p.vision_tokens_est is not None:
         out.append(
             f"image:    vision_max_edge={p.recommended_vision_max_edge}px "
@@ -1727,10 +1793,10 @@ def format_report_lines(report: TuneReport) -> list[str]:
         )
 
     written = [
-        f"{sec}.{key}"
+        f"{sec}.{key}={_toml_value(val)}"
         for sec, body in report.tuned_sections.items()
         if sec != "tune_meta"
-        for key in body
+        for key, val in body.items()
     ]
     out.append("")
     out.append("settings written: " + (", ".join(written) if written else "(none)"))
@@ -1814,6 +1880,8 @@ def main() -> None:
         print(render_tuned_toml(report))
     elif report.written_path:
         print(f"Wrote tuned overlay -> {report.written_path}")
+        print("")
+        print(render_tuned_toml(report))
 
 
 if __name__ == "__main__":

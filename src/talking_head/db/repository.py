@@ -37,9 +37,13 @@ _SHEET_UPDATE_NOTE = "Updated built-in character sheet"
 _SHIPPED_SHEET_NOTES = frozenset({_SEED_NOTE, _SHEET_UPDATE_NOTE})
 # A shipped sheet written onto a built-in the user has changed in other ways (voice, portrait).
 _SHEET_UPDATE_KEPT_NOTE = "Updated built-in character sheet, kept your other changes"
-# Versions whose sheet came from the app. A built-in whose active sheet still equals its
-# newest one of these has not had its sheet edited, whatever else was saved since.
+# Shipped instructions written onto a built-in whose speaking style is the user's own, as it
+# is after "Design a voice", which stores the voice description as the speaking style.
+_PERSONA_UPDATE_KEPT_NOTE = "Updated built-in character instructions, kept your speaking style"
+# Versions in which the app wrote the whole sheet, speaking style included.
 _SHEET_BASELINE_NOTES = _SHIPPED_SHEET_NOTES | {_SHEET_UPDATE_KEPT_NOTE}
+# Versions in which the app wrote at least the persona: name, tagline, badge, instructions.
+_PERSONA_BASELINE_NOTES = _SHEET_BASELINE_NOTES | {_PERSONA_UPDATE_KEPT_NOTE}
 
 
 def _sheet_of(row: Any) -> tuple[str, str, str, str, str]:
@@ -52,6 +56,42 @@ def _sheet_of(row: Any) -> tuple[str, str, str, str, str]:
         str(row["system_prompt"] or "").strip(),
         str(qtts.get("instruct") or "").strip(),
     )
+
+
+def _newest_version_noted(conn: Any, character_id: str, notes: frozenset[str]) -> Any:
+    ordered = sorted(notes)
+    marks = ",".join("?" for _ in ordered)
+    return conn.execute(
+        f"""
+        SELECT name, tagline, badge, system_prompt, engine_overrides_json
+        FROM character_versions
+        WHERE character_id = ? AND change_note IN ({marks})
+        ORDER BY version_num DESC LIMIT 1
+        """,
+        (character_id, *ordered),
+    ).fetchone()
+
+
+def _builtin_sheet_state(conn: Any, character_id: str, active: Any) -> tuple[bool, bool]:
+    """Whether a built-in's persona, and its speaking style, are still what the app wrote.
+
+    `active` is the active version row. The two are judged apart because they are edited
+    apart: designing a voice replaces the speaking style and leaves the instructions alone,
+    and that must not cut the character off from better instructions. Each part is compared
+    with the newest version in which the app wrote that part, so which save came last does
+    not matter. The speaking style only counts as the app's while the persona is too: a
+    rewritten character keeps whatever style it has.
+    """
+    if active["change_note"] in _SHIPPED_SHEET_NOTES:
+        return True, True
+    sheet = _sheet_of(active)
+    persona_base = _newest_version_noted(conn, character_id, _PERSONA_BASELINE_NOTES)
+    persona_unedited = persona_base is not None and sheet[:4] == _sheet_of(persona_base)[:4]
+    style_base = _newest_version_noted(conn, character_id, _SHEET_BASELINE_NOTES)
+    style_unedited = (
+        persona_unedited and style_base is not None and sheet[4] == _sheet_of(style_base)[4]
+    )
+    return persona_unedited, style_unedited
 
 
 class ConflictError(RuntimeError):
@@ -300,12 +340,12 @@ class Repository:
                     ),
                 )
 
-        # A built-in whose sheet is still the one the app wrote follows the current one, so
-        # prompt improvements reach existing databases. "Still the one the app wrote" is
-        # judged by the sheet itself, not by which save came last: giving a stock character a
-        # portrait or a voice in the Workshop, or restoring it from a backup, leaves the sheet
-        # untouched and must not cut it off from later improvements. A sheet the user edited
-        # is their own and is left alone.
+        # A built-in follows the shipped sheet for as long as its own is still what the app
+        # wrote, so prompt improvements reach existing databases. That is judged by the sheet
+        # itself, not by which save came last: giving a stock character a portrait or a voice
+        # in the Workshop, or restoring it from a backup, must not cut it off from later
+        # improvements. What the user edited is theirs and is left alone, part by part (see
+        # `_builtin_sheet_state`).
         with self._db.read_conn() as conn:
             shipped_rows = conn.execute(
                 """
@@ -316,11 +356,12 @@ class Repository:
                 WHERE c.is_builtin = 1 AND c.archived_at IS NULL
                 """
             ).fetchall()
-            unedited_ids = {row["id"] for row in shipped_rows if self._row_sheet_is_unedited(conn, row)}
+            states = {row["id"]: _builtin_sheet_state(conn, row["id"], row) for row in shipped_rows}
         for row in shipped_rows:
             p = DEFAULT_PERSONAS.get(row["slug"])
             untouched = row["change_note"] in _SHIPPED_SHEET_NOTES
-            if row["id"] not in unedited_ids:
+            persona_unedited, style_unedited = states[row["id"]]
+            if not persona_unedited:
                 continue
             if p is None:
                 # Retiring is only for a character nobody has changed in any way.
@@ -332,27 +373,29 @@ class Repository:
                 continue
             if row["heylook_preset_id"] or row["heylook_preset_name"]:
                 continue
-            shipped_sheet = (
-                p.name.strip(),
-                p.tagline.strip(),
-                p.badge.strip(),
-                p.system_prompt.strip(),
-                (p.tts_instruct or "").strip(),
-            )
-            if _sheet_of(row) == shipped_sheet:
+            active_sheet = _sheet_of(row)
+            shipped_persona = (p.name.strip(), p.tagline.strip(), p.badge.strip(), p.system_prompt.strip())
+            updates: dict[str, Any] = {}
+            if active_sheet[:4] != shipped_persona:
+                updates.update(
+                    name=p.name, tagline=p.tagline, badge=p.badge, system_prompt=p.system_prompt
+                )
+            if style_unedited and active_sheet[4] != (p.tts_instruct or "").strip():
+                updates["tts_instruct"] = p.tts_instruct
+            if not updates:
                 continue
+            if untouched:
+                note = _SHEET_UPDATE_NOTE
+            elif style_unedited:
+                note = _SHEET_UPDATE_KEPT_NOTE
+            else:
+                note = _PERSONA_UPDATE_KEPT_NOTE
             try:
                 self.patch_character(
                     row["id"],
                     row_version=int(row["row_version"]),
-                    updates={
-                        "name": p.name,
-                        "tagline": p.tagline,
-                        "badge": p.badge,
-                        "system_prompt": p.system_prompt,
-                        "tts_instruct": p.tts_instruct,
-                    },
-                    change_note=_SHEET_UPDATE_NOTE if untouched else _SHEET_UPDATE_KEPT_NOTE,
+                    updates=updates,
+                    change_note=note,
                 )
             except ConflictError:
                 # Edited between the read and the write: it is the user's now.
@@ -1519,26 +1562,8 @@ class Repository:
 
     # ── Portable character.toml Bundle Export / Import ────────────────────
 
-    @staticmethod
-    def _row_sheet_is_unedited(conn: sqlite3.Connection, row: Any) -> bool:
-        """True when a built-in active-version row still matches its latest shipped sheet baseline."""
-        if row["change_note"] in _SHIPPED_SHEET_NOTES:
-            return True
-        baseline_notes = sorted(_SHEET_BASELINE_NOTES)
-        marks = ",".join("?" for _ in baseline_notes)
-        baseline = conn.execute(
-            f"""
-            SELECT name, tagline, badge, system_prompt, engine_overrides_json
-            FROM character_versions
-            WHERE character_id = ? AND change_note IN ({marks})
-            ORDER BY version_num DESC LIMIT 1
-            """,
-            (row["id"], *baseline_notes),
-        ).fetchone()
-        return baseline is not None and _sheet_of(row) == _sheet_of(baseline)
-
-    def _is_builtin_sheet_unedited(self, character_id: str) -> bool:
-        """True when a built-in character's active sheet still matches the shipped baseline."""
+    def _builtin_sheet_marks(self, character_id: str) -> tuple[bool, bool]:
+        """(persona unedited, speaking style unedited) for a built-in; both False otherwise."""
         with self._db.read_conn() as conn:
             row = conn.execute(
                 """
@@ -1551,8 +1576,12 @@ class Repository:
                 (character_id,),
             ).fetchone()
             if row is None or not row["is_builtin"]:
-                return False
-            return self._row_sheet_is_unedited(conn, row)
+                return False, False
+            return _builtin_sheet_state(conn, row["id"], row)
+
+    def _is_builtin_sheet_unedited(self, character_id: str) -> bool:
+        """True when a built-in's whole sheet, speaking style included, is still the app's."""
+        return all(self._builtin_sheet_marks(character_id))
 
     def _list_all_active_memories(self, character_id: str) -> list[dict[str, Any]]:
         char = self.get_character(character_id)
@@ -1660,8 +1689,11 @@ class Repository:
             f"tags = [{', '.join(_toml_escape(t) for t in tags)}]",
         ]
         if char.get("is_builtin"):
-            unedited_val = "true" if self._is_builtin_sheet_unedited(char["id"]) else "false"
-            toml_lines.append(f"sheet_unedited = {unedited_val}")
+            # Two marks, because the two parts are edited apart: a designed voice replaces the
+            # speaking style and leaves the persona (name, tagline, badge, instructions) alone.
+            persona_unedited, style_unedited = self._builtin_sheet_marks(char["id"])
+            toml_lines.append(f"sheet_unedited = {'true' if persona_unedited and style_unedited else 'false'}")
+            toml_lines.append(f"persona_unedited = {'true' if persona_unedited else 'false'}")
         if char.get("heylook_preset_id"):
             toml_lines.append(f"heylook_preset_id = {_toml_escape(str(char['heylook_preset_id']))}")
         if char.get("heylook_preset_name"):
@@ -1834,6 +1866,8 @@ class Repository:
         raw_tags = raw.get("tags")
         tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
         sheet_unedited = bool(raw.get("sheet_unedited", False))
+        # Bundles written before the persona mark existed carry only the whole-sheet one.
+        persona_unedited = sheet_unedited or bool(raw.get("persona_unedited", False))
 
         speech_speed = _parse_bundle_finite_float(
             voice_sec.get("speed"), field="voice.speed", default=1.0, lo=0.75, hi=1.35
@@ -1960,18 +1994,24 @@ class Repository:
         if (
             is_update
             and active_existing.get("is_builtin")
-            and sheet_unedited
+            and persona_unedited
             and not raw_preset_id
             and not raw_preset_name
             and slug in DEFAULT_PERSONAS
         ):
+            # The backup's persona was the stock one of its day, so the installed release's
+            # takes its place, noted as app-written so later releases keep reaching it. A
+            # speaking style the user wrote (a designed voice's description) comes from the backup.
             shipped = DEFAULT_PERSONAS[slug]
             name = shipped.name
             tagline = shipped.tagline
             badge = shipped.badge
             system_prompt = shipped.system_prompt
-            tts_instruct = shipped.tts_instruct
-            change_note = _SHEET_UPDATE_KEPT_NOTE
+            if sheet_unedited:
+                tts_instruct = shipped.tts_instruct
+                change_note = _SHEET_UPDATE_KEPT_NOTE
+            else:
+                change_note = _PERSONA_UPDATE_KEPT_NOTE
         if is_update and active_existing is not None:
             updates: dict[str, Any] = {
                 "name": name,

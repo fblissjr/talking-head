@@ -18,10 +18,10 @@ Speaks heylook's exact Anthropic-Messages-conformant wire protocol (v2.0.304+):
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import logging
 import re
+import ssl
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -473,7 +473,6 @@ def build_heylook_headers(
 
 
 DEFAULT_HTTP_KEEPALIVE_EXPIRY_S = 60.0
-_HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 
 
 def build_http_async_client(
@@ -481,8 +480,9 @@ def build_http_async_client(
     base_url: str,
     headers: dict[str, str],
     timeout: httpx.Timeout,
+    verify: ssl.SSLContext | bool = True,
 ) -> httpx.AsyncClient:
-    """Create a pooled httpx.AsyncClient with warm keep-alive and opportunistic HTTP/2."""
+    """Create a pooled HTTP/2-capable httpx.AsyncClient with warm keep-alive."""
     return httpx.AsyncClient(
         base_url=base_url.rstrip("/"),
         headers=headers,
@@ -492,7 +492,8 @@ def build_http_async_client(
             max_keepalive_connections=20,
             keepalive_expiry=DEFAULT_HTTP_KEEPALIVE_EXPIRY_S,
         ),
-        http2=_HTTP2_AVAILABLE,
+        http2=True,
+        verify=verify,
     )
 
 

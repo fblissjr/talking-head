@@ -13,8 +13,10 @@ from fastapi.testclient import TestClient
 
 from talking_head.clients.heylook import (
     HeylookMessagesClient,
+    HeylookModelInfo,
     LLMStreamEvent,
     MockHeylookClient,
+    build_http_async_client,
 )
 from talking_head.clients.renderer_client import InProcessRendererClient
 from talking_head.clients.stt import HTTPSTTClient, MockSTTClient, STTResult, create_stt_client
@@ -636,3 +638,191 @@ def test_uvicorn_timeout_keep_alive_exceeds_caddy_default(
     app_mod.main(["--mock", "--config", str(cfg_path)])
     assert captured["timeout_keep_alive"] == UVICORN_TIMEOUT_KEEP_ALIVE
     assert captured["timeout_keep_alive"] == 130
+
+
+@pytest.mark.asyncio
+async def test_http2_mid_stream_cancel_reuses_connection_without_client_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for env_key in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(env_key, raising=False)
+    import ipaddress
+    import ssl
+    from datetime import datetime, timedelta, timezone
+
+    import h2.config
+    import h2.connection
+    import h2.events
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.now(timezone.utc)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = tmp_path / "server.crt"
+    key_path = tmp_path / "server.key"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(str(cert_path), str(key_path))
+    server_ctx.set_alpn_protocols(["h2"])
+    client_ctx = ssl.create_default_context(cafile=str(cert_path))
+
+    accepted_connections = 0
+    negotiated_alpn: list[str | None] = []
+    seen_stream_ids: list[int] = []
+    writers: list[asyncio.StreamWriter] = []
+
+    sse_partial = (
+        b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_h2","role":"assistant"}}\n\n'
+        b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+        b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello "}}\n\n'
+    )
+
+    async def _handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal accepted_connections
+        accepted_connections += 1
+        ssl_obj = writer.get_extra_info("ssl_object")
+        negotiated_alpn.append(ssl_obj.selected_alpn_protocol() if ssl_obj is not None else None)
+        writers.append(writer)
+        conn = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        conn.initiate_connection()
+        writer.write(conn.data_to_send())
+        await writer.drain()
+
+        stream_paths: dict[int, str] = {}
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                for ev in conn.receive_data(data):
+                    if isinstance(ev, h2.events.RequestReceived):
+                        hdrs = dict(ev.headers)
+                        path = str(hdrs.get(":path", ""))
+                        seen_stream_ids.append(ev.stream_id)
+                        stream_paths[ev.stream_id] = path
+                        if path == "/v1/messages":
+                            # Send partial SSE and keep the stream open so client cancels mid-stream.
+                            conn.send_headers(
+                                ev.stream_id,
+                                [(":status", "200"), ("content-type", "text/event-stream")],
+                                end_stream=False,
+                            )
+                            conn.send_data(ev.stream_id, sse_partial, end_stream=False)
+                    elif isinstance(ev, h2.events.DataReceived):
+                        if ev.flow_controlled_length > 0:
+                            conn.acknowledge_received_data(
+                                ev.flow_controlled_length, ev.stream_id
+                            )
+                    elif isinstance(ev, h2.events.StreamEnded):
+                        if stream_paths.get(ev.stream_id) == "/v1/audio/transcriptions":
+                            body = json.dumps({"text": "reused over h2"}).encode("utf-8")
+                            conn.send_headers(
+                                ev.stream_id,
+                                [(":status", "200"), ("content-type", "application/json")],
+                                end_stream=False,
+                            )
+                            conn.send_data(ev.stream_id, body, end_stream=True)
+                out = conn.data_to_send()
+                if out:
+                    writer.write(out)
+                    await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    server = await asyncio.start_server(_handle_client, host="127.0.0.1", port=0, ssl=server_ctx)
+    port = server.sockets[0].getsockname()[1]
+    base_url = f"https://127.0.0.1:{port}"
+    shared_client = build_http_async_client(
+        base_url=base_url,
+        headers={"x-api-key": "secret"},
+        timeout=httpx.Timeout(5.0),
+        verify=client_ctx,
+    )
+    llm = HeylookMessagesClient(
+        HeylookConfig(
+            backend="heylook_messages",
+            base_url=base_url,
+            api_key="secret",
+            model="test-model",
+            preload_on_start=False,
+        )
+    )
+    await llm._client.aclose()
+    llm._client = shared_client
+    llm._model_meta["test-model"] = HeylookModelInfo(id="test-model", capabilities=["chat"])
+    stt = HTTPSTTClient(
+        STTConfig(backend="heylook_audio", base_url=base_url, api_key="secret"),
+        http_client=shared_client,
+    )
+
+    try:
+        stream = llm.stream_turn(
+            system_prompt="hi",
+            messages=[{"role": "user", "content": "yo"}],
+            model="test-model",
+            request_id="th-h2-cancel",
+        )
+        first_text: str | None = None
+        async for ev in stream:
+            if ev.kind == "text":
+                first_text = ev.text
+                break
+        assert first_text == "Hello "
+        # Mid-stream cancel closes the HTTP/2 response stream without closing the TCP+TLS socket.
+        await stream.aclose()
+
+        res = await stt.transcribe(
+            np.zeros(1600, dtype="<i2").tobytes(),
+            sample_rate=16000,
+            request_id="th-h2-next",
+        )
+        assert res.text == "reused over h2"
+        assert negotiated_alpn == ["h2"]
+        assert accepted_connections == 1
+        assert len(seen_stream_ids) == 2
+        assert seen_stream_ids[0] != seen_stream_ids[1]
+    finally:
+        await stt.aclose()
+        await llm.aclose()
+        for w in writers:
+            try:
+                w.close()
+            except Exception:
+                pass
+        server.close()
+        await server.wait_closed()

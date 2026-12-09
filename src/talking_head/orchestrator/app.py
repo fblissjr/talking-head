@@ -52,7 +52,7 @@ from talking_head.clients.renderer_client import (
     WebSocketRendererClient,
 )
 from talking_head.clients.stt import create_stt_client
-from talking_head.clients.tts import create_tts_client
+from talking_head.clients.tts import create_tts_client, sanitize_prosody_weights
 from talking_head.config import AppConfig, StorageConfig, load_config
 from talking_head.db import BlobStore, ConflictError, Database, NotFoundError, Repository
 from talking_head.db.bundles import (
@@ -1215,6 +1215,18 @@ def create_orchestrator_app(
             return info.supports_tts_instruct, info.tts_max_instruct_chars
         return False, 512
 
+    def _tts_prosody_policy(tts_model_id: str | None) -> tuple[bool, list[str], float, float, int]:
+        if config.tts.backend != "heylook_audio":
+            return False, [], -2.0, 2.0, 16
+        if isinstance(llm, HeylookMessagesClient):
+            mid = tts_model_id or config.tts.model
+            info = llm.get_cached_model_info(mid)
+            if info is None or not info.supports_tts_prosody or not info.tts_prosody_axes:
+                return False, [], -2.0, 2.0, 16
+            lo, hi, cap = info.tts_prosody_bounds
+            return True, list(info.tts_prosody_axes), lo, hi, cap
+        return False, [], -2.0, 2.0, 16
+
     async def _preload_model_bg(model_id: str) -> None:
         if not isinstance(llm, HeylookMessagesClient):
             return
@@ -1535,6 +1547,7 @@ def create_orchestrator_app(
                         }
                     )
                 if m.supports_tts:
+                    p_lo, p_hi, p_max = m.tts_prosody_bounds
                     tts_rows.append(
                         {
                             "id": m.id,
@@ -1551,6 +1564,11 @@ def create_orchestrator_app(
                             ),
                             "supports_instruct": m.supports_tts_instruct,
                             "max_instruct_chars": m.tts_max_instruct_chars,
+                            "supports_prosody": m.supports_tts_prosody,
+                            "prosody_axes": m.tts_prosody_axes,
+                            "prosody_weight_min": p_lo,
+                            "prosody_weight_max": p_hi,
+                            "max_prosody_axes": p_max,
                             "resident": m.id in resident,
                         }
                     )
@@ -3782,6 +3800,7 @@ def create_orchestrator_app(
             tts_model=initial_tts_model,
             tts_voice=initial_tts_voice,
             tts_instruct_policy=_tts_instruct_policy,
+            tts_prosody_policy=_tts_prosody_policy,
             max_tokens=config.heylook.max_tokens,
             temperature=config.heylook.temperature,
             top_p=config.heylook.top_p,
@@ -3853,6 +3872,7 @@ def create_orchestrator_app(
                 "tts_model": manager.tts_model or config.tts.model,
                 "tts_voice": manager.effective_voice(),
                 "tts_instruct": manager.persona.tts_instruct,
+                "tts_prosody": dict(manager.tts_prosody),
                 "dynamic_emotion_instruct": manager.dynamic_emotion_instruct,
                 "thinking_enabled": manager.thinking_enabled,
                 "thinking_budget_tokens": manager.thinking_budget_tokens,
@@ -4643,6 +4663,23 @@ def create_orchestrator_app(
                             manager.layer_contrast = _parse_opt_float(
                                 msg["layer_contrast"], lo=0.0, hi=2.0
                             )
+                        if "tts_prosody" in msg:
+                            raw_p = msg["tts_prosody"]
+                            if raw_p is None:
+                                manager.tts_prosody = {}
+                            elif isinstance(raw_p, dict):
+                                _p_ok, p_axes, p_lo, p_hi, p_cap = _tts_prosody_policy(
+                                    manager.tts_model
+                                )
+                                manager.tts_prosody = sanitize_prosody_weights(
+                                    raw_p,
+                                    allowed_axes=p_axes if p_axes else None,
+                                    weight_min=p_lo,
+                                    weight_max=p_hi,
+                                    max_axes=p_cap,
+                                )
+                            else:
+                                raise ValueError("tts_prosody must be an object or null")
                         if "vision_mode" in msg:
                             req_vm = str(msg["vision_mode"] or "off").strip().lower()
                             if req_vm == "smart":

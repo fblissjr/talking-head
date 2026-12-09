@@ -306,6 +306,37 @@ class HeylookModelInfo:
         )
 
     @property
+    def supports_tts_prosody(self) -> bool:
+        return "tts_prosody" in self.capabilities or bool(
+            (self.audio_engine or {}).get("supports_prosody")
+        )
+
+    @property
+    def tts_prosody_axes(self) -> list[str]:
+        raw = (self.audio_engine or {}).get("prosody_axes")
+        return [str(a) for a in raw if str(a).strip()] if isinstance(raw, list) else []
+
+    @property
+    def tts_prosody_bounds(self) -> tuple[float, float, int]:
+        """Return `(weight_min, weight_max, max_axes)` for `POST /v1/audio/speech` `prosody`."""
+        limits = (self.audio_engine or {}).get("limits")
+        if not isinstance(limits, dict):
+            return -2.0, 2.0, 16
+        wmin = limits.get("prosody_weight_min")
+        wmax = limits.get("prosody_weight_max")
+        max_axes = limits.get("max_prosody_axes")
+        lo = float(wmin) if isinstance(wmin, (int, float)) and not isinstance(wmin, bool) else -2.0
+        hi = float(wmax) if isinstance(wmax, (int, float)) and not isinstance(wmax, bool) else 2.0
+        if lo > hi:
+            lo, hi = hi, lo
+        cap = (
+            int(max_axes)
+            if isinstance(max_axes, (int, float)) and not isinstance(max_axes, bool) and max_axes > 0
+            else 16
+        )
+        return lo, hi, cap
+
+    @property
     def supports_voice_cloning(self) -> bool:
         return "voice_cloning" in self.capabilities or bool(
             (self.audio_engine or {}).get("supports_ref_audio")

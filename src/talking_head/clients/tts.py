@@ -18,6 +18,7 @@ import math
 import mimetypes
 import time
 import uuid
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol
@@ -47,6 +48,7 @@ class TTSClient(Protocol):
         voice: str | None = None,
         model: str | None = None,
         instruct: str | None = None,
+        prosody: Mapping[str, float] | None = None,
         request_id: str | None = None,
         language: str | None = None,
         temperature: float | None = None,
@@ -64,12 +66,59 @@ class TTSClient(Protocol):
         voice: str | None = "default",
         model: str | None = None,
         instruct: str | None = None,
+        prosody: Mapping[str, float] | None = None,
         language: str | None = None,
         request_id: str | None = None,
         include_ref_audio: bool = False,
     ) -> bytes: ...
 
     async def aclose(self) -> None: ...
+
+
+def sanitize_prosody_weights(
+    prosody: Mapping[str, Any] | None,
+    *,
+    allowed_axes: Iterable[str] | None = None,
+    weight_min: float = -2.0,
+    weight_max: float = 2.0,
+    max_axes: int = 16,
+    eps: float = 1e-3,
+) -> dict[str, float]:
+    """Validate, clamp, and filter `prosody` weights for heylook v2.0.353+ (`StrictFloat`).
+
+    Rejects booleans (`isinstance(True, int)`), NaNs/infs, unknown axes (when `allowed_axes`
+    is supplied), and near-zero values. Returns `{}` when empty so callers omit the wire key.
+    """
+    if not prosody or not isinstance(prosody, Mapping):
+        return {}
+    allowed_set = (
+        {str(a).strip() for a in allowed_axes if str(a).strip()}
+        if allowed_axes is not None
+        else None
+    )
+    lo = float(min(weight_min, weight_max))
+    hi = float(max(weight_min, weight_max))
+    cleaned: dict[str, float] = {}
+    for raw_k, raw_v in prosody.items():
+        key = str(raw_k or "").strip()
+        if not key:
+            continue
+        if allowed_set is not None and key not in allowed_set:
+            continue
+        if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+            continue
+        val = float(raw_v)
+        if not math.isfinite(val):
+            continue
+        val = max(lo, min(hi, val))
+        if abs(val) < eps:
+            continue
+        cleaned[key] = round(val, 3)
+    cap = max(1, int(max_axes))
+    if len(cleaned) > cap:
+        top_keys = sorted(cleaned.keys(), key=lambda k: abs(cleaned[k]), reverse=True)[:cap]
+        cleaned = {k: cleaned[k] for k in top_keys}
+    return cleaned
 
 
 def build_ref_audio_payload(ref_audio_path: str, *, backend: str) -> Any:
@@ -155,6 +204,7 @@ class HTTPTTSClient:
         voice: str | None = None,
         model: str | None = None,
         instruct: str | None = None,
+        prosody: Mapping[str, float] | None = None,
         request_id: str | None = None,
         language: str | None = None,
         temperature: float | None = None,
@@ -173,10 +223,13 @@ class HTTPTTSClient:
         clean_instruct = raw_instruct.strip()
         raw_lang = self._cfg.language if language is None else language
         clean_lang = (raw_lang or "").strip()
-        # Only attach `instruct` and extended knobs for heylook_audio (strict extra="forbid").
+        clean_prosody = sanitize_prosody_weights(prosody) if prosody else {}
+        # Only attach `instruct`, `prosody`, and extended knobs for heylook_audio (strict extra="forbid").
         if self._cfg.backend == "heylook_audio":
             if clean_instruct:
                 payload["instruct"] = clean_instruct[:512]
+            if clean_prosody:
+                payload["prosody"] = clean_prosody
             if clean_lang:
                 payload["language"] = clean_lang
             if temperature is not None:
@@ -310,6 +363,7 @@ class HTTPTTSClient:
         voice: str | None = "default",
         model: str | None = None,
         instruct: str | None = None,
+        prosody: Mapping[str, float] | None = None,
         language: str | None = None,
         request_id: str | None = None,
         include_ref_audio: bool = False,
@@ -325,9 +379,12 @@ class HTTPTTSClient:
         clean_instruct = (self._cfg.instruct if instruct is None else instruct).strip()
         raw_lang = self._cfg.language if language is None else language
         clean_lang = (raw_lang or "").strip()
+        clean_prosody = sanitize_prosody_weights(prosody) if prosody else {}
         if self._cfg.backend == "heylook_audio":
             if clean_instruct:
                 payload["instruct"] = clean_instruct[:512]
+            if clean_prosody:
+                payload["prosody"] = clean_prosody
             if clean_lang:
                 payload["language"] = clean_lang
         if include_ref_audio:
@@ -378,6 +435,7 @@ class MockTTSClient:
         voice: str | None = None,
         model: str | None = None,
         instruct: str | None = None,
+        prosody: Mapping[str, float] | None = None,
         request_id: str | None = None,
         language: str | None = None,
         temperature: float | None = None,
@@ -390,6 +448,7 @@ class MockTTSClient:
             "voice": voice,
             "model": model,
             "instruct": instruct,
+            "prosody": dict(prosody) if prosody else None,
             "request_id": request_id,
             "language": language,
             "temperature": temperature,
@@ -445,6 +504,7 @@ class MockTTSClient:
         voice: str | None = "default",
         model: str | None = None,
         instruct: str | None = None,
+        prosody: Mapping[str, float] | None = None,
         language: str | None = None,
         request_id: str | None = None,
         include_ref_audio: bool = False,
@@ -454,6 +514,7 @@ class MockTTSClient:
             "voice": voice,
             "model": model,
             "instruct": instruct,
+            "prosody": dict(prosody) if prosody else None,
             "language": language,
             "request_id": request_id,
             "include_ref_audio": include_ref_audio,
@@ -464,6 +525,7 @@ class MockTTSClient:
             voice=voice,
             model=model,
             instruct=instruct,
+            prosody=prosody,
             language=language,
             request_id=request_id,
         ):

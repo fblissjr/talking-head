@@ -24,7 +24,7 @@ from talking_head.chunking import SpeechChunker, clean_for_speech, ends_sentence
 from talking_head.clients.heylook import UNSET, LLMClient
 from talking_head.clients.renderer_client import RendererClient
 from talking_head.clients.stt import STTClient
-from talking_head.clients.tts import TTSClient
+from talking_head.clients.tts import TTSClient, sanitize_prosody_weights
 from talking_head.interfaces import VisionDecision, VisionObserver
 from talking_head.orchestrator.decisions_vision import (
     DecisionsVisionObserver,
@@ -39,6 +39,7 @@ from talking_head.prompts import (
     build_proactive_cue,
     build_system_prompt,
     compose_tts_instruct,
+    compose_tts_prosody,
     text_after_mood_tag,
 )
 from talking_head.protocol import (
@@ -156,6 +157,8 @@ class TurnManager:
         tts_model: str | None = None,
         tts_voice: str | None = None,
         tts_instruct_policy: Callable[[str | None], tuple[bool, int]] | None = None,
+        tts_prosody_policy: Callable[[str | None], tuple[bool, list[str], float, float, int]] | None = None,
+        tts_prosody: dict[str, float] | None = None,
         max_tokens: int | None = UNSET,
         temperature: float | None = UNSET,
         top_p: float | None = UNSET,
@@ -212,6 +215,8 @@ class TurnManager:
         self.tts_model = tts_model
         self.tts_voice = tts_voice
         self._tts_instruct_policy = tts_instruct_policy
+        self._tts_prosody_policy = tts_prosody_policy
+        self.tts_prosody: dict[str, float] = sanitize_prosody_weights(tts_prosody) if tts_prosody else {}
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.top_p = top_p
@@ -570,10 +575,37 @@ class TurnManager:
             return self.tts_voice
         return self.persona.voice or "default"
 
+    def supports_tts_prosody(self, tts_model: str | None = None) -> bool:
+        """True when the active TTS model supports zero-prefix-miss `prosody` vector steering."""
+        if self._tts_prosody_policy is None:
+            return False
+        supported, axes, _lo, _hi, _cap = self._tts_prosody_policy(tts_model or self.tts_model)
+        return bool(supported and axes)
+
+    def effective_tts_prosody(
+        self, tts_model: str | None = None, *, mood: str | None = None
+    ) -> dict[str, float]:
+        """Return sanitized `prosody` axis weights for the active TTS model (empty if unsupported)."""
+        if self._tts_prosody_policy is None:
+            return {}
+        supported, axes, lo, hi, cap = self._tts_prosody_policy(tts_model or self.tts_model)
+        if not supported or not axes:
+            return {}
+        return compose_tts_prosody(
+            mood if self.supports_dynamic_emotion(tts_model) else None,
+            overrides=self.tts_prosody,
+            allowed_axes=axes,
+            weight_min=lo,
+            weight_max=hi,
+            max_axes=cap,
+        )
+
     def supports_dynamic_emotion(self, tts_model: str | None = None) -> bool:
         """True when per-reply vocal mood steering is enabled and supported by the active TTS model."""
         if not self.dynamic_emotion_instruct:
             return False
+        if self.supports_tts_prosody(tts_model):
+            return True
         if self._tts_instruct_policy is not None:
             supported, _ = self._tts_instruct_policy(tts_model or self.tts_model)
             return bool(supported)
@@ -582,7 +614,19 @@ class TurnManager:
     def effective_tts_instruct(
         self, tts_model: str | None = None, *, mood: str | None = None
     ) -> str:
-        """Return capability-gated, trimmed TTS style cue ('' when blank or unsupported)."""
+        """Return capability-gated, trimmed TTS style cue ('' when blank or unsupported).
+
+        When the active model supports zero-prefix-miss `tts_prosody` (heylook v2.0.353+):
+        - If `effective_tts_prosody(tts_model, mood=mood)` is non-empty, returns `""` so
+          `L0..L7` / `L21..L27` standing instruct tokens never overpower opposing `L8..L20`
+          prosody vectors (e.g. a bright base instruct breaking a breathy `[whisper]`).
+          `TalkerPrefixCache` (96 slots) keeps both `(voice, None)` and `(voice, base_instruct)`
+          hot simultaneously (~48-51 ms TTFA).
+        - On neutral turns with empty prosody, preserves the standing `persona.tts_instruct`.
+        Falls back to `compose_tts_instruct` when `tts_prosody` is unavailable.
+        """
+        if self.effective_tts_prosody(tts_model, mood=mood):
+            return ""
         raw = (self.persona.tts_instruct or "").strip()
         max_chars = 512
         if self._tts_instruct_policy is not None:
@@ -590,7 +634,7 @@ class TurnManager:
             if not supported:
                 return ""
         limit = max(1, int(max_chars))
-        if mood and self.supports_dynamic_emotion(tts_model):
+        if mood and self.supports_dynamic_emotion(tts_model) and not self.supports_tts_prosody(tts_model):
             return compose_tts_instruct(raw, mood, max_chars=limit)
         return raw[:limit] if raw else ""
 
@@ -1350,6 +1394,7 @@ class TurnManager:
                     voice: str,
                     model: str | None,
                     instruct: str,
+                    prosody: dict[str, float] | None = None,
                     attempt: int,
                 ) -> None:
                     nonlocal last_sample_rate
@@ -1368,6 +1413,8 @@ class TurnManager:
                         "instruct": instruct,
                         "request_id": tts_req_id,
                     }
+                    if prosody:
+                        tts_kwargs["prosody"] = prosody
                     for opt_key in (
                         "language",
                         "temperature",
@@ -1406,12 +1453,18 @@ class TurnManager:
                     if use_mood_steering:
                         clause_ev["mood"] = clause_mood
                     await self._emit(clause_ev)
-                    voice, model, instruct = self._tts_target(
+                    voice, model, instruct, prosody = self._tts_target(
                         mood=clause_mood if use_mood_steering else None
                     )
                     try:
                         await speak(
-                            clause_idx, clause_text, voice=voice, model=model, instruct=instruct, attempt=0
+                            clause_idx,
+                            clause_text,
+                            voice=voice,
+                            model=model,
+                            instruct=instruct,
+                            prosody=prosody,
+                            attempt=0,
                         )
                         self._tts_failures.pop((model, voice), None)  # this voice works
                     except asyncio.CancelledError:
@@ -1460,6 +1513,9 @@ class TurnManager:
                                 voice=fb_voice,
                                 model=fb_model,
                                 instruct=self.effective_tts_instruct(
+                                    fb_model, mood=clause_mood if use_mood_steering else None
+                                ),
+                                prosody=self.effective_tts_prosody(
                                     fb_model, mood=clause_mood if use_mood_steering else None
                                 ),
                                 attempt=1,
@@ -1568,17 +1624,29 @@ class TurnManager:
                     mood_instruct = self.effective_tts_instruct(
                         mood=turn_mood if use_mood_steering else None
                     )
-                    if use_mood_steering or mood_parser.tag_present:
-                        steered = bool(use_mood_steering and turn_mood != "neutral")
-                        cue_payload = {
+                    mood_prosody = self.effective_tts_prosody(
+                        mood=turn_mood if use_mood_steering else None
+                    )
+                    use_prosody = self.supports_tts_prosody()
+                    if use_mood_steering or mood_parser.tag_present or mood_prosody:
+                        steered = bool(
+                            (use_mood_steering and turn_mood != "neutral") or mood_prosody
+                        )
+                        cue_payload: dict[str, Any] = {
                             "mood": turn_mood,
                             "raw_tag": mood_parser.raw_tag,
                             "instruct": mood_instruct,
                             "steered": steered,
                         }
+                        if mood_prosody:
+                            cue_payload["prosody"] = mood_prosody
+                        if steered:
+                            cue_payload["steering_mode"] = "prosody" if use_prosody else "instruct"
                         vocal_cues.clear()
                         vocal_cues.update(cue_payload)
                         metrics.notes["vocal_mood"] = turn_mood
+                        if mood_prosody:
+                            metrics.notes["vocal_prosody"] = dict(mood_prosody)
                         await self._emit(
                             {
                                 "type": "vocal_cue",
@@ -2066,15 +2134,27 @@ class TurnManager:
             return None
         return fb_model, fb_voice
 
-    def _tts_target(self, *, mood: str | None = None) -> tuple[str, str | None, str]:
-        """`(voice, model, instruct)` for the next clause."""
+    def _tts_target(
+        self, *, mood: str | None = None
+    ) -> tuple[str, str | None, str, dict[str, float]]:
+        """`(voice, model, instruct, prosody)` for the next clause."""
         voice, model = self.effective_voice(), self.tts_model
         if self._tts_failed_key == (model, voice):
             fallback = self._tts_fallback_target(model, voice)
             if fallback is not None:
                 # This voice already failed in this turn; do not pay for it again per clause.
-                return fallback[1], fallback[0], self.effective_tts_instruct(fallback[0], mood=mood)
-        return voice, model, self.effective_tts_instruct(mood=mood)
+                return (
+                    fallback[1],
+                    fallback[0],
+                    self.effective_tts_instruct(fallback[0], mood=mood),
+                    self.effective_tts_prosody(fallback[0], mood=mood),
+                )
+        return (
+            voice,
+            model,
+            self.effective_tts_instruct(mood=mood),
+            self.effective_tts_prosody(mood=mood),
+        )
 
     async def _announce_clause(
         self, turn_id: str, clause_idx: int, text: str, start_ms: float

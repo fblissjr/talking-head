@@ -695,6 +695,13 @@
             <span>TTS Voice Style / Emotion (instruct) <small class="field-hint" id="tts-instruct-hint"></small></span>
             <input type="text" id="tts-instruct" maxlength="512" autocomplete="off" />
           </label>
+          <div class="prosody-panel hidden" id="tts-prosody-section">
+            <div class="prosody-panel-head">
+              <span>Live Prosody (L8..L20) <small class="field-hint" id="tts-prosody-hint"></small></span>
+              <button type="button" class="btn btn-ghost btn-xs" id="tts-prosody-reset-btn">Reset</button>
+            </div>
+            <div class="prosody-grid" id="tts-prosody-sliders"></div>
+          </div>
 
           <details class="tune-drawer" id="drawer-samplers" open>
             <summary>

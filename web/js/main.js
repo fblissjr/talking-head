@@ -76,6 +76,10 @@ const els = {
   ttsInstructField: $("tts-instruct-field"),
   ttsInstructInput: $("tts-instruct"),
   ttsInstructHint: $("tts-instruct-hint"),
+  ttsProsodySection: $("tts-prosody-section"),
+  ttsProsodyHint: $("tts-prosody-hint"),
+  ttsProsodySliders: $("tts-prosody-sliders"),
+  ttsProsodyResetBtn: $("tts-prosody-reset-btn"),
   controlsStatus: $("controls-status"),
   samplerSummary: $("sampler-summary"),
   ttsChunkSummary: $("tts-chunk-summary"),
@@ -508,9 +512,20 @@ const wsClient = createWsClient({
 
       case "vocal_cue": {
         const mood = msg.mood || "neutral";
-        if (els.chipMood) els.chipMood.textContent = mood;
+        const prosodyEntries =
+          msg.prosody && typeof msg.prosody === "object"
+            ? Object.entries(msg.prosody).map(([k, v]) => `${k}=${Number(v).toFixed(2)}`)
+            : [];
+        if (els.chipMood) {
+          els.chipMood.textContent = prosodyEntries.length
+            ? `${mood} · ${prosodyEntries.slice(0, 2).join(", ")}`
+            : mood;
+          els.chipMood.title = prosodyEntries.length
+            ? `prosody: ${prosodyEntries.join(", ")}`
+            : msg.instruct || mood;
+        }
         xrayCtrl.logEvent(
-          `Vocal mood: ${mood}${msg.steered ? " (steered)" : ""}${msg.raw_tag && msg.raw_tag !== mood ? ` [tag=${msg.raw_tag}]` : ""}`
+          `Vocal mood: ${mood}${msg.steered ? ` (${msg.steering_mode || "steered"})` : ""}${prosodyEntries.length ? ` {${prosodyEntries.join(", ")}}` : ""}${msg.raw_tag && msg.raw_tag !== mood ? ` [tag=${msg.raw_tag}]` : ""}`
         );
         break;
       }

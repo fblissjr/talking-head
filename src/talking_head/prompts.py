@@ -38,7 +38,9 @@ When managing character sheets in Markdown and pushing them to `heylook` with
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Mapping
 from typing import Any, Iterable
 
 # Upper bound on remembered facts appended to the system prompt.
@@ -67,6 +69,32 @@ MOOD_INSTRUCT_MAP: dict[str, str] = {
 }
 MOOD_TAGS: tuple[str, ...] = tuple(MOOD_INSTRUCT_MAP.keys())
 _MOOD_TAG_CANDIDATE_RE = re.compile(r"[a-z_-]{1,20}")
+
+# Zero-prefix-miss L8..L20 prosody axis blends (heylook v2.0.353+ CustomVoice `prosody` field).
+# Maps the 11 `[mood]` tags onto the 8 trained orthogonal axes so `TalkerPrefixCache` stays hot.
+DEFAULT_PROSODY_AXES: tuple[str, ...] = (
+    "warm",
+    "whisper",
+    "energetic",
+    "urgent",
+    "amused",
+    "tender",
+    "sigh",
+    "stern",
+)
+MOOD_PROSODY_MAP: dict[str, dict[str, float]] = {
+    "neutral": {},
+    "warm": {"warm": 0.85},
+    "amused": {"amused": 0.85, "warm": 0.35},
+    "laughing": {"amused": 1.15, "energetic": 0.65},
+    "excited": {"energetic": 1.05, "warm": 0.35},
+    "surprised": {"energetic": 0.85, "urgent": 0.55},
+    "curious": {"warm": 0.45, "energetic": 0.35},
+    "whisper": {"whisper": 1.15},
+    "sympathetic": {"tender": 0.9, "warm": 0.45},
+    "serious": {"stern": 0.85},
+    "confused": {"sigh": 0.45, "urgent": 0.3},
+}
 
 _PLAIN_SPOKEN_RULE = (
     "- Use plain spoken words only. No lists, headings, asterisks, emoji, stage directions or "
@@ -175,6 +203,55 @@ def compose_tts_instruct(base_instruct: str, mood: str | None, *, max_chars: int
             return cue[:limit]
         head = head[:room].rsplit(" ", 1)[0].rstrip(" .,;:")
     return f"{head}. {cue}"
+
+
+def compose_tts_prosody(
+    mood: str | None,
+    *,
+    overrides: Mapping[str, Any] | None = None,
+    allowed_axes: Iterable[str] | None = None,
+    weight_min: float = -2.0,
+    weight_max: float = 2.0,
+    max_axes: int = 16,
+    eps: float = 1e-3,
+) -> dict[str, float]:
+    """Blend a per-turn `[mood]` prosody preset with optional session slider overrides.
+
+    Strictly rejects booleans, non-finite values, and unknown axes; clamps every weight to
+    `[weight_min, weight_max]`; drops near-zero entries; and caps to `max_axes`.
+    """
+    key = (mood or "").strip().lower()
+    merged: dict[str, float] = {k: float(v) for k, v in MOOD_PROSODY_MAP.get(key, {}).items()}
+    if overrides and isinstance(overrides, Mapping):
+        for raw_k, raw_v in overrides.items():
+            axis = str(raw_k or "").strip()
+            if not axis or isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                continue
+            fv = float(raw_v)
+            if not math.isfinite(fv):
+                continue
+            merged[axis] = merged.get(axis, 0.0) + fv
+
+    allowed_set = (
+        {str(a).strip() for a in allowed_axes if str(a).strip()}
+        if allowed_axes is not None
+        else None
+    )
+    lo = float(min(weight_min, weight_max))
+    hi = float(max(weight_min, weight_max))
+    out: dict[str, float] = {}
+    for axis, val in merged.items():
+        if allowed_set is not None and axis not in allowed_set:
+            continue
+        clamped = max(lo, min(hi, float(val)))
+        if abs(clamped) < eps:
+            continue
+        out[axis] = round(clamped, 3)
+    cap = max(1, int(max_axes))
+    if len(out) > cap:
+        top_keys = sorted(out.keys(), key=lambda k: abs(out[k]), reverse=True)[:cap]
+        out = {k: out[k] for k in top_keys}
+    return out
 
 
 def text_after_mood_tag(text: str, *, max_prefix_chars: int = 24) -> tuple[str, bool]:

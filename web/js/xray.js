@@ -305,6 +305,12 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     }
 
     const instructSupported = ttsInfo ? !!ttsInfo.supports_instruct : true;
+    const prosodySupported = !!(
+      ttsInfo &&
+      ttsInfo.supports_prosody &&
+      Array.isArray(ttsInfo.prosody_axes) &&
+      ttsInfo.prosody_axes.length > 0
+    );
     const maxInstruct = (ttsInfo && ttsInfo.max_instruct_chars) || 512;
     els.ttsInstructInput.maxLength = maxInstruct;
     els.ttsInstructInput.disabled = !instructSupported;
@@ -316,12 +322,16 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
       els.ttsInstructHint.textContent = curLen > 0 ? `${curLen}/${maxInstruct}` : "off (blank)";
     }
     if (els.moodSteeringToggle && els.moodSteeringField) {
-      els.moodSteeringToggle.disabled = !instructSupported;
-      els.moodSteeringField.classList.toggle("is-disabled", !instructSupported);
-      els.moodSteeringField.title = instructSupported
-        ? "Lets CustomVoice speakers pick a per-reply vocal mood (laughing, excited, whispered, etc.)"
-        : `Unsupported on ${ttsInfo?.tts_model_type || "current"} TTS model`;
+      const moodOk = instructSupported || prosodySupported;
+      els.moodSteeringToggle.disabled = !moodOk;
+      els.moodSteeringField.classList.toggle("is-disabled", !moodOk);
+      els.moodSteeringField.title = prosodySupported
+        ? "Steers per-reply vocal mood via zero-prefix-miss L8..L20 prosody vectors"
+        : moodOk
+          ? "Lets CustomVoice speakers pick a per-reply vocal mood (laughing, excited, whispered, etc.)"
+          : `Unsupported on ${ttsInfo?.tts_model_type || "current"} TTS model`;
     }
+    renderProsodySliders(ttsInfo);
 
     const activeVoice = currentConfig.tts_voice || "default";
     els.ttsVoiceSelect.innerHTML = "";
@@ -344,6 +354,89 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
       els.ttsVoiceSelect.appendChild(opt);
     }
     els.ttsVoiceSelect.value = activeVoice;
+  }
+
+  let prosodyDebounce = null;
+  function readProsodyDraft() {
+    const out = {};
+    if (!els.ttsProsodySliders) return out;
+    els.ttsProsodySliders.querySelectorAll("input[data-axis]").forEach((inp) => {
+      const val = parseFloat(inp.value);
+      if (Number.isFinite(val) && Math.abs(val) >= 0.01) {
+        out[inp.dataset.axis] = Math.round(val * 100) / 100;
+      }
+    });
+    return out;
+  }
+
+  function updateProsodyHint(weights) {
+    if (!els.ttsProsodyHint) return;
+    const active = Object.entries(weights || {}).filter(([, v]) => Math.abs(Number(v)) >= 0.01);
+    els.ttsProsodyHint.textContent = active.length
+      ? active.map(([k, v]) => `${k} ${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(1)}`).join(" · ")
+      : "neutral (0)";
+  }
+
+  function renderProsodySliders(ttsInfo) {
+    if (!els.ttsProsodySection || !els.ttsProsodySliders) return;
+    const axes =
+      ttsInfo && ttsInfo.supports_prosody && Array.isArray(ttsInfo.prosody_axes)
+        ? ttsInfo.prosody_axes
+        : [];
+    if (axes.length === 0) {
+      els.ttsProsodySection.classList.add("hidden");
+      return;
+    }
+    els.ttsProsodySection.classList.remove("hidden");
+    const minW = Number.isFinite(Number(ttsInfo.prosody_weight_min)) ? Number(ttsInfo.prosody_weight_min) : -2.0;
+    const maxW = Number.isFinite(Number(ttsInfo.prosody_weight_max)) ? Number(ttsInfo.prosody_weight_max) : 2.0;
+    const activeWeights =
+      currentConfig.tts_prosody && typeof currentConfig.tts_prosody === "object"
+        ? currentConfig.tts_prosody
+        : {};
+    const existingKey = els.ttsProsodySliders.dataset.axesKey || "";
+    const nextKey = `${axes.join(",")}|${minW}|${maxW}`;
+    if (existingKey !== nextKey) {
+      els.ttsProsodySliders.dataset.axesKey = nextKey;
+      els.ttsProsodySliders.innerHTML = "";
+      axes.forEach((axis) => {
+        const row = document.createElement("label");
+        row.className = "prosody-slider-row";
+        const name = document.createElement("span");
+        name.className = "prosody-axis-name";
+        name.textContent = axis;
+        const input = document.createElement("input");
+        input.type = "range";
+        input.min = String(minW);
+        input.max = String(maxW);
+        input.step = "0.1";
+        input.dataset.axis = axis;
+        const valSpan = document.createElement("span");
+        valSpan.className = "prosody-axis-val mono";
+        input.addEventListener("input", () => {
+          const v = parseFloat(input.value) || 0;
+          valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
+          const draft = readProsodyDraft();
+          updateProsodyHint(draft);
+          clearTimeout(prosodyDebounce);
+          prosodyDebounce = setTimeout(() => {
+            sendJson({ type: "set_config", tts_prosody: draft });
+          }, 180);
+        });
+        row.appendChild(name);
+        row.appendChild(input);
+        row.appendChild(valSpan);
+        els.ttsProsodySliders.appendChild(row);
+      });
+    }
+    els.ttsProsodySliders.querySelectorAll("input[data-axis]").forEach((inp) => {
+      if (document.activeElement === inp) return;
+      const v = Number(activeWeights[inp.dataset.axis] || 0);
+      inp.value = String(v);
+      const valSpan = inp.nextElementSibling;
+      if (valSpan) valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
+    });
+    updateProsodyHint(activeWeights);
   }
 
   function updateControlSummaries() {
@@ -734,6 +827,21 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     if (els.moodSteeringToggle) {
       els.moodSteeringToggle.addEventListener("change", () => {
         sendJson({ type: "set_config", dynamic_emotion_instruct: els.moodSteeringToggle.checked });
+      });
+    }
+
+    if (els.ttsProsodyResetBtn) {
+      els.ttsProsodyResetBtn.addEventListener("click", () => {
+        currentConfig.tts_prosody = {};
+        if (els.ttsProsodySliders) {
+          els.ttsProsodySliders.querySelectorAll("input[data-axis]").forEach((inp) => {
+            inp.value = "0";
+            const valSpan = inp.nextElementSibling;
+            if (valSpan) valSpan.textContent = "+0.0";
+          });
+        }
+        updateProsodyHint({});
+        sendJson({ type: "set_config", tts_prosody: {} });
       });
     }
 

@@ -1834,3 +1834,53 @@ select:disabled {
   width: 100%;
   resize: vertical;
 }
+
+.prosody-panel {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.prosody-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.prosody-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+}
+
+.prosody-slider-row {
+  display: grid;
+  grid-template-columns: 64px 1fr 38px;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.prosody-axis-name {
+  color: var(--muted);
+  text-transform: capitalize;
+}
+
+.prosody-slider-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.prosody-axis-val {
+  text-align: right;
+  font-size: 10px;
+  color: var(--muted);
+}

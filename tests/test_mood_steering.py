@@ -10,21 +10,25 @@ from typing import Any, AsyncIterator
 import pytest
 from fastapi.testclient import TestClient
 
-from talking_head.clients.heylook import LLMStreamEvent
+from talking_head.clients.heylook import HeylookModelInfo, LLMStreamEvent
 from talking_head.clients.renderer_client import InProcessRendererClient
 from talking_head.clients.stt import MockSTTClient
-from talking_head.clients.tts import MockTTSClient
-from talking_head.config import AppConfig
+from talking_head.clients.tts import HTTPTTSClient, MockTTSClient, sanitize_prosody_weights
+from talking_head.config import AppConfig, TTSConfig
 from talking_head.db import BlobStore, Database, Repository
 from talking_head.orchestrator.app import create_orchestrator_app
 from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.prompts import (
+    DEFAULT_PROSODY_AXES,
     MOOD_INSTRUCT_MAP,
+    MOOD_PROSODY_MAP,
+    MOOD_TAGS,
     PROACTIVE_PASS_TOKEN,
     VOICE_CALL_RULES,
     MoodPrefixParser,
     build_system_prompt,
     compose_tts_instruct,
+    compose_tts_prosody,
 )
 from talking_head.protocol import DEFAULT_PERSONAS
 from talking_head.renderer.mock_backend import MockAvatarBackend
@@ -462,3 +466,182 @@ def test_ws_set_config_toggles_dynamic_emotion_instruct(tmp_path: Path) -> None:
                     break
             assert updated is not None
             assert updated["dynamic_emotion_instruct"] is True
+
+
+def test_prosody_map_sanitization_and_model_parsing() -> None:
+    # Every mood tag is mapped strictly onto the 8 supported L8..L20 axes
+    assert set(MOOD_PROSODY_MAP.keys()) == set(MOOD_TAGS)
+    for mood, vec in MOOD_PROSODY_MAP.items():
+        for axis, w in vec.items():
+            assert axis in DEFAULT_PROSODY_AXES, f"Unexpected axis {axis!r} for {mood!r}"
+            assert -2.0 <= w <= 2.0
+
+    # Strict sanitizer rejects booleans, NaN/inf, strings, unknown axes, and near-zero weights
+    sanitized = sanitize_prosody_weights(
+        {
+            "warm": 3.5,
+            "whisper": -2.7,
+            "amused": True,  # bool MUST be excluded
+            "tender": False,
+            "sigh": float("nan"),
+            "stern": float("inf"),
+            "urgent": 0.0002,  # near-zero dropped
+            "bogus_axis": 1.0,
+            "energetic": "0.8",  # non-numeric ignored
+        },
+        allowed_axes=DEFAULT_PROSODY_AXES,
+        weight_min=-2.0,
+        weight_max=2.0,
+        max_axes=16,
+    )
+    assert sanitized == {"warm": 2.0, "whisper": -2.0}
+
+    # compose_tts_prosody blends mood preset with session slider overrides + respects bounds
+    blended = compose_tts_prosody(
+        "amused",
+        overrides={"warm": 0.5, "whisper": 0.7, "unknown": 1.0, "stern": True},
+        allowed_axes=DEFAULT_PROSODY_AXES,
+        weight_min=-2.0,
+        weight_max=2.0,
+    )
+    assert blended == {"amused": 0.85, "warm": 0.85, "whisper": 0.7}
+
+    # HeylookModelInfo parses supports_tts_prosody, tts_prosody_axes, and tts_prosody_bounds
+    info = HeylookModelInfo.from_api_dict(
+        {
+            "id": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+            "capabilities": ["tts", "tts_streaming", "voice_cloning", "tts_instruct", "tts_prosody"],
+            "engine": {
+                "audio": {
+                    "kind": "tts",
+                    "supports_prosody": True,
+                    "prosody_axes": list(DEFAULT_PROSODY_AXES),
+                    "limits": {
+                        "prosody_weight_min": -1.5,
+                        "prosody_weight_max": 1.5,
+                        "max_prosody_axes": 4,
+                    },
+                }
+            },
+        }
+    )
+    assert info.supports_tts_prosody is True
+    assert info.tts_prosody_axes == list(DEFAULT_PROSODY_AXES)
+    assert info.tts_prosody_bounds == (-1.5, 1.5, 4)
+
+
+@pytest.mark.asyncio
+async def test_http_tts_client_sends_prosody_only_on_heylook_audio() -> None:
+    import httpx
+
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=b"\x00\x00" * 400, headers={"x-audio-sample-rate": "24000"})
+
+    hl_tts = HTTPTTSClient(
+        TTSConfig(backend="heylook_audio", base_url="http://hl.test", model="CustomVoice", voice="ryan")
+    )
+    await hl_tts._client.aclose()
+    hl_tts._client = httpx.AsyncClient(base_url="http://hl.test", transport=httpx.MockTransport(handler))
+    try:
+        async for _ in hl_tts.synthesize_stream(
+            "Hi there.", prosody={"warm": 0.8, "whisper": True, "zero": 0.0}  # type: ignore[dict-item]
+        ):
+            pass
+        async for _ in hl_tts.synthesize_stream("Plain.", prosody={"warm": 0.0}):
+            pass
+    finally:
+        await hl_tts.aclose()
+
+    assert seen_bodies[0]["prosody"] == {"warm": 0.8}
+    assert "prosody" not in seen_bodies[1]
+
+    # openai_compat never attaches heylook-only `prosody`
+    oai_tts = HTTPTTSClient(
+        TTSConfig(backend="openai_compat", base_url="http://oai.test", model="CustomVoice", voice="ryan")
+    )
+    await oai_tts._client.aclose()
+    oai_tts._client = httpx.AsyncClient(base_url="http://oai.test", transport=httpx.MockTransport(handler))
+    try:
+        async for _ in oai_tts.synthesize_stream("Hi there.", prosody={"warm": 0.8}):
+            pass
+    finally:
+        await oai_tts.aclose()
+    assert "prosody" not in seen_bodies[2]
+
+
+@pytest.mark.asyncio
+async def test_turn_manager_zero_prefix_miss_prosody_steering_keeps_instruct_constant() -> None:
+    """When tts_prosody is supported, consecutive mood switches keep `instruct` constant and steer via `prosody`."""
+
+    class _ProsodySpyTTS(MockTTSClient):
+        def __init__(self) -> None:
+            super().__init__(sample_rate=24000, chunk_ms=160)
+            self.recorded: list[tuple[str, str | None, dict[str, float] | None]] = []
+
+        async def synthesize_stream(self, text: str, **kwargs: Any):  # type: ignore[override]
+            self.recorded.append((text, kwargs.get("instruct"), kwargs.get("prosody")))
+            async for ch in super().synthesize_stream(text, **kwargs):
+                yield ch
+
+    class _SeqLLM(_DeltaLLM):
+        def __init__(self, turns: list[list[str]]) -> None:
+            super().__init__([])
+            self._turns = list(turns)
+
+        async def stream_turn(self, **kwargs: Any) -> AsyncIterator[LLMStreamEvent]:
+            self.deltas = self._turns.pop(0)
+            async for ev in super().stream_turn(**kwargs):
+                yield ev
+
+    llm = _SeqLLM(
+        [
+            ["[neutral] Regular check-in."],
+            ["[warm] Welcome back!"],
+            ["[whisper] Keep this secret!"],
+        ]
+    )
+    tts = _ProsodySpyTTS()
+    events: list[dict[str, Any]] = []
+    persona = DEFAULT_PERSONAS["dirk"].model_copy(
+        update={"tts_instruct": "Warm, cheerful studio voice."}
+    )
+    renderer = InProcessRendererClient(MockAvatarBackend(target_fps=25))
+    mgr = TurnManager(
+        llm=llm,
+        stt=MockSTTClient(),
+        tts=tts,
+        renderer=renderer,
+        emit=lambda ev: asyncio.sleep(0, result=events.append(ev)),
+        persona=persona,
+        dynamic_emotion_instruct=True,
+        tts_instruct_policy=lambda _m: (True, 512),
+        tts_prosody_policy=lambda _m: (True, list(DEFAULT_PROSODY_AXES), -2.0, 2.0, 16),
+    )
+    await renderer.connect(mgr.on_renderer_frame)
+    try:
+        await mgr.start_text_turn("Check in")
+        await mgr.wait_active_turn()
+        await mgr.start_text_turn("Hi!")
+        await mgr.wait_active_turn()
+        mgr.tts_prosody = {"tender": 0.4}
+        await mgr.start_text_turn("Tell me a secret")
+        await mgr.wait_active_turn()
+    finally:
+        await renderer.aclose()
+
+    # Neutral turn keeps standing `instruct` with empty prosody; prosody-steered turns omit `instruct`
+    # so L0..L7/L21..L27 standing instruct never overpowers opposing L8..L20 vectors (e.g. whisper).
+    assert tts.recorded[0][1] == "Warm, cheerful studio voice."
+    assert tts.recorded[0][2] is None
+    assert tts.recorded[1][1] == ""
+    assert tts.recorded[1][2] == {"warm": 0.85}
+    assert tts.recorded[2][1] == ""
+    assert tts.recorded[2][2] == {"whisper": 1.15, "tender": 0.4}
+    cues = [e for e in events if e["type"] == "vocal_cue"]
+    assert cues[0]["mood"] == "neutral" and cues[0]["steered"] is False
+    assert cues[1]["steering_mode"] == "prosody" and cues[1]["prosody"] == {"warm": 0.85}
+    assert cues[2]["steering_mode"] == "prosody" and cues[2]["prosody"] == {"whisper": 1.15, "tender": 0.4}
+

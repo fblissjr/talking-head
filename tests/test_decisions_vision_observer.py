@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from talking_head.clients.heylook import LLMStreamEvent
+from talking_head.clients.heylook import HeylookModelInfo, LLMStreamEvent
 from talking_head.clients.renderer_client import InProcessRendererClient
 from talking_head.clients.stt import MockSTTClient
 from talking_head.clients.tts import MockTTSClient
@@ -21,6 +21,8 @@ from talking_head.orchestrator.app import create_orchestrator_app
 from talking_head.orchestrator.decisions_vision import (
     DecisionsVisionObserver,
     FailoverVisionEmbedder,
+    HeylookAneEmbeddingAdapter,
+    LocalCudaEmbeddingGemma2,
     VisualDecisionEngine,
 )
 from talking_head.orchestrator.turn_manager import TurnManager
@@ -562,4 +564,93 @@ def test_ws_webcam_frame_non_blocking_latest_frame_wins(tmp_path) -> None:
             cues2 = _recv_type(ws, "vision_cues")
             assert cues1["ready"] is True and cues2["ready"] is True
             assert seen_frames == [f1, f3]
+
+
+@pytest.mark.asyncio
+async def test_heylook_ane_embedding_adapter_wire_contract_and_batch_chunking() -> None:
+    """HeylookAneEmbeddingAdapter must obey strict POST /v1/embeddings wire shape and limits.items."""
+    calls: list[dict[str, Any]] = []
+
+    class _FakeAneClient:
+        async def list_model_info(self) -> list[HeylookModelInfo]:
+            return [
+                HeylookModelInfo(
+                    id="embeddinggemma-2-ane",
+                    capabilities={"embedding"},
+                    engine_runtime="coreai-ane",
+                    embedding_engine={
+                        "compute": "ane",
+                        "modalities": ["text", "image", "video", "audio"],
+                        "prompts": {"Retrieval-query": "task: search result | query: "},
+                        "limits": {"items": 16},
+                    },
+                )
+            ]
+
+        async def embed(
+            self,
+            *,
+            model: str,
+            inputs: list[dict[str, Any]],
+            dimensions: int | None = None,
+            request_id: str | None = None,
+            timeout_seconds: float = 15.0,
+        ) -> dict[str, Any]:
+            assert len(inputs) <= 16, f"Exceeded limits.items=16: got {len(inputs)}"
+            calls.append(
+                {
+                    "model": model,
+                    "inputs": inputs,
+                    "dimensions": dimensions,
+                    "request_id": request_id,
+                }
+            )
+            # Return rows in reverse index order to verify index-order unpacking.
+            rows = []
+            for idx in reversed(range(len(inputs))):
+                vec = [0.0] * (dimensions or 8)
+                vec[idx % len(vec)] = 1.0
+                rows.append({"index": idx, "embedding": vec})
+            return {"model": model, "dimensions": dimensions, "data": rows}
+
+    adapter = HeylookAneEmbeddingAdapter(
+        _FakeAneClient(), prompt_name="Retrieval-query", dimensions=128
+    )
+    texts = [f"probe {i}" for i in range(35)]
+    mat = await adapter.embed_texts(texts)
+    assert mat.shape == (35, 128)
+    # 35 texts chunked at limits.items=16 -> [16, 16, 3]
+    assert [len(c["inputs"]) for c in calls] == [16, 16, 3]
+    assert calls[0]["inputs"][0] == {
+        "content": [{"type": "text", "text": "probe 0"}],
+        "prompt_name": "Retrieval-query",
+    }
+    # Index sorting preserved exact row alignment
+    assert float(mat[0, 0]) == pytest.approx(1.0)
+    assert float(mat[1, 1]) == pytest.approx(1.0)
+    assert adapter.supports_video_frames is False
+
+    # Image item omits prompt_name and uses {"content": [{"type": "image", "source": ...}]}
+    img_b64 = _color_jpeg_b64((200, 100, 50))
+    vec = await adapter.embed_image(f"data:image/jpeg;base64,{img_b64}", request_id="req-img-1")
+    assert vec.shape == (128,)
+    img_call = calls[-1]
+    assert img_call["request_id"] == "req-img-1"
+    assert len(img_call["inputs"]) == 1
+    assert "prompt_name" not in img_call["inputs"][0]
+    assert img_call["inputs"][0]["content"][0]["type"] == "image"
+    assert img_call["inputs"][0]["content"][0]["source"]["data"] == img_b64
+
+
+def test_local_cuda_embedding_gemma2_initializes_attributes_before_load(tmp_path) -> None:
+    """LocalCudaEmbeddingGemma2 must initialize all runtime attributes in __init__."""
+    emb = LocalCudaEmbeddingGemma2(tmp_path / "missing_dir", device="cpu")
+    assert emb._device is None
+    assert emb._dtype is None
+    assert emb._processor is None
+    assert emb._model is None
+    assert emb._dense_layers == []
+    assert emb._prompts == {}
+    assert emb.available is False
+
 

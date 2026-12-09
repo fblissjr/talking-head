@@ -394,6 +394,13 @@ class LocalCudaEmbeddingGemma2:
         self._load_permanent_error: bool = False
         self._load_retry_after: float = 0.0
         self._load_fail_count: int = 0
+        self._device: Any = None
+        self._dtype: Any = None
+        self._processor: Any = None
+        self._model: Any = None
+        self._pooling_cfg: dict[str, Any] = {"pooling_mode_mean_tokens": True}
+        self._dense_layers: list[Any] = []
+        self._prompts: dict[str, str] = {}
 
     @property
     def supports_video_frames(self) -> bool:
@@ -409,13 +416,6 @@ class LocalCudaEmbeddingGemma2:
         except Exception as exc:
             logger.debug("LocalCudaEmbeddingGemma2 background warm skipped: %s", exc)
             return False
-        self._device: Any = None
-        self._dtype: Any = None
-        self._processor: Any = None
-        self._model: Any = None
-        self._pooling_cfg: dict[str, Any] = {"pooling_mode_mean_tokens": True}
-        self._dense_layers: list[Any] = []
-        self._prompts: dict[str, str] = {}
 
     @property
     def available(self) -> bool:
@@ -719,11 +719,13 @@ class HeylookAneEmbeddingAdapter:
         self.backend_name = "heylook_ane"
         self._model_id: str | None = None
         self._unavailable_reason: str | None = None
-        self._supports_video_frames: bool = False
+        self._max_items: int = 16
+        self._advertised_prompts: set[str] = set()
 
     @property
     def supports_video_frames(self) -> bool:
-        return self._supports_video_frames
+        # CoreAI ANE embeds single images per HTTP call (~188 ms), not fused multi-frame bursts.
+        return False
 
     async def warm(self) -> bool:
         try:
@@ -750,22 +752,62 @@ class HeylookAneEmbeddingAdapter:
             )
             raise RuntimeError(self._unavailable_reason)
         self._model_id = best.id
-        self._supports_video_frames = "video" in best.embedding_modalities
+        limits = (best.embedding_engine or {}).get("limits")
+        raw_items = limits.get("items") if isinstance(limits, dict) else None
+        if isinstance(raw_items, int) and not isinstance(raw_items, bool) and raw_items > 0:
+            self._max_items = raw_items
+        self._advertised_prompts = set(best.embedding_prompts)
         return best.id
+
+    @staticmethod
+    def _extract_embeddings(resp: Any, expected: int) -> np.ndarray:
+        """Unpack heylook `POST /v1/embeddings` `{data: [{index, embedding}, ...]}` into `(N, D)`."""
+        if isinstance(resp, dict):
+            rows = resp.get("data")
+            if not isinstance(rows, list):
+                raise RuntimeError("heylook /v1/embeddings response missing 'data' list")
+            ordered = sorted(
+                (r for r in rows if isinstance(r, dict) and "embedding" in r),
+                key=lambda r: int(r.get("index", 0)),
+            )
+            vecs = [r["embedding"] for r in ordered]
+        elif isinstance(resp, list):
+            vecs = resp
+        else:
+            raise RuntimeError(f"Unexpected heylook /v1/embeddings response type: {type(resp).__name__}")
+        if len(vecs) != expected:
+            raise RuntimeError(
+                f"heylook /v1/embeddings returned {len(vecs)} vectors for {expected} inputs"
+            )
+        return _l2_normalize_rows(np.asarray(vecs, dtype=np.float32))
 
     async def embed_texts(
         self, texts: list[str], *, prompt_name: str | None = None
     ) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, self.dimensions), dtype=np.float32)
         model_id = await self._resolve_model()
-        pname = self.prompt_name if prompt_name is None else prompt_name
-        vecs = await self._client.embed(
-            model=model_id,
-            inputs=texts,
-            prompt_name=pname or None,
-            dimensions=self.dimensions,
-            timeout_seconds=self.timeout_seconds,
-        )
-        return _l2_normalize_rows(np.asarray(vecs, dtype=np.float32))
+        pname = (self.prompt_name if prompt_name is None else prompt_name) or ""
+        if pname and self._advertised_prompts and pname not in self._advertised_prompts:
+            pname = ""
+        batch_cap = max(1, int(self._max_items))
+        chunks: list[np.ndarray] = []
+        for start in range(0, len(texts), batch_cap):
+            batch = texts[start : start + batch_cap]
+            items: list[dict[str, Any]] = []
+            for text in batch:
+                item: dict[str, Any] = {"content": [{"type": "text", "text": str(text)}]}
+                if pname:
+                    item["prompt_name"] = pname
+                items.append(item)
+            resp = await self._client.embed(
+                model=model_id,
+                inputs=items,
+                dimensions=self.dimensions,
+                timeout_seconds=self.timeout_seconds,
+            )
+            chunks.append(self._extract_embeddings(resp, len(batch)))
+        return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
 
     async def embed_image(
         self, jpeg_b64: str, *, request_id: str | None = None
@@ -773,21 +815,22 @@ class HeylookAneEmbeddingAdapter:
         model_id = await self._resolve_model()
         clean = strip_data_url_prefix(jpeg_b64)
         # Pure media items omit prompt_name per EmbeddingGemma 2 / heylook contract.
-        item = [
-            {
-                "type": "image",
-                "source": {"type": "base64", "media_type": "image/jpeg", "data": clean},
-            }
-        ]
-        vecs = await self._client.embed(
+        item: dict[str, Any] = {
+            "content": [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/jpeg", "data": clean},
+                }
+            ]
+        }
+        resp = await self._client.embed(
             model=model_id,
             inputs=[item],
-            prompt_name=None,
             dimensions=self.dimensions,
             request_id=request_id,
             timeout_seconds=self.timeout_seconds,
         )
-        return _l2_normalize_rows(np.asarray(vecs[0], dtype=np.float32))
+        return self._extract_embeddings(resp, 1)[0]
 
     async def embed_frames(
         self, frames_b64: list[str], *, request_id: str | None = None

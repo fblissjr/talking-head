@@ -16,6 +16,7 @@ import asyncio
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
@@ -24,11 +25,13 @@ from talking_head.clients.heylook import (
     HeylookMessagesClient,
     build_heylook_headers,
     resolve_heylook_api_key,
+    select_best_ane_embedding_model,
+    select_best_tts_model,
     select_best_voice_model,
 )
 from talking_head.clients.tts import probe_tts_stream
 from talking_head.config import AppConfig, load_config
-from talking_head.tuner import resolve_runtime_profile
+from talking_head.tuner import probe_local_gpu, resolve_runtime_profile
 
 
 @dataclass
@@ -120,10 +123,15 @@ async def check_heylook(cfg: AppConfig) -> CheckResult:
         caps_str = ",".join(sorted(match.capabilities)) or "unreported"
         res_str = f"resident={resident}" if resident else "cold (will load on first turn)"
         spec_str = f" | spec={match.speculative_drafter}" if match.speculative_drafter else ""
+        mka_str = (
+            f" | keep_alive={match.metal_keep_alive_seconds}s"
+            if match.metal_keep_alive_seconds is not None
+            else ""
+        )
         return CheckResult(
             "LLM (heylook)",
             "OK",
-            f"v{server_ver} @ {base} | model={match.id} [{caps_str}]{spec_str} | {res_str}",
+            f"v{server_ver} @ {base} | model={match.id} [{caps_str}]{spec_str}{mka_str} | {res_str}",
         )
     except Exception as exc:
         return CheckResult("LLM (heylook)", "FAIL", f"{base}: {exc}")
@@ -273,6 +281,80 @@ async def check_tune_profile(cfg: AppConfig) -> CheckResult:
     )
 
 
+async def check_vision(cfg: AppConfig) -> CheckResult:
+    """Verify local Tier-1 EmbeddingGemma 2 readiness + remote heylook multimodal capabilities."""
+    v = cfg.vision
+    if cfg.heylook.backend == "mock" and v.classifier_backend == "pixel_diff":
+        return CheckResult("Vision / Tier-1", "MOCK", "mock mode (pixel_diff)")
+
+    parts: list[str] = [f"classifier={v.classifier_backend}"]
+    model_path = Path(v.embedding_model_path).expanduser()
+    local_ready = model_path.is_dir()
+    gpu = probe_local_gpu()
+
+    if v.classifier_backend in ("auto", "local_cuda"):
+        if local_ready:
+            if gpu.available:
+                vram_ok = gpu.free_vram_mb >= 1300
+                parts.append(
+                    f"local={v.embedding_model_path} ({gpu.name}, "
+                    f"{gpu.free_vram_mb:.0f} MiB free{' OK' if vram_ok else ' LOW'})"
+                )
+            else:
+                parts.append(f"local={v.embedding_model_path} (CPU fallback)")
+        else:
+            parts.append(f"local={v.embedding_model_path} (missing)")
+
+    ane_id = ""
+    remote_flags: list[str] = []
+    if cfg.heylook.backend != "mock":
+        hl_client = HeylookMessagesClient(cfg.heylook)
+        try:
+            infos = await hl_client.list_model_info()
+            ane = select_best_ane_embedding_model(infos)
+            if ane is not None:
+                ane_id = ane.id
+                parts.append(f"ane_failover={ane.id}")
+            target = (
+                next((m for m in infos if m.id == cfg.heylook.model), None)
+                if cfg.heylook.model
+                else select_best_voice_model(infos)
+            )
+            if target is not None:
+                if target.supports_system_media:
+                    remote_flags.append("system_media")
+                if target.supports_video:
+                    remote_flags.append("video")
+                remote_flags.append(f"align={target.vision_patch_align_px}px")
+            tts_match = (
+                next((m for m in infos if m.id == cfg.tts.model), None)
+                if cfg.tts.model
+                else select_best_tts_model(infos)
+            )
+            if tts_match is not None and tts_match.supports_tts_prosody:
+                remote_flags.append(f"tts_prosody({len(tts_match.tts_prosody_axes)})")
+        except Exception as exc:
+            parts.append(f"heylook_probe_err={exc}")
+        finally:
+            await hl_client.aclose()
+
+    if remote_flags:
+        parts.append("heylook=[" + ",".join(remote_flags) + "]")
+
+    if v.classifier_backend == "pixel_diff":
+        return CheckResult("Vision / Tier-1", "OK", " | ".join(parts))
+    if v.classifier_backend == "heylook_ane":
+        status = "OK" if ane_id else "WARN"
+        return CheckResult("Vision / Tier-1", status, " | ".join(parts))
+    if local_ready or ane_id:
+        return CheckResult("Vision / Tier-1", "OK", " | ".join(parts))
+    return CheckResult(
+        "Vision / Tier-1",
+        "WARN",
+        " | ".join(parts) + " (falls back to pixel_diff until local checkpoint or coreai-ane is present)",
+    )
+
+
 async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckResult]:
     return list(
         await asyncio.gather(
@@ -300,6 +382,7 @@ async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckRe
                 tts_voice=cfg.tts.voice,
                 tts_language=cfg.tts.language,
             ),
+            check_vision(cfg),
             check_renderer(cfg),
             check_tune_profile(cfg),
         )

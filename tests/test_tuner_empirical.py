@@ -852,3 +852,154 @@ async def test_speech_probe_tolerates_failed_samples(monkeypatch: pytest.MonkeyP
     probe, _ = _probe_returning([None])
     monkeypatch.setattr(tuner, "probe_tts_stream", probe)
     assert await tuner._probe_tts_ttfa(_tts_cfg()) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_tuner_v20356_multimodal_capabilities_budget_image_plan_and_prefix_apc(
+    tmp_path: Path, fake_heylook
+) -> None:
+    """Slice 3: tuner discovers system_media, video, cache_warm, prosody, coreai-ane, and budget /image-plan."""
+    assert "vision" in tuner._SECTION_MODELS
+
+    seen_image_plan_bodies: list[dict[str, Any]] = []
+
+    class _V20356Heylook(_FakeHeylook):
+        async def handler(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/v1/capabilities":
+                return httpx.Response(
+                    200,
+                    json={
+                        "server_version": "2.0.356",
+                        "endpoints": {
+                            "messages": {"endpoint": "/v1/messages"},
+                            "cache_warm": {"endpoint": "/v1/cache/warm"},
+                            "audio_speech": {"endpoint": "/v1/audio/speech"},
+                            "audio_transcriptions": {"endpoint": "/v1/audio/transcriptions"},
+                        },
+                    },
+                )
+            if path == "/v1/models":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": LLM_ID,
+                                "provider": "mlx",
+                                "capabilities": ["chat", "vision", "system_media", "video", "thinking"],
+                                "engine": {
+                                    "vision": {
+                                        "patch_align_px": 32,
+                                        "min_pixels": 65536,
+                                        "supports_system_media": True,
+                                        "supports_video": True,
+                                    },
+                                    "settings": {
+                                        "metal_keep_alive": {"value": "120"},
+                                    },
+                                },
+                            },
+                            {
+                                "id": STT_ID,
+                                "provider": "coreai",
+                                "capabilities": ["stt"],
+                                "engine": {"runtime": {"value": "coreai-ane"}, "audio": {"kind": "stt"}},
+                            },
+                            {
+                                "id": TTS_ID,
+                                "provider": "mlx",
+                                "capabilities": ["tts", "tts_streaming", "voice_cloning", "tts_instruct", "tts_prosody"],
+                                "engine": {
+                                    "audio": {
+                                        "kind": "tts",
+                                        "tts_model_type": "custom_voice",
+                                        "sample_rate": 24000,
+                                        "supports_streaming_pcm": True,
+                                        "supports_ref_audio": True,
+                                        "supports_instruct": True,
+                                        "supports_prosody": True,
+                                        "prosody_axes": ["warm", "whisper", "energetic", "urgent"],
+                                        "builtin_voices": ["ryan"],
+                                    }
+                                },
+                            },
+                            {
+                                "id": "embeddinggemma-2-ane",
+                                "provider": "coreai",
+                                "capabilities": ["embedding"],
+                                "engine": {
+                                    "runtime": {"value": "coreai-ane"},
+                                    "embedding": {"compute": "ane", "modalities": ["text", "image"]},
+                                },
+                            },
+                        ]
+                    },
+                )
+            if path.endswith("/image-plan"):
+                body = json.loads(request.content)
+                seen_image_plan_bodies.append(body)
+                return httpx.Response(
+                    200,
+                    json={
+                        "images": [
+                            {
+                                "size": [640, 480],
+                                "target": [640, 480],
+                                "tokens": 300,
+                                "recommended": [576, 448],
+                                "recommended_tokens": 252,
+                            }
+                        ]
+                    },
+                )
+            if path == "/v1/messages":
+                body = json.loads(request.content)
+                self.message_bodies.append(body)
+                follow_up = len(body["messages"]) > 1
+                # Simulate v2.0.346+ prefix-scoped APC reusing cached prefix even on new-frame follow-ups!
+                cache = (
+                    {"outcome": "reused", "cause": "prefix_reuse", "cached_tokens": 320}
+                    if follow_up
+                    else {"outcome": "miss", "cause": "cold", "cached_tokens": 0}
+                )
+                return _sse(
+                    [
+                        {"type": "message_start", "message": {"id": "srv-356"}},
+                        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Looking great!"}},
+                        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}},
+                        {"type": "message_stop", "performance": {"generation_tps": 55.0, "cache": cache}},
+                    ]
+                )
+            return await super().handler(request)
+
+    fake_heylook(_V20356Heylook())
+    cfg = load_config(_write_user_config(tmp_path), load_tuned=False)
+    report = await run_empirical_tune(cfg, dry_run=True)
+
+    assert seen_image_plan_bodies and all(b.get("max_tokens") == 260 for b in seen_image_plan_bodies)
+    p = report.profile
+    assert p.recommended_vision_max_edge == 576
+    assert p.vision_tokens_est == 252
+    assert p.supports_system_media is True
+    assert p.supports_video is True
+    assert p.supports_cache_warm is True
+    assert p.metal_keep_alive_seconds == 120
+    assert p.tts_supports_prosody is True
+    assert p.tts_prosody_axes == ["warm", "whisper", "energetic", "urgent"]
+    assert p.ane_embedding_model == "embeddinggemma-2-ane"
+
+    meta = report.tuned_sections["tune_meta"]
+    assert meta["supports_system_media"] is True
+    assert meta["supports_video"] is True
+    assert meta["supports_cache_warm"] is True
+    assert meta["metal_keep_alive_seconds"] == 120
+    assert meta["tts_supports_prosody"] is True
+    assert meta["ane_embedding_model"] == "embeddinggemma-2-ane"
+
+    assert any("Prefix-scoped media APC reused cached tokens" in r for r in report.recommendations)
+    lines = "\n".join(tuner.format_report_lines(report))
+    assert "system_media, video, cache_warm, metal_keep_alive=120s" in lines
+    assert "embeddinggemma-2-ane" in lines
+    assert "prosody(4 axes)" in lines
+

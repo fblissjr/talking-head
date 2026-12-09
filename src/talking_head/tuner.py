@@ -48,6 +48,7 @@ from talking_head.clients.heylook import (
     HeylookMessagesClient,
     HeylookModelInfo,
     build_heylook_headers,
+    select_best_ane_embedding_model,
     select_best_stt_model,
     select_best_tts_model,
     select_best_voice_model,
@@ -60,6 +61,7 @@ from talking_head.config import (
     RendererConfig,
     STTConfig,
     TTSConfig,
+    VisionConfig,
     load_config,
     tuned_config_path_for,
 )
@@ -151,6 +153,7 @@ _SECTION_MODELS: dict[str, type[BaseModel]] = {
     "heylook": HeylookConfig,
     "stt": STTConfig,
     "tts": TTSConfig,
+    "vision": VisionConfig,
     "renderer": RendererConfig,
 }
 
@@ -274,17 +277,32 @@ def choose_vision_edge_from_plan(
     max_tokens_budget: int = 260,
     default_edge: int = 512,
 ) -> tuple[int, int | None]:
-    """Pick the sharpest webcam edge from `/v1/models/{id}/image-plan` within a token budget."""
+    """Pick the sharpest webcam edge from `/v1/models/{id}/image-plan` within a token budget.
+
+    Prefers engine-verified `recommended` / `recommended_tokens` (heylook v2.0.348+ budget-aware
+    `/image-plan`) when present and within `max_tokens_budget`.
+    """
     if not isinstance(plan, dict):
         return default_edge, None
     images = plan.get("images")
     if not isinstance(images, list) or not images:
         return default_edge, None
 
+    rec_candidates: list[tuple[int, int]] = []
     parsed: list[tuple[int, int]] = []
     for item in images:
         if not isinstance(item, dict):
             continue
+        rec_size = item.get("recommended")
+        rec_tok = item.get("recommended_tokens")
+        if (
+            isinstance(rec_size, list)
+            and len(rec_size) == 2
+            and isinstance(rec_tok, (int, float))
+            and rec_tok > 0
+            and rec_tok <= max_tokens_budget
+        ):
+            rec_candidates.append((int(max(rec_size[0], rec_size[1])), int(rec_tok)))
         size = item.get("target") or item.get("size")
         tokens = item.get("tokens")
         if (
@@ -295,6 +313,10 @@ def choose_vision_edge_from_plan(
         ):
             edge = int(max(size[0], size[1]))
             parsed.append((edge, int(tokens)))
+
+    if rec_candidates:
+        best_edge, best_tok = max(rec_candidates, key=lambda x: (x[0], -x[1]))
+        return best_edge, best_tok
 
     if not parsed:
         return default_edge, None
@@ -432,6 +454,13 @@ class RuntimeProfile:
     vision_min_pixels: int = 65536
     supports_system_media: bool = False
     supports_video: bool = False
+    supports_cache_warm: bool = False
+    metal_keep_alive_seconds: int | None = None
+    tts_supports_voice_cloning: bool = False
+    tts_supports_instruct: bool = False
+    tts_supports_prosody: bool = False
+    tts_prosody_axes: list[str] = field(default_factory=list)
+    ane_embedding_model: str = ""
     gpu: GPUInfo = field(default_factory=GPUInfo)
     recommended_renderer: dict[str, Any] = field(default_factory=dict)
     fingerprint: str = ""
@@ -607,6 +636,7 @@ async def resolve_runtime_profile(
         profile.metal_device = str(metal.get("device_name") or "")
         endpoints_obj = caps.get("endpoints") if isinstance(caps.get("endpoints"), dict) else {}
         profile.endpoints = sorted(str(k) for k in endpoints_obj.keys())
+        profile.supports_cache_warm = "cache_warm" in endpoints_obj
         profile.audio_on_heylook = any(
             k in endpoints_obj for k in ("audio_transcriptions", "audio_speech")
         ) or any("audio" in str(k).lower() for k in endpoints_obj.keys())
@@ -643,6 +673,14 @@ async def resolve_runtime_profile(
             profile.recommended_tts_voices = list(
                 best_tts.audio_builtin_voices or best_tts.audio_voices
             )
+            profile.tts_supports_voice_cloning = best_tts.supports_voice_cloning
+            profile.tts_supports_instruct = best_tts.supports_tts_instruct
+            profile.tts_supports_prosody = best_tts.supports_tts_prosody
+            profile.tts_prosody_axes = list(best_tts.tts_prosody_axes)
+
+        ane_emb = select_best_ane_embedding_model(infos)
+        if ane_emb is not None:
+            profile.ane_embedding_model = ane_emb.id
 
         requested = model_override or cfg.heylook.model
         chosen: HeylookModelInfo | None = None
@@ -667,6 +705,7 @@ async def resolve_runtime_profile(
             profile.vision_min_pixels = chosen.vision_min_pixels
             profile.supports_system_media = chosen.supports_system_media
             profile.supports_video = chosen.supports_video
+            profile.metal_keep_alive_seconds = chosen.metal_keep_alive_seconds
             # The tier to use IF thinking is on, whatever the configured thinking state.
             # It is safe to hold while thinking is off: `stream_turn` re-resolves the
             # effort per request and drops a non-off tier when thinking is disabled.
@@ -686,9 +725,14 @@ async def resolve_runtime_profile(
 
             # Query /v1/models/{id}/image-plan only if the model is already resident (never triggers cold load)
             if chosen.supports_vision and chosen.id in profile.resident_models:
-                plan = await client.plan_image_sizes(chosen.id, DEFAULT_IMAGE_PLAN_SIZES)
+                plan = await client.plan_image_sizes(
+                    chosen.id,
+                    DEFAULT_IMAGE_PLAN_SIZES,
+                    max_tokens=cfg.vision.detail_max_tokens,
+                )
                 edge, tok = choose_vision_edge_from_plan(
                     plan,
+                    max_tokens_budget=cfg.vision.detail_max_tokens,
                     default_edge=cfg.orchestrator.vision_max_edge,
                 )
                 profile.recommended_vision_max_edge = edge
@@ -1086,6 +1130,13 @@ def _build_recommendations(cfg: AppConfig, metrics: EmpiricalMetrics) -> list[st
                     "a frame only when the scene changes keeps the other turns fast."
                 )
         recs.append(line)
+    elif saw_followup:
+        recs.append(
+            "Prefix-scoped media APC reused cached tokens on a new-frame follow-up "
+            "(tune_meta.vision_followup_cache_outcome / vision_followup_cache_read_tokens): "
+            "multi-turn camera retention ([vision].max_retained_media_turns = 2) and "
+            "speculative /v1/cache/warm stay fast without full-prefix re-prefill."
+        )
 
     return recs
 
@@ -1141,9 +1192,14 @@ async def run_empirical_tune(
 
             # 2. Query /v1/models/{id}/image-plan now that model is definitely resident
             if "vision" in profile.model_capabilities:
-                plan = await client.plan_image_sizes(target_model, DEFAULT_IMAGE_PLAN_SIZES)
+                plan = await client.plan_image_sizes(
+                    target_model,
+                    DEFAULT_IMAGE_PLAN_SIZES,
+                    max_tokens=cfg.vision.detail_max_tokens,
+                )
                 edge, tok = choose_vision_edge_from_plan(
                     plan,
+                    max_tokens_budget=cfg.vision.detail_max_tokens,
                     default_edge=cfg.orchestrator.vision_max_edge,
                 )
                 profile.recommended_vision_max_edge = edge
@@ -1398,6 +1454,12 @@ async def run_empirical_tune(
         "cold_load_ms": metrics.cold_load_ms,
         "vision_tokens_est": profile.vision_tokens_est,
         "tts_ttfa_ms": metrics.tts_ttfa_ms,
+        "supports_system_media": profile.supports_system_media or None,
+        "supports_video": profile.supports_video or None,
+        "supports_cache_warm": profile.supports_cache_warm or None,
+        "metal_keep_alive_seconds": profile.metal_keep_alive_seconds,
+        "tts_supports_prosody": profile.tts_supports_prosody or None,
+        "ane_embedding_model": profile.ane_embedding_model or None,
     }
     meta_section.update({k: v for k, v in measured.items() if v is not None})
     tuned_sections["tune_meta"] = meta_section
@@ -1563,7 +1625,7 @@ def render_tuned_toml(report: TuneReport) -> str:
     for note in report.notes:
         lines.extend(_comment_block("note", note))
     lines.append("")
-    section_order = ("tune_meta", "orchestrator", "heylook", "stt", "tts", "renderer")
+    section_order = ("tune_meta", "orchestrator", "heylook", "stt", "tts", "vision", "renderer")
     for sec in section_order:
         body = report.tuned_sections.get(sec)
         if not body:
@@ -1626,17 +1688,42 @@ def format_report_lines(report: TuneReport) -> list[str]:
     if p.vision_tokens_est is not None:
         out.append(
             f"image:    vision_max_edge={p.recommended_vision_max_edge}px "
-            f"(~{p.vision_tokens_est} tok via /image-plan)"
+            f"(~{p.vision_tokens_est} tok via /image-plan, align={p.vision_patch_align_px}px)"
         )
+    vision_flags = [
+        f
+        for f, on in (
+            ("system_media", p.supports_system_media),
+            ("video", p.supports_video),
+            ("cache_warm", p.supports_cache_warm),
+        )
+        if on
+    ]
+    if p.metal_keep_alive_seconds is not None:
+        vision_flags.append(f"metal_keep_alive={p.metal_keep_alive_seconds}s")
+    if vision_flags:
+        out.append(f"features: {', '.join(vision_flags)}")
+    if p.ane_embedding_model:
+        out.append(f"ane-emb:  {p.ane_embedding_model} (non-evicting coreai-ane failover)")
     if p.gpu.available:
         out.append(
             f"GPU:      {p.gpu.name} ({p.gpu.sm_tag}, "
             f"{p.gpu.free_vram_mb:.0f}/{p.gpu.total_vram_mb:.0f} MiB free)"
         )
     if p.audio_on_heylook:
+        tts_caps = [
+            f
+            for f, on in (
+                ("clone", p.tts_supports_voice_cloning),
+                ("instruct", p.tts_supports_instruct),
+                (f"prosody({len(p.tts_prosody_axes)} axes)", p.tts_supports_prosody),
+            )
+            if on
+        ]
+        tts_extra = f" [{', '.join(tts_caps)}]" if tts_caps else ""
         out.append(
             f"audio:    native heylook /v1/audio/* discovered "
-            f"(stt={p.audio_stt_models}, tts={p.audio_tts_models})"
+            f"(stt={p.audio_stt_models}, tts={p.audio_tts_models}){tts_extra}"
         )
 
     written = [

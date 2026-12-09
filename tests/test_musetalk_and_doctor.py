@@ -4,7 +4,7 @@ import pytest
 
 from talking_head.clients.heylook import HeylookMessagesClient
 from talking_head.config import AppConfig, HeylookConfig
-from talking_head.doctor import check_heylook, ws_url_to_http_health
+from talking_head.doctor import check_heylook, check_vision, ws_url_to_http_health
 from talking_head.renderer.musetalk_backend import (
     TurnAudioWindow,
     _pushd,
@@ -146,6 +146,41 @@ async def test_doctor_reports_mock_mode_cleanly() -> None:
     cfg = AppConfig().with_mock_mode()
     res = await check_heylook(cfg)
     assert res.status == "MOCK"
+    vres = await check_vision(cfg)
+    assert vres.status == "MOCK"
+
+
+@pytest.mark.asyncio
+async def test_doctor_check_vision_reports_local_cuda_and_missing_checkpoint(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from talking_head import doctor
+    from talking_head.tuner import GPUInfo
+
+    monkeypatch.setattr(
+        doctor,
+        "probe_local_gpu",
+        lambda: GPUInfo(available=True, name="NVIDIA RTX 4090", sm_major=8, sm_minor=9, total_vram_mb=24564.0, free_vram_mb=18100.0),
+    )
+
+    # Local checkpoint directory present -> OK with CUDA VRAM readout
+    ckpt = tmp_path / "embeddinggemma-2"
+    ckpt.mkdir()
+    cfg_ok = AppConfig().with_mock_mode()
+    cfg_ok.vision.classifier_backend = "auto"
+    cfg_ok.vision.embedding_model_path = str(ckpt)
+    res_ok = await check_vision(cfg_ok)
+    assert res_ok.status == "OK"
+    assert "NVIDIA RTX 4090" in res_ok.detail
+    assert "18100 MiB free OK" in res_ok.detail
+
+    # Missing local checkpoint and mock heylook (no ANE) -> WARN (graceful pixel_diff fallback)
+    cfg_warn = AppConfig().with_mock_mode()
+    cfg_warn.vision.classifier_backend = "auto"
+    cfg_warn.vision.embedding_model_path = str(tmp_path / "does-not-exist")
+    res_warn = await check_vision(cfg_warn)
+    assert res_warn.status == "WARN"
+    assert "missing" in res_warn.detail
 
 
 @pytest.mark.asyncio

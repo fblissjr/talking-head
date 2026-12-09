@@ -87,6 +87,7 @@ class HeylookModelInfo:
     vision_engine: dict[str, Any] | None = None
     embedding_engine: dict[str, Any] | None = None
     engine_runtime: str = ""
+    metal_keep_alive_seconds: int | None = None
 
     @classmethod
     def from_api_dict(cls, m: dict[str, Any]) -> HeylookModelInfo:
@@ -134,6 +135,13 @@ class HeylookModelInfo:
             dict(engine["embedding"]) if isinstance(engine.get("embedding"), dict) else None
         )
         engine_runtime = str(_fact_value(engine.get("runtime")) or "").strip().lower()
+        settings_obj = engine.get("settings") if isinstance(engine.get("settings"), dict) else {}
+        mka_raw = _fact_value(settings_obj.get("metal_keep_alive"))
+        metal_keep_alive_seconds: int | None = None
+        if isinstance(mka_raw, (int, float)) and not isinstance(mka_raw, bool) and mka_raw >= 0:
+            metal_keep_alive_seconds = int(mka_raw)
+        elif isinstance(mka_raw, str) and mka_raw.strip().isdigit():
+            metal_keep_alive_seconds = int(mka_raw.strip())
 
         return cls(
             id=str(m["id"]),
@@ -158,6 +166,7 @@ class HeylookModelInfo:
             vision_engine=vision_engine,
             embedding_engine=embedding_engine,
             engine_runtime=engine_runtime,
+            metal_keep_alive_seconds=metal_keep_alive_seconds,
         )
 
     @property
@@ -1748,6 +1757,8 @@ class MockHeylookClient:
         self,
         model_id: str,
         sizes: list[tuple[int, int]],
+        *,
+        max_tokens: int | None = None,
     ) -> dict[str, Any] | None:
         return None
 

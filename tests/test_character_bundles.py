@@ -873,3 +873,55 @@ def test_import_dry_run_preview_lists_changes_without_mutating(tmp_path: Path) -
         assert repo.get_character("preview-new") is None
         after_dirk = repo.get_character("dirk")
         assert after_dirk is not None and after_dirk["row_version"] == before_rv
+
+
+def test_unedited_backup_restored_over_locally_edited_builtin_resumes_shipped_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Edition 1 source exports unedited dirk sheet + custom voice
+    db1 = Database(tmp_path / "src_ed1" / "talking_head.db")
+    db1.migrate()
+    r1 = Repository(db1, BlobStore(tmp_path / "src_ed1", db1))
+    r1.ensure_default_profile()
+    r1.seed_defaults()
+    r1.patch_character("dirk", row_version=r1.get_character("dirk")["row_version"], updates={"voice_id": "aiden"})
+    backup_dir = tmp_path / "ed1_dirk_backup"
+    r1.export_character_bundle("dirk", backup_dir)
+    assert "sheet_unedited = true" in (backup_dir / "character.toml").read_text(encoding="utf-8")
+    db1.close()
+
+    # Target DB starts on edition 1, user edits dirk prompt locally, then app upgrades to edition 2
+    db2 = Database(tmp_path / "dst" / "talking_head.db")
+    db2.migrate()
+    r2 = Repository(db2, BlobStore(tmp_path / "dst", db2))
+    r2.ensure_default_profile()
+    r2.seed_defaults()
+    r2.patch_character(
+        "dirk",
+        row_version=r2.get_character("dirk")["row_version"],
+        updates={"system_prompt": "Local custom Dirk."},
+    )
+    monkeypatch.setitem(
+        DEFAULT_PERSONAS,
+        "dirk",
+        DEFAULT_PERSONAS["dirk"].model_copy(update={"system_prompt": "Dirk edition 2."}),
+    )
+    r2.seed_defaults()
+    assert r2.get_character("dirk")["active_version"]["system_prompt"] == "Local custom Dirk."
+
+    # Restoring the unedited backup adopts edition 2 shipped sheet and sets a current baseline
+    imp = r2.import_character_bundle(backup_dir, on_conflict="update")
+    assert imp["active_version"]["system_prompt"] == "Dirk edition 2."
+    assert imp["active_version"]["voice_id"] == "aiden"
+    assert r2._is_builtin_sheet_unedited("dirk") is True
+
+    # Edition 3 ships -> restored dirk keeps receiving shipped updates while preserving voice
+    monkeypatch.setitem(
+        DEFAULT_PERSONAS,
+        "dirk",
+        DEFAULT_PERSONAS["dirk"].model_copy(update={"system_prompt": "Dirk edition 3."}),
+    )
+    r2.seed_defaults()
+    assert r2.get_character("dirk")["active_version"]["system_prompt"] == "Dirk edition 3."
+    assert r2.get_character("dirk")["active_version"]["voice_id"] == "aiden"
+    db2.close()

@@ -316,28 +316,12 @@ class Repository:
                 WHERE c.is_builtin = 1 AND c.archived_at IS NULL
                 """
             ).fetchall()
-            baseline_notes = sorted(_SHEET_BASELINE_NOTES)
-            marks = ",".join("?" for _ in baseline_notes)
-            baselines = {
-                row["id"]: conn.execute(
-                    f"""
-                    SELECT name, tagline, badge, system_prompt, engine_overrides_json
-                    FROM character_versions
-                    WHERE character_id = ? AND change_note IN ({marks})
-                    ORDER BY version_num DESC LIMIT 1
-                    """,
-                    (row["id"], *baseline_notes),
-                ).fetchone()
-                for row in shipped_rows
-                if row["change_note"] not in _SHIPPED_SHEET_NOTES
-            }
+            unedited_ids = {row["id"] for row in shipped_rows if self._row_sheet_is_unedited(conn, row)}
         for row in shipped_rows:
             p = DEFAULT_PERSONAS.get(row["slug"])
             untouched = row["change_note"] in _SHIPPED_SHEET_NOTES
-            if not untouched:
-                baseline = baselines.get(row["id"])
-                if baseline is None or _sheet_of(row) != _sheet_of(baseline):
-                    continue
+            if row["id"] not in unedited_ids:
+                continue
             if p is None:
                 # Retiring is only for a character nobody has changed in any way.
                 if untouched:
@@ -1535,6 +1519,24 @@ class Repository:
 
     # ── Portable character.toml Bundle Export / Import ────────────────────
 
+    @staticmethod
+    def _row_sheet_is_unedited(conn: sqlite3.Connection, row: Any) -> bool:
+        """True when a built-in active-version row still matches its latest shipped sheet baseline."""
+        if row["change_note"] in _SHIPPED_SHEET_NOTES:
+            return True
+        baseline_notes = sorted(_SHEET_BASELINE_NOTES)
+        marks = ",".join("?" for _ in baseline_notes)
+        baseline = conn.execute(
+            f"""
+            SELECT name, tagline, badge, system_prompt, engine_overrides_json
+            FROM character_versions
+            WHERE character_id = ? AND change_note IN ({marks})
+            ORDER BY version_num DESC LIMIT 1
+            """,
+            (row["id"], *baseline_notes),
+        ).fetchone()
+        return baseline is not None and _sheet_of(row) == _sheet_of(baseline)
+
     def _is_builtin_sheet_unedited(self, character_id: str) -> bool:
         """True when a built-in character's active sheet still matches the shipped baseline."""
         with self._db.read_conn() as conn:
@@ -1550,20 +1552,7 @@ class Repository:
             ).fetchone()
             if row is None or not row["is_builtin"]:
                 return False
-            if row["change_note"] in _SHIPPED_SHEET_NOTES:
-                return True
-            baseline_notes = sorted(_SHEET_BASELINE_NOTES)
-            marks = ",".join("?" for _ in baseline_notes)
-            baseline = conn.execute(
-                f"""
-                SELECT name, tagline, badge, system_prompt, engine_overrides_json
-                FROM character_versions
-                WHERE character_id = ? AND change_note IN ({marks})
-                ORDER BY version_num DESC LIMIT 1
-                """,
-                (character_id, *baseline_notes),
-            ).fetchone()
-        return baseline is not None and _sheet_of(row) == _sheet_of(baseline)
+            return self._row_sheet_is_unedited(conn, row)
 
     def _list_all_active_memories(self, character_id: str) -> list[dict[str, Any]]:
         char = self.get_character(character_id)
@@ -1967,6 +1956,7 @@ class Repository:
                 )
                 voice_id = "default"
 
+        change_note = f"Imported bundle ({slug})"
         if (
             is_update
             and active_existing.get("is_builtin")
@@ -1981,8 +1971,7 @@ class Repository:
             badge = shipped.badge
             system_prompt = shipped.system_prompt
             tts_instruct = shipped.tts_instruct
-
-        change_note = f"Imported bundle ({slug})"
+            change_note = _SHEET_UPDATE_KEPT_NOTE
         if is_update and active_existing is not None:
             updates: dict[str, Any] = {
                 "name": name,

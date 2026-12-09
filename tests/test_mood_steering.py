@@ -660,3 +660,49 @@ def test_prosody_axis_normalization_is_case_insensitive() -> None:
     }
 
 
+@pytest.mark.asyncio
+async def test_tts_voice_cache_header_propagates_to_turn_metrics() -> None:
+    import httpx
+    from talking_head.clients.tts import HTTPTTSClient, TTSAudioChunk
+    from talking_head.config import TTSConfig
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/audio/speech"
+        return httpx.Response(
+            200,
+            content=b"\x01\x00" * 2400,
+            headers={
+                "x-audio-sample-rate": "24000",
+                "x-audio-voice-cache": "prefix_hit",
+            },
+        )
+
+    client = HTTPTTSClient(
+        TTSConfig(backend="heylook_audio", base_url="http://heylook.test", model="custom-tts", voice="ryan"),
+        http_client=httpx.AsyncClient(base_url="http://heylook.test", transport=httpx.MockTransport(handler)),
+    )
+    chunks = [ch async for ch in client.synthesize_stream("Hello there!", voice="ryan", model="custom-tts")]
+    assert chunks and all(ch.voice_cache == "prefix_hit" for ch in chunks)
+    await client._client.aclose()
+
+    # TurnManager propagates voice_cache onto TurnMetrics.tts_voice_cache
+    class _CacheTagTTS(MockTTSClient):
+        async def synthesize_stream(self, text: str, **kwargs: Any) -> AsyncIterator[TTSAudioChunk]:
+            yield TTSAudioChunk(pcm16=b"\x00\x01" * 1200, sample_rate=24000, text=text, voice_cache="prefix_hit")
+
+    mgr, renderer, events = await _make_mgr(
+        _DeltaLLM(["Hello there!"]),
+        tts=_CacheTagTTS(),
+    )
+    try:
+        await mgr.start_text_turn("Hi")
+        m = await mgr.wait_active_turn()
+        assert m is not None
+        assert m.tts_voice_cache == "prefix_hit"
+        done = [e for e in events if e["type"] == "turn_complete"]
+        assert done and done[0]["metrics"]["tts_voice_cache"] == "prefix_hit"
+    finally:
+        await renderer.aclose()
+
+
+

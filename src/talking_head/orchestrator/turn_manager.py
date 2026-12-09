@@ -1416,6 +1416,15 @@ class TurnManager:
                             tts_kwargs[opt_key] = self.persona.tts_overrides[opt_key]
                     async for audio in self._tts.synthesize_stream(clause_text, **tts_kwargs):
                         last_sample_rate = audio.sample_rate
+                        vc = getattr(audio, "voice_cache", None)
+                        if vc:
+                            if metrics.tts_voice_cache is None:
+                                metrics.tts_voice_cache = vc
+                            elif metrics.tts_voice_cache != vc:
+                                seen = list(metrics.notes.get("tts_voice_caches") or [metrics.tts_voice_cache])
+                                if vc not in seen:
+                                    seen.append(vc)
+                                    metrics.notes["tts_voice_caches"] = seen
                         if dsp is None and not dsp_cfg.is_identity():
                             dsp = AudioDSPProcessor(audio.sample_rate, dsp_cfg)
                         pcm_out = dsp.process(audio.pcm16) if dsp is not None else audio.pcm16

@@ -143,6 +143,7 @@ class TurnMetrics(BaseModel):
     llm_tok_per_sec: float | None = None
     tts_first_audio_ms: float | None = None
     tts_chunks: int = 0
+    tts_voice_cache: str | None = None
     renderer_first_frame_ms: float | None = None
     renderer_avg_frame_ms: float | None = None
     renderer_fps: float | None = None

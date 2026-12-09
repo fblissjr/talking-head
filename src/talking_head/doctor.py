@@ -207,11 +207,13 @@ async def check_audio_endpoint(
             if is_wav
             else "raw PCM16"
         )
+        vc_hdr = probe.get("voice_cache")
+        vc_note = f" | voice_cache={vc_hdr}" if vc_hdr else ""
         status = "WARN" if is_wav else "OK"
         return CheckResult(
             name,
             status,
-            f"{base} | TTFA={ttfa_ms or 0:.0f} ms | {total_bytes} B | sr={sr_hdr} | {fmt_note}",
+            f"{base} | TTFA={ttfa_ms or 0:.0f} ms | {total_bytes} B | sr={sr_hdr} | {fmt_note}{vc_note}",
         )
     except Exception as exc:
         return CheckResult(name, "FAIL", f"{base}: {exc}")

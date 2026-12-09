@@ -55,8 +55,12 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     setBar(els.barStt, els.valStt, m.stt_ms, scale);
     setBar(els.barTtft, els.valTtft, m.llm_ttft_ms, scale);
     setBar(els.barTts, els.valTts, m.tts_first_audio_ms, scale);
+    if (els.valTts) {
+      els.valTts.title = m.tts_voice_cache ? `TTS voice cache: ${m.tts_voice_cache}` : "";
+    }
     setBar(els.barE2e, els.valE2e, m.e2e_first_frame_ms, scale);
     els.chipTps.textContent = m.llm_tok_per_sec != null ? `${m.llm_tok_per_sec}` : "--";
+    const ttsCacheTag = m.tts_voice_cache ? ` · tts:${m.tts_voice_cache}` : "";
     if (m.llm_cache_outcome) {
       const tok = m.llm_cache_read_tokens != null ? ` (${m.llm_cache_read_tokens} tok)` : "";
       const cause = m.llm_cache_cause ? ` · ${m.llm_cache_cause}` : "";
@@ -64,9 +68,11 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
         m.vision_cached != null && m.vision_total != null && m.vision_total > 0
           ? ` · v-hit ${m.vision_cached}/${m.vision_total}`
           : "";
-      els.chipCache.textContent = `${m.llm_cache_outcome}${tok}${cause}${vhit}`;
+      els.chipCache.textContent = `${m.llm_cache_outcome}${tok}${cause}${vhit}${ttsCacheTag}`;
     } else if (m.llm_cache_read_tokens != null) {
-      els.chipCache.textContent = `${m.llm_cache_read_tokens} tok`;
+      els.chipCache.textContent = `${m.llm_cache_read_tokens} tok${ttsCacheTag}`;
+    } else if (m.tts_voice_cache) {
+      els.chipCache.textContent = `tts:${m.tts_voice_cache}`;
     } else {
       els.chipCache.textContent = "--";
     }

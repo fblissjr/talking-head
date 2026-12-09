@@ -38,6 +38,7 @@ class TTSAudioChunk:
     pcm16: bytes
     sample_rate: int
     text: str
+    voice_cache: str | None = None
 
 
 class TTSClient(Protocol):
@@ -290,6 +291,7 @@ class HTTPTTSClient:
                         f"({resp.status_code}): {err_text}"
                     )
                 sr = int(resp.headers.get("x-audio-sample-rate", self._cfg.sample_rate))
+                voice_cache = (resp.headers.get("x-audio-voice-cache") or "").strip() or None
 
                 async for raw in resp.aiter_bytes():
                     if not raw:
@@ -310,20 +312,31 @@ class HTTPTTSClient:
                         if not first_emitted:
                             first_emitted = True
                             logger.debug(
-                                "TTS first audio req=%s ttfa_ms=%.1f bytes=%d",
+                                "TTS first audio req=%s ttfa_ms=%.1f bytes=%d voice_cache=%s",
                                 req_id,
                                 (time.perf_counter() - t0) * 1000.0,
                                 len(chunk),
+                                voice_cache,
                             )
                         chunks_emitted += 1
-                        yield TTSAudioChunk(pcm16=chunk, sample_rate=sr, text=text)
+                        yield TTSAudioChunk(
+                            pcm16=chunk,
+                            sample_rate=sr,
+                            text=text,
+                            voice_cache=voice_cache,
+                        )
 
             self._inflight_request_ids.discard(req_id)
             if len(buf) >= 2:
                 if len(buf) % 2 == 1:
                     buf.pop()
                 chunks_emitted += 1
-                yield TTSAudioChunk(pcm16=bytes(buf), sample_rate=sr, text=text)
+                yield TTSAudioChunk(
+                    pcm16=bytes(buf),
+                    sample_rate=sr,
+                    text=text,
+                    voice_cache=voice_cache,
+                )
             logger.debug(
                 "TTS stream done req=%s chunks=%d total_ms=%.1f",
                 req_id,
@@ -558,6 +571,7 @@ async def probe_tts_stream(
     total_bytes = 0
     head = b""
     sr_hdr = "(unspecified)"
+    voice_cache_hdr: str | None = None
     req_body: dict[str, Any] = {
         "model": model,
         "input": "Hello there.",
@@ -582,6 +596,7 @@ async def probe_tts_stream(
                 body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
                 return {"ok": False, "status_code": resp.status_code, "error": body}
             sr_hdr = resp.headers.get("x-audio-sample-rate", "(unspecified)")
+            voice_cache_hdr = (resp.headers.get("x-audio-voice-cache") or "").strip() or None
             async for chunk in resp.aiter_bytes():
                 if not chunk:
                     continue
@@ -598,6 +613,7 @@ async def probe_tts_stream(
         "ttfa_ms": round(ttfa_ms, 1) if ttfa_ms is not None else None,
         "total_bytes": total_bytes,
         "sample_rate_header": sr_hdr,
+        "voice_cache": voice_cache_hdr,
         "is_wav": is_wav,
         "raw_pcm": not is_wav,
     }

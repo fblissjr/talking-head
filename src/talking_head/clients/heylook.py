@@ -1929,7 +1929,9 @@ class MockHeylookClient:
             "presence_penalty": None if presence_penalty is UNSET else presence_penalty,
             "layer_contrast": None if layer_contrast is UNSET else layer_contrast,
             "steering": clean_steering or None,
-            "has_image": bool(image_b64),
+            "has_image": bool(image_b64) or any(
+                isinstance(m, dict) and bool(m.get("image_b64")) for m in messages
+            ),
             "has_avatar_portrait": bool(avatar_portrait_b64),
             "avatar_portrait_mode": avatar_portrait_mode,
             "video_frame_count": len(video_frames_b64 or []),
@@ -1939,7 +1941,8 @@ class MockHeylookClient:
         req_id = request_id or f"mock-req-{abs(hash((len(messages), system_prompt[:16]))) % 100000:05d}"
         yield LLMStreamEvent(kind="request_id", request_id=req_id)
 
-        last_user = messages[-1]["content"] if messages else "hello"
+        last_user_raw = messages[-1]["content"] if messages else "hello"
+        last_user = last_user_raw if isinstance(last_user_raw, str) else str(last_user_raw)
         if thinking_enabled:
             thought = (
                 f"Caller said '{last_user[:40]}'. Stay in character, keep it brief, "
@@ -1957,7 +1960,62 @@ class MockHeylookClient:
             else ""
         )
         prompt_l = system_prompt.lower()
-        if "ms. sterling" in prompt_l or "classroom teacher" in prompt_l:
+        if req_id.startswith("th-guided-q-"):
+            if len(messages) >= 5:
+                reply = "<status>ready</status>"
+            elif len(messages) >= 3:
+                reply = (
+                    "<status>ask</status>\n"
+                    "<dimension>voice_and_delivery</dimension>\n"
+                    "<lead>Nice! Now let's dial in how they sound when they pick up the call.</lead>\n"
+                    "<question>Which vocal vibe fits this character best?</question>\n"
+                    "<option_1_label>Crisp & Playful</option_1_label>\n"
+                    "<option_1_detail>Bright, nimble cadence with quick reactions and upbeat energy</option_1_detail>\n"
+                    "<option_2_label>Warm & Unhurried</option_2_label>\n"
+                    "<option_2_detail>Cozy, grounded storytelling tone with relaxed pauses</option_2_detail>\n"
+                    "<option_3_label>Theatrical & Bold</option_3_label>\n"
+                    "<option_3_detail>Dramatic rises, expressive emphasis, and playful gravitas</option_3_detail>"
+                )
+            else:
+                reply = (
+                    "<status>ask</status>\n"
+                    "<dimension>persona_and_dynamic</dimension>\n"
+                    "<lead>Before I build the first draft, I'd love a little more direction! You're welcome to skip and I'll make a best guess.</lead>\n"
+                    "<question>What kind of dynamic should this character have with the caller?</question>\n"
+                    "<option_1_label>Co-Conspirator</option_1_label>\n"
+                    "<option_1_detail>Treats the caller like a partner-in-crime ready for spontaneous riffs</option_1_detail>\n"
+                    "<option_2_label>Quirky Mentor</option_2_label>\n"
+                    "<option_2_detail>Playfully shares strange wisdom and cheers on bold ideas</option_2_detail>\n"
+                    "<option_3_label>Deadpan Rival</option_3_label>\n"
+                    "<option_3_detail>Keeps a straight face while lobbing dry, good-natured banter</option_3_detail>"
+                )
+        elif req_id.startswith("th-guided-syn-"):
+            reply = (
+                "<name>Captain Ember</name>\n"
+                "<tagline>A quick-witted starship navigator who turns every call into a lively deckside riff.</tagline>\n"
+                "<badge>NAVIGATOR · LIVE</badge>\n"
+                "<greeting>Hey, chart-check complete—pull up a seat and tell me where we're steering today!</greeting>\n"
+                "<system_prompt>You are Captain Ember, an upbeat starship navigator who loves trading tall tales, clever riddles, and everyday adventures over a video call. You treat every caller like your favorite co-pilot on the midnight bridge.\n\n"
+                "You speak with crisp enthusiasm, sprinkle in playful nautical-space metaphors without overdoing them, and love following unexpected tangents.\n\n"
+                "You sound like this:\n"
+                "\"Ooh, okay, plotting a course straight toward that idea right now.\"\n"
+                "\"Wait—tell me you actually tried that! How did it turn out?\"\n"
+                "\"Fair warning, my compass points toward snacks after nine.\"</system_prompt>\n"
+                "<appearance_summary>You wear a weathered brass-trimmed jacket over a cozy knit collar with bright, curious eyes. Warm cockpit-style lighting catches your expression as you lean toward the camera.</appearance_summary>\n"
+                "<show_own_portrait>true</show_own_portrait>\n"
+                "<dumb_mode>false</dumb_mode>\n"
+                "<voice_source>builtin</voice_source>\n"
+                "<voice>ryan</voice>\n"
+                "<voice_design_description>Warm, energetic mid-range voice with a crisp conversational cadence and an easy smile.</voice_design_description>\n"
+                "<tts_instruct>Warm, lively, and quick to smile with buoyant conversational pacing.</tts_instruct>\n"
+                "<speech_speed>1.05</speech_speed>\n"
+                "<speech_pitch_semitones>0.0</speech_pitch_semitones>\n"
+                "<voice_fx_preset>none</voice_fx_preset>\n"
+                "<tags>guided, adventure, witty, space</tags>\n"
+                "<starter_hooks>Ask about today's wildest detour\nPitch a ridiculous mission together\nCompare favorite midnight snacks</starter_hooks>\n"
+                "<summary>Built Captain Ember with a lively navigator persona and matching warm voice.</summary>"
+            )
+        elif "ms. sterling" in prompt_l or "classroom teacher" in prompt_l:
             reply = (
                 f"Ooh, what a fun question about '{last_user}'!{vision_note} "
                 "Let's explore that together—what's your favorite guess so far?"

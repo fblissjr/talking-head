@@ -27,6 +27,7 @@ import {
   registerCharacterVoice,
   syncCharacterPreset,
 } from "./api.js";
+import { createGuidedCreatorController } from "./guided_creator.js";
 
 /*
  * Character Workshop.
@@ -183,6 +184,9 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     presetCreateConfirmBtn: byId("ws-preset-create-confirm-btn"),
     presetCreateCancelBtn: byId("ws-preset-create-cancel-btn"),
     presetStatus: byId("ws-preset-status"),
+    guidedNewBtn: byId("ws-guided-new-btn"),
+    emptyGuidedBtn: byId("ws-empty-guided-btn"),
+    guidedRebuildBtn: byId("ws-guided-rebuild-btn"),
   };
 
   let catalog = [];
@@ -205,6 +209,8 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
   let designSample = null; // { id, description } for the sample currently in the player
   let auditionObjectUrl = null;
   let designObjectUrl = null;
+  let pendingTags = null;
+  let pendingStarterHooks = null;
 
   // ── Status ────────────────────────────────────────────────────────────
 
@@ -595,6 +601,8 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     lastPresetSync = char.preset_sync || null;
     selectedChar = char;
     fieldsDirty = false;
+    pendingTags = null;
+    pendingStarterHooks = null;
     clearPendingMedia();
     clearPendingVoice();
     if (ui.presetCreateRow) ui.presetCreateRow.classList.add("hidden");
@@ -1821,6 +1829,9 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           dumb_mode: els.wsDumbMode ? !!els.wsDumbMode.checked : false,
           appearance_summary: els.wsAppearanceSummary ? els.wsAppearanceSummary.value.trim() : undefined,
           show_own_portrait: els.wsShowOwnPortrait ? !!els.wsShowOwnPortrait.checked : true,
+          voice_design_description: ui.voiceDesc ? ui.voiceDesc.value.trim() : undefined,
+          tags: Array.isArray(pendingTags) ? pendingTags : undefined,
+          starter_hooks: Array.isArray(pendingStarterHooks) ? pendingStarterHooks : undefined,
           speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
           speech_pitch_semitones: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
           voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
@@ -1865,6 +1876,8 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           updated = await patchCharacter(selectedChar.id, payload);
           savedFields = true;
           fieldsDirty = false;
+          pendingTags = null;
+          pendingStarterHooks = null;
           clearPendingMedia();
           lastLookFile = null;
           logEvent(`Saved ${updated.display_name} v${updated.active_version?.version_num}`);
@@ -2187,6 +2200,211 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       sendJson({ type: "set_config", character_id: selectedChar.id });
       onCallCharacter?.(selectedChar);
     });
+
+    const guidedCtrl = createGuidedCreatorController({
+      getVoiceCatalog: () => voiceCatalog,
+      logEvent,
+      onComplete: async ({ mode, targetCharacterId, sessionId, draft, media, skippedEarly, setProgress }) => {
+        if (mode === "rebuild" && selectedChar && selectedChar.id === targetCharacterId) {
+          if (designObjectUrl) {
+            URL.revokeObjectURL(designObjectUrl);
+            designObjectUrl = null;
+          }
+          designSample = null;
+          pendingTags = Array.isArray(draft.tags) ? draft.tags : null;
+          pendingStarterHooks = Array.isArray(draft.starter_hooks) ? draft.starter_hooks : null;
+
+          els.wsName.value = draft.name || "";
+          els.wsTagline.value = draft.tagline || "";
+          els.wsBadge.value = draft.badge || "";
+          els.wsGreeting.value = draft.greeting || "";
+          els.wsSystemPrompt.value = draft.system_prompt || "";
+          if (els.wsAppearanceSummary) {
+            els.wsAppearanceSummary.value = draft.appearance_summary || "";
+          }
+          if (els.wsShowOwnPortrait) {
+            els.wsShowOwnPortrait.checked = draft.show_own_portrait !== false;
+          }
+          if (els.wsDumbMode) {
+            els.wsDumbMode.checked = !!draft.dumb_mode;
+          }
+          els.wsTtsInstruct.value = draft.tts_instruct || "";
+          if (ui.voiceDesc) {
+            ui.voiceDesc.value = draft.voice_design_description || draft.tts_instruct || "";
+          }
+          if (typeof draft.speech_speed === "number" && Number.isFinite(draft.speech_speed)) {
+            els.wsSpeed.value = draft.speech_speed;
+          }
+          if (
+            typeof draft.speech_pitch_semitones === "number" &&
+            Number.isFinite(draft.speech_pitch_semitones) &&
+            els.wsPitch
+          ) {
+            els.wsPitch.value = draft.speech_pitch_semitones;
+          }
+          if (draft.voice_fx_preset && els.wsVoiceFx) {
+            els.wsVoiceFx.value = draft.voice_fx_preset;
+          }
+
+          if (media && media.portrait_sha256 && media.portrait_sha256 !== activeVersion().primary_portrait_sha256) {
+            pendingPortraitB64 = null;
+            pendingPortraitSha = media.portrait_sha256;
+            pendingFullFrameSha = media.full_frame_sha256 || null;
+            pendingPortraitCrop = media.portrait_crop || null;
+            if (els.wsPortraitPreview && media.portrait_url) {
+              els.wsPortraitPreview.src = media.portrait_url;
+              els.wsPortraitPreview.classList.remove("hidden");
+            }
+            if (els.wsPortraitEmpty) els.wsPortraitEmpty.classList.add("hidden");
+          }
+
+          if (media && media.voice_ref_sha256 && media.voice_ref_sha256 !== activeVersion().voice_ref_sha256) {
+            pendingVoiceRefSha = media.voice_ref_sha256;
+            pendingVoiceUrl = media.voice_url || `/api/blobs/${media.voice_ref_sha256}`;
+            pendingVoiceTranscript = media.voice_transcript || "";
+            pendingVoiceInfo = "imported during guided rebuild";
+            pendingVoiceFromLook = false;
+          }
+
+          const desiredSource =
+            draft.voice_source === "clone" || draft.voice_source === "design"
+              ? draft.voice_source
+              : "builtin";
+          selectedSource = desiredSource;
+          renderSpeakerOptions(draft.voice || "default");
+          renderVoice();
+          renderDeliverySummary();
+          markDirty();
+          const designHint =
+            desiredSource === "design"
+              ? " Generate a voice sample under Design from a description, then press Save."
+              : " Review the populated Character Studio fields below, test the voice, then press Save.";
+          setStatus(
+            `${draft.summary || `Populated ${draft.name} from guided session`}${designHint}`,
+            "ok"
+          );
+          logEvent(`Guided rebuild populated ${draft.name} (${sessionId})`);
+          return;
+        }
+
+        setProgress?.("Creating character in Character Studio...");
+        let created = await createCharacter({
+          name: draft.name,
+          tagline: draft.tagline,
+          badge: draft.badge,
+          greeting: draft.greeting,
+          system_prompt: draft.system_prompt,
+          appearance_summary: draft.appearance_summary,
+          show_own_portrait: draft.show_own_portrait !== false,
+          dumb_mode: !!draft.dumb_mode,
+          voice_mode: "custom_voice",
+          voice_id: draft.voice || "default",
+          tts_instruct: draft.tts_instruct || "",
+          voice_design_description: draft.voice_design_description || "",
+          speech_speed: typeof draft.speech_speed === "number" ? draft.speech_speed : 1.0,
+          speech_pitch_semitones:
+            typeof draft.speech_pitch_semitones === "number" ? draft.speech_pitch_semitones : 0.0,
+          voice_fx_preset: draft.voice_fx_preset || "none",
+          tags: Array.isArray(draft.tags) ? draft.tags : [],
+          starter_hooks: Array.isArray(draft.starter_hooks) ? draft.starter_hooks : [],
+          primary_portrait_sha256: (media && media.portrait_sha256) || undefined,
+          full_frame_sha256: (media && media.full_frame_sha256) || undefined,
+          portrait_crop: (media && media.portrait_crop) || undefined,
+          voice_ref_sha256: (media && media.voice_ref_sha256) || undefined,
+          voice_ref_text: (media && media.voice_transcript) || "",
+          guided_session_id: sessionId || undefined,
+          input_extras: sessionId ? { guided_session_id: sessionId } : undefined,
+          raw_idea_text: draft.summary || "",
+          change_note: skippedEarly
+            ? "Created via Guided Creator (skipped ahead)"
+            : "Created via Guided Creator",
+        });
+
+        let voiceNotice = created.voice_notice || "";
+        const cloneOk = voiceCatalog.clone.available !== false;
+        const designOk = voiceCatalog.design.available !== false;
+        if (draft.voice_source === "clone" && media && media.voice_ref_sha256 && cloneOk) {
+          setProgress?.("Cloning voice from your recording...");
+          try {
+            created = await registerCharacterVoice(created.id, {
+              row_version: created.row_version,
+              voice_name: `${created.slug}_${media.voice_ref_sha256.slice(0, 6)}`,
+              voice_ref_sha256: media.voice_ref_sha256,
+              ref_text: media.voice_transcript || "",
+              register_on_heylook: true,
+            });
+          } catch (err) {
+            voiceNotice = `Voice clone could not be registered (${explain(err)}); using built-in speaker ${speakerLabel(draft.voice)}.`;
+          }
+        } else if (draft.voice_source === "design" && designOk && cloneOk) {
+          setProgress?.("Designing and registering custom voice...");
+          try {
+            created = await designCharacterVoice(created.id, {
+              instruct: draft.voice_design_description || draft.tts_instruct || "",
+              sample_text: draft.greeting || "",
+              lock_to_base: true,
+              row_version: created.row_version,
+              expand_short_sample: true,
+            });
+          } catch (err) {
+            voiceNotice = `Custom designed voice failed (${explain(err)}); using built-in speaker ${speakerLabel(draft.voice)}.`;
+          }
+        }
+
+        fieldsDirty = false;
+        await refreshCatalog(created.id);
+        logEvent(`Guided creator built ${created.display_name} (${sessionId})`);
+        if (voiceNotice) {
+          setStatus(`${created.display_name} created! ${voiceNotice}`, "warn");
+        } else {
+          setStatus(
+            `${draft.summary || `Created ${created.display_name}`} Every Character Studio attribute is populated and saved.`,
+            "ok"
+          );
+        }
+      },
+    });
+    guidedCtrl.bindEvents();
+
+    const openNewGuided = () => {
+      if (!confirmDiscard("Open Guided Creator for a new character")) return;
+      guidedCtrl.open({ mode: "create" });
+    };
+    if (ui.guidedNewBtn) ui.guidedNewBtn.addEventListener("click", openNewGuided);
+    if (ui.emptyGuidedBtn) ui.emptyGuidedBtn.addEventListener("click", openNewGuided);
+    if (ui.guidedRebuildBtn) {
+      ui.guidedRebuildBtn.addEventListener("click", () => {
+        if (!selectedChar) return;
+        if (!confirmDiscard("Launch Guided Rebuild (replaces current form fields once completed)")) {
+          return;
+        }
+        const curVer = activeVersion();
+        guidedCtrl.open({
+          mode: "rebuild",
+          seed: {
+            targetCharacterId: selectedChar.id,
+            nameHint: els.wsName.value.trim(),
+            idea: (els.wsIdeaInput && els.wsIdeaInput.value.trim()) || els.wsTagline.value.trim(),
+            portraitSha: pendingPortraitSha || curVer.primary_portrait_sha256 || null,
+            portraitUrl:
+              (els.wsPortraitPreview &&
+                !els.wsPortraitPreview.classList.contains("hidden") &&
+                els.wsPortraitPreview.getAttribute("src")) ||
+              selectedChar.portrait_url ||
+              null,
+            portraitB64: pendingPortraitB64 || null,
+            fullFrameSha: pendingFullFrameSha || null,
+            portraitCrop: pendingPortraitCrop || null,
+            voiceRefSha: pendingVoiceRefSha || curVer.voice_ref_sha256 || null,
+            voiceUrl:
+              pendingVoiceUrl ||
+              (curVer.voice_ref_sha256 ? `/api/blobs/${curVer.voice_ref_sha256}` : null),
+            voiceTranscript: pendingVoiceTranscript || curVer.voice_ref_text || "",
+            useVoiceClip: selectedSource === "clone",
+          },
+        });
+      });
+    }
   }
 
   return {

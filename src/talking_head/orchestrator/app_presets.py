@@ -27,6 +27,8 @@ from talking_head.prompts import (
     APP_PRESET_PREFIX,
     CHARACTER_DRAFT_SYSTEM,
     CHARACTER_EDIT_SYSTEM,
+    CHARACTER_GUIDED_QUESTION_SYSTEM,
+    CHARACTER_GUIDED_SYNTHESIZE_SYSTEM,
     MEMORY_DREAM_SYSTEM,
     is_app_system_preset_name,
 )
@@ -222,6 +224,18 @@ APP_PRESET_SPECS: tuple[AppPresetSpec, ...] = (
         key="character_edit",
         name=f"{APP_PRESET_PREFIX}Character Edit",
         default_text=CHARACTER_EDIT_SYSTEM,
+        allow_params=True,
+    ),
+    AppPresetSpec(
+        key="character_guided_question",
+        name=f"{APP_PRESET_PREFIX}Character Guided Question",
+        default_text=CHARACTER_GUIDED_QUESTION_SYSTEM,
+        allow_params=True,
+    ),
+    AppPresetSpec(
+        key="character_guided_synthesize",
+        name=f"{APP_PRESET_PREFIX}Character Guided Synthesize",
+        default_text=CHARACTER_GUIDED_SYNTHESIZE_SYSTEM,
         allow_params=True,
     ),
     AppPresetSpec(

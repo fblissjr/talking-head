@@ -173,7 +173,8 @@
                 <button class="btn btn-ghost btn-sm" id="ws-export-all-btn" type="button" title="Download all characters and memories as a .zip backup">Export all</button>
                 <button class="btn btn-ghost btn-sm" id="ws-import-btn" type="button" title="Import characters from a .zip backup">Import</button>
                 <input type="file" id="ws-import-input" class="hidden" accept=".zip,application/zip" />
-                <button class="btn btn-primary btn-sm" id="ws-new-btn" type="button">New character</button>
+                <button class="btn btn-primary btn-sm" id="ws-guided-new-btn" type="button">Guided creator</button>
+                <button class="btn btn-ghost btn-sm" id="ws-new-btn" type="button">Quick new</button>
               </div>
             </div>
             <form class="ws-new-form hidden" id="ws-new-form" autocomplete="off">
@@ -206,7 +207,8 @@
         <div class="workshop-editor-col">
           <div class="card ws-empty hidden" id="ws-empty-state">
             <h2>No character selected</h2>
-            <p class="ws-hint">Pick a character on the left to edit it, or press "New character" to make one.</p>
+            <p class="ws-hint">Pick a character on the left to edit it, or launch Guided creator to build one with AI.</p>
+            <button class="btn btn-primary btn-sm" id="ws-empty-guided-btn" type="button">Guided creator</button>
           </div>
 
           <div class="card" id="ws-editor-card">
@@ -250,6 +252,7 @@
                 />
                 <button class="btn btn-primary btn-sm" id="ws-edit-ai-btn" type="button">Edit with AI</button>
                 <button class="btn btn-ghost btn-sm" id="ws-draft-btn" type="button">Rewrite from scratch</button>
+                <button class="btn btn-ghost btn-sm" id="ws-guided-rebuild-btn" type="button">Guided rebuild</button>
               </div>
               <p class="ws-hint">
                 Changes fill the form below unsaved. Review or test the voice, then press Save to keep.
@@ -852,6 +855,140 @@
         </section>
       </aside>
     </main>
+
+    <!-- Native modal dialog for Guided Character Creator -->
+    <dialog id="ws-guided-dialog" class="guided-dialog" aria-labelledby="ws-guided-title">
+      <div class="gd-shell">
+        <button type="button" class="gd-skip-pill hidden" id="gd-skip-top-btn">
+          <span>Skip &amp; Build Character</span>
+          <span aria-hidden="true">⏭</span>
+        </button>
+
+        <div class="gd-card">
+          <header class="gd-header">
+            <div class="gd-title-group">
+              <span class="gd-qmark" aria-hidden="true">?</span>
+              <h1 id="ws-guided-title">Guided Character Creator</h1>
+              <span class="pill" id="gd-step-pill">Start</span>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm gd-close-btn" id="gd-close-btn" aria-label="Close guided creator">×</button>
+          </header>
+
+          <div class="gd-status ws-status" id="gd-status" role="status" aria-live="polite"></div>
+
+          <!-- Step 0: Seed prompt & media -->
+          <div id="gd-stage-seed" class="gd-stage">
+            <p class="gd-lead">
+              Give me a spark—an idea, a portrait photo/video, or a voice clip—and I'll ask a few quick contextual questions to populate your entire Character Studio.
+            </p>
+            <form id="gd-seed-form" class="gd-seed-form">
+              <div class="field">
+                <label for="gd-idea">Who do you want to create?</label>
+                <textarea id="gd-idea" name="idea" rows="3" placeholder="e.g. 'A cheeky clockwork owl librarian who hoards forbidden recipes' or leave blank if uploading media"></textarea>
+              </div>
+              <div class="field">
+                <label for="gd-name">Name <em class="ws-optional">optional · AI picks one if left blank</em></label>
+                <input type="text" id="gd-name" name="name_hint" maxlength="60" placeholder="e.g. Professor Cogsworth" autocomplete="off" />
+              </div>
+
+              <div class="gd-media-grid">
+                <div class="gd-media-tile">
+                  <div class="gd-media-head">
+                    <span class="gd-media-title">Portrait or Video</span>
+                    <label class="gd-inline-crop">
+                      <span>Crop</span>
+                      <select id="gd-framing-select" class="env-select">
+                        <option value="head_shoulders">Head &amp; shoulders</option>
+                        <option value="upper_body">Upper body</option>
+                        <option value="full_frame">Whole frame</option>
+                      </select>
+                    </label>
+                  </div>
+                  <p class="ws-hint">Vision LLM reads the look &amp; vibe; video also extracts speech if present.</p>
+                  <div class="gd-media-actions">
+                    <label class="btn btn-ghost btn-sm file-btn">
+                      <span>Upload photo or video</span>
+                      <input type="file" id="gd-media-input" accept="image/*,video/*" hidden />
+                    </label>
+                    <button type="button" class="btn btn-ghost btn-sm hidden" id="gd-media-clear-btn">Clear</button>
+                  </div>
+                  <div class="gd-preview-wrap hidden" id="gd-portrait-wrap">
+                    <img id="gd-portrait-preview" class="gd-portrait-preview" alt="Selected portrait preview" />
+                    <div class="ingest-strip hidden" id="gd-ingest-candidates"></div>
+                  </div>
+                </div>
+
+                <div class="gd-media-tile">
+                  <div class="gd-media-head">
+                    <span class="gd-media-title">Voice Clip</span>
+                  </div>
+                  <p class="ws-hint">Optional audio or video with speech to clone and inspire their rhythm.</p>
+                  <div class="gd-media-actions">
+                    <label class="btn btn-ghost btn-sm file-btn">
+                      <span>Upload audio or video</span>
+                      <input type="file" id="gd-voice-input" accept="audio/*,video/*" hidden />
+                    </label>
+                    <button type="button" class="btn btn-ghost btn-sm hidden" id="gd-voice-clear-btn">Clear</button>
+                  </div>
+                  <div class="gd-voice-preview hidden" id="gd-voice-preview">
+                    <audio id="gd-voice-audio" controls playsinline preload="none" class="audition-audio"></audio>
+                    <p class="ws-hint mono gd-transcript-snippet" id="gd-voice-transcript"></p>
+                    <label class="toggle">
+                      <input type="checkbox" id="gd-use-voice-clip" />
+                      <span>Use as cloned voice</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="gd-seed-actions">
+                <button type="submit" class="btn btn-primary" id="gd-start-btn" enterkeyhint="next">Start guided questions</button>
+                <button type="button" class="btn btn-ghost" id="gd-skip-seed-btn">Skip &amp; Build Character ⏭</button>
+                <button type="button" class="btn btn-ghost" id="gd-cancel-seed-btn">Cancel</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Step 1: Contextual Question & 3 Options + Write-in -->
+          <div id="gd-stage-question" class="gd-stage hidden">
+            <p class="gd-lead" id="gd-lead"></p>
+            <div class="gd-context-chips" id="gd-context-chips"></div>
+
+            <div class="gd-q-box" id="gd-q-box">
+              <h2 class="gd-question-text" id="gd-question-text" tabindex="-1"></h2>
+              <div class="gd-options" id="gd-options" role="group" aria-labelledby="gd-question-text"></div>
+
+              <form id="gd-custom-form" class="gd-custom-row">
+                <span class="gd-pencil" aria-hidden="true">✎</span>
+                <label class="visually-hidden" for="gd-custom-input">Write your own answer</label>
+                <input
+                  type="text"
+                  id="gd-custom-input"
+                  name="custom_answer"
+                  placeholder="Add your own..."
+                  autocomplete="off"
+                  enterkeyhint="next"
+                />
+                <button type="submit" class="gd-send-btn" id="gd-custom-submit" aria-label="Submit custom answer">↑</button>
+              </form>
+            </div>
+
+            <div class="gd-bottom-bar" id="gd-bottom-bar">
+              <button type="button" class="btn btn-ghost btn-sm" id="gd-back-btn">← Back</button>
+              <span class="gd-bottom-hint">Choose 1–3, write your own, or skip ahead</span>
+              <button type="button" class="gd-skip-icon-btn" id="gd-skip-bottom-btn" title="Skip remaining questions and build character" aria-label="Skip remaining questions and build character">⏭</button>
+            </div>
+          </div>
+
+          <!-- Step 2: Building & Populating Studio -->
+          <div id="gd-stage-building" class="gd-stage gd-building hidden">
+            <div class="gd-spinner" aria-hidden="true"></div>
+            <p class="gd-building-msg" id="gd-building-msg">Synthesizing your full Character Studio profile...</p>
+            <p class="ws-hint">Populating personality, appearance, voice, delivery, and starter hooks.</p>
+          </div>
+        </div>
+      </div>
+    </dialog>
 
     <script type="module" src="/static/js/main.js"></script>
   </body>

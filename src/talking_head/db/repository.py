@@ -512,6 +512,7 @@ class Repository:
         starter_hooks: list[str] | None = None,
         extras: dict[str, Any] | None = None,
         input_kind: str = "manual",
+        input_extras: dict[str, Any] | None = None,
         raw_idea_text: str = "",
         change_note: str = "Initial version",
         character_id: str | None = None,
@@ -563,8 +564,8 @@ class Repository:
                 """
                 INSERT INTO character_inputs(
                     id, character_id, input_kind, source_blob_sha256, voice_blob_sha256,
-                    raw_idea_text, voice_transcript, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    raw_idea_text, voice_transcript, extras_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     input_id,
@@ -574,6 +575,7 @@ class Repository:
                     voice_ref_sha256,
                     raw_idea_text,
                     voice_ref_text,
+                    json.dumps(input_extras or {}),
                     now,
                 ),
             )
@@ -993,6 +995,7 @@ class Repository:
                 "extras": extras,
                 "appearance_summary": str(extras.get("appearance_summary") or "").strip(),
                 "show_own_portrait": bool(extras.get("show_own_portrait", True)),
+                "voice_design_description": str(extras.get("voice_design_description") or "").strip(),
             }
             if row["active_version_id"]
             else None,
@@ -2862,3 +2865,153 @@ class Repository:
                 (preset_key.strip(), preset_name.strip(), clean_id, seeded_sha256.strip(), now),
             ).fetchone()
         return dict(row)
+
+    # ── Guided Character Creator Sessions ─────────────────────────────────
+
+    @staticmethod
+    def _hydrate_guided_session(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "profile_id": row["profile_id"],
+            "target_character_id": row["target_character_id"],
+            "seed_idea": row["seed_idea"],
+            "name_hint": row["name_hint"],
+            "portrait_sha256": row["portrait_sha256"],
+            "full_frame_sha256": row["full_frame_sha256"],
+            "portrait_crop": _json_loads_safe(row["portrait_crop_json"], {}),
+            "voice_ref_sha256": row["voice_ref_sha256"],
+            "voice_transcript": row["voice_transcript"],
+            "use_voice_clip": bool(row["use_voice_clip"]),
+            "max_questions": int(row["max_questions"]),
+            "qa": _json_loads_safe(row["qa_json"], []),
+            "draft": _json_loads_safe(row["draft_json"], {}),
+            "status": row["status"],
+            "model_id": row["model_id"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_guided_session(
+        self,
+        *,
+        profile_id: str = "family",
+        target_character_id: str | None = None,
+        seed_idea: str = "",
+        name_hint: str = "",
+        portrait_sha256: str | None = None,
+        full_frame_sha256: str | None = None,
+        portrait_crop: dict[str, Any] | None = None,
+        voice_ref_sha256: str | None = None,
+        voice_transcript: str = "",
+        use_voice_clip: bool = False,
+        max_questions: int = 4,
+        model_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a new guided character creation session."""
+        session_id = f"gs-{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        clamped_max = max(1, min(6, int(max_questions)))
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO guided_sessions(
+                    id, profile_id, target_character_id, seed_idea, name_hint,
+                    portrait_sha256, full_frame_sha256, portrait_crop_json,
+                    voice_ref_sha256, voice_transcript, use_voice_clip,
+                    max_questions, qa_json, draft_json, status, model_id,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '{}', 'in_progress', ?, ?, ?)
+                RETURNING *
+                """,
+                (
+                    session_id,
+                    profile_id or "family",
+                    (target_character_id or "").strip() or None,
+                    seed_idea,
+                    name_hint,
+                    portrait_sha256,
+                    full_frame_sha256,
+                    json.dumps(portrait_crop or {}),
+                    voice_ref_sha256,
+                    voice_transcript,
+                    int(bool(use_voice_clip)),
+                    clamped_max,
+                    model_id,
+                    now,
+                    now,
+                ),
+            ).fetchone()
+        return self._hydrate_guided_session(row)
+
+    def get_guided_session(self, session_id: str) -> dict[str, Any] | None:
+        """Fetch a persisted guided character creation session by ID."""
+        with self._db.read_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM guided_sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+        return self._hydrate_guided_session(row) if row is not None else None
+
+    def update_guided_session(
+        self,
+        session_id: str,
+        *,
+        qa: Any = _UNSET,
+        draft: Any = _UNSET,
+        status: Any = _UNSET,
+        target_character_id: Any = _UNSET,
+        model_id: Any = _UNSET,
+        portrait_sha256: Any = _UNSET,
+        full_frame_sha256: Any = _UNSET,
+        portrait_crop: Any = _UNSET,
+        voice_ref_sha256: Any = _UNSET,
+        voice_transcript: Any = _UNSET,
+        use_voice_clip: Any = _UNSET,
+    ) -> dict[str, Any] | None:
+        """Update mutable fields on a guided character creation session."""
+        cols: list[str] = []
+        vals: list[Any] = []
+        if qa is not _UNSET:
+            cols.append("qa_json = ?")
+            vals.append(json.dumps(qa if isinstance(qa, list) else []))
+        if draft is not _UNSET:
+            cols.append("draft_json = ?")
+            vals.append(json.dumps(draft if isinstance(draft, dict) else {}))
+        if status is not _UNSET:
+            cols.append("status = ?")
+            vals.append(str(status))
+        if target_character_id is not _UNSET:
+            cols.append("target_character_id = ?")
+            vals.append((str(target_character_id).strip() or None) if target_character_id is not None else None)
+        if model_id is not _UNSET:
+            cols.append("model_id = ?")
+            vals.append(model_id)
+        if portrait_sha256 is not _UNSET:
+            cols.append("portrait_sha256 = ?")
+            vals.append(portrait_sha256)
+        if full_frame_sha256 is not _UNSET:
+            cols.append("full_frame_sha256 = ?")
+            vals.append(full_frame_sha256)
+        if portrait_crop is not _UNSET:
+            cols.append("portrait_crop_json = ?")
+            vals.append(json.dumps(portrait_crop or {}))
+        if voice_ref_sha256 is not _UNSET:
+            cols.append("voice_ref_sha256 = ?")
+            vals.append(voice_ref_sha256)
+        if voice_transcript is not _UNSET:
+            cols.append("voice_transcript = ?")
+            vals.append(str(voice_transcript or ""))
+        if use_voice_clip is not _UNSET:
+            cols.append("use_voice_clip = ?")
+            vals.append(int(bool(use_voice_clip)))
+        if not cols:
+            return self.get_guided_session(session_id)
+        cols.append("updated_at = ?")
+        vals.append(utc_now_iso())
+        vals.append(session_id)
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                f"UPDATE guided_sessions SET {', '.join(cols)} WHERE id = ? RETURNING *",
+                tuple(vals),
+            ).fetchone()
+        return self._hydrate_guided_session(row) if row is not None else None

@@ -84,6 +84,11 @@ from talking_head.orchestrator.decisions_vision import (
     VisionEmbedder,
 )
 from talking_head.orchestrator.dreamer import DreamBusyError, MemoryDreamer
+from talking_head.orchestrator.guided_creator import (
+    build_guided_question_messages,
+    parse_guided_question,
+    parse_guided_synthesis,
+)
 from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
 from talking_head.orchestrator.vad import (
@@ -96,11 +101,15 @@ from talking_head.prompts import (
     AVATAR_MIRROR_SYSTEM,
     CHARACTER_DRAFT_MIN_TOKENS,
     CHARACTER_EDIT_MIN_TOKENS,
+    CHARACTER_GUIDED_QUESTION_MIN_TOKENS,
+    CHARACTER_GUIDED_SYNTHESIZE_MIN_TOKENS,
     KNOWN_TTS_SPEAKER_HINTS,
     build_avatar_mirror_prompt,
     build_banter_cue,
     build_character_draft_prompt,
     build_character_edit_prompt,
+    build_guided_seed_message,
+    build_guided_synthesize_prompt,
     build_sfx_cue,
 )
 from talking_head.protocol import DEFAULT_PERSONAS
@@ -169,6 +178,7 @@ class CharacterCreateRequest(BaseModel):
     voice_mode: str = "custom_voice"
     voice_id: str = "default"
     tts_instruct: str = ""
+    voice_design_description: str = ""
     portrait_b64: str | None = None
     primary_portrait_sha256: str | None = None
     full_frame_sha256: str | None = None
@@ -180,6 +190,8 @@ class CharacterCreateRequest(BaseModel):
     voice_fx_preset: str = "none"
     starter_hooks: list[str] = Field(default_factory=list)
     raw_idea_text: str = ""
+    input_extras: dict[str, Any] | None = None
+    guided_session_id: str | None = None
     change_note: str = "Created in Workshop"
     dumb_mode: bool = False
     appearance_summary: str = ""
@@ -215,6 +227,7 @@ class CharacterPatchRequest(BaseModel):
     voice_mode: str | None = None
     voice_id: str | None = None
     tts_instruct: str | None = None
+    voice_design_description: str | None = None
     portrait_b64: str | None = None
     primary_portrait_sha256: str | None = None
     full_frame_sha256: str | None = None
@@ -225,6 +238,7 @@ class CharacterPatchRequest(BaseModel):
     speech_pitch_semitones: float | None = None
     voice_fx_preset: str | None = None
     tags: list[str] | None = None
+    starter_hooks: list[str] | None = None
     memory_enabled: bool | None = None
     dumb_mode: bool | None = None
     appearance_summary: str | None = None
@@ -263,6 +277,40 @@ class WorkshopDraftRequest(BaseModel):
     current_character: dict[str, Any] | None = None
     portrait_b64: str | None = None
     portrait_sha256: str | None = None
+
+
+class GuidedStartRequest(BaseModel):
+    idea: str = ""
+    name_hint: str = ""
+    portrait_b64: str | None = None
+    portrait_sha256: str | None = None
+    full_frame_sha256: str | None = None
+    portrait_crop: dict[str, Any] | None = None
+    voice_ref_sha256: str | None = None
+    voice_transcript: str = ""
+    use_voice_clip: bool = False
+    target_character_id: str | None = None
+    max_questions: int = 4
+
+
+class GuidedAnswerRequest(BaseModel):
+    answer: str
+    option_index: int | None = None
+
+
+class GuidedSynthesizeRequest(BaseModel):
+    session_id: str | None = None
+    skipped_early: bool = False
+    idea: str = ""
+    name_hint: str = ""
+    portrait_b64: str | None = None
+    portrait_sha256: str | None = None
+    full_frame_sha256: str | None = None
+    portrait_crop: dict[str, Any] | None = None
+    voice_ref_sha256: str | None = None
+    voice_transcript: str = ""
+    use_voice_clip: bool = False
+    target_character_id: str | None = None
 
 
 class CharacterMirrorRequest(BaseModel):
@@ -2101,6 +2149,11 @@ def create_orchestrator_app(
             init_extras["appearance_summary"] = req.appearance_summary.strip()
         if not req.show_own_portrait:
             init_extras["show_own_portrait"] = False
+        if req.voice_design_description.strip():
+            init_extras["voice_design_description"] = req.voice_design_description.strip()
+        merged_input_extras = dict(req.input_extras or {})
+        if req.guided_session_id and req.guided_session_id.strip():
+            merged_input_extras["guided_session_id"] = req.guided_session_id.strip()
         created = repo.create_character(
             name=req.name,
             system_prompt=req.system_prompt,
@@ -2120,12 +2173,19 @@ def create_orchestrator_app(
             voice_fx_preset=req.voice_fx_preset,
             starter_hooks=req.starter_hooks,
             extras=init_extras,
+            input_extras=merged_input_extras,
             raw_idea_text=req.raw_idea_text,
             change_note=req.change_note,
             character_id=char_id,
             heylook_preset_id=req.heylook_preset_id,
             heylook_preset_name=req.heylook_preset_name,
         )
+        if req.guided_session_id and req.guided_session_id.strip():
+            repo.update_guided_session(
+                req.guided_session_id.strip(),
+                status="completed",
+                target_character_id=created["id"],
+            )
         ver_id = created.get("active_version_id")
         if ver_id:
             if portrait_sha and req.portrait_crop:
@@ -2521,6 +2581,7 @@ def create_orchestrator_app(
                 "dumb_mode",
                 "appearance_summary",
                 "show_own_portrait",
+                "voice_design_description",
             },
         )
         extras_patch: dict[str, Any] = {}
@@ -2530,6 +2591,8 @@ def create_orchestrator_app(
             extras_patch["appearance_summary"] = req.appearance_summary.strip()
         if req.show_own_portrait is not None:
             extras_patch["show_own_portrait"] = bool(req.show_own_portrait)
+        if req.voice_design_description is not None:
+            extras_patch["voice_design_description"] = req.voice_design_description.strip()
         if extras_patch:
             updates["extras"] = extras_patch
         existing_ver = existing.get("active_version") or {}
@@ -3411,6 +3474,497 @@ def create_orchestrator_app(
             "used_portrait": bool(aligned_portrait_b64),
             "raw_text": raw_text,
         }
+
+    async def _align_portrait_for_vlm(
+        portrait_b64: str | None,
+        portrait_sha256: str | None,
+        active_mid: str,
+    ) -> tuple[str | None, str | None, bytes | None]:
+        """Resolve portrait bytes into BlobStore and return `(aligned_b64, sha, raw_bytes)`."""
+        try:
+            resolved = _resolve_portrait_bytes(portrait_b64, portrait_sha256)
+        except ValueError as exc:
+            status = 413 if "exceeds maximum" in str(exc) else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        if resolved is None:
+            return None, None, None
+        raw_bytes, sha = resolved
+        if isinstance(llm, HeylookMessagesClient) and active_mid and llm.get_cached_model_info(active_mid) is None:
+            try:
+                await llm.list_model_info()
+            except Exception:
+                pass
+        if not _supports_vision_model(active_mid):
+            return None, sha, raw_bytes
+        try:
+            geom = _active_vision_geometry(active_mid)
+            aligned_b64, _pw, _ph, _ptok = prepare_aligned_jpeg_b64(
+                raw_bytes,
+                max_tokens=config.vision.avatar_portrait_max_tokens,
+                patch_align_px=geom.patch_align_px,
+                min_pixels=geom.min_pixels,
+                quality=85,
+            )
+            return aligned_b64, sha, raw_bytes
+        except Exception as exc:
+            logger.debug("Guided creator portrait alignment skipped: %s", exc)
+            return None, sha, raw_bytes
+
+    async def _run_guided_question_turn(
+        *,
+        session: dict[str, Any],
+        step: int,
+        prompt_speakers: list[str],
+        voice_design_available: bool,
+        aligned_portrait_b64: str | None,
+    ) -> dict[str, Any]:
+        try:
+            await _ensure_system_presets_synced()
+        except Exception as exc:
+            logger.debug("Lazy system preset sync on guided question failed: %s", exc)
+
+        q_max_tokens = max(CHARACTER_GUIDED_QUESTION_MIN_TOKENS, int(config.heylook.max_tokens or 0))
+        q_system, q_params = app_presets.get_prompt_and_params("character_guided_question")
+        q_kwargs = translate_preset_params_for_stream_turn(
+            q_params,
+            preset_label="Talking Head System: Character Guided Question",
+            default_thinking_enabled=False,
+            default_thinking_budget=int(config.heylook.thinking_budget_tokens or 0),
+            default_max_tokens=q_max_tokens,
+            min_max_tokens=CHARACTER_GUIDED_QUESTION_MIN_TOKENS,
+            default_temperature=config.heylook.temperature,
+        )
+        seed_msg = build_guided_seed_message(
+            idea=str(session.get("seed_idea") or ""),
+            name_hint=str(session.get("name_hint") or ""),
+            speech_sample=str(session.get("voice_transcript") or ""),
+            has_portrait=bool(aligned_portrait_b64),
+            has_voice_clip=bool(session.get("voice_ref_sha256")),
+            use_voice_clip=bool(session.get("use_voice_clip")),
+            available_speakers=prompt_speakers,
+            voice_design_available=voice_design_available,
+            max_questions=int(session.get("max_questions") or 4),
+        )
+        qa_list = list(session.get("qa") or [])
+        messages = build_guided_question_messages(
+            seed_message=seed_msg,
+            qa_history=qa_list,
+            aligned_portrait_b64=aligned_portrait_b64,
+            max_questions=int(session.get("max_questions") or 4),
+        )
+        chunks: list[str] = []
+        async for ev in llm.stream_turn(
+            system_prompt=q_system,
+            messages=messages,
+            model=config.heylook.model or None,
+            request_id=f"th-guided-q-{uuid.uuid4().hex[:8]}",
+            **q_kwargs,
+        ):
+            if ev.kind == "text" and ev.text:
+                chunks.append(ev.text)
+        raw_text = "".join(chunks).strip()
+        covered = [
+            str(q.get("dimension") or "")
+            for q in qa_list
+            if isinstance(q, dict) and str(q.get("answer") or "").strip()
+        ]
+        return parse_guided_question(
+            raw_text,
+            step=step,
+            max_steps=int(session.get("max_questions") or 4),
+            has_portrait=bool(aligned_portrait_b64),
+            has_voice_clip=bool(session.get("voice_ref_sha256")),
+            idea=str(session.get("seed_idea") or ""),
+            name_hint=str(session.get("name_hint") or ""),
+            covered_dimensions=covered,
+        )
+
+    @app.post("/api/workshop/guided/start")
+    async def start_guided_character(
+        request: Request, req: GuidedStartRequest
+    ) -> dict[str, Any]:
+        caller = _request_profile(request)
+        if req.target_character_id:
+            target = repo.get_character(req.target_character_id)
+            if target is None:
+                raise HTTPException(status_code=404, detail=f"Character not found: {req.target_character_id}")
+            if target.get("is_builtin"):
+                _require_admin(request, "Built-in characters can only be edited by admins")
+
+        has_any_seed = bool(
+            req.idea.strip()
+            or req.name_hint.strip()
+            or req.portrait_b64
+            or req.portrait_sha256
+            or req.voice_ref_sha256
+            or req.voice_transcript.strip()
+        )
+        if not has_any_seed:
+            raise HTTPException(
+                status_code=400,
+                detail="Enter an idea, name, portrait, or voice clip before starting guided creation.",
+            )
+
+        active_mid = _active_llm_model_id()
+        aligned_portrait_b64, portrait_sha, _raw_bytes = await _align_portrait_for_vlm(
+            req.portrait_b64, req.portrait_sha256, active_mid
+        )
+        vc = await voice_catalog()
+        live_speakers = list((vc.get("builtin") or {}).get("voices") or [])
+        prompt_speakers = live_speakers if live_speakers else list(KNOWN_TTS_SPEAKER_HINTS.keys())
+        voice_design_avail = bool((vc.get("design") or {}).get("available"))
+
+        session = repo.create_guided_session(
+            profile_id=str(caller["id"]),
+            target_character_id=req.target_character_id,
+            seed_idea=req.idea.strip(),
+            name_hint=req.name_hint.strip(),
+            portrait_sha256=portrait_sha,
+            full_frame_sha256=(req.full_frame_sha256 or "").strip() or None,
+            portrait_crop=req.portrait_crop or {},
+            voice_ref_sha256=(req.voice_ref_sha256 or "").strip() or None,
+            voice_transcript=req.voice_transcript.strip(),
+            use_voice_clip=bool(req.use_voice_clip),
+            max_questions=max(1, min(6, int(req.max_questions or 4))),
+            model_id=active_mid or ("mock" if config.heylook.backend == "mock" else None),
+        )
+
+        parsed_q = await _run_guided_question_turn(
+            session=session,
+            step=1,
+            prompt_speakers=prompt_speakers,
+            voice_design_available=voice_design_avail,
+            aligned_portrait_b64=aligned_portrait_b64,
+        )
+        qa_list = [
+            {
+                "step": 1,
+                "dimension": parsed_q["dimension"],
+                "lead": parsed_q["lead"],
+                "question": parsed_q["prompt"],
+                "options": parsed_q["options"],
+                "answer": "",
+                "option_index": None,
+            }
+        ]
+        updated = repo.update_guided_session(session["id"], qa=qa_list) or session
+        return {
+            "session_id": updated["id"],
+            "step": 1,
+            "max_questions": updated["max_questions"],
+            "done": False,
+            "used_portrait": bool(aligned_portrait_b64),
+            "used_transcript": bool(updated["voice_transcript"]),
+            "model": active_mid or config.heylook.backend,
+            "question": parsed_q,
+            "answers": [],
+            "portrait_sha256": portrait_sha,
+        }
+
+    @app.post("/api/workshop/guided/{session_id}/answer")
+    async def answer_guided_character(
+        session_id: str, req: GuidedAnswerRequest
+    ) -> dict[str, Any]:
+        session = repo.get_guided_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Guided session not found: {session_id}")
+        clean_ans = req.answer.strip()
+        if not clean_ans:
+            raise HTTPException(status_code=400, detail="Answer must not be empty")
+
+        qa_list = list(session.get("qa") or [])
+        if qa_list and not str(qa_list[-1].get("answer") or "").strip():
+            qa_list[-1]["answer"] = clean_ans
+            qa_list[-1]["option_index"] = req.option_index
+        else:
+            qa_list.append(
+                {
+                    "step": len(qa_list) + 1,
+                    "dimension": "custom",
+                    "lead": "",
+                    "question": "",
+                    "options": [],
+                    "answer": clean_ans,
+                    "option_index": req.option_index,
+                }
+            )
+
+        answered = [q for q in qa_list if str(q.get("answer") or "").strip()]
+        max_q = int(session.get("max_questions") or 4)
+        session = repo.update_guided_session(session_id, qa=qa_list) or session
+
+        if len(answered) >= max_q:
+            return {
+                "session_id": session_id,
+                "step": len(answered),
+                "max_questions": max_q,
+                "done": True,
+                "question": None,
+                "answers": answered,
+            }
+
+        active_mid = _active_llm_model_id(session.get("model_id"))
+        aligned_portrait_b64, _sha, _raw = await _align_portrait_for_vlm(
+            None, session.get("portrait_sha256"), active_mid
+        )
+        vc = await voice_catalog()
+        live_speakers = list((vc.get("builtin") or {}).get("voices") or [])
+        prompt_speakers = live_speakers if live_speakers else list(KNOWN_TTS_SPEAKER_HINTS.keys())
+        voice_design_avail = bool((vc.get("design") or {}).get("available"))
+
+        next_step = len(answered) + 1
+        parsed_q = await _run_guided_question_turn(
+            session=session,
+            step=next_step,
+            prompt_speakers=prompt_speakers,
+            voice_design_available=voice_design_avail,
+            aligned_portrait_b64=aligned_portrait_b64,
+        )
+        if parsed_q.get("ready"):
+            return {
+                "session_id": session_id,
+                "step": len(answered),
+                "max_questions": max_q,
+                "done": True,
+                "question": None,
+                "answers": answered,
+            }
+
+        qa_list.append(
+            {
+                "step": next_step,
+                "dimension": parsed_q["dimension"],
+                "lead": parsed_q["lead"],
+                "question": parsed_q["prompt"],
+                "options": parsed_q["options"],
+                "answer": "",
+                "option_index": None,
+            }
+        )
+        repo.update_guided_session(session_id, qa=qa_list)
+        return {
+            "session_id": session_id,
+            "step": next_step,
+            "max_questions": max_q,
+            "done": False,
+            "used_portrait": bool(aligned_portrait_b64),
+            "used_transcript": bool(session.get("voice_transcript")),
+            "question": parsed_q,
+            "answers": answered,
+        }
+
+    @app.post("/api/workshop/guided/{session_id}/back")
+    async def back_guided_character(session_id: str) -> dict[str, Any]:
+        session = repo.get_guided_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Guided session not found: {session_id}")
+        qa_list = list(session.get("qa") or [])
+        if qa_list and not str(qa_list[-1].get("answer") or "").strip():
+            qa_list.pop()
+        if not qa_list:
+            return {
+                "session_id": session_id,
+                "at_seed": True,
+                "step": 0,
+                "max_questions": int(session.get("max_questions") or 4),
+                "question": None,
+                "answers": [],
+            }
+        prev = qa_list[-1]
+        prev_answer = str(prev.get("answer") or "")
+        prev["answer"] = ""
+        prev["option_index"] = None
+        repo.update_guided_session(session_id, qa=qa_list)
+        answered = [q for q in qa_list if str(q.get("answer") or "").strip()]
+        step_num = int(prev.get("step") or len(qa_list))
+        max_q = int(session.get("max_questions") or 4)
+        return {
+            "session_id": session_id,
+            "at_seed": False,
+            "step": step_num,
+            "max_questions": max_q,
+            "previous_answer": prev_answer,
+            "question": {
+                "ready": False,
+                "dimension": prev.get("dimension") or "persona_and_dynamic",
+                "lead": prev.get("lead") or "",
+                "prompt": prev.get("question") or "",
+                "options": prev.get("options") or [],
+                "step": step_num,
+                "max_steps": max_q,
+            },
+            "answers": answered,
+        }
+
+    @app.post("/api/workshop/guided/synthesize")
+    async def synthesize_guided_character(
+        request: Request, req: GuidedSynthesizeRequest
+    ) -> dict[str, Any]:
+        caller = _request_profile(request)
+        session: dict[str, Any] | None = None
+        if req.session_id and req.session_id.strip():
+            session = repo.get_guided_session(req.session_id.strip())
+            if session is None:
+                raise HTTPException(status_code=404, detail=f"Guided session not found: {req.session_id}")
+        else:
+            if req.target_character_id:
+                target = repo.get_character(req.target_character_id)
+                if target is None:
+                    raise HTTPException(status_code=404, detail=f"Character not found: {req.target_character_id}")
+                if target.get("is_builtin"):
+                    _require_admin(request, "Built-in characters can only be edited by admins")
+            has_any_seed = bool(
+                req.idea.strip()
+                or req.name_hint.strip()
+                or req.portrait_b64
+                or req.portrait_sha256
+                or req.voice_ref_sha256
+                or req.voice_transcript.strip()
+            )
+            if not has_any_seed:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Enter an idea, name, portrait, or voice clip to build a character.",
+                )
+
+        active_mid = _active_llm_model_id(session.get("model_id") if session else None)
+        eff_portrait_b64 = req.portrait_b64 if session is None else None
+        eff_portrait_sha = (
+            session.get("portrait_sha256") if session is not None else req.portrait_sha256
+        )
+        aligned_portrait_b64, resolved_portrait_sha, raw_portrait_bytes = await _align_portrait_for_vlm(
+            eff_portrait_b64, eff_portrait_sha, active_mid
+        )
+
+        if session is None:
+            session = repo.create_guided_session(
+                profile_id=str(caller["id"]),
+                target_character_id=req.target_character_id,
+                seed_idea=req.idea.strip(),
+                name_hint=req.name_hint.strip(),
+                portrait_sha256=resolved_portrait_sha,
+                full_frame_sha256=(req.full_frame_sha256 or "").strip() or None,
+                portrait_crop=req.portrait_crop or {},
+                voice_ref_sha256=(req.voice_ref_sha256 or "").strip() or None,
+                voice_transcript=req.voice_transcript.strip(),
+                use_voice_clip=bool(req.use_voice_clip),
+                model_id=active_mid or ("mock" if config.heylook.backend == "mock" else None),
+            )
+
+        vc = await voice_catalog()
+        live_speakers = list((vc.get("builtin") or {}).get("voices") or [])
+        prompt_speakers = live_speakers if live_speakers else list(KNOWN_TTS_SPEAKER_HINTS.keys())
+        voice_clone_avail = bool((vc.get("clone") or {}).get("available"))
+        voice_design_avail = bool((vc.get("design") or {}).get("available"))
+
+        try:
+            await _ensure_system_presets_synced()
+        except Exception as exc:
+            logger.debug("Lazy system preset sync on guided synthesize failed: %s", exc)
+
+        syn_max_tokens = max(
+            CHARACTER_GUIDED_SYNTHESIZE_MIN_TOKENS, int(config.heylook.max_tokens or 0)
+        )
+        syn_system, syn_params = app_presets.get_prompt_and_params("character_guided_synthesize")
+        syn_kwargs = translate_preset_params_for_stream_turn(
+            syn_params,
+            preset_label="Talking Head System: Character Guided Synthesize",
+            default_thinking_enabled=False,
+            default_thinking_budget=int(config.heylook.thinking_budget_tokens or 0),
+            default_max_tokens=syn_max_tokens,
+            min_max_tokens=CHARACTER_GUIDED_SYNTHESIZE_MIN_TOKENS,
+            default_temperature=config.heylook.temperature,
+        )
+
+        qa_history = list(session.get("qa") or [])
+        syn_prompt = build_guided_synthesize_prompt(
+            idea=str(session.get("seed_idea") or ""),
+            name_hint=str(session.get("name_hint") or ""),
+            speech_sample=str(session.get("voice_transcript") or ""),
+            has_portrait=bool(aligned_portrait_b64),
+            has_voice_clip=bool(session.get("voice_ref_sha256")),
+            use_voice_clip=bool(session.get("use_voice_clip")),
+            voice_clone_available=voice_clone_avail,
+            voice_design_available=voice_design_avail,
+            available_speakers=prompt_speakers,
+            qa_history=qa_history,
+            skipped_early=bool(req.skipped_early),
+        )
+        chunks: list[str] = []
+        async for ev in llm.stream_turn(
+            system_prompt=syn_system,
+            messages=[{"role": "user", "content": syn_prompt}],
+            image_b64=aligned_portrait_b64,
+            model=config.heylook.model or None,
+            request_id=f"th-guided-syn-{uuid.uuid4().hex[:8]}",
+            **syn_kwargs,
+        ):
+            if ev.kind == "text" and ev.text:
+                chunks.append(ev.text)
+        raw_text = "".join(chunks).strip()
+
+        mirror_fallback = ""
+        if (
+            resolved_portrait_sha
+            and raw_portrait_bytes is not None
+            and "<appearance_summary>" not in raw_text.lower()
+            and _supports_vision_model(active_mid)
+        ):
+            try:
+                mirror_fallback, _cached, _m_used = await _get_or_compute_mirror_description(
+                    raw_portrait_bytes,
+                    resolved_portrait_sha,
+                    character_name=str(session.get("name_hint") or ""),
+                )
+            except Exception as exc:
+                logger.debug("Guided synthesize mirror fallback skipped: %s", exc)
+
+        draft = parse_guided_synthesis(
+            raw_text,
+            idea=str(session.get("seed_idea") or ""),
+            name_hint=str(session.get("name_hint") or ""),
+            qa_history=qa_history,
+            available_speakers=prompt_speakers,
+            voice_clone_available=voice_clone_avail,
+            voice_design_available=voice_design_avail,
+            has_portrait=bool(resolved_portrait_sha),
+            has_voice_clip=bool(session.get("voice_ref_sha256")),
+            use_voice_clip=bool(session.get("use_voice_clip")),
+            mirror_fallback_summary=mirror_fallback,
+        )
+        repo.update_guided_session(
+            session["id"],
+            draft=draft,
+            status="synthesized",
+            model_id=active_mid or ("mock" if config.heylook.backend == "mock" else None),
+        )
+        p_sha = session.get("portrait_sha256")
+        v_sha = session.get("voice_ref_sha256")
+        return {
+            "session_id": session["id"],
+            "draft": draft,
+            "media": {
+                "portrait_sha256": p_sha,
+                "portrait_url": f"/api/blobs/{p_sha}" if p_sha else None,
+                "full_frame_sha256": session.get("full_frame_sha256"),
+                "portrait_crop": session.get("portrait_crop") or {},
+                "voice_ref_sha256": v_sha,
+                "voice_url": f"/api/blobs/{v_sha}" if v_sha else None,
+                "voice_transcript": session.get("voice_transcript") or "",
+                "use_voice_clip": bool(session.get("use_voice_clip")),
+            },
+            "used_portrait": bool(aligned_portrait_b64),
+            "used_transcript": bool(session.get("voice_transcript")),
+            "skipped_early": bool(req.skipped_early),
+            "model": active_mid or config.heylook.backend,
+        }
+
+    @app.get("/api/workshop/guided/{session_id}")
+    async def get_guided_character(session_id: str) -> dict[str, Any]:
+        session = repo.get_guided_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Guided session not found: {session_id}")
+        return session
 
     @app.post("/api/characters/{character_id}/audition")
     async def audition_character(character_id: str, req: AuditionRequest) -> Response:

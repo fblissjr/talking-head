@@ -887,3 +887,270 @@ def build_memory_dream_prompt(
         *transcript_lines,
     ]
     return "\n".join(parts)
+
+
+# ── Guided Character Creator (contextual Q&A + full Character Studio synthesis) ─
+
+CHARACTER_GUIDED_QUESTION_MIN_TOKENS = 450
+CHARACTER_GUIDED_SYNTHESIZE_MIN_TOKENS = 1300
+
+CHARACTER_GUIDED_QUESTION_SYSTEM = """\
+You are a sharp, playful character designer guiding a creator step by step inside a live \
+voice and video calling app (Character Studio). Before drafting the full character, you ask \
+short, high-leverage contextual questions that uncover what makes this character come alive \
+on a call.
+
+Guidelines:
+- Examine everything the creator already supplied: their initial concept, name hint, \
+attached portrait image (if any), and speech sample transcript (if any). Reference real \
+visual details (outfit, expression, accessories, setting, mood) or speech cadence rather than \
+asking generic questions.
+- Ask ONE focused question per turn covering an unexplored dimension—for example: \
+`persona_and_dynamic` (who they are to the caller), `world_and_quirks` (visual story, \
+obsessions, or comic habits), `voice_and_delivery` (vocal texture, pacing, accent, or \
+built-in/designed sound), or `conversation_hooks` (signature topics, games, or running jokes). \
+Never repeat a dimension already covered.
+- Offer 3 distinct, concrete, contrasting directions the creator can pick with one click \
+(each with a punchy 2-4 word label and a vivid one-sentence detail).
+- When the creator has already given rich, clear direction across the key dimensions (and at \
+least one question has been answered), you may reply with `<status>ready</status>` instead \
+of asking another question.
+
+Reply ONLY with strict XML tags and zero prose outside the tags.
+
+When ready to build:
+<status>ready</status>
+
+When asking a question:
+<status>ask</status>
+<dimension>persona_and_dynamic|world_and_quirks|voice_and_delivery|conversation_hooks</dimension>
+<lead>One short warm line introducing this question.</lead>
+<question>One clear, specific question?</question>
+<option_1_label>2-4 word title</option_1_label>
+<option_1_detail>Concise vivid explanation of this direction</option_1_detail>
+<option_2_label>2-4 word title</option_2_label>
+<option_2_detail>Concise vivid explanation of this direction</option_2_detail>
+<option_3_label>2-4 word title</option_3_label>
+<option_3_detail>Concise vivid explanation of this direction</option_3_detail>\
+"""
+
+CHARACTER_GUIDED_SYNTHESIZE_SYSTEM = """\
+You synthesize a COMPLETE, ready-to-call character for a live voice and video calling app's \
+Character Studio. You are given the creator's initial prompt, optional portrait image, \
+optional voice recording transcript, available speech synthesis options, and any guided \
+questions the creator answered (or none if they skipped ahead).
+
+Your job is to populate EVERY Character Studio attribute cleanly and coherently—inferring \
+vivid, consistent details for anything the creator left unspecified. Never emit empty tags, \
+placeholders, nulls, or generic boilerplate like "CUSTOM · LIVE" or "default".
+
+Craft rules:
+- <name>: Short, memorable display name (1-3 words). Honor any name hint unless it conflicts.
+- <tagline>: One punchy line telling callers what talking to this character feels like.
+- <badge>: Short uppercase 2-3 word on-screen badge like `STAR PIRATE · LIVE` (never `CUSTOM · LIVE`).
+- <greeting>: One short spoken sentence in character when picking up the call.
+- <system_prompt>: Addressed to the character starting "You are ...". Write two crisp \
+paragraphs of plain prose covering who they are, why they are on this call, their \
+temperament, verbal habits, favorite topics, and how they treat the caller. End with the \
+line `You sound like this:` followed by three short one-sentence example lines in double \
+quotes on separate lines. Leave out reply-length rules, formatting rules, or AI disclaimers \
+(the app layers call rules separately).
+- <appearance_summary>: Two concise plain sentences addressed to the character (`You ...`) \
+describing their visible clothing, accessories, hair/face, and setting/vibe on video calls. \
+If a portrait image is attached, describe ONLY what is genuinely visible in it; otherwise \
+invent a cohesive look matching the persona.
+- <show_own_portrait>: `true` or `false` (`true` by default so the avatar knows its look).
+- <dumb_mode>: `true` ONLY if the creator explicitly asked for a clueless/gullible comedy bot; \
+otherwise `false`.
+- <voice_source>: Pick `clone` ONLY when the prompt says a usable voice recording is \
+selected and cloning is available; pick `design` ONLY when VoiceDesign is available AND the \
+character needs an invented custom voice (distinct age, accent, or fantasy timbre); otherwise \
+pick `builtin`.
+- <voice>: Exact speaker ID from <available_speakers> matching gender and vibe (always provide \
+a valid speaker ID as the built-in choice/fallback, never `default`).
+- <voice_design_description>: Vivid 1-sentence physical description of the voice (gender, \
+age, accent, pitch, texture, pacing) suitable for VoiceDesign—always populated even if \
+`voice_source` is `builtin` or `clone`.
+- <tts_instruct>: One sentence telling a voice actor how to deliver lines (pace, energy, \
+warmth, cadence, mood)—always populated.
+- <speech_speed>: Number between `0.75` and `1.35` (`1.0` if neutral pace fits best).
+- <speech_pitch_semitones>: Number between `-6.0` and `6.0` (`0.0` if neutral pitch fits best).
+- <voice_fx_preset>: One of `none`, `warm`, `radio`, `robot`, `phone`, `whisper`.
+- <tags>: Comma-separated 2-4 concise lowercase tags (e.g. `pirate, space, bedtime, storytelling`).
+- <starter_hooks>: Three short one-line conversation starters or topics separated by newlines.
+- <summary>: One concise sentence summarizing the built character.
+
+Reply ONLY with the XML tags listed above and zero prose outside the tags.\
+"""
+
+
+def build_guided_seed_message(
+    *,
+    idea: str,
+    name_hint: str = "",
+    speech_sample: str = "",
+    has_portrait: bool = False,
+    has_voice_clip: bool = False,
+    use_voice_clip: bool = False,
+    available_speakers: Iterable[str] = (),
+    voice_design_available: bool = False,
+    max_questions: int = 4,
+) -> str:
+    """Turn-0 user prompt for guided character questioning (keeps Turn-0 prefix cacheable)."""
+    parts = [
+        f"Guide the creator through up to {max(1, int(max_questions))} quick contextual questions to shape this character.",
+        "",
+        f"<idea>{idea.strip() or '(No text idea yet — infer from attached media/name hint.)'}</idea>",
+    ]
+    if name_hint.strip():
+        parts.append(f"<name_hint>{name_hint.strip()}</name_hint>")
+    if has_portrait:
+        parts.append(
+            "An image of the character's portrait is attached above. Observe their visible "
+            "look, expression, outfit, props, and vibe directly when crafting questions and options."
+        )
+    if has_voice_clip:
+        clip_note = (
+            "The creator also uploaded a voice recording and intends to clone this voice."
+            if use_voice_clip
+            else "The creator uploaded media with speech audio (not yet locked as the voice)."
+        )
+        parts.append(clip_note)
+    if speech_sample.strip():
+        parts.append(f"<speech_sample>{speech_sample.strip()}</speech_sample>")
+    speaker_lines = format_speaker_catalog_for_prompt(available_speakers)
+    if speaker_lines:
+        parts += [
+            "",
+            "<available_speakers>",
+            *speaker_lines,
+            "</available_speakers>",
+        ]
+    parts.append(f"<voice_design_available>{'true' if voice_design_available else 'false'}</voice_design_available>")
+    parts.append("")
+    parts.append("Ask Question 1 now in the exact XML format from your instructions.")
+    return "\n".join(parts)
+
+
+def build_guided_followup_message(
+    *,
+    answer: str,
+    step_completed: int,
+    max_questions: int,
+    covered_dimensions: Iterable[str] = (),
+) -> str:
+    """User turn recording an answer and asking for the next contextual question (or ready)."""
+    covered = ", ".join(str(d).strip() for d in covered_dimensions if str(d).strip())
+    next_step = int(step_completed) + 1
+    lines = [
+        f"<answer>{answer.strip()}</answer>",
+        f"Questions answered so far: {step_completed} of {max_questions}.",
+    ]
+    if covered:
+        lines.append(f"Dimensions already covered (do not repeat): {covered}")
+    lines.append(
+        f"Ask Question {next_step} covering an unexplored dimension, or emit <status>ready</status> "
+        "if you already have crisp direction across persona, look/world, voice, and conversation hooks."
+    )
+    return "\n".join(lines)
+
+
+def build_guided_synthesize_prompt(
+    *,
+    idea: str,
+    name_hint: str = "",
+    speech_sample: str = "",
+    has_portrait: bool = False,
+    has_voice_clip: bool = False,
+    use_voice_clip: bool = False,
+    voice_clone_available: bool = False,
+    voice_design_available: bool = False,
+    available_speakers: Iterable[str] = (),
+    qa_history: list[dict[str, Any]] = (),
+    skipped_early: bool = False,
+) -> str:
+    """User message asking the vision LLM to synthesize every Character Studio attribute."""
+    parts = [
+        "Synthesize a complete Character Studio profile from everything below. Populate EVERY XML tag.",
+        "",
+        f"<idea>{idea.strip() or '(Infer character concept from portrait, name hint, or speech sample.)'}</idea>",
+    ]
+    if name_hint.strip():
+        parts.append(f"<name_hint>{name_hint.strip()}</name_hint>")
+    if has_portrait:
+        parts.append(
+            "The attached portrait shows this character's appearance on video calls. Ground "
+            "<appearance_summary> in what is actually visible and weave matching visual flavor "
+            "into <system_prompt>."
+        )
+    if has_voice_clip:
+        parts.append(
+            f"<voice_clip_uploaded>true</voice_clip_uploaded>\n"
+            f"<use_voice_clip>{'true' if use_voice_clip else 'false'}</use_voice_clip>"
+        )
+    if speech_sample.strip():
+        parts.append(f"<speech_sample>{speech_sample.strip()}</speech_sample>")
+
+    answered = [
+        item
+        for item in (qa_history or [])
+        if isinstance(item, dict) and str(item.get("answer") or "").strip()
+    ]
+    if answered:
+        parts += ["", "<guided_answers>"]
+        for idx, item in enumerate(answered, start=1):
+            q_txt = str(item.get("question") or "").strip()
+            a_txt = str(item.get("answer") or "").strip()
+            dim = str(item.get("dimension") or "").strip()
+            parts.append(f'<qa index="{idx}" dimension="{dim}">')
+            if q_txt:
+                parts.append(f"  <q>{q_txt}</q>")
+            parts.append(f"  <a>{a_txt}</a>")
+            parts.append("</qa>")
+        parts.append("</guided_answers>")
+    elif skipped_early:
+        parts.append(
+            "<note>The creator skipped ahead immediately; infer rich, cohesive details across "
+            "persona, visual vibe, voice, and starter topics from the seed inputs.</note>"
+        )
+
+    speaker_lines = format_speaker_catalog_for_prompt(available_speakers)
+    parts += [
+        "",
+        f"<voice_clone_available>{'true' if voice_clone_available else 'false'}</voice_clone_available>",
+        f"<voice_design_available>{'true' if voice_design_available else 'false'}</voice_design_available>",
+    ]
+    if speaker_lines:
+        parts += [
+            "<available_speakers>",
+            *speaker_lines,
+            "</available_speakers>",
+        ]
+
+    parts += [
+        "",
+        "Required XML output tags (emit every single tag):",
+        "<name>...</name>",
+        "<tagline>...</tagline>",
+        "<badge>...</badge>",
+        "<greeting>...</greeting>",
+        "<system_prompt>...</system_prompt>",
+        "<appearance_summary>...</appearance_summary>",
+        "<show_own_portrait>true|false</show_own_portrait>",
+        "<dumb_mode>true|false</dumb_mode>",
+        "<voice_source>builtin|clone|design</voice_source>",
+        "<voice>exact_speaker_id_from_available_speakers</voice>",
+        "<voice_design_description>...</voice_design_description>",
+        "<tts_instruct>...</tts_instruct>",
+        "<speech_speed>0.75-1.35</speech_speed>",
+        "<speech_pitch_semitones>-6.0 to 6.0</speech_pitch_semitones>",
+        "<voice_fx_preset>none|warm|radio|robot|phone|whisper</voice_fx_preset>",
+        "<tags>tag1, tag2, tag3</tags>",
+        "<starter_hooks>",
+        "First conversation starter",
+        "Second conversation starter",
+        "Third conversation starter",
+        "</starter_hooks>",
+        "<summary>One concise sentence describing the character built.</summary>",
+    ]
+    return "\n".join(parts)

@@ -709,9 +709,13 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
             ? "Draft"
             : r.key === "character_edit"
               ? "Edit"
-              : r.key === "memory_dream"
-                ? "Dream"
-                : r.key;
+              : r.key === "character_guided_question"
+                ? "Guided Q"
+                : r.key === "character_guided_synthesize"
+                  ? "Guided Build"
+                  : r.key === "memory_dream"
+                    ? "Dream"
+                    : r.key;
         const srcLabel = SYSTEM_PRESET_SOURCE_LABELS[r.source] || r.source;
         const tag = r.has_params ? `${srcLabel} + params` : srcLabel;
         return `${label}: ${tag}`;

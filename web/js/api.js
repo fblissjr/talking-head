@@ -364,6 +364,36 @@ export function draftCharacterIdea(payload) {
   });
 }
 
+export function startGuidedCharacter(payload) {
+  return reqJson("/api/workshop/guided/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function answerGuidedCharacter(sessionId, payload) {
+  return reqJson(`/api/workshop/guided/${encodeURIComponent(sessionId)}/answer`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function backGuidedCharacter(sessionId) {
+  return reqJson(`/api/workshop/guided/${encodeURIComponent(sessionId)}/back`, {
+    method: "POST",
+  });
+}
+
+export function synthesizeGuidedCharacter(payload) {
+  return reqJson("/api/workshop/guided/synthesize", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
 export function mirrorCharacterPortrait(characterId, payload = {}) {
   return reqJson(`/api/characters/${encodeURIComponent(characterId)}/mirror`, {
     method: "POST",

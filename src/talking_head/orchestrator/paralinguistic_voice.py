@@ -57,6 +57,7 @@ class ParalinguisticVoiceObserver:
         min_whisper_voiced_s: float = 0.30,
         min_whisper_words: int = 2,
         min_whisper_duration_s: float = 0.45,
+        min_baseline_turns: int = 2,
     ) -> None:
         self.ema_alpha = max(0.05, min(0.8, float(ema_alpha)))
         self.min_voiced_s = max(0.1, float(min_voiced_s))
@@ -64,6 +65,7 @@ class ParalinguisticVoiceObserver:
         self.min_whisper_voiced_s = max(0.1, float(min_whisper_voiced_s))
         self.min_whisper_words = max(1, int(min_whisper_words))
         self.min_whisper_duration_s = max(0.1, float(min_whisper_duration_s))
+        self.min_baseline_turns = max(1, int(min_baseline_turns))
         self.reset()
 
     def reset(self) -> None:
@@ -139,11 +141,17 @@ class ParalinguisticVoiceObserver:
             clean["duration_s"] = round(float(duration_s), 2)
 
         word_count = len(text.split()) if isinstance(text, str) else None
-        # Whisper eligibility uses utterance length, not voiced time: a truly unvoiced whisper
-        # ("Shhh, listen!") can have voiced_s near zero while lasting a full second.
-        dur = clean.get("duration_s")
+        # Whisper eligibility uses speaking time, not voiced time: a truly unvoiced whisper
+        # ("Shhh, listen!") can have voiced_s near zero while lasting a full second. Prefer
+        # words / words_per_sec (heylook's active-speech estimate) over duration_s, which
+        # includes browser VAD padding at either end.
+        speech_s: float | None = None
+        if word_count and wps:
+            speech_s = word_count / wps
+        elif "duration_s" in clean:
+            speech_s = clean["duration_s"]
         long_enough_for_whisper = (voiced_s is not None and voiced_s >= self.min_whisper_voiced_s) or (
-            dur is not None and dur >= self.min_whisper_duration_s
+            speech_s is not None and speech_s >= self.min_whisper_duration_s
         )
         enough_for_whisper = long_enough_for_whisper and (
             word_count is None or word_count >= self.min_whisper_words
@@ -188,7 +196,10 @@ class ParalinguisticVoiceObserver:
 
         # ── 1) Whisper detection FIRST (AGC-safe via voicing drop + breathy HF tilt) ──
         is_whisper = False
-        if voiced_ratio is not None and hf_lf_db is not None:
+        # heylook returns f0 = null on whispers and silence; transcribed words rule out silence.
+        if f0_hz is None and voiced_ratio is not None and voiced_ratio <= 0.40:
+            is_whisper = True
+        if not is_whisper and voiced_ratio is not None and hf_lf_db is not None:
             if voiced_ratio <= 0.62 and hf_lf_db >= -13.0:
                 is_whisper = True
             elif voiced_ratio <= 0.55 and hf_lf_db >= -16.5:
@@ -236,19 +247,10 @@ class ParalinguisticVoiceObserver:
 
         crest_db = (peak_db - rms_db) if (peak_db is not None and rms_db is not None) else None
 
-        if self._turns_seen == 0:
-            # Cold Turn 1: only strong speaker-invariant pace/pause cues (never absolute F0/RMS).
-            if pause_ratio is not None and pause_ratio >= 0.36 and voiced_s >= 1.2:
-                cues.append("pausing thoughtfully")
-            if wps is not None and wps >= 4.4 and voiced_s >= 1.0:
-                cues.append("speaking quickly")
-            elif (
-                wps is not None
-                and wps <= 1.6
-                and voiced_s >= 1.5
-                and (pause_ratio is None or pause_ratio >= 0.25)
-            ):
-                cues.append("speaking slowly")
+        if self._turns_seen < self.min_baseline_turns:
+            # Seeding: relative cues need a few normal turns of this caller first. Absolute
+            # thresholds would misfire across mics, rooms, and kids vs adults.
+            pass
         else:
             # Calibrated Turn 2+: relative cues against this caller's rolling baseline.
             high_energy = (

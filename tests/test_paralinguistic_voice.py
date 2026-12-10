@@ -84,10 +84,18 @@ def test_paralinguistic_observer_agc_safe_whisper_and_relative_styles() -> None:
         "hf_lf_db": -27.78,
         "words_per_sec": 3.36,
     }
+    # Seeding: relative cues stay silent until the caller has 2 normal turns of baseline
+    seed_obs = ParalinguisticVoiceObserver()
+    seed_obs.observe(neutral, duration_s=3.44)
+    assert seed_obs.observe(
+        {**neutral, "f0_median_hz": 242.59, "hf_lf_db": -21.51}, duration_s=6.96
+    ).cues == []
+
     o1 = obs.observe(neutral, duration_s=3.44)
     assert o1.cues == []
     assert o1.summary == ""
-    assert obs.turns_seen == 1
+    assert obs.observe(neutral, duration_s=3.44).cues == []
+    assert obs.turns_seen == 2
     assert obs.baseline_f0_hz == pytest.approx(164.3, abs=0.2)
 
     # AGC-leveled whisper (identical rms_db, drops voiced_ratio, surges hf_lf_db + formant f0 spike!)
@@ -107,8 +115,25 @@ def test_paralinguistic_observer_agc_safe_whisper_and_relative_styles() -> None:
     assert o_wh.cues == ["hushed whisper"]
     assert o_wh.summary == "[Caller voice: hushed whisper]"
     # Whisper must NOT corrupt the caller's modal F0 baseline!
-    assert obs.turns_seen == 1
+    assert obs.turns_seen == 2
     assert obs.baseline_f0_hz == pytest.approx(164.3, abs=0.2)
+
+    # heylook v2.0.368 contract: whispers return f0 = null, and hf_lf_db may be null too
+    null_f0_whisper = {
+        "rms_db": -31.0,
+        "peak_db": -14.0,
+        "voiced_s": 0.6,
+        "voiced_ratio": 0.22,
+        "pause_ratio": 0.2,
+        "f0_median_hz": None,
+        "f0_iqr_st": None,
+        "hf_lf_db": None,
+        "words_per_sec": 2.1,
+    }
+    o_nf = obs.observe(null_f0_whisper, duration_s=2.7, text="keep it down okay")
+    assert o_nf.is_whisper is True
+    assert o_nf.cues == ["hushed whisper"]
+    assert obs.turns_seen == 2
 
     # Semi-voiced breathy whisper (moderate voiced drop -0.22 + +6 dB HF tilt) also fires hushed whisper
     breathy_whisper = {
@@ -125,7 +150,7 @@ def test_paralinguistic_observer_agc_safe_whisper_and_relative_styles() -> None:
     o_bw = obs.observe(breathy_whisper, duration_s=5.0)
     assert o_bw.is_whisper is True
     assert o_bw.cues == ["hushed whisper"]
-    assert obs.turns_seen == 1
+    assert obs.turns_seen == 2
 
     # Energetic / animated (+6.7 st above caller's own baseline + brighter spectral effort)
     energetic = {
@@ -146,6 +171,7 @@ def test_paralinguistic_observer_agc_safe_whisper_and_relative_styles() -> None:
     # Reset back to neutral baseline to test urgent & sigh cleanly
     obs.reset()
     obs.observe(neutral, duration_s=3.44)
+    obs.observe(neutral, duration_s=3.44)
 
     urgent = {
         "rms_db": -24.45,
@@ -162,6 +188,7 @@ def test_paralinguistic_observer_agc_safe_whisper_and_relative_styles() -> None:
     assert "urgent and intense" in o_urg.cues
 
     obs.reset()
+    obs.observe(neutral, duration_s=3.44)
     obs.observe(neutral, duration_s=3.44)
     sigh_soft = {
         "rms_db": -23.35,
@@ -255,6 +282,24 @@ def test_paralinguistic_observer_is_speaker_pitch_invariant_and_ignores_tiny_bur
     # Empty transcript (cough / background noise) never emits cues or updates baseline
     o_noise = obs.observe(child_normal, duration_s=1.5, text="")
     assert o_noise.cues == []
+    assert obs.turns_seen == 2
+
+    # Quiet "yeah ok" padded to 1.2 s by browser VAD: only ~0.3 s of speech (2 words / 6.5 wps),
+    # so it is too short for whisper analysis even though duration_s passes 0.45 s.
+    padded_backchannel = {
+        "rms_db": -34.0,
+        "peak_db": -18.0,
+        "voiced_s": 0.22,
+        "voiced_ratio": 0.18,
+        "pause_ratio": 0.6,
+        "f0_median_hz": 210.0,
+        "f0_iqr_st": 1.0,
+        "hf_lf_db": -26.0,
+        "words_per_sec": 6.5,
+    }
+    o_pad = obs.observe(padded_backchannel, duration_s=1.2, text="yeah ok")
+    assert o_pad.cues == []
+    assert o_pad.is_whisper is False
     assert obs.turns_seen == 2
 
 

@@ -703,6 +703,24 @@
             </div>
             <div class="prosody-grid" id="tts-prosody-sliders"></div>
           </div>
+          <div
+            class="prosody-panel hidden"
+            id="llm-steering-section"
+            title="Decode-time steering vectors (sweet spot: ±0.5 to ±1.0; preserves KV cache and MTP)"
+          >
+            <div class="prosody-panel-head">
+              <span><span id="llm-steering-title">Live LLM Steering</span> <small class="field-hint" id="llm-steering-hint"></small></span>
+              <button type="button" class="btn btn-ghost btn-xs" id="llm-steering-reset-btn">Reset</button>
+            </div>
+            <div class="prosody-grid" id="llm-steering-sliders"></div>
+            <datalist id="llm-steering-ticks">
+              <option value="-1"></option>
+              <option value="-0.5"></option>
+              <option value="0"></option>
+              <option value="0.5"></option>
+              <option value="1"></option>
+            </datalist>
+          </div>
 
           <details class="tune-drawer" id="drawer-samplers" open>
             <summary>

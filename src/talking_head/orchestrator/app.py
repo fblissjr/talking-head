@@ -45,6 +45,7 @@ from talking_head.clients.heylook import (
     HeylookMessagesClient,
     build_heylook_headers,
     create_llm_client,
+    sanitize_steering_weights,
 )
 from talking_head.clients.renderer_client import (
     InProcessRendererClient,
@@ -1229,6 +1230,19 @@ def create_orchestrator_app(
             return True, list(info.tts_prosody_axes), lo, hi, cap
         return False, [], -2.0, 2.0, 16
 
+    def _llm_steering_policy(model_id: str | None) -> tuple[bool, list[str], float, float]:
+        if isinstance(llm, HeylookMessagesClient):
+            mid = model_id or config.heylook.model
+            if not mid:
+                prof_now: RuntimeProfile | None = runtime_state.get("profile")
+                mid = prof_now.selected_model if prof_now else ""
+            info = llm.get_cached_model_info(mid) if mid else None
+            if info is None or not info.supports_steering or not info.steering_axes:
+                return False, [], -2.0, 2.0
+            lo, hi = info.steering_bounds
+            return True, list(info.steering_axes), lo, hi
+        return False, [], -2.0, 2.0
+
     async def _preload_model_bg(model_id: str) -> None:
         if not isinstance(llm, HeylookMessagesClient):
             return
@@ -1522,6 +1536,7 @@ def create_orchestrator_app(
             infos = await llm.list_model_info()
             for m in infos:
                 if m.supports_chat:
+                    s_lo, s_hi = m.steering_bounds
                     chat_rows.append(
                         {
                             "id": m.id,
@@ -1538,6 +1553,11 @@ def create_orchestrator_app(
                             "supports_thinking_budget": m.supports_thinking_budget,
                             "supports_reasoning_effort": m.supports_reasoning_effort,
                             "supports_layer_contrast": m.supports_layer_contrast,
+                            "supports_steering": m.supports_steering,
+                            "steering_axes": m.steering_axes,
+                            "steering_weight_min": s_lo,
+                            "steering_weight_max": s_hi,
+                            "steering_layers": m.steering_layers,
                             "thinking_depth_values": m.thinking_depth_values,
                             "thinking_depth_default": m.thinking_depth_default,
                             "thinking_depth_off": m.thinking_depth_off,
@@ -3805,6 +3825,7 @@ def create_orchestrator_app(
             tts_voice=initial_tts_voice,
             tts_instruct_policy=_tts_instruct_policy,
             tts_prosody_policy=_tts_prosody_policy,
+            llm_steering_policy=_llm_steering_policy,
             max_tokens=config.heylook.max_tokens,
             temperature=config.heylook.temperature,
             top_p=config.heylook.top_p,
@@ -3894,6 +3915,7 @@ def create_orchestrator_app(
                 "layer_contrast": (
                     None if manager.layer_contrast is UNSET else manager.layer_contrast
                 ),
+                "llm_steering": dict(manager.llm_steering),
                 "vision_enabled": manager.vision_enabled,
                 "vision_mode": manager.vision_mode,
                 "vision_max_edge": session_vision_max_edge,
@@ -4620,6 +4642,7 @@ def create_orchestrator_app(
                                 manager.min_p = config.heylook.min_p
                                 manager.presence_penalty = config.heylook.presence_penalty
                                 manager.layer_contrast = config.heylook.layer_contrast
+                                manager.llm_steering = {}
                                 manager.first_chunk_min_chars = (
                                     config.orchestrator.first_chunk_min_chars
                                 )
@@ -4634,6 +4657,7 @@ def create_orchestrator_app(
                                 manager.min_p = None
                                 manager.presence_penalty = None
                                 manager.layer_contrast = None
+                                manager.llm_steering = {}
 
                         if "thinking_enabled" in msg:
                             manager.thinking_enabled = bool(msg["thinking_enabled"])
@@ -4685,6 +4709,25 @@ def create_orchestrator_app(
                                 )
                             else:
                                 raise ValueError("tts_prosody must be an object or null")
+                        if "llm_steering" in msg:
+                            raw_s = msg["llm_steering"]
+                            if raw_s is None:
+                                manager.llm_steering = {}
+                            elif isinstance(raw_s, dict):
+                                _s_ok, s_axes, s_lo, s_hi = _llm_steering_policy(manager.model)
+                                if isinstance(llm, HeylookMessagesClient) and (
+                                    not _s_ok or not s_axes
+                                ):
+                                    manager.llm_steering = {}
+                                else:
+                                    manager.llm_steering = sanitize_steering_weights(
+                                        raw_s,
+                                        allowed_axes=s_axes if s_axes else None,
+                                        weight_min=s_lo,
+                                        weight_max=s_hi,
+                                    )
+                            else:
+                                raise ValueError("llm_steering must be an object or null")
                         if "vision_mode" in msg:
                             req_vm = str(msg["vision_mode"] or "off").strip().lower()
                             if req_vm == "smart":
@@ -4972,6 +5015,20 @@ def create_orchestrator_app(
                                             )
                                         sw_geom = _active_vision_geometry(new_model)
                                         manager.set_vision_geometry(sw_geom)
+                                        if manager.llm_steering:
+                                            _sw_ok, sw_axes, sw_lo, sw_hi = _llm_steering_policy(
+                                                new_model
+                                            )
+                                            manager.llm_steering = (
+                                                sanitize_steering_weights(
+                                                    manager.llm_steering,
+                                                    allowed_axes=sw_axes,
+                                                    weight_min=sw_lo,
+                                                    weight_max=sw_hi,
+                                                )
+                                                if (_sw_ok and sw_axes)
+                                                else {}
+                                            )
                                         manager.schedule_system_prewarm()
                                         await emit(
                                             {

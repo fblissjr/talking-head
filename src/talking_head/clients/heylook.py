@@ -20,10 +20,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import ssl
 import time
 import uuid
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol
@@ -86,6 +88,7 @@ class HeylookModelInfo:
     audio_engine: dict[str, Any] | None = None
     vision_engine: dict[str, Any] | None = None
     embedding_engine: dict[str, Any] | None = None
+    steering_engine: dict[str, Any] | None = None
     engine_runtime: str = ""
     metal_keep_alive_seconds: int | None = None
 
@@ -134,6 +137,9 @@ class HeylookModelInfo:
         embedding_engine = (
             dict(engine["embedding"]) if isinstance(engine.get("embedding"), dict) else None
         )
+        steering_engine = (
+            dict(engine["steering"]) if isinstance(engine.get("steering"), dict) else None
+        )
         engine_runtime = str(_fact_value(engine.get("runtime")) or "").strip().lower()
         settings_obj = engine.get("settings") if isinstance(engine.get("settings"), dict) else {}
         mka_raw = _fact_value(settings_obj.get("metal_keep_alive"))
@@ -165,6 +171,7 @@ class HeylookModelInfo:
             audio_engine=audio_engine,
             vision_engine=vision_engine,
             embedding_engine=embedding_engine,
+            steering_engine=steering_engine,
             engine_runtime=engine_runtime,
             metal_keep_alive_seconds=metal_keep_alive_seconds,
         )
@@ -293,6 +300,52 @@ class HeylookModelInfo:
     @property
     def supports_layer_contrast(self) -> bool:
         return "layer_contrast" in self.capabilities
+
+    @property
+    def steering_axes(self) -> list[str]:
+        raw = (self.steering_engine or {}).get("axes")
+        return [str(a).strip() for a in raw if str(a).strip()] if isinstance(raw, list) else []
+
+    @property
+    def supports_steering(self) -> bool:
+        return (
+            "steering" in self.capabilities or isinstance(self.steering_engine, dict)
+        ) and bool(self.steering_axes)
+
+    @property
+    def steering_bounds(self) -> tuple[float, float]:
+        """Return `(min_weight, max_weight)` for per-request `POST /v1/messages` `steering`."""
+        se = self.steering_engine or {}
+        wmin = se.get("min_weight")
+        wmax = se.get("max_weight")
+        lo = (
+            float(wmin)
+            if isinstance(wmin, (int, float))
+            and not isinstance(wmin, bool)
+            and math.isfinite(float(wmin))
+            else -2.0
+        )
+        hi = (
+            float(wmax)
+            if isinstance(wmax, (int, float))
+            and not isinstance(wmax, bool)
+            and math.isfinite(float(wmax))
+            else 2.0
+        )
+        if lo > hi:
+            lo, hi = hi, lo
+        return lo, hi
+
+    @property
+    def steering_layers(self) -> list[int]:
+        raw = (self.steering_engine or {}).get("layers")
+        if not isinstance(raw, list):
+            return []
+        return [
+            int(x)
+            for x in raw
+            if isinstance(x, (int, float)) and not isinstance(x, bool)
+        ]
 
     @property
     def supports_stt(self) -> bool:
@@ -631,6 +684,7 @@ class LLMClient(Protocol):
         min_p: float | None = UNSET,
         presence_penalty: float | None = UNSET,
         layer_contrast: float | None = UNSET,
+        steering: Mapping[str, float] | None = None,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
         avatar_portrait_b64: str | None = None,
@@ -714,6 +768,52 @@ def build_http_async_client(
     )
 
 
+def sanitize_steering_weights(
+    steering: Mapping[str, Any] | None,
+    *,
+    allowed_axes: Iterable[str] | None = None,
+    weight_min: float = -2.0,
+    weight_max: float = 2.0,
+    eps: float = 1e-3,
+) -> dict[str, float]:
+    """Validate, clamp, and filter per-request LLM `steering` weights (heylook v2.0.371+).
+
+    Rejects booleans (`isinstance(True, int)`), NaNs/infs, unknown axes (when `allowed_axes`
+    is supplied), and near-zero values. Returns `{}` when empty so callers omit the wire key.
+    """
+    if not steering or not isinstance(steering, Mapping):
+        return {}
+    allowed_map = (
+        {str(a).strip().lower(): str(a).strip() for a in allowed_axes if str(a).strip()}
+        if allowed_axes is not None
+        else None
+    )
+    lo = float(min(weight_min, weight_max))
+    hi = float(max(weight_min, weight_max))
+    cleaned: dict[str, float] = {}
+    for raw_k, raw_v in steering.items():
+        key = str(raw_k or "").strip()
+        if not key:
+            continue
+        if allowed_map is not None:
+            canonical = allowed_map.get(key.lower())
+            if canonical is None:
+                continue
+            key = canonical
+        else:
+            key = key.lower()
+        if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+            continue
+        val = float(raw_v)
+        if not math.isfinite(val):
+            continue
+        val = max(lo, min(hi, val))
+        if abs(val) < eps:
+            continue
+        cleaned[key] = round(val, 3)
+    return cleaned
+
+
 def build_messages_payload(
     *,
     model: str,
@@ -728,6 +828,7 @@ def build_messages_payload(
     min_p: float | None = None,
     presence_penalty: float | None = None,
     layer_contrast: float | None = None,
+    steering: Mapping[str, Any] | None = None,
     reasoning_effort: str | None = None,
     image_b64: str | None = None,
     image_media_type: str = "image/jpeg",
@@ -739,6 +840,10 @@ def build_messages_payload(
     include_thinking: bool = True,
     include_thinking_budget: bool = True,
     include_layer_contrast: bool = True,
+    include_steering: bool = True,
+    steering_allowed_axes: Iterable[str] | None = None,
+    steering_weight_min: float = -2.0,
+    steering_weight_max: float = 2.0,
     allow_images: bool = True,
     supports_system_media: bool = False,
     allow_video: bool = False,
@@ -909,6 +1014,15 @@ def build_messages_payload(
         body["presence_penalty"] = presence_penalty
     if include_layer_contrast and layer_contrast is not None and layer_contrast > 0.0:
         body["layer_contrast"] = layer_contrast
+    if include_steering and steering:
+        clean_steering = sanitize_steering_weights(
+            steering,
+            allowed_axes=steering_allowed_axes,
+            weight_min=steering_weight_min,
+            weight_max=steering_weight_max,
+        )
+        if clean_steering:
+            body["steering"] = clean_steering
     if include_thinking:
         thinking: dict[str, Any] = {"type": "enabled" if thinking_enabled else "disabled"}
         if thinking_enabled and include_thinking_budget and thinking_budget_tokens > 0:
@@ -1454,6 +1568,7 @@ class HeylookMessagesClient:
             include_thinking=(meta.supports_thinking if meta is not None else True),
             include_thinking_budget=(meta.supports_thinking_budget if meta is not None else True),
             include_layer_contrast=False,
+            include_steering=False,
             allow_images=(meta.supports_vision if meta is not None else True),
             supports_system_media=(meta.supports_system_media if meta is not None else False),
             allow_video=(meta.supports_video if meta is not None else False),
@@ -1497,6 +1612,7 @@ class HeylookMessagesClient:
         min_p: float | None = UNSET,
         presence_penalty: float | None = UNSET,
         layer_contrast: float | None = UNSET,
+        steering: Mapping[str, float] | None = None,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
         avatar_portrait_b64: str | None = None,
@@ -1544,6 +1660,7 @@ class HeylookMessagesClient:
             else (requested_effort if want_thinking else None)
         )
 
+        s_lo, s_hi = meta.steering_bounds if meta is not None else (-2.0, 2.0)
         payload = build_messages_payload(
             model=resolved_model,
             system_prompt=system_prompt,
@@ -1559,6 +1676,7 @@ class HeylookMessagesClient:
                 self._cfg.presence_penalty if presence_penalty is UNSET else presence_penalty
             ),
             layer_contrast=self._cfg.layer_contrast if layer_contrast is UNSET else layer_contrast,
+            steering=steering,
             reasoning_effort=resolved_effort,
             image_b64=image_b64,
             image_media_type=image_media_type,
@@ -1570,6 +1688,10 @@ class HeylookMessagesClient:
             include_thinking=(meta.supports_thinking if meta is not None else True),
             include_thinking_budget=(meta.supports_thinking_budget if meta is not None else True),
             include_layer_contrast=(meta.supports_layer_contrast if meta is not None else False),
+            include_steering=(meta.supports_steering if meta is not None else False),
+            steering_allowed_axes=(meta.steering_axes if meta is not None else None),
+            steering_weight_min=s_lo,
+            steering_weight_max=s_hi,
             allow_images=(meta.supports_vision if meta is not None else True),
             supports_system_media=(meta.supports_system_media if meta is not None else False),
             allow_video=(meta.supports_video if meta is not None else False),
@@ -1781,6 +1903,7 @@ class MockHeylookClient:
         min_p: float | None = UNSET,
         presence_penalty: float | None = UNSET,
         layer_contrast: float | None = UNSET,
+        steering: Mapping[str, float] | None = None,
         image_b64: str | None = None,
         image_media_type: str = "image/jpeg",
         avatar_portrait_b64: str | None = None,
@@ -1790,6 +1913,7 @@ class MockHeylookClient:
         video_fps: float = 2.0,
         request_id: str | None = None,
     ) -> AsyncIterator[LLMStreamEvent]:
+        clean_steering = sanitize_steering_weights(steering) if steering else {}
         self.last_call = {
             "system_prompt": system_prompt,
             "messages": list(messages),
@@ -1804,6 +1928,7 @@ class MockHeylookClient:
             "min_p": None if min_p is UNSET else min_p,
             "presence_penalty": None if presence_penalty is UNSET else presence_penalty,
             "layer_contrast": None if layer_contrast is UNSET else layer_contrast,
+            "steering": clean_steering or None,
             "has_image": bool(image_b64),
             "has_avatar_portrait": bool(avatar_portrait_b64),
             "avatar_portrait_mode": avatar_portrait_mode,
@@ -1870,18 +1995,21 @@ class MockHeylookClient:
             },
             stop_reason="end_turn",
         )
+        perf_payload: dict[str, Any] = {
+            "generation_tps": round(1.0 / max(self._delay, 1e-3), 1),
+            "tokens_per_second": round(1.0 / max(self._delay, 1e-3), 1),
+            "cache": {
+                "outcome": "reused" if cached else "miss",
+                "cause": "new_image_set" if image_b64 else ("cold" if not cached else None),
+                "cached_tokens": cached,
+            },
+            "backend": "mock",
+        }
+        if clean_steering:
+            perf_payload["decoding"] = {"steering": dict(clean_steering)}
         yield LLMStreamEvent(
             kind="performance",
-            performance={
-                "generation_tps": round(1.0 / max(self._delay, 1e-3), 1),
-                "tokens_per_second": round(1.0 / max(self._delay, 1e-3), 1),
-                "cache": {
-                    "outcome": "reused" if cached else "miss",
-                    "cause": "new_image_set" if image_b64 else ("cold" if not cached else None),
-                    "cached_tokens": cached,
-                },
-                "backend": "mock",
-            },
+            performance=perf_payload,
         )
         yield LLMStreamEvent(kind="done")
 

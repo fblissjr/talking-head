@@ -260,6 +260,7 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
       const tags = [];
       if (m.supports_vision) tags.push("VLM");
       if (m.supports_layer_contrast) tags.push("DoLa");
+      if (m.supports_steering) tags.push("Steer");
       if (m.speculative_drafter) tags.push("MTP");
       const dot = m.resident ? "● " : "○ ";
       opt.textContent = `${dot}${m.id}${tags.length ? ` [${tags.join("·")}]` : ""}`;
@@ -291,6 +292,7 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
       els.samplerLayerContrast.disabled = false;
       els.layerContrastField.classList.remove("is-disabled");
     }
+    renderSteeringSliders(llmInfo);
 
     const activeEffort = currentConfig.reasoning_effort || "";
     els.reasoningEffortSelect.innerHTML = "";
@@ -483,6 +485,102 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
       if (valSpan) valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
     });
     updateProsodyHint(activeWeights);
+  }
+
+  let steeringDebounce = null;
+  function readSteeringDraft() {
+    const out = {};
+    if (!els.llmSteeringSliders) return out;
+    els.llmSteeringSliders.querySelectorAll("input[data-axis]").forEach((inp) => {
+      const val = parseFloat(inp.value);
+      if (Number.isFinite(val) && Math.abs(val) >= 0.01) {
+        out[inp.dataset.axis] = Math.round(val * 100) / 100;
+      }
+    });
+    return out;
+  }
+
+  function updateSteeringHint(weights) {
+    if (!els.llmSteeringHint) return;
+    const active = Object.entries(weights || {}).filter(([, v]) => Math.abs(Number(v)) >= 0.01);
+    els.llmSteeringHint.textContent = active.length
+      ? active.map(([k, v]) => `${k} ${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(1)}`).join(" · ")
+      : "neutral (sweet spot ±0.5..1.0)";
+  }
+
+  function renderSteeringSliders(llmInfo) {
+    if (!els.llmSteeringSection || !els.llmSteeringSliders) return;
+    const axes =
+      llmInfo && llmInfo.supports_steering && Array.isArray(llmInfo.steering_axes)
+        ? llmInfo.steering_axes
+        : [];
+    if (axes.length === 0) {
+      els.llmSteeringSection.classList.add("hidden");
+      return;
+    }
+    els.llmSteeringSection.classList.remove("hidden");
+    if (els.llmSteeringTitle) {
+      const layers = Array.isArray(llmInfo.steering_layers) ? llmInfo.steering_layers : [];
+      els.llmSteeringTitle.textContent =
+        layers.length >= 2
+          ? `Live LLM Steering (L${layers[0]}..L${layers[layers.length - 1]})`
+          : "Live LLM Steering";
+    }
+    const minW = Number.isFinite(Number(llmInfo.steering_weight_min))
+      ? Number(llmInfo.steering_weight_min)
+      : -2.0;
+    const maxW = Number.isFinite(Number(llmInfo.steering_weight_max))
+      ? Number(llmInfo.steering_weight_max)
+      : 2.0;
+    const activeWeights =
+      currentConfig.llm_steering && typeof currentConfig.llm_steering === "object"
+        ? currentConfig.llm_steering
+        : {};
+    const existingKey = els.llmSteeringSliders.dataset.axesKey || "";
+    const nextKey = `${axes.join(",")}|${minW}|${maxW}`;
+    if (existingKey !== nextKey) {
+      els.llmSteeringSliders.dataset.axesKey = nextKey;
+      els.llmSteeringSliders.innerHTML = "";
+      axes.forEach((axis) => {
+        const row = document.createElement("label");
+        row.className = "prosody-slider-row";
+        const name = document.createElement("span");
+        name.className = "prosody-axis-name";
+        name.textContent = axis;
+        const input = document.createElement("input");
+        input.type = "range";
+        input.min = String(minW);
+        input.max = String(maxW);
+        input.step = "0.1";
+        input.setAttribute("list", "llm-steering-ticks");
+        input.dataset.axis = axis;
+        const valSpan = document.createElement("span");
+        valSpan.className = "prosody-axis-val mono";
+        input.addEventListener("input", () => {
+          const v = parseFloat(input.value) || 0;
+          valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
+          const draft = readSteeringDraft();
+          currentConfig.llm_steering = draft;
+          updateSteeringHint(draft);
+          clearTimeout(steeringDebounce);
+          steeringDebounce = setTimeout(() => {
+            sendJson({ type: "set_config", llm_steering: draft });
+          }, 180);
+        });
+        row.appendChild(name);
+        row.appendChild(input);
+        row.appendChild(valSpan);
+        els.llmSteeringSliders.appendChild(row);
+      });
+    }
+    els.llmSteeringSliders.querySelectorAll("input[data-axis]").forEach((inp) => {
+      if (document.activeElement === inp) return;
+      const v = Number(activeWeights[inp.dataset.axis] || 0);
+      inp.value = String(v);
+      const valSpan = inp.nextElementSibling;
+      if (valSpan) valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
+    });
+    updateSteeringHint(activeWeights);
   }
 
   function updateControlSummaries() {
@@ -895,6 +993,22 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
         }
         updateProsodyHint({});
         sendJson({ type: "set_config", tts_prosody: {} });
+      });
+    }
+
+    if (els.llmSteeringResetBtn) {
+      els.llmSteeringResetBtn.addEventListener("click", () => {
+        clearTimeout(steeringDebounce);
+        currentConfig.llm_steering = {};
+        if (els.llmSteeringSliders) {
+          els.llmSteeringSliders.querySelectorAll("input[data-axis]").forEach((inp) => {
+            inp.value = "0";
+            const valSpan = inp.nextElementSibling;
+            if (valSpan) valSpan.textContent = "+0.0";
+          });
+        }
+        updateSteeringHint({});
+        sendJson({ type: "set_config", llm_steering: {} });
       });
     }
 

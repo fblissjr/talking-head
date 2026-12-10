@@ -55,18 +55,21 @@ def snap_dimensions_for_vision(
     max_tokens: int = 260,
     patch_align_px: int = 32,
     min_pixels: int = 65536,
+    max_pixels: int | None = None,
     max_edge: int | None = None,
 ) -> tuple[int, int, int]:
     """Return `(target_w, target_h, est_tokens)` aligned to exact multiples of `patch_align_px`.
 
     Preserves the source aspect ratio, enforces the VLM's `min_pixels` floor (so the
     server's image processor never upscales and blurs tiny inputs), stays within
-    `max_tokens` and optional `max_edge`, and never requires a second resample on the server.
+    `max_tokens`, `max_pixels`, and optional `max_edge`, and never requires a second resample on the server.
     """
     src_w = max(1, int(width))
     src_h = max(1, int(height))
     align = max(1, int(patch_align_px))
     token_budget = max(1, int(max_tokens))
+    if max_pixels is not None and int(max_pixels) > 0:
+        token_budget = min(token_budget, max(1, int(max_pixels) // (align * align)))
     pixel_floor = max(align * align, int(min_pixels))
 
     # Start from the tightest scale constraint: never upscale above source unless needed for min_pixels.
@@ -140,6 +143,7 @@ def prepare_aligned_jpeg_b64(
     max_tokens: int = 144,
     patch_align_px: int = 32,
     min_pixels: int = 65536,
+    max_pixels: int | None = None,
     max_edge: int | None = None,
     quality: int = 85,
 ) -> tuple[str, int, int, int]:
@@ -172,6 +176,7 @@ def prepare_aligned_jpeg_b64(
                 max_tokens=max_tokens,
                 patch_align_px=patch_align_px,
                 min_pixels=min_pixels,
+                max_pixels=max_pixels,
                 max_edge=max_edge,
             )
             if (opened.width, opened.height) == (tw, th):
@@ -185,6 +190,7 @@ def prepare_aligned_jpeg_b64(
             max_tokens=max_tokens,
             patch_align_px=patch_align_px,
             min_pixels=min_pixels,
+            max_pixels=max_pixels,
             max_edge=max_edge,
         )
         if (rgb.width, rgb.height) != (tw, th):

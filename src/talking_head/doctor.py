@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -150,6 +149,7 @@ async def check_audio_endpoint(
     probe_tts: bool = False,
     tts_voice: str = "default",
     tts_language: str = "",
+    timeout_seconds: float = 15.0,
 ) -> CheckResult:
     if backend == "mock":
         return CheckResult(name, "MOCK", "mock backend configured (offline)")
@@ -164,7 +164,7 @@ async def check_audio_endpoint(
 
     base = base_url.rstrip("/")
     try:
-        async with httpx.AsyncClient(base_url=base, headers=headers, timeout=15.0) as client:
+        async with httpx.AsyncClient(base_url=base, headers=headers, timeout=timeout_seconds) as client:
             # Probe either /health or /v1/models (mlx_audio.server exposes /v1/models & /)
             reachable = False
             last_status = 0
@@ -189,7 +189,7 @@ async def check_audio_endpoint(
             voice=tts_voice,
             language=(tts_language or None) if backend == "heylook_audio" else None,
             headers=headers,
-            timeout_seconds=15.0,
+            timeout_seconds=timeout_seconds,
             read_full_stream=True,
         )
         if not probe.get("ok"):
@@ -297,7 +297,7 @@ async def check_vision(cfg: AppConfig) -> CheckResult:
     if v.classifier_backend in ("auto", "local_cuda"):
         if local_ready:
             if gpu.available:
-                vram_ok = gpu.free_vram_mb >= 1300
+                vram_ok = gpu.free_vram_mb >= v.classifier_min_free_vram_mb
                 parts.append(
                     f"local={v.embedding_model_path} ({gpu.name}, "
                     f"{gpu.free_vram_mb:.0f} MiB free{' OK' if vram_ok else ' LOW'})"
@@ -331,7 +331,10 @@ async def check_vision(cfg: AppConfig) -> CheckResult:
             tts_match = (
                 next((m for m in infos if m.id == cfg.tts.model), None)
                 if cfg.tts.model
-                else select_best_tts_model(infos)
+                else select_best_tts_model(
+                    infos,
+                    prefer_voice_cloning=bool(cfg.tts.ref_audio_path.strip()),
+                )
             )
             if tts_match is not None and tts_match.supports_tts_prosody:
                 remote_flags.append(f"tts_prosody({len(tts_match.tts_prosody_axes)})")
@@ -370,6 +373,7 @@ async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckRe
                 api_key_file=cfg.stt.api_key_file,
                 fallback_api_key=cfg.heylook.api_key,
                 fallback_api_key_file=cfg.heylook.api_key_file,
+                timeout_seconds=cfg.stt.timeout_seconds,
             ),
             check_audio_endpoint(
                 "TTS",
@@ -383,6 +387,7 @@ async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckRe
                 probe_tts=probe_tts,
                 tts_voice=cfg.tts.voice,
                 tts_language=cfg.tts.language,
+                timeout_seconds=cfg.tts.timeout_seconds,
             ),
             check_vision(cfg),
             check_renderer(cfg),

@@ -301,8 +301,9 @@ def _infer_name(idea: str, name_hint: str, qa_history: list[dict[str, Any]]) -> 
 
 def _derive_badge(name: str, idea: str, tags: list[str]) -> str:
     candidate = ""
-    if tags:
-        candidate = tags[0].replace("-", " ").upper()
+    real_tags = [t for t in tags if str(t).strip().lower() != "guided"]
+    if real_tags:
+        candidate = real_tags[0].replace("-", " ").upper()
     elif idea.strip():
         words = [w.strip(".,!?:;\"'") for w in idea.split() if len(w.strip(".,!?:;\"'")) > 2]
         stop = {"who", "that", "with", "from", "this", "very", "really", "always", "never", "and", "the"}
@@ -408,7 +409,7 @@ def _normalize_starter_hooks(
     return hooks[:3]
 
 
-def _parse_axis_weights(raw: str) -> dict[str, float]:
+def parse_axis_weights(raw: str) -> dict[str, float]:
     """Parse `axis=0.4, other: -0.2` pairs from a free-form XML tag."""
     clean = (raw or "").strip()
     if not clean or clean.lower() in ("none", "neutral", "off", "default", "n/a"):
@@ -430,6 +431,9 @@ def _parse_axis_weights(raw: str) -> dict[str, float]:
         if axis and math.isfinite(fv):
             out[axis] = fv
     return out
+
+
+_parse_axis_weights = parse_axis_weights
 
 
 def _infer_prosody_weights(

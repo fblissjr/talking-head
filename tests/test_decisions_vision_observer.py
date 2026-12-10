@@ -654,3 +654,21 @@ def test_local_cuda_embedding_gemma2_initializes_attributes_before_load(tmp_path
     assert emb.available is False
 
 
+@pytest.mark.asyncio
+async def test_decisions_vision_first_frame_reason_and_no_double_ring_push() -> None:
+    obs = DecisionsVisionObserver(_DeterministicVisionEmbedder())
+    geom = VisionGeometry(patch_align_px=32, min_pixels=65536)
+    frame = _color_jpeg_b64((240, 240, 20), size=(640, 480))
+    d1 = await obs.inspect_turn(
+        latest_jpeg_b64=frame,
+        vision_enabled=True,
+        mode="smart_kv",
+        now=10.0,
+        user_text="Hey there!",
+        geometry=geom,
+    )
+    assert d1.reason == "first_frame"
+    assert d1.media_tier == "still_ambient"
+    assert len(obs._ring) == 0
+
+

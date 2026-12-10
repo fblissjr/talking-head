@@ -826,3 +826,31 @@ async def test_http2_mid_stream_cancel_reuses_connection_without_client_error(
                 pass
         server.close()
         await server.wait_closed()
+
+
+def test_parse_cocreator_tags_extended_studio_fields() -> None:
+    from talking_head.ingest import parse_cocreator_tags
+
+    raw = (
+        "<name>Captain Ember</name>"
+        "<appearance_summary>Wears brass goggles.</appearance_summary>"
+        "<show_own_portrait>false</show_own_portrait>"
+        "<voice_design_description>Brisk theatrical soprano</voice_design_description>"
+        "<tts_prosody>warm=0.4, energetic=+0.5</tts_prosody>"
+        "<llm_steering>playful:0.6</llm_steering>"
+        "<llm_temperature>0.95</llm_temperature>"
+        "<dynamic_emotion_instruct>true</dynamic_emotion_instruct>"
+        "<tags>skyship, captain</tags>"
+        "<starter_hooks>Where to next? | Check the compass!</starter_hooks>"
+    )
+    parsed = parse_cocreator_tags(raw)
+    assert parsed["name"] == "Captain Ember"
+    assert parsed["appearance_summary"] == "Wears brass goggles."
+    assert parsed["show_own_portrait"] == "false"
+    assert parsed["voice_design_description"] == "Brisk theatrical soprano"
+    assert parsed["tts_prosody"] == "warm=0.4, energetic=+0.5"
+    assert parsed["llm_steering"] == "playful:0.6"
+    assert parsed["llm_temperature"] == "0.95"
+    assert parsed["dynamic_emotion_instruct"] == "true"
+    assert parsed["tags"] == "skyship, captain"
+    assert parsed["starter_hooks"] == "Where to next? | Check the compass!"

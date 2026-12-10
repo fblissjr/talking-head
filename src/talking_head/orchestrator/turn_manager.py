@@ -24,7 +24,7 @@ from talking_head.chunking import SpeechChunker, clean_for_speech, ends_sentence
 from talking_head.clients.heylook import UNSET, LLMClient, sanitize_steering_weights
 from talking_head.clients.renderer_client import RendererClient
 from talking_head.clients.stt import STTClient
-from talking_head.clients.tts import TTSClient, sanitize_prosody_weights
+from talking_head.clients.tts import HTTPTTSClient, TTSClient, sanitize_prosody_weights
 from talking_head.interfaces import VisionDecision, VisionObserver
 from talking_head.orchestrator.decisions_vision import (
     DecisionsVisionObserver,
@@ -189,6 +189,9 @@ class TurnManager:
         speculative_warm_on_stt: bool = False,
         allow_video_bursts: bool = True,
         video_burst_fps: float = 2.0,
+        video_burst_max_frames: int = 4,
+        video_burst_max_tokens: int = 108,
+        video_burst_max_edge: int = 384,
         max_retained_media_turns: int = 2,
     ) -> None:
         self._llm = llm
@@ -252,6 +255,9 @@ class TurnManager:
         self.speculative_warm_on_stt: bool = bool(speculative_warm_on_stt)
         self.allow_video_bursts: bool = bool(allow_video_bursts)
         self.video_burst_fps: float = max(0.5, min(8.0, float(video_burst_fps)))
+        self.video_burst_max_frames: int = max(2, min(8, int(video_burst_max_frames)))
+        self.video_burst_max_tokens: int = max(32, int(video_burst_max_tokens))
+        self.video_burst_max_edge: int = max(128, int(video_burst_max_edge))
         self.max_retained_media_turns: int = max(1, int(max_retained_media_turns))
         self._avatar_portrait_raw_b64: str | None = None
         self._avatar_portrait_aligned_b64: str | None = None
@@ -325,6 +331,12 @@ class TurnManager:
     def set_media_bridge(self, bridge: Any | None) -> None:
         """Attach or detach a WebRTC MediaSyncBridge (suppresses redundant WS frame payloads)."""
         self._media_bridge = bridge
+        if bridge is None:
+            task = self._idle_clip_decode_task
+            self._idle_clip_decode_task = None
+            if task is not None and not task.done():
+                task.cancel()
+            return
         if bridge is not None:
             clip = self._last_idle_clip
             if clip is not None and clip.frames_b64:
@@ -337,6 +349,9 @@ class TurnManager:
                         frames=cached[1],
                     )
                 else:
+                    old_task = self._idle_clip_decode_task
+                    if old_task is not None and not old_task.done():
+                        old_task.cancel()
                     try:
                         loop = asyncio.get_running_loop()
                         self._idle_clip_decode_task = loop.create_task(
@@ -423,6 +438,7 @@ class TurnManager:
                 max_tokens=self.avatar_portrait_max_tokens,
                 patch_align_px=self.vision_geometry.patch_align_px,
                 min_pixels=self.vision_geometry.min_pixels,
+                max_pixels=self.vision_geometry.max_pixels,
                 quality=85,
             )
             self._avatar_portrait_aligned_b64 = aligned
@@ -653,16 +669,23 @@ class TurnManager:
         """Return capability-gated, trimmed TTS style cue ('' when blank or unsupported).
 
         When the active model supports zero-prefix-miss `tts_prosody` (heylook v2.0.353+):
-        - If `effective_tts_prosody(tts_model, mood=mood)` is non-empty, returns `""` so
-          `L0..L7` / `L21..L27` standing instruct tokens never overpower opposing `L8..L20`
-          prosody vectors (e.g. a bright base instruct breaking a breathy `[whisper]`).
-          `TalkerPrefixCache` (96 slots) keeps both `(voice, None)` and `(voice, base_instruct)`
-          hot simultaneously (~48-51 ms TTFA).
-        - On neutral turns with empty prosody, preserves the standing `persona.tts_instruct`.
+        - Suppress `instruct` (return `""`) when `effective_tts_prosody(tts_model, mood=mood)`
+          is non-empty AND either a non-neutral per-turn mood is steering delivery or an opposing
+          delivery axis (`whisper`, `stern`, `sigh`) is strongly active (>= 0.5).
+        - On neutral turns with only standing baseline prosody, keep `persona.tts_instruct` so
+          accent and character voice direction remain intact.
         Falls back to `compose_tts_instruct` when `tts_prosody` is unavailable.
         """
-        if self.effective_tts_prosody(tts_model, mood=mood):
-            return ""
+        eff_prosody = self.effective_tts_prosody(tts_model, mood=mood)
+        if eff_prosody:
+            active_mood = bool(
+                mood and mood != "neutral" and self.supports_dynamic_emotion(tts_model)
+            )
+            opposing_axis = any(
+                float(eff_prosody.get(ax, 0.0)) >= 0.5 for ax in ("whisper", "stern", "sigh")
+            )
+            if active_mood or opposing_axis:
+                return ""
         raw = (self.persona.tts_instruct or "").strip()
         max_chars = 512
         if self._tts_instruct_policy is not None:
@@ -882,7 +905,9 @@ class TurnManager:
             entry["content"] = text
         self._last_reply_entry = None
 
-    async def start_audio_turn(self, pcm16: bytes, *, sample_rate: int = 16000) -> str:
+    async def start_audio_turn(
+        self, pcm16: bytes, *, sample_rate: int = 16000, trigger_kind: str = "voice"
+    ) -> str:
         """Kick off a full STT -> LLM -> TTS -> Renderer turn from captured speech."""
         await self._notify_before_turn_start()
         if self.is_busy:
@@ -896,12 +921,14 @@ class TurnManager:
         turn_id = uuid.uuid4().hex[:10]
         self._active_turn_id = turn_id
         self._last_turn_id = turn_id
+        clean_trigger = (trigger_kind or "voice").strip().lower() or "voice"
         self._active_task = asyncio.create_task(
             self._run_turn(
                 turn_id=turn_id,
                 pcm16=pcm16,
                 sample_rate=sample_rate,
                 user_text=None,
+                trigger_kind_override=clean_trigger if clean_trigger != "voice" else None,
                 carry_text=carry_text,
             )
         )
@@ -1082,14 +1109,14 @@ class TurnManager:
                 and self.vision_geometry.supports_video
                 and isinstance(self.vision_observer, DecisionsVisionObserver)
             ):
-                burst = self.vision_observer.get_ring_frames(max_frames=4)
+                burst = self.vision_observer.get_ring_frames(max_frames=self.video_burst_max_frames)
                 if len(burst) >= 2:
                     pro_video_frames = [
                         DecisionsVisionObserver._safe_align_jpeg(
                             f,
-                            max_tokens=108,
+                            max_tokens=self.video_burst_max_tokens,
                             geometry=self.vision_geometry,
-                            max_edge=384,
+                            max_edge=self.video_burst_max_edge,
                         )
                         for f in burst
                     ]
@@ -1462,6 +1489,18 @@ class TurnManager:
                     }
                     if prosody:
                         tts_kwargs["prosody"] = prosody
+                    if isinstance(self._tts, HTTPTTSClient):
+                        if self._tts_instruct_policy is not None:
+                            _inst_ok, max_inst_chars = self._tts_instruct_policy(model or self.tts_model)
+                            if _inst_ok:
+                                tts_kwargs["max_instruct_chars"] = max_inst_chars
+                        if self._tts_prosody_policy is not None:
+                            _p_ok, _p_axes, p_lo, p_hi, p_cap = self._tts_prosody_policy(
+                                model or self.tts_model
+                            )
+                            if _p_ok:
+                                tts_kwargs["prosody_bounds"] = (p_lo, p_hi)
+                                tts_kwargs["max_prosody_axes"] = p_cap
                     for opt_key in (
                         "language",
                         "temperature",
@@ -2078,6 +2117,10 @@ class TurnManager:
                 pass  # the reply was already recorded before the failure
             elif sent:
                 full_reply = self._interrupted_text(sent, complete=False)
+                if is_proactive:
+                    self.history.append(
+                        {"role": "user", "content": f"[Camera view changed: {proactive_reason}]"}
+                    )
                 self.history.append(
                     {"role": "assistant", "content": f"{_history_prefix()}{full_reply}"}
                 )
@@ -2155,9 +2198,6 @@ class TurnManager:
             msg = self.history[idx]
             for k in self._MEDIA_KEYS:
                 msg.pop(k, None)
-
-    def _clear_history_media(self) -> None:
-        self._prune_history_media(0)
 
     def _attach_image(self, entry: dict[str, Any], image_b64: str) -> None:
         """Attach a camera frame to `entry`, keeping up to `max_retained_media_turns` total media turns."""

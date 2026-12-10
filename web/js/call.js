@@ -137,6 +137,9 @@ export function createCallController({
     camSelect: $("cam-device-select"),
     envHint: $("audio-env-hint"),
     calibrateResult: $("calibrate-result"),
+    welcome: $("call-welcome"),
+    greeting: $("call-greeting"),
+    starterHooksBar: $("starter-hooks-bar"),
   };
   let micMuted = false;
   let micDeviceId = getStored("mic_device_id", "") || "";
@@ -144,6 +147,44 @@ export function createCallController({
   let speakerDeviceId = getStored("speaker_device_id", "") || "";
   let hintTimer = null;
   let levelDecayTimer = null;
+  let calibrating = false;
+  let calibrateResolve = null;
+
+  function renderPersonaWelcome(persona, { hasHistory = false } = {}) {
+    if (!ui.welcome || !ui.greeting || !ui.starterHooksBar) return;
+    const greetingText = persona && typeof persona.greeting === "string" ? persona.greeting.trim() : "";
+    const hooks =
+      persona && Array.isArray(persona.starter_hooks)
+        ? persona.starter_hooks.map((h) => String(h || "").trim()).filter(Boolean).slice(0, 3)
+        : [];
+    if (hasHistory || (!greetingText && hooks.length === 0)) {
+      ui.welcome.classList.add("hidden");
+      ui.greeting.textContent = "";
+      ui.starterHooksBar.innerHTML = "";
+      ui.starterHooksBar.classList.add("hidden");
+      return;
+    }
+    ui.greeting.textContent = greetingText;
+    ui.greeting.classList.toggle("hidden", !greetingText);
+    ui.starterHooksBar.innerHTML = "";
+    hooks.forEach((hook) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "starter-hook-chip";
+      btn.textContent = hook;
+      btn.addEventListener("click", () => {
+        onUserInteracted();
+        ui.welcome.classList.add("hidden");
+        if (pushWebcamFrameFn && performance.now() - lastDetailSentAt > 1200) {
+          pushWebcamFrameFn({ force: true, detail: true });
+        }
+        sendJson({ type: "text_turn", text: hook });
+      });
+      ui.starterHooksBar.appendChild(btn);
+    });
+    ui.starterHooksBar.classList.toggle("hidden", hooks.length === 0);
+    ui.welcome.classList.remove("hidden");
+  }
 
   const ENV_HINTS = {
     speakers:
@@ -479,10 +520,12 @@ export function createCallController({
 
       const handlePcmBuffer = (buf) => {
         if (!micActive) return;
-        if (!pttRecording && audioEnv === "ptt") return;
-        // Fix WS headphone barge-in: only half-duplex gate when NOT wearing headphones
-        if (!pttRecording && audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
-          return;
+        if (!calibrating) {
+          if (!pttRecording && audioEnv === "ptt") return;
+          // Fix WS headphone barge-in: only half-duplex gate when NOT wearing headphones
+          if (!pttRecording && audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
+            return;
+          }
         }
         sendJson({ type: "audio_pcm", pcm16_b64: int16BufferToBase64(buf) });
       };
@@ -502,9 +545,11 @@ export function createCallController({
         const proc = audioCtx.createScriptProcessor(4096, 1, 1);
         proc.onaudioprocess = (e) => {
           if (!micActive) return;
-          if (!pttRecording && audioEnv === "ptt") return;
-          if (!pttRecording && audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
-            return;
+          if (!calibrating) {
+            if (!pttRecording && audioEnv === "ptt") return;
+            if (!pttRecording && audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
+              return;
+            }
           }
           const input = e.inputBuffer.getChannelData(0);
           const pcm16_b64 = downsampleTo16kPcm16(input, audioCtx.sampleRate);
@@ -608,7 +653,7 @@ export function createCallController({
         // Detail captures target exact token budget (e.g. 576x448 or 672x384 for 260 tok)
         // so server prepare_aligned_jpeg_b64 takes its zero-reencode pass-through.
         const maxEdge = wantDetail
-          ? Math.max(getVisionMaxEdge(), 672)
+          ? getVisionMaxEdge()
           : Math.min(getVisionMaxEdge(), geom.classifierMaxEdge);
         const [cw, ch] = snapDimensionsForVision(vw, vh, {
           maxEdge,
@@ -922,11 +967,34 @@ export function createCallController({
         els.calibrateBtn.textContent = "Listening...";
         if (ui.calibrateResult) ui.calibrateResult.textContent = "Listening to the room. Stay quiet for a moment.";
         try {
-          if (micActive) {
+          const waitForRoomCalibrated = () =>
+            new Promise((resolve) => {
+              let settled = false;
+              const finish = (ok) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (calibrateResolve === onDone) calibrateResolve = null;
+                resolve(ok);
+              };
+              const onDone = () => finish(true);
+              calibrateResolve = onDone;
+              const timer = setTimeout(() => {
+                sendJson({ type: "cancel_calibrate_room" });
+                finish(false);
+              }, 4000);
+            });
+
+          if (micActive && !micMuted) {
             // Reuses live WebRTC or AudioWorklet mic stream cleanly (safe for iOS AVAudioSession)
-            sendJson({ type: "start_calibrate_room", duration_ms: 1500 });
-            await new Promise((r) => setTimeout(r, 1700));
+            calibrating = true;
             logEvent("Calibrating room noise floor via live mic stream...");
+            const waitP = waitForRoomCalibrated();
+            sendJson({ type: "start_calibrate_room", duration_ms: 1500 });
+            const ok = await waitP;
+            if (!ok && ui.calibrateResult) {
+              ui.calibrateResult.textContent = "Calibration timed out before room audio arrived. Check your microphone and try again.";
+            }
           } else {
             const tempStream = await getMedia("microphone", { echoCancellation: false, noiseSuppression: false, channelCount: 1 }, micDeviceId);
             const ctx = audioCtrl.ensureAudioContext();
@@ -983,6 +1051,7 @@ export function createCallController({
           if (ui.calibrateResult) ui.calibrateResult.textContent = explainMediaError(err, "microphone");
           logEvent(`Room calibration failed: ${err.message}`);
         } finally {
+          calibrating = false;
           els.calibrateBtn.disabled = false;
           els.calibrateBtn.textContent = origLabel;
         }
@@ -1084,7 +1153,15 @@ export function createCallController({
     hasMicNode: () => !!micNode,
     onMicLevel,
     refreshCallHint: () => updateHint(),
+    renderPersonaWelcome,
+    isWebcamActive: () => !!webcamStream,
+    getVisionMode: () => visionMode,
     onRoomCalibrated: (msg) => {
+      if (calibrateResolve) {
+        const done = calibrateResolve;
+        calibrateResolve = null;
+        done();
+      }
       if (!ui.calibrateResult) return;
       const db = Number(msg && msg.ambient_db);
       const room = !Number.isFinite(db)

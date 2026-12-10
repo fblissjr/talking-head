@@ -58,7 +58,7 @@ class MockAvatarBackend(AvatarBackend):
         self._fps = max(5, target_fps)
         self._jpeg_quality = jpeg_quality
         self._portrait: Image.Image | None = None
-        self._persona_id: str = "teacher"
+        self._persona_id: str = "dirk"
         self._show_inpaint_box: bool = show_inpaint_box
         self._aborted: set[str] = set()
         self._turn_pts_ms: dict[str, float] = {}
@@ -122,7 +122,15 @@ class MockAvatarBackend(AvatarBackend):
                 img = Image.open(io.BytesIO(raw)).convert("RGB")
                 portrait_img = _fit_cover(img, _WIDTH, _HEIGHT)
         else:
-            portrait_img = None
+            cached_portrait = next(
+                (
+                    img
+                    for _k, (cached_pid, img) in reversed(self._poses.items())
+                    if cached_pid == pid and img is not None
+                ),
+                None,
+            )
+            portrait_img = cached_portrait
 
         self._persona_id = pid
         self._portrait = portrait_img

@@ -23,6 +23,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -53,7 +54,7 @@ from talking_head.clients.renderer_client import (
     WebSocketRendererClient,
 )
 from talking_head.clients.stt import create_stt_client
-from talking_head.clients.tts import create_tts_client, sanitize_prosody_weights
+from talking_head.clients.tts import HTTPTTSClient, create_tts_client, sanitize_prosody_weights
 from talking_head.config import AppConfig, StorageConfig, load_config
 from talking_head.db import BlobStore, ConflictError, Database, NotFoundError, Repository
 from talking_head.db.bundles import (
@@ -86,11 +87,12 @@ from talking_head.orchestrator.decisions_vision import (
 from talking_head.orchestrator.dreamer import DreamBusyError, MemoryDreamer
 from talking_head.orchestrator.guided_creator import (
     build_guided_question_messages,
+    parse_axis_weights,
     parse_guided_question,
     parse_guided_synthesis,
 )
 from talking_head.orchestrator.turn_manager import TurnManager
-from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
+from talking_head.orchestrator.vision_observer import VISION_MODES
 from talking_head.orchestrator.vad import (
     SileroVADOnnx,
     TurnEndpointDetector,
@@ -175,6 +177,7 @@ class CharacterCreateRequest(BaseModel):
     greeting: str = ""
     slug: str | None = None
     tags: list[str] = Field(default_factory=list)
+    memory_enabled: bool = True
     voice_mode: str = "custom_voice"
     voice_id: str = "default"
     tts_instruct: str = ""
@@ -194,6 +197,7 @@ class CharacterCreateRequest(BaseModel):
     dynamic_emotion_instruct: bool | None = None
     starter_hooks: list[str] = Field(default_factory=list)
     raw_idea_text: str = ""
+    input_kind: str = "manual"
     input_extras: dict[str, Any] | None = None
     guided_session_id: str | None = None
     change_note: str = "Created in Workshop"
@@ -335,6 +339,7 @@ class AuditionRequest(BaseModel):
     voice_mode: str | None = None
     voice_id: str | None = None
     tts_instruct: str | None = None
+    tts_prosody: dict[str, float] | None = None
     speech_speed: float | None = None
     speech_pitch_semitones: float | None = None
     voice_fx_preset: str | None = None
@@ -586,6 +591,7 @@ def create_orchestrator_app(
                 device=config.vision.embedding_device,
                 prompt_name=config.vision.embedding_prompt_name,
                 dimensions=config.vision.embedding_dimensions,
+                min_free_vram_mb=config.vision.classifier_min_free_vram_mb,
             )
             if isinstance(llm, HeylookMessagesClient):
                 ane_emb = HeylookAneEmbeddingAdapter(
@@ -940,6 +946,16 @@ def create_orchestrator_app(
             )
         return VisionGeometry()
 
+    def _fallback_prompt_speakers(live_speakers: list[str]) -> list[str]:
+        if live_speakers:
+            return list(live_speakers)
+        cfg_voice = (config.tts.voice or "").strip()
+        if cfg_voice and cfg_voice.lower() != "default":
+            return [cfg_voice]
+        if config.tts.backend == "mock" or config.heylook.backend == "mock":
+            return list(KNOWN_TTS_SPEAKER_HINTS.keys())
+        return []
+
     def _cached_mirror_summary(
         portrait_sha: str | None, *, model_id: str | None = None
     ) -> str:
@@ -999,6 +1015,7 @@ def create_orchestrator_app(
             max_tokens=config.vision.avatar_portrait_max_tokens,
             patch_align_px=geom.patch_align_px,
             min_pixels=geom.min_pixels,
+            max_pixels=geom.max_pixels,
             quality=85,
         )
 
@@ -1803,6 +1820,7 @@ def create_orchestrator_app(
             offer_type=req.type,
             bridge=bridge,
             on_mic_pcm16=on_mic_pcm16,
+            ice_servers=config.orchestrator.ice_servers,
             on_connected=_on_connected,
             on_disconnected=_on_disconnected,
         )
@@ -2129,8 +2147,17 @@ def create_orchestrator_app(
     @app.post("/api/characters")
     async def create_character(request: Request, req: CharacterCreateRequest) -> dict[str, Any]:
         caller = _request_profile(request)
+        if req.heylook_preset_id or req.heylook_preset_name:
+            if app_presets.is_reserved_preset(
+                preset_id=req.heylook_preset_id,
+                name=req.heylook_preset_name,
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="System presets cannot be linked to characters.",
+                )
         char_id = uuid.uuid4().hex[:12]
-        provisional_slug = re.sub(r"[^a-z0-9]+", "-", (req.slug or req.name).lower()).strip("-") or "character"
+        provisional_slug = re.sub(r"[^a-z0-9_-]+", "-", (req.slug or req.name).lower()).strip("-_") or "character"
         requested_voice: dict[str, Any] = {"voice_mode": req.voice_mode, "voice_id": req.voice_id}
         if req.voice_ref_sha256:
             requested_voice["voice_ref_sha256"] = req.voice_ref_sha256
@@ -2140,7 +2167,7 @@ def create_orchestrator_app(
             requested=requested_voice,
             caller=caller,
         )
-        portrait_sha: str | None = req.primary_portrait_sha256
+        portrait_sha: str | None = (req.primary_portrait_sha256 or "").strip() or None
         if req.portrait_b64:
             try:
                 raw, mime = _decode_data_url(req.portrait_b64)
@@ -2150,6 +2177,11 @@ def create_orchestrator_app(
             portrait_sha = blobs.put_bytes(
                 raw, kind="portrait", mime_type=mime, ext=_ext_for_mime(mime)
             )
+        elif portrait_sha and blobs.get_metadata(portrait_sha) is None:
+            raise HTTPException(status_code=400, detail=f"Unknown portrait blob: {portrait_sha}")
+        full_frame_sha: str | None = (req.full_frame_sha256 or "").strip() or None
+        if full_frame_sha and blobs.get_metadata(full_frame_sha) is None:
+            raise HTTPException(status_code=400, detail=f"Unknown full-frame blob: {full_frame_sha}")
         init_extras: dict[str, Any] = {}
         if req.dumb_mode:
             init_extras["dumb_mode"] = True
@@ -2177,6 +2209,11 @@ def create_orchestrator_app(
         merged_input_extras = dict(req.input_extras or {})
         if req.guided_session_id and req.guided_session_id.strip():
             merged_input_extras["guided_session_id"] = req.guided_session_id.strip()
+        eff_input_kind = (
+            req.input_kind
+            if req.input_kind in ("manual", "text", "photo", "video", "audio", "mixed", "toml_import")
+            else "manual"
+        )
         created = repo.create_character(
             name=req.name,
             system_prompt=req.system_prompt,
@@ -2185,6 +2222,7 @@ def create_orchestrator_app(
             greeting=req.greeting,
             slug=req.slug,
             tags=req.tags,
+            memory_enabled=req.memory_enabled,
             voice_mode=voice_fields["voice_mode"],
             voice_id=voice_fields["voice_id"],
             tts_instruct=req.tts_instruct,
@@ -2197,6 +2235,7 @@ def create_orchestrator_app(
             engine_overrides=init_engine_overrides,
             starter_hooks=req.starter_hooks,
             extras=init_extras,
+            input_kind=eff_input_kind,
             input_extras=merged_input_extras,
             raw_idea_text=req.raw_idea_text,
             change_note=req.change_note,
@@ -2214,8 +2253,8 @@ def create_orchestrator_app(
         if ver_id:
             if portrait_sha and req.portrait_crop:
                 repo.upsert_character_pose(ver_id, "default", portrait_sha, crop=req.portrait_crop, sort_order=0)
-            if req.full_frame_sha256:
-                repo.upsert_character_pose(ver_id, "full_frame", req.full_frame_sha256, sort_order=1)
+            if full_frame_sha:
+                repo.upsert_character_pose(ver_id, "full_frame", full_frame_sha, sort_order=1)
         out = repo.get_character(created["id"], profile_id=str(caller["id"])) or created
         out["voice_notice"] = voice_notice
         return out
@@ -2345,7 +2384,7 @@ def create_orchestrator_app(
     @app.get("/api/heylook/system-presets")
     async def get_system_presets(request: Request) -> dict[str, Any]:
         return {
-            "available": isinstance(llm, HeylookMessagesClient),
+            "available": bool(app_presets.available),
             "can_reload": _is_admin_profile(_request_profile(request)),
             "presets": app_presets.status_list(),
             "last_error": app_presets.last_error,
@@ -2362,7 +2401,7 @@ def create_orchestrator_app(
             timeout_seconds=5.0,
         )
         return {
-            "available": isinstance(llm, HeylookMessagesClient),
+            "available": bool(app_presets.available),
             "can_reload": True,
             "presets": app_presets.status_list(),
             "last_error": app_presets.last_error,
@@ -2373,14 +2412,13 @@ def create_orchestrator_app(
         character_id: str,
         request: Request,
         check_preset: bool = False,
-        sync_preset: bool = False,
     ) -> dict[str, Any]:
         caller_prof = _request_profile(request)
         caller_pid = str(caller_prof["id"])
         char = repo.get_character(character_id, profile_id=caller_pid)
         if char is None:
             raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
-        if check_preset or sync_preset:
+        if check_preset:
             can_sync = (not char.get("is_builtin")) or _is_admin_profile(caller_prof)
             if char.get("heylook_preset_id") or char.get("heylook_preset_name"):
                 _, sync_info = await _inspect_linked_preset_for_character(
@@ -2635,6 +2673,11 @@ def create_orchestrator_app(
             prev_llm_ov = dict((existing_ver.get("engine_overrides") or {}).get("llm") or {})
             prev_llm_ov["temperature"] = round(max(0.0, min(2.0, float(req.llm_temperature))), 2)
             engine_ov_patch["llm"] = prev_llm_ov
+        elif "llm_temperature" in req.model_fields_set:
+            prev_llm_ov = dict((existing_ver.get("engine_overrides") or {}).get("llm") or {})
+            if "temperature" in prev_llm_ov:
+                prev_llm_ov.pop("temperature", None)
+                engine_ov_patch["llm"] = prev_llm_ov if prev_llm_ov else None
         if engine_ov_patch:
             updates["engine_overrides"] = engine_ov_patch
         prev_prompt = str(existing_ver.get("system_prompt") or "")
@@ -2656,6 +2699,14 @@ def create_orchestrator_app(
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
             updates["primary_portrait_sha256"] = blobs.put_bytes(
                 raw, kind="portrait", mime_type=mime, ext=_ext_for_mime(mime)
+            )
+        elif req.primary_portrait_sha256 and blobs.get_metadata(req.primary_portrait_sha256) is None:
+            raise HTTPException(
+                status_code=400, detail=f"Unknown portrait blob: {req.primary_portrait_sha256}"
+            )
+        if req.full_frame_sha256 and blobs.get_metadata(req.full_frame_sha256) is None:
+            raise HTTPException(
+                status_code=400, detail=f"Unknown full-frame blob: {req.full_frame_sha256}"
             )
         try:
             updated = repo.patch_character(
@@ -3383,10 +3434,12 @@ def create_orchestrator_app(
         effective_mode: Literal["draft", "edit"] = (
             "edit" if (req.mode == "edit" and isinstance(req.current_character, dict)) else "draft"
         )
-        _tts_model, live_speakers, _verified = await _tts_voices_for_mode("custom_voice")
-        prompt_speakers = live_speakers if live_speakers else list(KNOWN_TTS_SPEAKER_HINTS.keys())
+        tts_mid, live_speakers, _verified = await _tts_voices_for_mode("custom_voice")
+        prompt_speakers = _fallback_prompt_speakers(live_speakers)
 
         active_mid = _active_llm_model_id()
+        _p_ok, prosody_axes, p_lo, p_hi, p_cap = _tts_prosody_policy(tts_mid or config.tts.model or None)
+        _s_ok, steering_axes, s_lo, s_hi = _llm_steering_policy(active_mid)
         aligned_portrait_b64: str | None = None
         if (req.portrait_b64 or req.portrait_sha256) and _supports_vision_model(active_mid):
             try:
@@ -3398,6 +3451,7 @@ def create_orchestrator_app(
                         max_tokens=config.vision.avatar_portrait_max_tokens,
                         patch_align_px=geom.patch_align_px,
                         min_pixels=geom.min_pixels,
+                        max_pixels=geom.max_pixels,
                         quality=85,
                     )
             except Exception as exc:
@@ -3411,6 +3465,8 @@ def create_orchestrator_app(
                 available_speakers=prompt_speakers,
                 speech_sample=req.transcript,
                 has_portrait=bool(aligned_portrait_b64),
+                prosody_axes=prosody_axes,
+                steering_axes=steering_axes,
             )
             preset_key = "character_edit"
             preset_label = "Talking Head System: Character Edit"
@@ -3422,6 +3478,8 @@ def create_orchestrator_app(
                 speech_sample=req.transcript,
                 available_speakers=prompt_speakers,
                 has_portrait=bool(aligned_portrait_b64),
+                prosody_axes=prosody_axes,
+                steering_axes=steering_axes,
             )
             preset_key = "character_draft"
             preset_label = "Talking Head System: Character Draft"
@@ -3450,7 +3508,7 @@ def create_orchestrator_app(
             system_prompt=draft_system,
             messages=[{"role": "user", "content": draft_prompt}],
             image_b64=aligned_portrait_b64,
-            model=config.heylook.model or None,
+            model=active_mid or config.heylook.model or None,
             request_id=f"th-draft-{uuid.uuid4().hex[:8]}",
             **draft_stream_kwargs,
         ):
@@ -3460,17 +3518,23 @@ def create_orchestrator_app(
         parsed = parse_cocreator_tags(raw_text, partial=(effective_mode == "edit"))
 
         cleaned: dict[str, Any] = {}
-        for k in ("name", "tagline", "badge", "greeting", "tts_instruct", "system_prompt"):
+        for k in (
+            "name",
+            "tagline",
+            "badge",
+            "greeting",
+            "tts_instruct",
+            "system_prompt",
+            "appearance_summary",
+            "voice_design_description",
+        ):
             val = str(parsed.get(k) or "").strip()
             if val:
                 cleaned[k] = val
 
         raw_voice = str(parsed.get("voice") or "").strip()
         if raw_voice:
-            allowed_map = {
-                v.lower(): v
-                for v in (live_speakers if live_speakers else KNOWN_TTS_SPEAKER_HINTS.keys())
-            }
+            allowed_map = {v.lower(): v for v in prompt_speakers}
             if raw_voice.lower() == "default":
                 cleaned["voice"] = "default"
             elif raw_voice.lower() in allowed_map:
@@ -3505,6 +3569,74 @@ def create_orchestrator_app(
             cleaned["dumb_mode"] = True
         elif raw_dumb in ("false", "no", "0"):
             cleaned["dumb_mode"] = False
+
+        raw_show = str(parsed.get("show_own_portrait") or "").strip().lower()
+        if raw_show in ("true", "yes", "1"):
+            cleaned["show_own_portrait"] = True
+        elif raw_show in ("false", "no", "0"):
+            cleaned["show_own_portrait"] = False
+
+        raw_dyn = str(parsed.get("dynamic_emotion_instruct") or "").strip().lower()
+        if raw_dyn in ("true", "yes", "1"):
+            cleaned["dynamic_emotion_instruct"] = True
+        elif raw_dyn in ("false", "no", "0"):
+            cleaned["dynamic_emotion_instruct"] = False
+
+        raw_temp = str(parsed.get("llm_temperature") or "").strip()
+        if raw_temp:
+            try:
+                temp_f = float(raw_temp)
+                if math.isfinite(temp_f):
+                    cleaned["llm_temperature"] = round(max(0.0, min(2.0, temp_f)), 2)
+            except ValueError:
+                pass
+
+        if "tts_prosody" in parsed:
+            raw_pros = parse_axis_weights(parsed["tts_prosody"])
+            if prosody_axes:
+                cleaned["tts_prosody"] = sanitize_prosody_weights(
+                    raw_pros,
+                    allowed_axes=prosody_axes,
+                    weight_min=p_lo,
+                    weight_max=p_hi,
+                    max_axes=p_cap,
+                )
+
+        if "llm_steering" in parsed:
+            raw_steer = parse_axis_weights(parsed["llm_steering"])
+            if steering_axes:
+                cleaned["llm_steering"] = sanitize_steering_weights(
+                    raw_steer,
+                    allowed_axes=steering_axes,
+                    weight_min=s_lo,
+                    weight_max=s_hi,
+                )
+
+        if "tags" in parsed:
+            draft_tags: list[str] = []
+            seen_tags: set[str] = set()
+            for part in re.split(r"[,;\n]+", parsed["tags"]):
+                slug_t = re.sub(r"[^a-z0-9_-]+", "-", part.strip().lower()).strip("-_")
+                if slug_t and slug_t not in seen_tags:
+                    seen_tags.add(slug_t)
+                    draft_tags.append(slug_t[:24])
+                    if len(draft_tags) >= 6:
+                        break
+            if draft_tags:
+                cleaned["tags"] = draft_tags
+
+        if "starter_hooks" in parsed:
+            hooks_out: list[str] = []
+            seen_h: set[str] = set()
+            for line in parsed["starter_hooks"].splitlines():
+                h_clean = re.sub(r"^\s*(?:[-*]|\d+[.)\]])\s*", "", line).strip().strip('"')
+                if len(h_clean) >= 4 and h_clean.lower() not in seen_h:
+                    seen_h.add(h_clean.lower())
+                    hooks_out.append(h_clean[:140])
+                    if len(hooks_out) >= 3:
+                        break
+            if hooks_out:
+                cleaned["starter_hooks"] = hooks_out
 
         summary = str(parsed.get("summary") or "").strip()
         return {
@@ -3544,12 +3676,20 @@ def create_orchestrator_app(
                 max_tokens=config.vision.avatar_portrait_max_tokens,
                 patch_align_px=geom.patch_align_px,
                 min_pixels=geom.min_pixels,
+                max_pixels=geom.max_pixels,
                 quality=85,
             )
             return aligned_b64, sha, raw_bytes
         except Exception as exc:
             logger.debug("Guided creator portrait alignment skipped: %s", exc)
             return None, sha, raw_bytes
+
+    def _require_guided_session_access(request: Request, session: dict[str, Any]) -> dict[str, Any]:
+        caller = _request_profile(request)
+        if config.auth.mode == "trusted_proxy" and not _is_admin_profile(caller):
+            if str(session.get("profile_id") or "") != str(caller["id"]):
+                raise HTTPException(status_code=403, detail="Cannot access another caller's guided session")
+        return caller
 
     async def _run_guided_question_turn(
         *,
@@ -3593,16 +3733,23 @@ def create_orchestrator_app(
             aligned_portrait_b64=aligned_portrait_b64,
             max_questions=int(session.get("max_questions") or 4),
         )
+        active_mid = _active_llm_model_id(session.get("model_id"))
         chunks: list[str] = []
-        async for ev in llm.stream_turn(
-            system_prompt=q_system,
-            messages=messages,
-            model=config.heylook.model or None,
-            request_id=f"th-guided-q-{uuid.uuid4().hex[:8]}",
-            **q_kwargs,
-        ):
-            if ev.kind == "text" and ev.text:
-                chunks.append(ev.text)
+        try:
+            async for ev in llm.stream_turn(
+                system_prompt=q_system,
+                messages=messages,
+                model=active_mid or config.heylook.model or None,
+                request_id=f"th-guided-q-{uuid.uuid4().hex[:8]}",
+                **q_kwargs,
+            ):
+                if ev.kind == "text" and ev.text:
+                    chunks.append(ev.text)
+        except HeylookHTTPStatusError as exc:
+            status = 503 if exc.status_code == 503 else 502
+            raise HTTPException(status_code=status, detail=f"heylook guided question error: {exc}") from exc
+        except (httpx.HTTPError, RuntimeError) as exc:
+            raise HTTPException(status_code=502, detail=f"heylook guided question failed: {exc}") from exc
         raw_text = "".join(chunks).strip()
         covered = [
             str(q.get("dimension") or "")
@@ -3625,12 +3772,14 @@ def create_orchestrator_app(
         request: Request, req: GuidedStartRequest
     ) -> dict[str, Any]:
         caller = _request_profile(request)
+        resolved_target_id: str | None = None
         if req.target_character_id:
             target = repo.get_character(req.target_character_id)
             if target is None:
                 raise HTTPException(status_code=404, detail=f"Character not found: {req.target_character_id}")
             if target.get("is_builtin"):
                 _require_admin(request, "Built-in characters can only be edited by admins")
+            resolved_target_id = str(target["id"])
 
         has_any_seed = bool(
             req.idea.strip()
@@ -3652,12 +3801,12 @@ def create_orchestrator_app(
         )
         vc = await voice_catalog()
         live_speakers = list((vc.get("builtin") or {}).get("voices") or [])
-        prompt_speakers = live_speakers if live_speakers else list(KNOWN_TTS_SPEAKER_HINTS.keys())
+        prompt_speakers = _fallback_prompt_speakers(live_speakers)
         voice_design_avail = bool((vc.get("design") or {}).get("available"))
 
         session = repo.create_guided_session(
             profile_id=str(caller["id"]),
-            target_character_id=req.target_character_id,
+            target_character_id=resolved_target_id,
             seed_idea=req.idea.strip(),
             name_hint=req.name_hint.strip(),
             portrait_sha256=portrait_sha,
@@ -3667,7 +3816,7 @@ def create_orchestrator_app(
             voice_transcript=req.voice_transcript.strip(),
             use_voice_clip=bool(req.use_voice_clip),
             max_questions=max(1, min(6, int(req.max_questions or 4))),
-            model_id=active_mid or ("mock" if config.heylook.backend == "mock" else None),
+            model_id=active_mid or ("mock-mlx-qwen3-vl-8b" if config.heylook.backend == "mock" else None),
         )
 
         parsed_q = await _run_guided_question_turn(
@@ -3704,11 +3853,12 @@ def create_orchestrator_app(
 
     @app.post("/api/workshop/guided/{session_id}/answer")
     async def answer_guided_character(
-        session_id: str, req: GuidedAnswerRequest
+        request: Request, session_id: str, req: GuidedAnswerRequest
     ) -> dict[str, Any]:
         session = repo.get_guided_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail=f"Guided session not found: {session_id}")
+        _require_guided_session_access(request, session)
         clean_ans = req.answer.strip()
         if not clean_ans:
             raise HTTPException(status_code=400, detail="Answer must not be empty")
@@ -3750,7 +3900,7 @@ def create_orchestrator_app(
         )
         vc = await voice_catalog()
         live_speakers = list((vc.get("builtin") or {}).get("voices") or [])
-        prompt_speakers = live_speakers if live_speakers else list(KNOWN_TTS_SPEAKER_HINTS.keys())
+        prompt_speakers = _fallback_prompt_speakers(live_speakers)
         voice_design_avail = bool((vc.get("design") or {}).get("available"))
 
         next_step = len(answered) + 1
@@ -3795,10 +3945,11 @@ def create_orchestrator_app(
         }
 
     @app.post("/api/workshop/guided/{session_id}/back")
-    async def back_guided_character(session_id: str) -> dict[str, Any]:
+    async def back_guided_character(request: Request, session_id: str) -> dict[str, Any]:
         session = repo.get_guided_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail=f"Guided session not found: {session_id}")
+        _require_guided_session_access(request, session)
         qa_list = list(session.get("qa") or [])
         if qa_list and not str(qa_list[-1].get("answer") or "").strip():
             qa_list.pop()
@@ -3843,17 +3994,21 @@ def create_orchestrator_app(
     ) -> dict[str, Any]:
         caller = _request_profile(request)
         session: dict[str, Any] | None = None
+        resolved_target_id: str | None = None
+        if req.target_character_id:
+            target = repo.get_character(req.target_character_id)
+            if target is None:
+                raise HTTPException(status_code=404, detail=f"Character not found: {req.target_character_id}")
+            if target.get("is_builtin"):
+                _require_admin(request, "Built-in characters can only be edited by admins")
+            resolved_target_id = str(target["id"])
+
         if req.session_id and req.session_id.strip():
             session = repo.get_guided_session(req.session_id.strip())
             if session is None:
                 raise HTTPException(status_code=404, detail=f"Guided session not found: {req.session_id}")
+            _require_guided_session_access(request, session)
         else:
-            if req.target_character_id:
-                target = repo.get_character(req.target_character_id)
-                if target is None:
-                    raise HTTPException(status_code=404, detail=f"Character not found: {req.target_character_id}")
-                if target.get("is_builtin"):
-                    _require_admin(request, "Built-in characters can only be edited by admins")
             has_any_seed = bool(
                 req.idea.strip()
                 or req.name_hint.strip()
@@ -3869,9 +4024,11 @@ def create_orchestrator_app(
                 )
 
         active_mid = _active_llm_model_id(session.get("model_id") if session else None)
-        eff_portrait_b64 = req.portrait_b64 if session is None else None
+        eff_portrait_b64 = req.portrait_b64
         eff_portrait_sha = (
-            session.get("portrait_sha256") if session is not None else req.portrait_sha256
+            req.portrait_sha256
+            if (req.portrait_b64 or req.portrait_sha256)
+            else (session.get("portrait_sha256") if session is not None else None)
         )
         aligned_portrait_b64, resolved_portrait_sha, raw_portrait_bytes = await _align_portrait_for_vlm(
             eff_portrait_b64, eff_portrait_sha, active_mid
@@ -3880,7 +4037,7 @@ def create_orchestrator_app(
         if session is None:
             session = repo.create_guided_session(
                 profile_id=str(caller["id"]),
-                target_character_id=req.target_character_id,
+                target_character_id=resolved_target_id,
                 seed_idea=req.idea.strip(),
                 name_hint=req.name_hint.strip(),
                 portrait_sha256=resolved_portrait_sha,
@@ -3889,13 +4046,30 @@ def create_orchestrator_app(
                 voice_ref_sha256=(req.voice_ref_sha256 or "").strip() or None,
                 voice_transcript=req.voice_transcript.strip(),
                 use_voice_clip=bool(req.use_voice_clip),
-                model_id=active_mid or ("mock" if config.heylook.backend == "mock" else None),
+                model_id=active_mid or ("mock-mlx-qwen3-vl-8b" if config.heylook.backend == "mock" else None),
             )
+        else:
+            sess_patch: dict[str, Any] = {}
+            if resolved_target_id is not None:
+                sess_patch["target_character_id"] = resolved_target_id
+            if req.portrait_b64 or req.portrait_sha256:
+                sess_patch["portrait_sha256"] = resolved_portrait_sha
+            if req.full_frame_sha256:
+                sess_patch["full_frame_sha256"] = req.full_frame_sha256.strip()
+            if req.portrait_crop:
+                sess_patch["portrait_crop"] = req.portrait_crop
+            if req.voice_ref_sha256:
+                sess_patch["voice_ref_sha256"] = req.voice_ref_sha256.strip()
+                sess_patch["use_voice_clip"] = bool(req.use_voice_clip)
+            if req.voice_transcript.strip():
+                sess_patch["voice_transcript"] = req.voice_transcript.strip()
+            if sess_patch:
+                session = repo.update_guided_session(session["id"], **sess_patch) or session
 
         vc = await voice_catalog()
         builtin_info = vc.get("builtin") or {}
         live_speakers = list(builtin_info.get("voices") or [])
-        prompt_speakers = live_speakers if live_speakers else list(KNOWN_TTS_SPEAKER_HINTS.keys())
+        prompt_speakers = _fallback_prompt_speakers(live_speakers)
         voice_clone_avail = bool((vc.get("clone") or {}).get("available"))
         voice_design_avail = bool((vc.get("design") or {}).get("available"))
         tts_mid = str(builtin_info.get("model") or config.tts.model or "").strip() or None
@@ -3938,16 +4112,22 @@ def create_orchestrator_app(
             skipped_early=bool(req.skipped_early),
         )
         chunks: list[str] = []
-        async for ev in llm.stream_turn(
-            system_prompt=syn_system,
-            messages=[{"role": "user", "content": syn_prompt}],
-            image_b64=aligned_portrait_b64,
-            model=config.heylook.model or None,
-            request_id=f"th-guided-syn-{uuid.uuid4().hex[:8]}",
-            **syn_kwargs,
-        ):
-            if ev.kind == "text" and ev.text:
-                chunks.append(ev.text)
+        try:
+            async for ev in llm.stream_turn(
+                system_prompt=syn_system,
+                messages=[{"role": "user", "content": syn_prompt}],
+                image_b64=aligned_portrait_b64,
+                model=active_mid or config.heylook.model or None,
+                request_id=f"th-guided-syn-{uuid.uuid4().hex[:8]}",
+                **syn_kwargs,
+            ):
+                if ev.kind == "text" and ev.text:
+                    chunks.append(ev.text)
+        except HeylookHTTPStatusError as exc:
+            status = 503 if exc.status_code == 503 else 502
+            raise HTTPException(status_code=status, detail=f"heylook guided synthesis error: {exc}") from exc
+        except (httpx.HTTPError, RuntimeError) as exc:
+            raise HTTPException(status_code=502, detail=f"heylook guided synthesis failed: {exc}") from exc
         raw_text = "".join(chunks).strip()
 
         mirror_fallback = ""
@@ -3987,7 +4167,7 @@ def create_orchestrator_app(
             session["id"],
             draft=draft,
             status="synthesized",
-            model_id=active_mid or ("mock" if config.heylook.backend == "mock" else None),
+            model_id=active_mid or ("mock-mlx-qwen3-vl-8b" if config.heylook.backend == "mock" else None),
         )
         p_sha = session.get("portrait_sha256")
         v_sha = session.get("voice_ref_sha256")
@@ -4011,10 +4191,11 @@ def create_orchestrator_app(
         }
 
     @app.get("/api/workshop/guided/{session_id}")
-    async def get_guided_character(session_id: str) -> dict[str, Any]:
+    async def get_guided_character(request: Request, session_id: str) -> dict[str, Any]:
         session = repo.get_guided_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail=f"Guided session not found: {session_id}")
+        _require_guided_session_access(request, session)
         return session
 
     @app.post("/api/characters/{character_id}/audition")
@@ -4026,7 +4207,12 @@ def create_orchestrator_app(
         if persona is None:
             raise HTTPException(status_code=404, detail=f"No active version for {character_id}")
 
-        eff_voice_mode = "custom_voice" if req.voice_mode == "custom_voice" else persona.voice_mode
+        if req.voice_mode is not None and req.voice_mode not in ("custom_voice", "cloned_voice"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported voice_mode for audition: {req.voice_mode!r}",
+            )
+        eff_voice_mode = req.voice_mode if req.voice_mode in ("custom_voice", "cloned_voice") else persona.voice_mode
         if eff_voice_mode == "custom_voice":
             target_tts = await _resolve_tts_model_for_mode("custom_voice")
             raw_voice = (
@@ -4062,14 +4248,26 @@ def create_orchestrator_app(
             except Exception:
                 pass
         supported_instruct, max_instruct_chars = _tts_instruct_policy(eff_tts_model)
+        p_ok, p_axes, p_lo, p_hi, p_cap = _tts_prosody_policy(eff_tts_model)
+        raw_prosody = req.tts_prosody if req.tts_prosody is not None else getattr(persona, "tts_prosody", {})
+        eff_prosody: dict[str, float] = {}
+        if p_ok and raw_prosody:
+            eff_prosody = sanitize_prosody_weights(
+                raw_prosody,
+                allowed_axes=p_axes if p_axes else None,
+                weight_min=p_lo,
+                weight_max=p_hi,
+                max_axes=p_cap,
+            )
         raw_instruct = (
             req.tts_instruct.strip()
             if req.tts_instruct is not None
             else (persona.tts_instruct or "").strip()
         )
+        opposing_prosody = any(float(eff_prosody.get(ax, 0.0)) >= 0.5 for ax in ("whisper", "stern", "sigh"))
         eff_instruct = (
             raw_instruct[: max(1, max_instruct_chars)]
-            if (supported_instruct and raw_instruct)
+            if (supported_instruct and raw_instruct and not opposing_prosody)
             else ""
         )
 
@@ -4085,6 +4283,14 @@ def create_orchestrator_app(
             "instruct": eff_instruct,
             "request_id": f"th-aud-{uuid.uuid4().hex[:8]}",
         }
+        if eff_prosody:
+            tts_kwargs["prosody"] = eff_prosody
+        if isinstance(clients["tts"], HTTPTTSClient):
+            if supported_instruct:
+                tts_kwargs["max_instruct_chars"] = max_instruct_chars
+            if p_ok:
+                tts_kwargs["prosody_bounds"] = (p_lo, p_hi)
+                tts_kwargs["max_prosody_axes"] = p_cap
         for k in ("language", "temperature", "top_p", "repetition_penalty", "streaming_interval"):
             if k in persona.tts_overrides and persona.tts_overrides[k] is not None:
                 tts_kwargs[k] = persona.tts_overrides[k]
@@ -4166,6 +4372,8 @@ def create_orchestrator_app(
         character_id: str, request: Request, req: MemoryCreateRequest
     ) -> dict[str, Any]:
         target_profile = _scoped_profile_id(request, req.profile_id)
+        if repo.get_profile(target_profile) is None:
+            raise HTTPException(status_code=404, detail=f"Profile not found: {target_profile}")
         try:
             return repo.add_memory(
                 character_id,
@@ -4206,6 +4414,8 @@ def create_orchestrator_app(
         character_id: str, request: Request, req: DreamRequest | None = None
     ) -> dict[str, Any]:
         target_profile = _scoped_profile_id(request, req.profile_id if req else None)
+        if repo.get_profile(target_profile) is None:
+            raise HTTPException(status_code=404, detail=f"Profile not found: {target_profile}")
         try:
             return await dreamer.dream(character_id, profile_id=target_profile, job_type="manual")
         except NotFoundError as exc:
@@ -4404,7 +4614,12 @@ def create_orchestrator_app(
             rows = repo.list_memories(str(char_id), profile_id=str(profile["id"]), active_only=True)
             return [str(r["fact_text"]) for r in rows[:12] if str(r.get("fact_text") or "").strip()]
 
-        vision_observer = DecisionsVisionObserver(shared_vision_embedder)
+        vision_observer = DecisionsVisionObserver(
+            shared_vision_embedder,
+            video_burst_max_frames=config.vision.video_burst_max_frames,
+            video_burst_max_tokens=config.vision.video_burst_max_tokens,
+            video_burst_max_edge=config.vision.video_burst_max_edge,
+        )
         init_geom = _active_vision_geometry()
         manager = TurnManager(
             llm=llm,
@@ -4455,6 +4670,9 @@ def create_orchestrator_app(
             speculative_warm_on_stt=config.vision.speculative_warm_on_stt,
             allow_video_bursts=config.vision.allow_video_bursts,
             video_burst_fps=config.vision.video_burst_fps,
+            video_burst_max_frames=config.vision.video_burst_max_frames,
+            video_burst_max_tokens=config.vision.video_burst_max_tokens,
+            video_burst_max_edge=config.vision.video_burst_max_edge,
             max_retained_media_turns=config.vision.max_retained_media_turns,
         )
         session_vision_max_edge = config.orchestrator.vision_max_edge
@@ -4473,13 +4691,16 @@ def create_orchestrator_app(
                 raw_p = getattr(persona_obj, "tts_prosody", None)
                 if isinstance(raw_p, dict) and raw_p:
                     _p_ok, p_axes, p_lo, p_hi, p_cap = _tts_prosody_policy(manager.tts_model)
-                    manager.tts_prosody = sanitize_prosody_weights(
-                        raw_p,
-                        allowed_axes=p_axes if p_axes else None,
-                        weight_min=p_lo,
-                        weight_max=p_hi,
-                        max_axes=p_cap,
-                    )
+                    if isinstance(llm, HeylookMessagesClient) and (not _p_ok or not p_axes):
+                        manager.tts_prosody = {}
+                    else:
+                        manager.tts_prosody = sanitize_prosody_weights(
+                            raw_p,
+                            allowed_axes=p_axes if p_axes else None,
+                            weight_min=p_lo,
+                            weight_max=p_hi,
+                            max_axes=p_cap,
+                        )
                 else:
                     manager.tts_prosody = {}
             if "llm_steering" not in keys:
@@ -4621,7 +4842,7 @@ def create_orchestrator_app(
             manager.tts_voice = eff_voice
             manager.set_persona(next_persona)
             manager.dumb_mode = bool(next_persona.dumb_mode or session_dumb_override)
-            _apply_persona_live_controls(next_persona)
+            _apply_persona_live_controls(next_persona, reset_dynamic_default=True)
             session_state["character_version_id"] = char_row["active_version_id"]
             repo.update_session(
                 session_id,
@@ -4664,7 +4885,10 @@ def create_orchestrator_app(
         sil_runner = SileroVADOnnx(sil_sess, sample_rate=16000) if sil_sess is not None else None
         st_runner = shared_vad.get("smart_turn")
         vad = TurnEndpointDetector(vad_cfg, silero_runner=sil_runner, smart_turn_runner=st_runner)
-        bridge = MediaSyncBridge(target_fps=config.renderer.target_fps)
+        bridge = MediaSyncBridge(
+            target_fps=config.renderer.target_fps,
+            default_sample_rate=config.tts.sample_rate,
+        )
         ptt_active = False
         ptt_buf = bytearray()
         max_ptt_bytes = 16000 * 2 * 60
@@ -4721,6 +4945,7 @@ def create_orchestrator_app(
                     obs.reflex_pose_hint
                     and not manager.is_busy
                     and not manager.is_speaking_playback()
+                    and (banter_task is None or banter_task.done())
                     and session_state.get("character_id")
                     and not session_state.get("custom_portrait_b64")
                 ):
@@ -4999,19 +5224,27 @@ def create_orchestrator_app(
                         if target_tts:
                             manager.tts_model = target_tts
                         manager.tts_voice = eff_voice
-                        manager.set_persona(persona_obj.model_copy(update={"voice": eff_voice}))
+                        eff_persona = persona_obj.model_copy(update={"voice": eff_voice})
+                        manager.set_persona(eff_persona)
+                        manager.dumb_mode = bool(eff_persona.dumb_mode or session_dumb_override)
+                        _apply_persona_live_controls(eff_persona, reset_dynamic_default=True)
                         session_state["character_id"] = char_row["id"] if char_row else None
                         session_state["character_version_id"] = (
                             char_row["active_version_id"] if char_row else None
                         )
                         portrait_b64 = None
-                        if char_row:
+                        p_sha: str | None = None
+                        if role_label == "host" and host_custom_portrait_b64:
+                            portrait_b64 = host_custom_portrait_b64
+                            p_sha = host_portrait_sha
+                        elif char_row:
                             p_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
                             if p_sha:
                                 raw_p = blobs.read_bytes(p_sha)
                                 if raw_p is not None:
                                     portrait_b64 = base64.b64encode(raw_p).decode("ascii")
-                        await renderer.configure(persona_id=persona_obj.id, portrait_b64=portrait_b64)
+                        session_state["portrait_sha256"] = p_sha
+                        await renderer.configure(persona_id=eff_persona.id, portrait_b64=portrait_b64)
                         manager.set_avatar_portrait(portrait_b64)
                         await emit(
                             {
@@ -5081,6 +5314,12 @@ def create_orchestrator_app(
                             manager.tts_model = host_tts_model
                             manager.tts_voice = host_tts_voice
                             manager.set_persona(host_persona)
+                            manager.dumb_mode = bool(host_persona.dumb_mode or session_dumb_override)
+                            _apply_persona_live_controls(
+                                host_persona,
+                                explicit_keys=session_overrides.keys(),
+                                reset_dynamic_default=True,
+                            )
                             restored_persona = host_persona
                             restored_portrait_b64 = host_portrait_b64
                             restored_p_sha = host_portrait_sha
@@ -5120,6 +5359,14 @@ def create_orchestrator_app(
                                                 manager.tts_model = eff_tts
                                             manager.tts_voice = eff_voice
                                             manager.set_persona(restored_persona)
+                                            manager.dumb_mode = bool(
+                                                restored_persona.dumb_mode or session_dumb_override
+                                            )
+                                            _apply_persona_live_controls(
+                                                restored_persona,
+                                                explicit_keys=session_overrides.keys(),
+                                                reset_dynamic_default=True,
+                                            )
                                             session_state["character_version_id"] = refreshed_host[
                                                 "active_version_id"
                                             ]
@@ -5194,10 +5441,12 @@ def create_orchestrator_app(
                         if sr != 16000:
                             pcm = resample_pcm16_bytes(pcm, sr, 16000)
                             sr = 16000
-                        await manager.start_audio_turn(pcm, sample_rate=sr)
+                        await manager.start_audio_turn(pcm, sample_rate=sr, trigger_kind="ptt")
 
                 elif mtype == "ptt_start":
                     await _cancel_banter()
+                    cal_active = False
+                    cal_buf.clear()
                     ptt_active = True
                     ptt_buf.clear()
                     vad.reset()
@@ -5209,7 +5458,7 @@ def create_orchestrator_app(
                     pcm = bytes(ptt_buf)
                     ptt_buf.clear()
                     if len(pcm) >= 3200:
-                        await manager.start_audio_turn(pcm, sample_rate=16000)
+                        await manager.start_audio_turn(pcm, sample_rate=16000, trigger_kind="ptt")
 
                 elif mtype == "start_calibrate_room":
                     dur_ms = max(400, min(5000, int(msg.get("duration_ms") or 1500)))
@@ -5217,6 +5466,10 @@ def create_orchestrator_app(
                     cal_buf.clear()
                     cal_active = True
                     await emit({"type": "calibration_started", "duration_ms": dur_ms})
+
+                elif mtype == "cancel_calibrate_room":
+                    cal_active = False
+                    cal_buf.clear()
 
                 elif mtype == "calibrate_room":
                     pcm = _decode_ws_pcm(msg.get("pcm16_b64"), max_bytes=512 * 1024)
@@ -5260,10 +5513,15 @@ def create_orchestrator_app(
                 elif mtype == "show_and_tell":
                     b64 = msg.get("jpeg_b64") or ""
                     prompt_text = str(msg.get("text") or "").strip()
+                    vision_changed = False
                     if not manager.vision_enabled:
                         manager.vision_enabled = True
+                        vision_changed = True
                         if manager.vision_mode == "off":
                             manager.vision_mode = "smart_kv"
+                    if vision_changed:
+                        repo.update_session(session_id, vision_mode=manager.vision_mode)
+                        await _emit_config_updated()
                     await _cancel_banter()
                     await manager.start_show_and_tell_turn(
                         jpeg_b64=b64 or None,

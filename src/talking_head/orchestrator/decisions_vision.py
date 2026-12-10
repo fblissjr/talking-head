@@ -36,7 +36,7 @@ import numpy as np
 from PIL import Image
 
 from talking_head.interfaces import VisionDecision
-from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
+from talking_head.orchestrator.vision_observer import SmartVisionObserver
 from talking_head.vision_geometry import (
     VisionGeometry,
     prepare_aligned_jpeg_b64,
@@ -1416,8 +1416,10 @@ class DecisionsVisionObserver:
         proactive_scene_delta: float = 0.24,
         ring_maxlen: int = 6,
         retry_cooldown_s: float = 30.0,
+        video_burst_max_frames: int = 4,
+        video_burst_max_tokens: int = 108,
+        video_burst_max_edge: int = 384,
     ) -> None:
-        self._embedder = embedder
         self._fallback = SmartVisionObserver(
             heartbeat_s=heartbeat_s,
             proactive_cooldown_s=proactive_cooldown_s,
@@ -1436,6 +1438,9 @@ class DecisionsVisionObserver:
         )
         self.heartbeat_s = float(heartbeat_s)
         self.retry_cooldown_s = max(0.0, float(retry_cooldown_s))
+        self.video_burst_max_frames = max(2, min(8, int(video_burst_max_frames)))
+        self.video_burst_max_tokens = max(32, int(video_burst_max_tokens))
+        self.video_burst_max_edge = max(128, int(video_burst_max_edge))
         self._ring: deque[tuple[float, str]] = deque(maxlen=max(2, int(ring_maxlen)))
         self._last_obs: FrameObservation | None = None
         self._last_obs_ts: float = 0.0
@@ -1457,17 +1462,6 @@ class DecisionsVisionObserver:
         if self._engine is not None and self._embedder_disabled_reason is None:
             return self._engine.embedder.backend_name
         return "pixel_diff"
-
-    @property
-    def last_snapshot(self) -> dict[str, Any]:
-        if self._last_obs is not None and self._last_obs.snapshot:
-            return dict(self._last_obs.snapshot)
-        return {
-            "ready": False,
-            "backend": self.active_backend,
-            "active_cues": [],
-            "visual_summary": "",
-        }
 
     def reset(self) -> None:
         self._fallback.reset()
@@ -1673,6 +1667,7 @@ class DecisionsVisionObserver:
                 max_tokens=max_tokens,
                 patch_align_px=geometry.patch_align_px,
                 min_pixels=geometry.min_pixels,
+                max_pixels=geometry.max_pixels,
                 max_edge=max_edge,
                 quality=85,
             )
@@ -1712,10 +1707,15 @@ class DecisionsVisionObserver:
         if self._engine is None or self._embedder_in_backoff(ts):
             if force_detail or has_detail_deixis or has_motion_deixis:
                 if allow_video and has_motion_deixis:
-                    burst = self.get_ring_frames(max_frames=4, now=ts)
+                    burst = self.get_ring_frames(max_frames=self.video_burst_max_frames, now=ts)
                     if len(burst) >= 2:
                         aligned_burst = [
-                            self._safe_align_jpeg(f, max_tokens=108, geometry=geom, max_edge=384)
+                            self._safe_align_jpeg(
+                                f,
+                                max_tokens=self.video_burst_max_tokens,
+                                geometry=geom,
+                                max_edge=self.video_burst_max_edge,
+                            )
                             for f in burst
                         ]
                         self.mark_vlm_sent(now=ts, jpeg_b64=burst[-1])
@@ -1767,6 +1767,7 @@ class DecisionsVisionObserver:
                 mode=norm_mode,
                 now=ts,
                 allow_video=allow_video,
+                push_to_ring=False,
             )
         # If process_frame triggered fallback due to an error, delegate cleanly.
         if self._embedder_in_backoff(ts):
@@ -1794,13 +1795,18 @@ class DecisionsVisionObserver:
         # 1) Motion burst escalation (zero-MP4 2-4 frames when supported by heylook + Qwen4).
         want_video = allow_video and (has_motion_deixis or obs.escalate_media == "video_burst")
         if want_video:
-            burst = self.get_ring_frames(max_frames=4, now=ts)
+            burst = self.get_ring_frames(max_frames=self.video_burst_max_frames, now=ts)
             if len(burst) >= 2:
                 aligned_burst = [
-                    self._safe_align_jpeg(f, max_tokens=108, geometry=geom, max_edge=384)
+                    self._safe_align_jpeg(
+                        f,
+                        max_tokens=self.video_burst_max_tokens,
+                        geometry=geom,
+                        max_edge=self.video_burst_max_edge,
+                    )
                     for f in burst
                 ]
-                self._engine.mark_vlm_sent(now=ts)
+                self.mark_vlm_sent(now=ts, jpeg_b64=burst[-1])
                 return VisionDecision(
                     attach_image_b64=None,
                     visual_summary=summary,
@@ -1822,7 +1828,7 @@ class DecisionsVisionObserver:
             aligned = self._safe_align_jpeg(
                 detail_src, max_tokens=detail_max_tokens, geometry=geom
             )
-            self._engine.mark_vlm_sent(now=ts)
+            self.mark_vlm_sent(now=ts, jpeg_b64=detail_src)
             why = (
                 "show_and_tell_forced"
                 if force_detail
@@ -1841,16 +1847,17 @@ class DecisionsVisionObserver:
             )
 
         # 3) First VLM frame, large semantic delta, or periodic heartbeat -> compact ambient still.
+        is_first = self._engine._last_vlm_vec is None
         if (
-            self._engine._last_vlm_vec is None
+            is_first
             or scene_delta >= self._engine.semantic_diff_threshold
             or elapsed_vlm >= self.heartbeat_s
         ):
             aligned = self._safe_align_jpeg(
                 ambient_src, max_tokens=ambient_max_tokens, geometry=geom
             )
-            self._engine.mark_vlm_sent(now=ts)
-            if self._engine._last_vlm_vec is None:
+            self.mark_vlm_sent(now=ts, jpeg_b64=ambient_src)
+            if is_first:
                 why = "first_frame"
             elif scene_delta >= self._engine.semantic_diff_threshold:
                 why = f"semantic_delta:{scene_delta:.3f}"

@@ -1173,3 +1173,83 @@ def test_dumb_mode_modifies_prompt_and_llm_runtime_knobs(tmp_path: Path) -> None
                     assert ev["persona"]["id"] == "teacher"
                     assert ev["dumb_mode"] is True
                     break
+
+
+def test_ptt_trigger_kind_and_cancel_calibrate_room(tmp_path: Path) -> None:
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=tmp_path / "ptt_cal_data",
+    )
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/session") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+
+            ws.send_json({"type": "start_calibrate_room", "duration_ms": 1500})
+            ws.send_json({"type": "cancel_calibrate_room"})
+
+            pcm_b64 = base64.b64encode(b"\x01\x00" * 3200).decode("ascii")
+            ws.send_json({"type": "ptt_audio", "pcm16_b64": pcm_b64, "sample_rate": 16000})
+            seen_types: list[str] = []
+            turn_start = None
+            for _ in range(400):
+                ev = ws.receive_json()
+                etype = str(ev.get("type"))
+                if etype == "frame":
+                    continue
+                seen_types.append(etype)
+                if etype == "turn_start":
+                    turn_start = ev
+                if etype == "turn_complete":
+                    break
+            assert turn_start is not None
+            assert turn_start.get("trigger_kind") == "ptt"
+            assert "turn_complete" in seen_types
+
+
+def test_patch_llm_temperature_null_clears_and_post_characters_validation(tmp_path: Path) -> None:
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=tmp_path / "char_val_data",
+    )
+    with TestClient(app) as client:
+        bad_blob = client.post(
+            "/api/characters",
+            json={"name": "Bad", "primary_portrait_sha256": "deadbeef" * 8, "system_prompt": "Hi."},
+        )
+        assert bad_blob.status_code == 400
+
+        reserved = client.post(
+            "/api/characters",
+            json={
+                "name": "Reserved",
+                "heylook_preset_name": "Talking Head System: Character Draft",
+                "system_prompt": "Hi.",
+            },
+        )
+        assert reserved.status_code == 400
+
+        created = client.post(
+            "/api/characters",
+            json={
+                "name": "Temp Toggle",
+                "system_prompt": "You are Temp Toggle.",
+                "llm_temperature": 0.45,
+            },
+        )
+        assert created.status_code == 200
+        body = created.json()
+        assert body["active_version"]["engine_overrides"]["llm"]["temperature"] == pytest.approx(0.45)
+
+        cleared = client.patch(
+            f"/api/characters/{body['id']}",
+            json={
+                "row_version": body["row_version"],
+                "llm_temperature": None,
+            },
+        )
+        assert cleared.status_code == 200
+        c_body = cleared.json()
+        assert "llm" not in (c_body["active_version"].get("engine_overrides") or {})

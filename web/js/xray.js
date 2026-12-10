@@ -169,9 +169,16 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     const deltaPart = msg.scene_delta != null ? ` · Δ ${Number(msg.scene_delta).toFixed(2)}` : "";
     const retryPart = msg.retry_in_s != null ? ` (retry ${msg.retry_in_s}s)` : "";
     els.vdBackend.textContent = `${msg.backend || "tier1"}${msPart}${deltaPart}${retryPart}`;
-    if (els.vdGeom && msg.disabled_reason) {
-      els.vdGeom.textContent = `fallback: ${String(msg.disabled_reason).slice(0, 96)}`;
-      els.vdGeom.title = String(msg.disabled_reason);
+    if (els.vdGeom) {
+      if (msg.disabled_reason) {
+        els.vdGeom.textContent = `fallback: ${String(msg.disabled_reason).slice(0, 96)}`;
+        els.vdGeom.title = String(msg.disabled_reason);
+      } else {
+        const sysLabel = visionGeometry.supportsSystemMedia ? "sys-media: on" : "sys-media: off";
+        const vidLabel = visionGeometry.supportsVideo ? "video: on" : "video: off";
+        els.vdGeom.textContent = `${visionGeometry.patchAlignPx}px grid · ${sysLabel} · ${vidLabel} · ${visionGeometry.classifierBackend}`;
+        els.vdGeom.title = "";
+      }
     }
 
     const rows = [];
@@ -318,6 +325,19 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     els.reasoningEffortSelect.value = activeEffort;
     els.reasoningEffortSelect.disabled = !!(llmInfo && !llmInfo.supports_reasoning_effort);
 
+    const thinkingSupported = llmInfo ? !!llmInfo.supports_thinking : true;
+    const budgetSupported = llmInfo ? !!llmInfo.supports_thinking_budget : true;
+    if (els.thinkingToggle) {
+      els.thinkingToggle.disabled = !thinkingSupported;
+      const tParent = els.thinkingToggle.closest(".toggle");
+      if (tParent) tParent.classList.toggle("is-disabled", !thinkingSupported);
+    }
+    if (els.thinkingBudget) {
+      els.thinkingBudget.disabled = !budgetSupported;
+      const bParent = els.thinkingBudget.closest(".field");
+      if (bParent) bParent.classList.toggle("is-disabled", !budgetSupported);
+    }
+
     const activeTtsModel = currentConfig.tts_model || "";
     els.ttsModelSelect.innerHTML = "";
     const ttsSeen = new Set();
@@ -404,23 +424,45 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
   }
 
   let prosodyDebounce = null;
+  let prosodyOrder = [];
   function readProsodyDraft() {
     const out = {};
     if (!els.ttsProsodySliders) return out;
+    const ttsInfo = findActiveTtsInfo();
+    const maxAxes =
+      ttsInfo && Number.isFinite(Number(ttsInfo.max_prosody_axes)) && Number(ttsInfo.max_prosody_axes) > 0
+        ? Number(ttsInfo.max_prosody_axes)
+        : null;
     els.ttsProsodySliders.querySelectorAll("input[data-axis]").forEach((inp) => {
       const val = parseFloat(inp.value);
       if (Number.isFinite(val) && Math.abs(val) >= 0.01) {
         out[inp.dataset.axis] = Math.round(val * 100) / 100;
       }
     });
+    if (maxAxes && Object.keys(out).length > maxAxes) {
+      const keep = new Set(prosodyOrder.filter((k) => k in out).slice(-maxAxes));
+      for (const k of Object.keys(out)) {
+        if (keep.size >= maxAxes) break;
+        keep.add(k);
+      }
+      els.ttsProsodySliders.querySelectorAll("input[data-axis]").forEach((inp) => {
+        if (!keep.has(inp.dataset.axis) && inp.dataset.axis in out) {
+          delete out[inp.dataset.axis];
+          inp.value = "0";
+          const valSpan = inp.nextElementSibling;
+          if (valSpan) valSpan.textContent = "+0.0";
+        }
+      });
+    }
     return out;
   }
 
-  function updateProsodyHint(weights) {
+  function updateProsodyHint(weights, maxAxes = null) {
     if (!els.ttsProsodyHint) return;
     const active = Object.entries(weights || {}).filter(([, v]) => Math.abs(Number(v)) >= 0.01);
+    const capNote = maxAxes && active.length >= maxAxes ? ` (max ${maxAxes})` : "";
     els.ttsProsodyHint.textContent = active.length
-      ? active.map(([k, v]) => `${k} ${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(1)}`).join(" · ")
+      ? `${active.map(([k, v]) => `${k} ${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(1)}`).join(" · ")}${capNote}`
       : "neutral (0)";
   }
 
@@ -437,12 +479,16 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     els.ttsProsodySection.classList.remove("hidden");
     const minW = Number.isFinite(Number(ttsInfo.prosody_weight_min)) ? Number(ttsInfo.prosody_weight_min) : -2.0;
     const maxW = Number.isFinite(Number(ttsInfo.prosody_weight_max)) ? Number(ttsInfo.prosody_weight_max) : 2.0;
+    const maxAxes =
+      Number.isFinite(Number(ttsInfo.max_prosody_axes)) && Number(ttsInfo.max_prosody_axes) > 0
+        ? Number(ttsInfo.max_prosody_axes)
+        : null;
     const activeWeights =
       currentConfig.tts_prosody && typeof currentConfig.tts_prosody === "object"
         ? currentConfig.tts_prosody
         : {};
     const existingKey = els.ttsProsodySliders.dataset.axesKey || "";
-    const nextKey = `${axes.join(",")}|${minW}|${maxW}`;
+    const nextKey = `${axes.join(",")}|${minW}|${maxW}|${maxAxes ?? ""}`;
     if (existingKey !== nextKey) {
       els.ttsProsodySliders.dataset.axesKey = nextKey;
       els.ttsProsodySliders.innerHTML = "";
@@ -463,9 +509,15 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
         input.addEventListener("input", () => {
           const v = parseFloat(input.value) || 0;
           valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
+          if (Math.abs(v) >= 0.01) {
+            prosodyOrder = prosodyOrder.filter((k) => k !== axis);
+            prosodyOrder.push(axis);
+          } else {
+            prosodyOrder = prosodyOrder.filter((k) => k !== axis);
+          }
           const draft = readProsodyDraft();
           currentConfig.tts_prosody = draft;
-          updateProsodyHint(draft);
+          updateProsodyHint(draft, maxAxes);
           clearTimeout(prosodyDebounce);
           prosodyDebounce = setTimeout(() => {
             sendJson({ type: "set_config", tts_prosody: draft });
@@ -484,7 +536,7 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
       const valSpan = inp.nextElementSibling;
       if (valSpan) valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
     });
-    updateProsodyHint(activeWeights);
+    updateProsodyHint(activeWeights, maxAxes);
   }
 
   let steeringDebounce = null;
@@ -998,6 +1050,7 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     if (els.ttsProsodyResetBtn) {
       els.ttsProsodyResetBtn.addEventListener("click", () => {
         clearTimeout(prosodyDebounce);
+        prosodyOrder = [];
         currentConfig.tts_prosody = {};
         if (els.ttsProsodySliders) {
           els.ttsProsodySliders.querySelectorAll("input[data-axis]").forEach((inp) => {
@@ -1006,7 +1059,7 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
             if (valSpan) valSpan.textContent = "+0.0";
           });
         }
-        updateProsodyHint({});
+        updateProsodyHint({}, findActiveTtsInfo()?.max_prosody_axes ?? null);
         sendJson({ type: "set_config", tts_prosody: {} });
       });
     }

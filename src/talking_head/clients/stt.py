@@ -84,7 +84,10 @@ class HTTPSTTClient:
         pcm_16k = resample_pcm16_bytes(pcm16, sample_rate, 16000) if sample_rate != 16000 else pcm16
         wav_bytes = pcm16_to_wav_bytes(pcm_16k, sample_rate=16000)
         files = {"file": ("utterance.wav", wav_bytes, "audio/wav")}
-        data = {"model": self._cfg.model, "language": self._cfg.language}
+        data: dict[str, str] = {"model": self._cfg.model}
+        clean_lang = (self._cfg.language or "").strip()
+        if clean_lang:
+            data["language"] = clean_lang
         logger.debug(
             "STT request req=%s model=%s src_sr=%d wav_bytes=%d",
             req_id,

@@ -80,6 +80,10 @@
           Hold to Talk
         </button>
         <p class="call-hint" id="call-hint" aria-live="polite">Turn the mic on to talk, or type a message below.</p>
+        <div class="call-welcome hidden" id="call-welcome">
+          <p class="call-greeting" id="call-greeting"></p>
+          <div class="starter-hooks-bar hidden" id="starter-hooks-bar" role="group" aria-label="Conversation starters"></div>
+        </div>
 
         <form class="text-bar" id="text-form">
           <input
@@ -373,6 +377,22 @@
                 <input type="checkbox" id="ws-dumb-mode" />
                 <span>Dumb AI mode (goofy, gullible comedy bot)</span>
               </label>
+              <details class="tune-drawer" id="ws-meta-drawer">
+                <summary>
+                  <span>Tags &amp; Conversation Starters</span>
+                  <span class="mono muted drawer-summary" id="ws-meta-summary">none</span>
+                </summary>
+                <div class="drawer-body">
+                  <label class="field">
+                    <span>Tags <small class="field-hint">comma-separated labels</small></span>
+                    <input type="text" id="ws-tags" maxlength="200" placeholder="e.g. buddy, comedy, late-night" autocomplete="off" />
+                  </label>
+                  <label class="field">
+                    <span>Starter hooks <small class="field-hint">up to 3 quick-start prompts shown in Call view (one per line)</small></span>
+                    <textarea id="ws-starter-hooks" rows="3" placeholder="What are you up to tonight?&#10;Tell me a wild story!"></textarea>
+                  </label>
+                </div>
+              </details>
             </div>
 
             <!-- Voice -->
@@ -522,6 +542,39 @@
                         <option value="whisper">Whisper</option>
                       </select>
                     </label>
+                  </div>
+                </div>
+              </details>
+
+              <details class="tune-drawer" id="ws-tuning-drawer">
+                <summary>
+                  <span>Character mood, temperature &amp; live steering defaults</span>
+                  <span class="mono muted drawer-summary" id="ws-tuning-summary">defaults</span>
+                </summary>
+                <div class="drawer-body">
+                  <div class="ws-tuning-top">
+                    <label class="toggle" title="Lets compatible voices pick a per-reply vocal mood (laughing, excited, whispered, etc.)">
+                      <input type="checkbox" id="ws-dynamic-mood" />
+                      <span>Dynamic mood acting</span>
+                    </label>
+                    <label class="field ws-temp-field">
+                      <span>LLM temperature <small class="field-hint">blank = server auto</small></span>
+                      <input type="number" id="ws-llm-temperature" min="0" max="2" step="0.05" placeholder="auto" />
+                    </label>
+                  </div>
+                  <div class="prosody-panel hidden" id="ws-tts-prosody-block">
+                    <div class="prosody-panel-head">
+                      <span>Default TTS Prosody <small class="field-hint" id="ws-tts-prosody-hint"></small></span>
+                      <button type="button" class="btn btn-ghost btn-xs" id="ws-tts-prosody-reset-btn">Reset</button>
+                    </div>
+                    <div class="prosody-grid" id="ws-tts-prosody-sliders"></div>
+                  </div>
+                  <div class="prosody-panel hidden" id="ws-llm-steering-block">
+                    <div class="prosody-panel-head">
+                      <span>Default LLM Steering <small class="field-hint" id="ws-llm-steering-hint"></small></span>
+                      <button type="button" class="btn btn-ghost btn-xs" id="ws-llm-steering-reset-btn">Reset</button>
+                    </div>
+                    <div class="prosody-grid" id="ws-llm-steering-sliders"></div>
                   </div>
                 </div>
               </details>

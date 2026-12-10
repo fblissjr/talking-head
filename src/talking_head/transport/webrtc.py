@@ -185,8 +185,15 @@ class MediaSyncBridge:
     without requiring `aiortc` or `av` installed.
     """
 
-    def __init__(self, *, target_fps: int = 25, default_size: tuple[int, int] = (432, 768)) -> None:
+    def __init__(
+        self,
+        *,
+        target_fps: int = 25,
+        default_size: tuple[int, int] = (432, 768),
+        default_sample_rate: int = 24000,
+    ) -> None:
         self.target_fps = max(5, target_fps)
+        self._default_sample_rate = max(8000, int(default_sample_rate))
         self._audio_queue: deque[np.ndarray] = deque()
         self._audio_remainder = np.zeros(0, dtype=np.int16)
         self._video_queue: deque[tuple[float, np.ndarray]] = deque()
@@ -456,7 +463,7 @@ class MediaSyncBridge:
         if raw_pcm or frame.is_turn_final:
             pcm_48k = self._resample_stream_pcm16(
                 raw_pcm,
-                frame.sample_rate or 24000,
+                frame.sample_rate or self._default_sample_rate,
                 flush=frame.is_turn_final,
             )
             if len(pcm_48k):
@@ -595,6 +602,7 @@ class WebRTCManager:
         offer_type: str,
         bridge: MediaSyncBridge,
         on_mic_pcm16: MicCallback,
+        ice_servers: list[dict[str, Any]] | None = None,
         on_connected: Callable[[], None] | None = None,
         on_disconnected: Callable[[], None] | None = None,
     ) -> dict[str, str]:
@@ -608,6 +616,7 @@ class WebRTCManager:
         from aiortc import (  # type: ignore[import-not-found]
             MediaStreamTrack,
             RTCConfiguration,
+            RTCIceServer,
             RTCPeerConnection,
             RTCRtpSender,
             RTCSessionDescription,
@@ -674,8 +683,12 @@ class WebRTCManager:
         # Replace any existing connection for this session
         await self.close_session(session_id)
 
-        # LAN host candidates only (avoids 3-5s external STUN stall on every SDP offer)
-        pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=[]))
+        # LAN host candidates by default (avoids 3-5s external STUN stall when ice_servers=[])
+        rtc_ice = [
+            RTCIceServer(**srv) if isinstance(srv, dict) else srv
+            for srv in (ice_servers or [])
+        ]
+        pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=rtc_ice))
         self._pcs[session_id] = pc
         self._mic_tasks[session_id] = []
 

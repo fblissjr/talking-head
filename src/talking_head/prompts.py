@@ -689,7 +689,9 @@ spoken formatting, or being an AI, because the app supplies those.
 - Optional voice & delivery tags when requested in the user prompt: <voice> picks the best \
 matching speaker from the supplied list (matching gender and overall vibe); only emit \
 <speech_speed>, <speech_pitch_semitones>, or <voice_fx_preset> when the character clearly \
-calls for a non-default delivery adjustment.\
+calls for a non-default delivery adjustment. You may also emit <appearance_summary>, \
+<show_own_portrait>, <voice_design_description>, <tags>, <starter_hooks>, <tts_prosody>, \
+<llm_steering>, <llm_temperature>, and <dynamic_emotion_instruct> when requested.\
 """
 
 CHARACTER_EDIT_SYSTEM = """\
@@ -708,7 +710,7 @@ with no reply-length, formatting, or AI disclaimers (the app injects call rules 
   - If `voice_source` is `clone` or `design`, do NOT emit <voice> unless the user explicitly \
 asks to switch to a built-in speaker.
   - If the user asks to reshape a `design` voice (accent, age, texture, timbre), emit an \
-updated vivid <tts_instruct> describing how the voice should sound.
+updated vivid <tts_instruct> and <voice_design_description> describing how the voice should sound.
   - If switching or choosing a built-in speaker, pick strictly from <available_speakers> in \
 <voice>...</voice>, matching gender and vibe.\
 """
@@ -721,6 +723,8 @@ def build_character_draft_prompt(
     speech_sample: str = "",
     available_speakers: Iterable[str] = (),
     has_portrait: bool = False,
+    prosody_axes: Iterable[str] = (),
+    steering_axes: Iterable[str] = (),
 ) -> str:
     """User message asking the model for a tagged character draft (parsed by `parse_cocreator_tags`)."""
     parts = [
@@ -732,7 +736,7 @@ def build_character_draft_prompt(
         parts.append(
             "The attached portrait shows what this character visibly looks like on video calls; "
             "weave any fun, distinctive outfit, accessory, or visual vibe naturally into their "
-            "character sheet without over-describing it."
+            "character sheet and summarize it in <appearance_summary>."
         )
     if name_hint.strip():
         parts.append(f"<name_hint>{name_hint.strip()}</name_hint>")
@@ -751,6 +755,12 @@ def build_character_draft_prompt(
             *speaker_lines,
             "</available_speakers>",
         ]
+    p_axes = [str(a).strip() for a in prosody_axes if str(a).strip()]
+    if p_axes:
+        parts.append(f"<available_prosody_axes>{', '.join(p_axes)}</available_prosody_axes>")
+    s_axes = [str(a).strip() for a in steering_axes if str(a).strip()]
+    if s_axes:
+        parts.append(f"<available_steering_axes>{', '.join(s_axes)}</available_steering_axes>")
     parts += [
         "",
         "Required XML output format (replace each placeholder with your text):",
@@ -760,15 +770,25 @@ def build_character_draft_prompt(
         "<greeting>...</greeting>",
         "<tts_instruct>...</tts_instruct>",
         "<system_prompt>...</system_prompt>",
+        "<appearance_summary>Two concise sentences addressed to the character (`You ...`) describing their look.</appearance_summary>",
+        "<voice_design_description>One sentence physically describing voice timbre, age, accent, pitch, and pace.</voice_design_description>",
+        "<tags>comma, separated, lowercase, tags</tags>",
+        "<starter_hooks>Three short one-line conversation starters separated by newlines.</starter_hooks>",
     ]
     if speaker_lines:
         parts.append("<voice>exact_speaker_id_from_available_speakers</voice>")
     parts += [
-        "Optional audio adjustment tags (omit if default 1.0 / 0.0 / none fits best):",
+        "Optional audio & live tuning tags:",
         "<speech_speed>0.75-1.35</speech_speed>",
         "<speech_pitch_semitones>-6.0 to 6.0</speech_pitch_semitones>",
         "<voice_fx_preset>none|warm|radio|robot|phone|whisper</voice_fx_preset>",
+        "<dynamic_emotion_instruct>true|false</dynamic_emotion_instruct>",
+        "<llm_temperature>0.4-1.2</llm_temperature>",
     ]
+    if p_axes:
+        parts.append("<tts_prosody>axis=weight pairs in -0.6..0.6 or none</tts_prosody>")
+    if s_axes:
+        parts.append("<llm_steering>axis=weight pairs in -0.8..0.8 or none</llm_steering>")
     return "\n".join(parts)
 
 
@@ -779,6 +799,8 @@ def build_character_edit_prompt(
     available_speakers: Iterable[str] = (),
     speech_sample: str = "",
     has_portrait: bool = False,
+    prosody_axes: Iterable[str] = (),
+    steering_axes: Iterable[str] = (),
 ) -> str:
     """User message asking for minimal-delta XML edits to an existing character & its voice/delivery."""
     cur = current_character or {}
@@ -795,6 +817,8 @@ def build_character_edit_prompt(
         f"tagline: {_s('tagline')}",
         f"badge: {_s('badge')}",
         f"greeting: {_s('greeting')}",
+        f"appearance_summary: {_s('appearance_summary')}",
+        f"show_own_portrait: {'true' if cur.get('show_own_portrait', True) else 'false'}",
         f"voice_source: {_s('voice_source', 'builtin')}",
         f"voice_id: {_s('voice_id', 'default')}",
         f"tts_instruct: {_s('tts_instruct')}",
@@ -803,6 +827,12 @@ def build_character_edit_prompt(
         f"speech_pitch_semitones: {cur.get('speech_pitch_semitones', 0.0)}",
         f"voice_fx_preset: {_s('voice_fx_preset', 'none')}",
         f"dumb_mode: {'true' if cur.get('dumb_mode') else 'false'}",
+        f"dynamic_emotion_instruct: {cur.get('dynamic_emotion_instruct', '')}",
+        f"llm_temperature: {cur.get('llm_temperature', '')}",
+        f"tts_prosody: {cur.get('tts_prosody', {})}",
+        f"llm_steering: {cur.get('llm_steering', {})}",
+        f"tags: {cur.get('tags', [])}",
+        f"starter_hooks: {cur.get('starter_hooks', [])}",
         "system_prompt:",
         _s("system_prompt"),
         "</current_character>",
@@ -829,6 +859,12 @@ def build_character_edit_prompt(
             *speaker_lines,
             "</available_speakers>",
         ]
+    p_axes = [str(a).strip() for a in prosody_axes if str(a).strip()]
+    if p_axes:
+        lines.append(f"<available_prosody_axes>{', '.join(p_axes)}</available_prosody_axes>")
+    s_axes = [str(a).strip() for a in steering_axes if str(a).strip()]
+    if s_axes:
+        lines.append(f"<available_steering_axes>{', '.join(s_axes)}</available_steering_axes>")
     lines += [
         "",
         "Allowed XML tags (emit ONLY tags that change, plus <summary>):",
@@ -836,13 +872,22 @@ def build_character_edit_prompt(
         "<tagline>...</tagline>",
         "<badge>...</badge>",
         "<greeting>...</greeting>",
+        "<appearance_summary>...</appearance_summary>",
+        "<show_own_portrait>true|false</show_own_portrait>",
         "<tts_instruct>...</tts_instruct>",
+        "<voice_design_description>...</voice_design_description>",
         "<system_prompt>...</system_prompt>",
         "<voice>exact_speaker_id</voice>",
         "<speech_speed>0.75 to 1.35</speech_speed>",
         "<speech_pitch_semitones>-6.0 to 6.0</speech_pitch_semitones>",
         "<voice_fx_preset>none|warm|radio|robot|phone|whisper</voice_fx_preset>",
         "<dumb_mode>true|false</dumb_mode>",
+        "<dynamic_emotion_instruct>true|false</dynamic_emotion_instruct>",
+        "<llm_temperature>0.4 to 1.2</llm_temperature>",
+        "<tts_prosody>axis=weight pairs or none</tts_prosody>",
+        "<llm_steering>axis=weight pairs or none</llm_steering>",
+        "<tags>comma-separated tags</tags>",
+        "<starter_hooks>newline-separated hooks</starter_hooks>",
         "<summary>One concise sentence summarizing what changed.</summary>",
     ]
     return "\n".join(lines)

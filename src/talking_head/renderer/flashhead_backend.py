@@ -402,7 +402,6 @@ class FlashHeadLiteBackend(AvatarBackend):
         self._aborted = BoundedIdSet(256)
         self._repo_dir: Path | None = None
         self._pipeline: Any = None
-        self._infer_params: dict[str, Any] = {}
         self._fn_get_base_data: Any = None
         self._fn_get_audio_embedding: Any = None
         self._fn_run_pipeline: Any = None
@@ -426,7 +425,6 @@ class FlashHeadLiteBackend(AvatarBackend):
         self._pinned_pose_counts: dict[str, int] = {}
         self.pose_bank_hits: int = 0
         self.pose_bank_misses: int = 0
-        self._last_spoken_monotonic: float = 0.0
         self._pose_last_spoken_s: dict[str, float] = {}
         self._idle_anchor_reset_s: float = 1.5
         self._pose_pending_reset: set[str] = set()
@@ -971,7 +969,6 @@ class FlashHeadLiteBackend(AvatarBackend):
             self._cached_audio_duration = cached_sec
             self._audio_start_idx = audio_start_idx
             self._audio_end_idx = audio_end_idx
-            self._infer_params = params
             self._pipeline = pipeline
             self._fn_get_base_data = get_base_data
             self._fn_get_audio_embedding = get_audio_embedding
@@ -1141,8 +1138,9 @@ class FlashHeadLiteBackend(AvatarBackend):
         t0 = time.perf_counter()
         target_key = pose_key or self._active_pose_key
         clip = self.get_idle_clip(pose_key=target_key)
+        fps = float(self._tgt_fps or self._cfg.target_fps)
         if clip is not None and clip.frames_b64:
-            stride = max(1, int(round(self._tgt_fps / 4.0)))
+            stride = max(1, int(round(fps / 4.0)))
             pos = self._ping_pong_index(frame_index * stride, len(clip.frames_b64))
             jpeg_b64 = clip.frames_b64[pos]
         else:
@@ -1161,10 +1159,10 @@ class FlashHeadLiteBackend(AvatarBackend):
             chunk_index=0,
             frame_index=frame_index,
             pts_ms=0.0,
-            duration_ms=round(1000.0 / self._cfg.target_fps, 2),
+            duration_ms=round(1000.0 / max(1.0, fps), 2),
             jpeg_b64=jpeg_b64,
             render_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            fps=float(self._cfg.target_fps),
+            fps=fps,
             vram_mb=query_cuda_vram_mb(),
             backend=self.name,
             is_idle=True,
@@ -1347,7 +1345,6 @@ class FlashHeadLiteBackend(AvatarBackend):
             if spoken_jpegs:
                 acc.emitted_spoken = True
                 now_spoken = time.monotonic()
-                self._last_spoken_monotonic = now_spoken
                 if acc.pose_key:
                     self._pose_last_spoken_s[acc.pose_key] = now_spoken
 

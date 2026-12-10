@@ -104,6 +104,8 @@ class WebSocketRendererClient:
             raise
         except websockets.ConnectionClosed:
             return
+        except Exception as exc:
+            logger.warning("WebSocketRendererClient receive loop error: %s", exc)
 
     async def configure(
         self,

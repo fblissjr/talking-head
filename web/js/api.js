@@ -151,12 +151,6 @@ export function activateCharacterVersion(characterId, versionId, rowVersion) {
   );
 }
 
-export function exportCharacterBundle(characterId) {
-  return reqJson(`/api/characters/${encodeURIComponent(characterId)}/export`, {
-    method: "POST",
-  });
-}
-
 function filenameFromDisposition(resp, fallback) {
   const raw = resp.headers.get("Content-Disposition") || "";
   const m = raw.match(/filename="([^"]+)"/i);
@@ -328,32 +322,12 @@ export function registerCharacterVoice(characterId, payload) {
   });
 }
 
-export async function designCharacterVoice(characterId, payload) {
-  if (payload && payload.lock_to_base) {
-    return reqJson(`/api/characters/${encodeURIComponent(characterId)}/voice-design`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-  }
-  const resp = await fetch(`/api/characters/${encodeURIComponent(characterId)}/voice-design`, {
+export function designCharacterVoice(characterId, payload) {
+  return reqJson(`/api/characters/${encodeURIComponent(characterId)}/voice-design`, {
     method: "POST",
-    redirect: "manual",
-    headers: {
-      ...profileHeaders(),
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload || {}),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...(payload || {}), lock_to_base: true }),
   });
-  if (resp.type === "opaqueredirect" || resp.status === 401) {
-    triggerAuthReload();
-    throw new Error("Session expired; reloading...");
-  }
-  if (!resp.ok) {
-    const txt = await resp.text().catch(() => "");
-    throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 200)}`);
-  }
-  return resp.blob();
 }
 
 export function draftCharacterIdea(payload) {
@@ -396,14 +370,6 @@ export function synthesizeGuidedCharacter(payload) {
 
 export function mirrorCharacterPortrait(characterId, payload = {}) {
   return reqJson(`/api/characters/${encodeURIComponent(characterId)}/mirror`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload || {}),
-  });
-}
-
-export function mirrorWorkshopPortrait(payload = {}) {
-  return reqJson("/api/workshop/mirror", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload || {}),

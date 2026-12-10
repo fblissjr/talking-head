@@ -147,6 +147,11 @@ _LIVE_APPLY: dict[str, dict[str, str]] = {
         "backend": "restart",
         "base_url": "restart",
     },
+    "renderer": {
+        "musetalk_batch_size": "restart",
+        "flashhead_compile_mode": "restart",
+        "flashhead_fp8": "restart",
+    },
 }
 _SECTION_MODELS: dict[str, type[BaseModel]] = {
     "orchestrator": OrchestratorConfig,
@@ -1055,7 +1060,7 @@ async def _probe_tts_ttfa(
                 voice=cfg.tts.voice,
                 language=(cfg.tts.language or None) if backend == "heylook_audio" else None,
                 headers=headers,
-                timeout_seconds=20.0,
+                timeout_seconds=cfg.tts.timeout_seconds,
                 read_full_stream=False,
             )
         except Exception:
@@ -1460,6 +1465,16 @@ async def run_empirical_tune(
         batch = profile.recommended_renderer.get("musetalk_batch_size")
         if batch is not None and batch != _field_default("renderer", "musetalk_batch_size"):
             tuned_sections["renderer"] = {"musetalk_batch_size": batch}
+    elif cfg.renderer.backend == "flashhead_lite":
+        r_sec: dict[str, Any] = {}
+        c_mode = profile.recommended_renderer.get("flashhead_compile_mode")
+        if c_mode is not None and c_mode != _field_default("renderer", "flashhead_compile_mode"):
+            r_sec["flashhead_compile_mode"] = c_mode
+        fp8_val = profile.recommended_renderer.get("flashhead_fp8")
+        if fp8_val is not None and fp8_val != _field_default("renderer", "flashhead_fp8"):
+            r_sec["flashhead_fp8"] = bool(fp8_val)
+        if r_sec:
+            tuned_sections["renderer"] = r_sec
 
     tuned_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     meta_section: dict[str, Any] = {

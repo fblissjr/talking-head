@@ -322,7 +322,6 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     handleWsFrame,
     addCaptionCue,
     setCaptionEnd,
-    clearCaptions,
     setTurnInFlight: (val) => {
       wsTurnInFlight = !!val;
       if (!val) {
@@ -340,7 +339,6 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
       }
       return audioMuted;
     },
-    getVolume: () => outputVolume,
     setVolume: (value) => {
       outputVolume = Math.max(0.0, Math.min(1.0, Number(value)));
       if (!Number.isFinite(outputVolume)) outputVolume = 1.0;

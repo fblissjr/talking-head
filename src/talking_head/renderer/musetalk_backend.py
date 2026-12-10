@@ -340,7 +340,7 @@ class MuseTalkBackend(AvatarBackend):
         self._cfg = config
         self._aborted = BoundedIdSet(256)
         self._show_inpaint_box: bool = config.show_inpaint_box
-        self._persona_id: str = "teacher"
+        self._persona_id: str = "dirk"
         self._cursor: int = 0
         self._pose_cursors: dict[str, int] = {}
         self._active_pose_key: str | None = None
@@ -511,6 +511,12 @@ class MuseTalkBackend(AvatarBackend):
             self._show_inpaint_box = bool(show_inpaint_box)
         if portrait_b64 is None and persona_id is None:
             return None
+        if portrait_b64:
+            logger.debug(
+                "MuseTalkBackend.configure received portrait_b64 (persona_id=%r), "
+                "which requires offline prepared avatar kits via talking-head-prep-avatar",
+                persona_id,
+            )
         if persona_id:
             self._persona_id = persona_id
             kit_key = (

@@ -491,6 +491,15 @@ def parse_cocreator_tags(raw_text: str, *, partial: bool = False) -> dict[str, s
         "speech_pitch_semitones",
         "voice_fx_preset",
         "dumb_mode",
+        "appearance_summary",
+        "show_own_portrait",
+        "voice_design_description",
+        "tts_prosody",
+        "llm_steering",
+        "llm_temperature",
+        "dynamic_emotion_instruct",
+        "tags",
+        "starter_hooks",
         "summary",
     )
     parsed: dict[str, str] = {}

@@ -336,7 +336,6 @@ class TurnEndpointDetector:
 
         self._silero: SileroVADOnnx | None = silero_runner
         self._smart_turn: SmartTurnV3Onnx | None = smart_turn_runner
-        self._smart_turn_session = None
 
         if config.backend == "silero_smart_turn":
             if self._smart_turn is None:
@@ -359,7 +358,6 @@ class TurnEndpointDetector:
                 "vad.backend='silero_smart_turn' requires onnxruntime (`uv sync --extra vad`)."
             ) from exc
         self._smart_turn = SmartTurnV3Onnx.from_path(onnx_path)
-        self._smart_turn_session = self._smart_turn._session
 
     @property
     def is_speaking(self) -> bool:

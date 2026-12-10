@@ -15,12 +15,12 @@ import {
   fetchCharacters,
   fetchCharacterVersions,
   fetchHeylookPresets,
+  fetchModelsCatalog,
   fetchVoiceCatalog,
   importCharactersZip,
   ingestMediaFile,
   linkCharacterPreset,
   mirrorCharacterPortrait,
-  mirrorWorkshopPortrait,
   patchCharacter,
   patchMemory,
   previewDesignedVoice,
@@ -187,10 +187,25 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     guidedNewBtn: byId("ws-guided-new-btn"),
     emptyGuidedBtn: byId("ws-empty-guided-btn"),
     guidedRebuildBtn: byId("ws-guided-rebuild-btn"),
+    tags: byId("ws-tags"),
+    starterHooks: byId("ws-starter-hooks"),
+    metaSummary: byId("ws-meta-summary"),
+    dynamicMood: byId("ws-dynamic-mood"),
+    llmTemperature: byId("ws-llm-temperature"),
+    tuningSummary: byId("ws-tuning-summary"),
+    ttsProsodyBlock: byId("ws-tts-prosody-block"),
+    ttsProsodyHint: byId("ws-tts-prosody-hint"),
+    ttsProsodyResetBtn: byId("ws-tts-prosody-reset-btn"),
+    ttsProsodySliders: byId("ws-tts-prosody-sliders"),
+    llmSteeringBlock: byId("ws-llm-steering-block"),
+    llmSteeringHint: byId("ws-llm-steering-hint"),
+    llmSteeringResetBtn: byId("ws-llm-steering-reset-btn"),
+    llmSteeringSliders: byId("ws-llm-steering-sliders"),
   };
 
   let catalog = [];
   let voiceCatalog = FALLBACK_CATALOG;
+  let modelsCatalog = { models: [], tts_models: [] };
   let presetCatalog = { available: false, presets: [], reason: null };
   let lastPresetSync = null;
   let selectedChar = null;
@@ -209,12 +224,9 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
   let designSample = null; // { id, description } for the sample currently in the player
   let auditionObjectUrl = null;
   let designObjectUrl = null;
-  let pendingTags = null;
-  let pendingStarterHooks = null;
-  let pendingTtsProsody = null;
-  let pendingLlmSteering = null;
-  let pendingLlmTemperature = null;
-  let pendingDynamicMood = null;
+  let pendingTtsProsody = {};
+  let pendingLlmSteering = {};
+  let pendingProsodyOrder = [];
   let activateOnNextSave = false;
 
   // ── Status ────────────────────────────────────────────────────────────
@@ -364,12 +376,247 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     });
   }
 
-  /** Reload the cast list (and the Call view's cast strip) without touching the open form. */
-  async function reloadCastList() {
-    const data = await fetchCharacters();
-    catalog = Array.isArray(data.characters) ? data.characters : [];
-    renderGrid();
-    onCastUpdated?.(catalog);
+  async function loadModelsCatalog() {
+    try {
+      const data = await fetchModelsCatalog();
+      modelsCatalog = {
+        models: Array.isArray(data && data.models) ? data.models : [],
+        tts_models: Array.isArray(data && data.tts_models) ? data.tts_models : [],
+      };
+    } catch (_) {}
+  }
+
+  function parseTagsInput() {
+    if (!ui.tags) return [];
+    const seen = new Set();
+    const out = [];
+    String(ui.tags.value || "")
+      .split(",")
+      .forEach((raw) => {
+        const tag = raw.trim();
+        if (!tag || seen.has(tag.toLowerCase())) return;
+        seen.add(tag.toLowerCase());
+        out.push(tag);
+      });
+    return out;
+  }
+
+  function parseStarterHooksInput() {
+    if (!ui.starterHooks) return [];
+    const seen = new Set();
+    const out = [];
+    String(ui.starterHooks.value || "")
+      .split(/\r?\n/)
+      .forEach((raw) => {
+        const hook = raw.trim();
+        if (!hook || seen.has(hook.toLowerCase()) || out.length >= 3) return;
+        seen.add(hook.toLowerCase());
+        out.push(hook);
+      });
+    return out;
+  }
+
+  function readLlmTemperatureInput() {
+    if (!ui.llmTemperature) return null;
+    const raw = String(ui.llmTemperature.value || "").trim();
+    if (!raw) return null;
+    const n = parseFloat(raw);
+    if (!Number.isFinite(n)) return null;
+    return Math.round(Math.max(0.0, Math.min(2.0, n)) * 100) / 100;
+  }
+
+  function renderMetaSummary() {
+    if (!ui.metaSummary) return;
+    const tags = parseTagsInput();
+    const hooks = parseStarterHooksInput();
+    const parts = [];
+    if (tags.length) parts.push(`${tags.length} tag${tags.length === 1 ? "" : "s"}`);
+    if (hooks.length) parts.push(`${hooks.length} starter${hooks.length === 1 ? "" : "s"}`);
+    ui.metaSummary.textContent = parts.length ? parts.join(" · ") : "none";
+  }
+
+  function formatAxisWeightsSummary(weights) {
+    const active = Object.entries(weights || {}).filter(([, v]) => Math.abs(Number(v)) >= 0.01);
+    return active.map(([k, v]) => `${k} ${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(1)}`).join(" · ");
+  }
+
+  function renderTuningSummary() {
+    if (!ui.tuningSummary) return;
+    const parts = [];
+    if (ui.dynamicMood && ui.dynamicMood.checked) parts.push("mood on");
+    const temp = readLlmTemperatureInput();
+    if (temp != null) parts.push(`T ${temp}`);
+    const pCount = Object.values(pendingTtsProsody || {}).filter((v) => Math.abs(Number(v)) >= 0.01).length;
+    if (pCount > 0) parts.push(`prosody (${pCount})`);
+    const sCount = Object.values(pendingLlmSteering || {}).filter((v) => Math.abs(Number(v)) >= 0.01).length;
+    if (sCount > 0) parts.push(`steer (${sCount})`);
+    ui.tuningSummary.textContent = parts.length ? parts.join(" · ") : "defaults";
+  }
+
+  function activeProsodyTtsModel() {
+    const rows = Array.isArray(modelsCatalog.tts_models) ? modelsCatalog.tts_models : [];
+    return (
+      rows.find((m) => m.resident && m.supports_prosody) ||
+      rows.find((m) => m.supports_prosody) ||
+      null
+    );
+  }
+
+  function activeSteeringLlmModel() {
+    const rows = Array.isArray(modelsCatalog.models) ? modelsCatalog.models : [];
+    return (
+      rows.find((m) => m.resident && m.supports_steering) ||
+      rows.find((m) => m.supports_steering) ||
+      null
+    );
+  }
+
+  function updateWorkshopProsodyHint(maxAxes = null) {
+    if (!ui.ttsProsodyHint) return;
+    const txt = formatAxisWeightsSummary(pendingTtsProsody);
+    const activeCount = Object.keys(pendingTtsProsody || {}).length;
+    const capNote = maxAxes && activeCount >= maxAxes ? ` (max ${maxAxes})` : "";
+    ui.ttsProsodyHint.textContent = txt ? `${txt}${capNote}` : "neutral (0)";
+  }
+
+  function updateWorkshopSteeringHint() {
+    if (!ui.llmSteeringHint) return;
+    const txt = formatAxisWeightsSummary(pendingLlmSteering);
+    ui.llmSteeringHint.textContent = txt || "neutral (sweet spot ±0.5..1.0)";
+  }
+
+  function renderWorkshopProsodySliders() {
+    if (!ui.ttsProsodyBlock || !ui.ttsProsodySliders) return;
+    const ttsInfo = activeProsodyTtsModel();
+    const axes =
+      ttsInfo && ttsInfo.supports_prosody && Array.isArray(ttsInfo.prosody_axes)
+        ? ttsInfo.prosody_axes
+        : [];
+    if (axes.length === 0) {
+      ui.ttsProsodyBlock.classList.add("hidden");
+      return;
+    }
+    ui.ttsProsodyBlock.classList.remove("hidden");
+    const minW = Number.isFinite(Number(ttsInfo.prosody_weight_min)) ? Number(ttsInfo.prosody_weight_min) : -2.0;
+    const maxW = Number.isFinite(Number(ttsInfo.prosody_weight_max)) ? Number(ttsInfo.prosody_weight_max) : 2.0;
+    const maxAxes = Number.isFinite(Number(ttsInfo.max_prosody_axes)) && Number(ttsInfo.max_prosody_axes) > 0
+      ? Number(ttsInfo.max_prosody_axes)
+      : null;
+    const nextKey = `${axes.join(",")}|${minW}|${maxW}|${maxAxes ?? ""}`;
+    if ((ui.ttsProsodySliders.dataset.axesKey || "") !== nextKey) {
+      ui.ttsProsodySliders.dataset.axesKey = nextKey;
+      ui.ttsProsodySliders.innerHTML = "";
+      axes.forEach((axis) => {
+        const row = document.createElement("label");
+        row.className = "prosody-slider-row";
+        const name = document.createElement("span");
+        name.className = "prosody-axis-name";
+        name.textContent = axis;
+        const input = document.createElement("input");
+        input.type = "range";
+        input.min = String(minW);
+        input.max = String(maxW);
+        input.step = "0.1";
+        input.dataset.axis = axis;
+        const valSpan = document.createElement("span");
+        valSpan.className = "prosody-axis-val mono";
+        input.addEventListener("input", () => {
+          const v = Math.round((parseFloat(input.value) || 0) * 100) / 100;
+          if (Math.abs(v) >= 0.01) {
+            pendingTtsProsody[axis] = v;
+            pendingProsodyOrder = pendingProsodyOrder.filter((k) => k !== axis);
+            pendingProsodyOrder.push(axis);
+            if (maxAxes && Object.keys(pendingTtsProsody).length > maxAxes) {
+              while (Object.keys(pendingTtsProsody).length > maxAxes && pendingProsodyOrder.length > 0) {
+                const evict = pendingProsodyOrder.shift();
+                if (!evict || evict === axis) continue;
+                delete pendingTtsProsody[evict];
+                const evictedInp = ui.ttsProsodySliders.querySelector(`input[data-axis="${CSS.escape(evict)}"]`);
+                if (evictedInp) {
+                  evictedInp.value = "0";
+                  if (evictedInp.nextElementSibling) evictedInp.nextElementSibling.textContent = "+0.0";
+                }
+              }
+            }
+          } else {
+            delete pendingTtsProsody[axis];
+            pendingProsodyOrder = pendingProsodyOrder.filter((k) => k !== axis);
+          }
+          valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
+          updateWorkshopProsodyHint(maxAxes);
+          renderTuningSummary();
+          markDirty();
+        });
+        row.append(name, input, valSpan);
+        ui.ttsProsodySliders.appendChild(row);
+      });
+    }
+    ui.ttsProsodySliders.querySelectorAll("input[data-axis]").forEach((inp) => {
+      if (document.activeElement === inp) return;
+      const v = Number((pendingTtsProsody && pendingTtsProsody[inp.dataset.axis]) || 0);
+      inp.value = String(v);
+      const valSpan = inp.nextElementSibling;
+      if (valSpan) valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
+    });
+    updateWorkshopProsodyHint(maxAxes);
+  }
+
+  function renderWorkshopSteeringSliders() {
+    if (!ui.llmSteeringBlock || !ui.llmSteeringSliders) return;
+    const llmInfo = activeSteeringLlmModel();
+    const axes =
+      llmInfo && llmInfo.supports_steering && Array.isArray(llmInfo.steering_axes)
+        ? llmInfo.steering_axes
+        : [];
+    if (axes.length === 0) {
+      ui.llmSteeringBlock.classList.add("hidden");
+      return;
+    }
+    ui.llmSteeringBlock.classList.remove("hidden");
+    const minW = Number.isFinite(Number(llmInfo.steering_weight_min)) ? Number(llmInfo.steering_weight_min) : -2.0;
+    const maxW = Number.isFinite(Number(llmInfo.steering_weight_max)) ? Number(llmInfo.steering_weight_max) : 2.0;
+    const nextKey = `${axes.join(",")}|${minW}|${maxW}`;
+    if ((ui.llmSteeringSliders.dataset.axesKey || "") !== nextKey) {
+      ui.llmSteeringSliders.dataset.axesKey = nextKey;
+      ui.llmSteeringSliders.innerHTML = "";
+      axes.forEach((axis) => {
+        const row = document.createElement("label");
+        row.className = "prosody-slider-row";
+        const name = document.createElement("span");
+        name.className = "prosody-axis-name";
+        name.textContent = axis;
+        const input = document.createElement("input");
+        input.type = "range";
+        input.min = String(minW);
+        input.max = String(maxW);
+        input.step = "0.1";
+        input.dataset.axis = axis;
+        const valSpan = document.createElement("span");
+        valSpan.className = "prosody-axis-val mono";
+        input.addEventListener("input", () => {
+          const v = Math.round((parseFloat(input.value) || 0) * 100) / 100;
+          if (Math.abs(v) >= 0.01) {
+            pendingLlmSteering[axis] = v;
+          } else {
+            delete pendingLlmSteering[axis];
+          }
+          valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
+          updateWorkshopSteeringHint();
+          renderTuningSummary();
+          markDirty();
+        });
+        row.append(name, input, valSpan);
+        ui.llmSteeringSliders.appendChild(row);
+      });
+    }
+    ui.llmSteeringSliders.querySelectorAll("input[data-axis]").forEach((inp) => {
+      if (document.activeElement === inp) return;
+      const v = Number((pendingLlmSteering && pendingLlmSteering[inp.dataset.axis]) || 0);
+      inp.value = String(v);
+      const valSpan = inp.nextElementSibling;
+      if (valSpan) valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
+    });
+    updateWorkshopSteeringHint();
   }
 
   async function loadVoiceCatalog() {
@@ -545,6 +792,14 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         if (selectedChar) renderPresetBox();
       })
       .catch(() => {});
+    loadModelsCatalog()
+      .then(() => {
+        if (!selectedChar) return;
+        renderWorkshopProsodySliders();
+        renderWorkshopSteeringSliders();
+        renderTuningSummary();
+      })
+      .catch(() => {});
     const data = await fetchCharacters();
     catalog = Array.isArray(data.characters) ? data.characters : [];
     renderGrid();
@@ -606,12 +861,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     lastPresetSync = char.preset_sync || null;
     selectedChar = char;
     fieldsDirty = false;
-    pendingTags = null;
-    pendingStarterHooks = null;
-    pendingTtsProsody = null;
-    pendingLlmSteering = null;
-    pendingLlmTemperature = null;
-    pendingDynamicMood = null;
     activateOnNextSave = false;
     clearPendingMedia();
     clearPendingVoice();
@@ -622,6 +871,9 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       els.wsAuditionAudio.classList.add("hidden");
     }
     const v = char.active_version || {};
+    pendingTtsProsody = { ...((v.engine_overrides && v.engine_overrides.tts_prosody) || {}) };
+    pendingProsodyOrder = Object.keys(pendingTtsProsody);
+    pendingLlmSteering = { ...((v.engine_overrides && v.engine_overrides.llm_steering) || {}) };
 
     els.wsName.value = v.name || "";
     els.wsTagline.value = v.tagline || "";
@@ -644,6 +896,18 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     els.wsSpeed.value = v.speech_speed ?? 1.0;
     if (els.wsPitch) els.wsPitch.value = v.speech_pitch_semitones ?? 0.0;
     if (els.wsVoiceFx) els.wsVoiceFx.value = v.voice_fx_preset || "none";
+    if (ui.tags) ui.tags.value = (Array.isArray(char.tags) ? char.tags : []).join(", ");
+    if (ui.starterHooks) {
+      ui.starterHooks.value = (Array.isArray(v.starter_hooks) ? v.starter_hooks : []).join("\n");
+    }
+    if (ui.dynamicMood) {
+      ui.dynamicMood.checked = !!(v.extras && v.extras.dynamic_emotion_instruct);
+    }
+    if (ui.llmTemperature) {
+      const savedTemp =
+        v.engine_overrides && v.engine_overrides.llm && v.engine_overrides.llm.temperature;
+      ui.llmTemperature.value = savedTemp != null ? String(savedTemp) : "";
+    }
     if (els.wsIdeaInput) els.wsIdeaInput.value = "";
     if (ui.voiceDesc) {
       const savedDesc = v.extras && v.extras.voice_design_description;
@@ -672,6 +936,10 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     selectedSource = savedSourceOf(v);
     renderVoice({ resetSpeaker: true });
     renderPresetBox(char.preset_sync || null);
+    renderMetaSummary();
+    renderWorkshopProsodySliders();
+    renderWorkshopSteeringSliders();
+    renderTuningSummary();
     renderDeliverySummary();
     renderDirty();
     await Promise.all([loadVersions(char.id), loadMemories(char.id)]);
@@ -1136,13 +1404,56 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       els.wsSystemPrompt,
       els.wsTtsInstruct,
       els.wsAppearanceSummary,
+      ui.voiceDesc,
     ].forEach((el) => {
       if (el) el.addEventListener("input", markDirty);
     });
+    if (ui.tags) {
+      ui.tags.addEventListener("input", () => {
+        markDirty();
+        renderMetaSummary();
+      });
+    }
+    if (ui.starterHooks) {
+      ui.starterHooks.addEventListener("input", () => {
+        markDirty();
+        renderMetaSummary();
+      });
+    }
+    if (ui.llmTemperature) {
+      ui.llmTemperature.addEventListener("input", () => {
+        markDirty();
+        renderTuningSummary();
+      });
+    }
+    if (ui.dynamicMood) {
+      ui.dynamicMood.addEventListener("change", () => {
+        markDirty();
+        renderTuningSummary();
+      });
+    }
+    if (ui.ttsProsodyResetBtn) {
+      ui.ttsProsodyResetBtn.addEventListener("click", () => {
+        pendingTtsProsody = {};
+        pendingProsodyOrder = [];
+        renderWorkshopProsodySliders();
+        renderTuningSummary();
+        markDirty();
+      });
+    }
+    if (ui.llmSteeringResetBtn) {
+      ui.llmSteeringResetBtn.addEventListener("click", () => {
+        pendingLlmSteering = {};
+        renderWorkshopSteeringSliders();
+        renderTuningSummary();
+        markDirty();
+      });
+    }
     if (els.wsDumbMode) els.wsDumbMode.addEventListener("change", markDirty);
     if (els.wsShowOwnPortrait) els.wsShowOwnPortrait.addEventListener("change", markDirty);
     if (els.wsMirrorBtn) {
       els.wsMirrorBtn.addEventListener("click", async () => {
+        if (!selectedChar) return;
         const curVer = activeVersion();
         const sha = pendingPortraitSha || curVer.primary_portrait_sha256 || null;
         if (!pendingPortraitB64 && !sha) {
@@ -1159,9 +1470,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
             force: false,
             save: false,
           };
-          const res = selectedChar
-            ? await mirrorCharacterPortrait(selectedChar.id, body)
-            : await mirrorWorkshopPortrait(body);
+          const res = await mirrorCharacterPortrait(selectedChar.id, body);
           if (els.wsAppearanceSummary && res && res.appearance_summary) {
             els.wsAppearanceSummary.value = res.appearance_summary;
             markDirty();
@@ -1506,6 +1815,10 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         badge: els.wsBadge.value.trim(),
         greeting: els.wsGreeting.value.trim(),
         system_prompt: els.wsSystemPrompt.value,
+        appearance_summary: els.wsAppearanceSummary ? els.wsAppearanceSummary.value.trim() : "",
+        show_own_portrait: els.wsShowOwnPortrait ? !!els.wsShowOwnPortrait.checked : true,
+        tags: parseTagsInput(),
+        starter_hooks: parseStarterHooksInput(),
         voice_source: selectedSource,
         voice_id:
           selectedSource === "builtin"
@@ -1517,6 +1830,10 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         speech_pitch_semitones: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
         voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
         dumb_mode: !!(els.wsDumbMode && els.wsDumbMode.checked),
+        tts_prosody: { ...pendingTtsProsody },
+        llm_steering: { ...pendingLlmSteering },
+        llm_temperature: readLlmTemperatureInput(),
+        dynamic_emotion_instruct: !!(ui.dynamicMood && ui.dynamicMood.checked),
       };
     }
 
@@ -1572,19 +1889,57 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           els.wsSystemPrompt.value = d.system_prompt;
           applied.push("personality");
         }
+        if (typeof d.appearance_summary === "string" && els.wsAppearanceSummary) {
+          els.wsAppearanceSummary.value = d.appearance_summary;
+          if (d.appearance_summary) applied.push("appearance");
+        }
+        if (typeof d.show_own_portrait === "boolean" && els.wsShowOwnPortrait) {
+          els.wsShowOwnPortrait.checked = d.show_own_portrait;
+          applied.push(`own portrait ${d.show_own_portrait ? "on" : "off"}`);
+        }
+        if (Array.isArray(d.tags) && ui.tags) {
+          ui.tags.value = d.tags.join(", ");
+          if (d.tags.length) applied.push("tags");
+        }
+        if (Array.isArray(d.starter_hooks) && ui.starterHooks) {
+          ui.starterHooks.value = d.starter_hooks.join("\n");
+          if (d.starter_hooks.length) applied.push("starters");
+        }
         if (typeof d.dumb_mode === "boolean" && els.wsDumbMode) {
           els.wsDumbMode.checked = d.dumb_mode;
           applied.push(`dumb AI ${d.dumb_mode ? "on" : "off"}`);
+        }
+        if (typeof d.dynamic_emotion_instruct === "boolean" && ui.dynamicMood) {
+          ui.dynamicMood.checked = d.dynamic_emotion_instruct;
+          applied.push(`mood acting ${d.dynamic_emotion_instruct ? "on" : "off"}`);
+        }
+        if (typeof d.llm_temperature === "number" && Number.isFinite(d.llm_temperature) && ui.llmTemperature) {
+          ui.llmTemperature.value = String(d.llm_temperature);
+          applied.push(`temp ${d.llm_temperature}`);
+        }
+        if (d.tts_prosody && typeof d.tts_prosody === "object") {
+          pendingTtsProsody = { ...d.tts_prosody };
+          pendingProsodyOrder = Object.keys(pendingTtsProsody);
+          if (Object.keys(pendingTtsProsody).length) applied.push("prosody");
+        }
+        if (d.llm_steering && typeof d.llm_steering === "object") {
+          pendingLlmSteering = { ...d.llm_steering };
+          if (Object.keys(pendingLlmSteering).length) applied.push("steering");
         }
         if (d.tts_instruct) {
           els.wsTtsInstruct.value = d.tts_instruct;
           // Never overwrite the VoiceDesign description while an unsaved generated take
           // is in the player, otherwise Save would lock an unrelated voice sample.
-          if (ui.voiceDesc && !designSample) {
+          if (ui.voiceDesc && !designSample && !d.voice_design_description) {
             ui.voiceDesc.value = d.tts_instruct;
             if (selectedSource === "design") touchedDesignDesc = true;
           }
           applied.push("speaking style");
+        }
+        if (d.voice_design_description && ui.voiceDesc && !designSample) {
+          ui.voiceDesc.value = d.voice_design_description;
+          if (d.voice_source === "design" || selectedSource === "design") touchedDesignDesc = true;
+          applied.push("voice description");
         }
         if (d.voice) {
           if (mode === "edit") {
@@ -1614,6 +1969,10 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         }
 
         renderVoice();
+        renderMetaSummary();
+        renderWorkshopProsodySliders();
+        renderWorkshopSteeringSliders();
+        renderTuningSummary();
         renderDeliverySummary();
         if (applied.length > 0) {
           markDirty();
@@ -1659,6 +2018,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
           speech_pitch_semitones: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
           voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
+          tts_prosody: Object.keys(pendingTtsProsody || {}).length ? { ...pendingTtsProsody } : undefined,
         };
         // Test what the form shows for a built-in voice (so speakers can be tried before
         // saving); otherwise the saved voice, resolved by the server exactly as a call does.
@@ -1782,8 +2142,11 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
             tagline: (draft && draft.tagline) || "",
             badge: (draft && draft.badge) || `${name.toUpperCase().slice(0, 14)} · LIVE`,
             greeting: (draft && draft.greeting) || "",
+            appearance_summary: (draft && draft.appearance_summary) || "",
+            show_own_portrait: draft && draft.show_own_portrait != null ? !!draft.show_own_portrait : true,
             voice_id: (draft && draft.voice) || "default",
             tts_instruct: (draft && draft.tts_instruct) || "",
+            voice_design_description: (draft && draft.voice_design_description) || "",
             speech_speed:
               draft && typeof draft.speech_speed === "number" ? draft.speech_speed : 1.0,
             speech_pitch_semitones:
@@ -1792,6 +2155,24 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
                 : 0.0,
             voice_fx_preset: (draft && draft.voice_fx_preset) || "none",
             dumb_mode: !!(draft && draft.dumb_mode),
+            dynamic_emotion_instruct:
+              draft && typeof draft.dynamic_emotion_instruct === "boolean"
+                ? draft.dynamic_emotion_instruct
+                : undefined,
+            tts_prosody:
+              draft && draft.tts_prosody && typeof draft.tts_prosody === "object"
+                ? draft.tts_prosody
+                : undefined,
+            llm_steering:
+              draft && draft.llm_steering && typeof draft.llm_steering === "object"
+                ? draft.llm_steering
+                : undefined,
+            llm_temperature:
+              draft && typeof draft.llm_temperature === "number" && Number.isFinite(draft.llm_temperature)
+                ? draft.llm_temperature
+                : undefined,
+            tags: draft && Array.isArray(draft.tags) ? draft.tags : undefined,
+            starter_hooks: draft && Array.isArray(draft.starter_hooks) ? draft.starter_hooks : undefined,
             portrait_b64: newPortraitB64 || undefined,
             system_prompt: (draft && draft.system_prompt) || `You are ${name}.${idea ? ` ${idea}` : ""}`,
             raw_idea_text: idea,
@@ -1801,6 +2182,8 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           closeNewForm();
           fieldsDirty = false;
           await refreshCatalog(created.id);
+          sendJson({ type: "set_config", character_id: created.id });
+          onCharacterActivated?.(created);
           if (draftError) {
             setStatus(
               `${name} was created, but the AI draft failed (${draftError}). Write the personality yourself, or try "Draft with AI".`,
@@ -1840,12 +2223,12 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           appearance_summary: els.wsAppearanceSummary ? els.wsAppearanceSummary.value.trim() : undefined,
           show_own_portrait: els.wsShowOwnPortrait ? !!els.wsShowOwnPortrait.checked : true,
           voice_design_description: ui.voiceDesc ? ui.voiceDesc.value.trim() : undefined,
-          tags: Array.isArray(pendingTags) ? pendingTags : undefined,
-          starter_hooks: Array.isArray(pendingStarterHooks) ? pendingStarterHooks : undefined,
-          tts_prosody: pendingTtsProsody != null ? pendingTtsProsody : undefined,
-          llm_steering: pendingLlmSteering != null ? pendingLlmSteering : undefined,
-          llm_temperature: pendingLlmTemperature != null ? pendingLlmTemperature : undefined,
-          dynamic_emotion_instruct: pendingDynamicMood != null ? pendingDynamicMood : undefined,
+          tags: parseTagsInput(),
+          starter_hooks: parseStarterHooksInput(),
+          tts_prosody: { ...pendingTtsProsody },
+          llm_steering: { ...pendingLlmSteering },
+          llm_temperature: readLlmTemperatureInput(),
+          dynamic_emotion_instruct: ui.dynamicMood ? !!ui.dynamicMood.checked : false,
           speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
           speech_pitch_semitones: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
           voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
@@ -1891,12 +2274,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           updated = await patchCharacter(selectedChar.id, payload);
           savedFields = true;
           fieldsDirty = false;
-          pendingTags = null;
-          pendingStarterHooks = null;
-          pendingTtsProsody = null;
-          pendingLlmSteering = null;
-          pendingLlmTemperature = null;
-          pendingDynamicMood = null;
           activateOnNextSave = false;
           clearPendingMedia();
           lastLookFile = null;
@@ -2235,20 +2612,11 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
             designObjectUrl = null;
           }
           designSample = null;
-          pendingTags = Array.isArray(draft.tags) ? draft.tags : null;
-          pendingStarterHooks = Array.isArray(draft.starter_hooks) ? draft.starter_hooks : null;
           pendingTtsProsody =
-            draft.tts_prosody && typeof draft.tts_prosody === "object" ? draft.tts_prosody : {};
+            draft.tts_prosody && typeof draft.tts_prosody === "object" ? { ...draft.tts_prosody } : {};
+          pendingProsodyOrder = Object.keys(pendingTtsProsody);
           pendingLlmSteering =
-            draft.llm_steering && typeof draft.llm_steering === "object" ? draft.llm_steering : {};
-          pendingLlmTemperature =
-            typeof draft.llm_temperature === "number" && Number.isFinite(draft.llm_temperature)
-              ? draft.llm_temperature
-              : null;
-          pendingDynamicMood =
-            typeof draft.dynamic_emotion_instruct === "boolean"
-              ? draft.dynamic_emotion_instruct
-              : null;
+            draft.llm_steering && typeof draft.llm_steering === "object" ? { ...draft.llm_steering } : {};
           activateOnNextSave = true;
 
           els.wsName.value = draft.name || "";
@@ -2256,6 +2624,24 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           els.wsBadge.value = draft.badge || "";
           els.wsGreeting.value = draft.greeting || "";
           els.wsSystemPrompt.value = draft.system_prompt || "";
+          if (ui.tags) {
+            ui.tags.value = Array.isArray(draft.tags) ? draft.tags.join(", ") : "";
+          }
+          if (ui.starterHooks) {
+            ui.starterHooks.value = Array.isArray(draft.starter_hooks) ? draft.starter_hooks.join("\n") : "";
+          }
+          if (ui.dynamicMood) {
+            ui.dynamicMood.checked =
+              typeof draft.dynamic_emotion_instruct === "boolean"
+                ? draft.dynamic_emotion_instruct
+                : false;
+          }
+          if (ui.llmTemperature) {
+            ui.llmTemperature.value =
+              typeof draft.llm_temperature === "number" && Number.isFinite(draft.llm_temperature)
+                ? String(draft.llm_temperature)
+                : "";
+          }
           if (els.wsAppearanceSummary) {
             els.wsAppearanceSummary.value = draft.appearance_summary || "";
           }
@@ -2310,6 +2696,10 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           selectedSource = desiredSource;
           renderSpeakerOptions(draft.voice || "default");
           renderVoice();
+          renderMetaSummary();
+          renderWorkshopProsodySliders();
+          renderWorkshopSteeringSliders();
+          renderTuningSummary();
           renderDeliverySummary();
           markDirty();
           const designHint =

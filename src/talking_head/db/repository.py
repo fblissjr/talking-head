@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import logging
@@ -13,10 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+import tomllib
 
 from talking_head.audio_dsp import VALID_VOICE_FX
 from talking_head.db.blobs import BlobStore
@@ -673,7 +669,11 @@ class Repository:
 
         overrides = dict(cur_ver.get("engine_overrides") or {})
         if isinstance(updates.get("engine_overrides"), dict):
-            overrides.update(updates["engine_overrides"])
+            for k, val in updates["engine_overrides"].items():
+                if val is None:
+                    overrides.pop(k, None)
+                else:
+                    overrides[k] = val
         if "tts_instruct" in updates:
             qtts = dict(overrides.get("qwen3_tts") or {})
             qtts["instruct"] = str(updates["tts_instruct"] or "").strip()
@@ -686,10 +686,14 @@ class Repository:
         starter_hooks = updates.get("starter_hooks", cur_ver.get("starter_hooks", []))
 
         # Extras (voice provenance and other non-engine annotations) follow the character
-        # across versions; a version that dropped them would forget where its voice came from.
+        # across versions; explicit None removes stale keys (e.g. voice_source on mode change).
         extras = dict(cur_ver.get("extras") or {})
         if isinstance(updates.get("extras"), dict):
-            extras.update(updates["extras"])
+            for k, val in updates["extras"].items():
+                if val is None:
+                    extras.pop(k, None)
+                else:
+                    extras[k] = val
 
         with self._db.write_tx() as conn:
             max_row = conn.execute(
@@ -738,27 +742,42 @@ class Repository:
                 ),
             )
 
-            # Copy prior poses forward, then update default if primary_portrait changed
+            # Copy prior poses forward (skipping 'default' when portrait was cleared)
             if cur_ver.get("id"):
                 prior_poses = conn.execute(
                     "SELECT pose_key, blob_sha256, crop_json, sort_order FROM character_poses WHERE version_id = ?",
                     (cur_ver["id"],),
                 ).fetchall()
                 for pr in prior_poses:
+                    if not next_portrait and pr["pose_key"] == "default":
+                        continue
                     conn.execute(
                         "INSERT INTO character_poses(version_id, pose_key, blob_sha256, crop_json, sort_order) "
                         "VALUES (?, ?, ?, ?, ?)",
                         (new_ver_id, pr["pose_key"], pr["blob_sha256"], pr["crop_json"], pr["sort_order"]),
                     )
             if next_portrait:
-                conn.execute(
-                    """
-                    INSERT INTO character_poses(version_id, pose_key, blob_sha256, sort_order)
-                    VALUES (?, 'default', ?, 0)
-                    ON CONFLICT(version_id, pose_key) DO UPDATE SET blob_sha256 = excluded.blob_sha256
-                    """,
-                    (new_ver_id, next_portrait),
-                )
+                portrait_changed = next_portrait != cur_ver.get("primary_portrait_sha256")
+                if portrait_changed:
+                    conn.execute(
+                        """
+                        INSERT INTO character_poses(version_id, pose_key, blob_sha256, crop_json, sort_order)
+                        VALUES (?, 'default', ?, '{}', 0)
+                        ON CONFLICT(version_id, pose_key) DO UPDATE SET
+                            blob_sha256 = excluded.blob_sha256,
+                            crop_json = '{}'
+                        """,
+                        (new_ver_id, next_portrait),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO character_poses(version_id, pose_key, blob_sha256, sort_order)
+                        VALUES (?, 'default', ?, 0)
+                        ON CONFLICT(version_id, pose_key) DO UPDATE SET blob_sha256 = excluded.blob_sha256
+                        """,
+                        (new_ver_id, next_portrait),
+                    )
 
             updated = conn.execute(
                 """
@@ -849,7 +868,9 @@ class Repository:
                 "character_id": r["character_id"],
                 "version_num": r["version_num"],
                 "parent_version_id": r["parent_version_id"],
+                "source_input_id": r["source_input_id"],
                 "change_note": r["change_note"],
+                "generator_model": r["generator_model"],
                 "name": r["name"],
                 "tagline": r["tagline"],
                 "badge": r["badge"],
@@ -859,6 +880,9 @@ class Repository:
                 "voice_mode": r["voice_mode"],
                 "voice_id": r["voice_id"],
                 "voice_ref_sha256": r["voice_ref_sha256"],
+                "voice_ref_text": r["voice_ref_text"],
+                "vision_policy": _json_loads_safe(r["vision_policy_json"], {}),
+                "starter_hooks": _json_loads_safe(r["starter_hooks_json"], []),
                 "extras": _json_loads_safe(r["extras_json"], {}),
                 "speech_speed": r["speech_speed"],
                 "speech_pitch_semitones": r["speech_pitch_semitones"],
@@ -974,6 +998,8 @@ class Repository:
             speech_pitch_semitones=float(v.get("speech_pitch_semitones") or 0.0),
             voice_fx_preset=str(v.get("voice_fx_preset") or "none"),
             badge=v["badge"] or "LIVE",
+            greeting=str(v.get("greeting") or ""),
+            starter_hooks=[str(h) for h in (v.get("starter_hooks") or []) if str(h).strip()],
             dumb_mode=bool(extras.get("dumb_mode", False)),
             appearance_summary=str(extras.get("appearance_summary") or "").strip(),
             show_own_portrait=bool(extras.get("show_own_portrait", True)),
@@ -981,6 +1007,7 @@ class Repository:
 
     @staticmethod
     def _hydrate_character_summary(row: sqlite3.Row) -> dict[str, Any]:
+        row_keys = set(row.keys())
         overrides = _json_loads_safe(row["engine_overrides_json"], {})
         qtts = overrides.get("qwen3_tts") if isinstance(overrides, dict) else {}
         tts_instruct = str((qtts or {}).get("instruct") or "")
@@ -992,11 +1019,11 @@ class Repository:
             "display_name": row["display_name"],
             "active_version_id": row["active_version_id"],
             "is_builtin": bool(row["is_builtin"]),
-            "heylook_preset_id": row["heylook_preset_id"] if "heylook_preset_id" in row.keys() else None,
-            "heylook_preset_name": row["heylook_preset_name"] if "heylook_preset_name" in row.keys() else None,
+            "heylook_preset_id": row["heylook_preset_id"] if "heylook_preset_id" in row_keys else None,
+            "heylook_preset_name": row["heylook_preset_name"] if "heylook_preset_name" in row_keys else None,
             "heylook_preset_synced_sha256": (
                 row["heylook_preset_synced_sha256"]
-                if "heylook_preset_synced_sha256" in row.keys()
+                if "heylook_preset_synced_sha256" in row_keys
                 else None
             ),
             "tags": _json_loads_safe(row["tags_json"], []),
@@ -1009,6 +1036,11 @@ class Repository:
             "active_version": {
                 "id": row["active_version_id"],
                 "version_num": row["version_num"],
+                "parent_version_id": row["parent_version_id"] if "parent_version_id" in row_keys else None,
+                "source_input_id": row["source_input_id"] if "source_input_id" in row_keys else None,
+                "change_note": row["change_note"] if "change_note" in row_keys else None,
+                "generator_model": row["generator_model"] if "generator_model" in row_keys else None,
+                "created_at": row["v_created_at"] if "v_created_at" in row_keys else None,
                 "name": row["v_name"],
                 "tagline": row["v_tagline"],
                 "badge": row["v_badge"],
@@ -1216,14 +1248,9 @@ class Repository:
             ).fetchone()
         if hist is not None:
             return True
-        return self.is_voice_owned_by_other_character(
-            voice_id, exclude_character_id=exclude_character_id
-        ) or (
-            self.is_known_clone_name(voice_id)
-            and (
-                not exclude_character_id
-                or self.find_character_clone(exclude_character_id, voice_id) is None
-            )
+        return self.is_known_clone_name(voice_id) and (
+            not exclude_character_id
+            or self.find_character_clone(exclude_character_id, voice_id) is None
         )
 
     def find_character_clone(self, character_id: str, voice_id: str) -> dict[str, Any] | None:
@@ -1710,9 +1737,11 @@ class Repository:
 
         voice_rel = ""
         if v.get("voice_ref_sha256"):
+            v_meta = self._blobs.get_metadata(v["voice_ref_sha256"])
             raw = self._blobs.read_bytes(v["voice_ref_sha256"])
             if raw is not None:
-                voice_rel = "voice_ref.wav"
+                v_ext = (str((v_meta or {}).get("ext") or "wav").strip().lower() or "wav")
+                voice_rel = "voice_ref.wav" if v_ext == "wav" else f"voice_ref.{v_ext}"
                 (out_dir / voice_rel).write_bytes(raw)
 
         poses_dir = out_dir / "poses"
@@ -1757,8 +1786,11 @@ class Repository:
 
         extras = v.get("extras") or {}
         tags = [str(t) for t in (char.get("tags") or []) if str(t).strip()]
+        starter_hooks = [str(h) for h in (v.get("starter_hooks") or []) if str(h).strip()]
         dumb_val = "true" if extras.get("dumb_mode") else "false"
         mem_enabled_val = "true" if char.get("memory_enabled", True) else "false"
+        show_own_val = "true" if v.get("show_own_portrait", True) else "false"
+        appearance_summary = str(v.get("appearance_summary") or "").strip()
 
         toml_lines = [
             f"slug = {_toml_escape(char['slug'])}",
@@ -1767,10 +1799,13 @@ class Repository:
             f"badge = {_toml_escape(v.get('badge', 'LIVE'))}",
             f"greeting = {_toml_escape(v.get('greeting', ''))}",
             f"system_prompt = {_toml_multiline(v.get('system_prompt', ''))}",
+            f"appearance_summary = {_toml_escape(appearance_summary)}",
+            f"show_own_portrait = {show_own_val}",
             f"portrait = {_toml_escape(portrait_rel)}",
             f"memory_enabled = {mem_enabled_val}",
             f"dumb_mode = {dumb_val}",
             f"tags = [{', '.join(_toml_escape(t) for t in tags)}]",
+            f"starter_hooks = [{', '.join(_toml_escape(h) for h in starter_hooks)}]",
         ]
         if char.get("is_builtin"):
             # Two marks, because the two parts are edited apart: a designed voice replaces the
@@ -1796,6 +1831,34 @@ class Repository:
         ]
         if extras.get("voice_source") in ("recording", "description"):
             toml_lines.append(f"source = {_toml_escape(str(extras['voice_source']))}")
+        design_desc = str(v.get("voice_design_description") or "").strip()
+        if design_desc:
+            toml_lines.append(f"design_description = {_toml_escape(design_desc)}")
+        if isinstance(v.get("dynamic_emotion_instruct"), bool):
+            toml_lines.append(
+                f"dynamic_emotion_instruct = {'true' if v['dynamic_emotion_instruct'] else 'false'}"
+            )
+        tts_prosody = v.get("tts_prosody") or {}
+        if isinstance(tts_prosody, dict) and tts_prosody:
+            toml_lines += ["", "[voice.prosody]"]
+            for ax in sorted(tts_prosody.keys()):
+                val = tts_prosody[ax]
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                    toml_lines.append(f"{ax} = {float(val)}")
+        llm_temp = v.get("llm_temperature")
+        llm_steering = v.get("llm_steering") or {}
+        if (isinstance(llm_temp, (int, float)) and not isinstance(llm_temp, bool) and math.isfinite(float(llm_temp))) or (
+            isinstance(llm_steering, dict) and llm_steering
+        ):
+            toml_lines += ["", "[llm]"]
+            if isinstance(llm_temp, (int, float)) and not isinstance(llm_temp, bool) and math.isfinite(float(llm_temp)):
+                toml_lines.append(f"temperature = {float(llm_temp)}")
+            if isinstance(llm_steering, dict) and llm_steering:
+                toml_lines += ["", "[llm.steering]"]
+                for ax in sorted(llm_steering.keys()):
+                    val = llm_steering[ax]
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                        toml_lines.append(f"{ax} = {float(val)}")
         (out_dir / "character.toml").write_text("\n".join(toml_lines) + "\n", encoding="utf-8")
         return out_dir
 
@@ -1949,6 +2012,13 @@ class Repository:
         memory_enabled = bool(raw.get("memory_enabled", True))
         raw_tags = raw.get("tags")
         tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+        raw_hooks = raw.get("starter_hooks")
+        starter_hooks = (
+            [str(h).strip() for h in raw_hooks if str(h).strip()]
+            if isinstance(raw_hooks, list)
+            else []
+        )
+        llm_sec = raw.get("llm") if isinstance(raw.get("llm"), dict) else {}
         sheet_unedited = bool(raw.get("sheet_unedited", False))
         # Bundles written before the persona mark existed carry only the whole-sheet one.
         persona_unedited = sheet_unedited or bool(raw.get("persona_unedited", False))
@@ -1977,9 +2047,63 @@ class Repository:
         extras: dict[str, Any] = {}
         if "dumb_mode" in raw:
             extras["dumb_mode"] = bool(raw["dumb_mode"])
+        if "appearance_summary" in raw:
+            clean_app = str(raw.get("appearance_summary") or "").strip()
+            extras["appearance_summary"] = clean_app or None
+        if "show_own_portrait" in raw:
+            extras["show_own_portrait"] = bool(raw["show_own_portrait"])
         raw_vsrc = str(voice_sec.get("source") or "").strip()
-        if raw_vsrc in ("recording", "description"):
+        if raw_vsrc in ("recording", "description") and voice_mode != "custom_voice":
             extras["voice_source"] = raw_vsrc
+        elif voice_mode == "custom_voice":
+            extras["voice_source"] = None
+            extras["voice_design_description"] = None
+        if "design_description" in voice_sec:
+            clean_dd = str(voice_sec.get("design_description") or "").strip()
+            extras["voice_design_description"] = clean_dd or None
+        if isinstance(voice_sec.get("dynamic_emotion_instruct"), bool):
+            extras["dynamic_emotion_instruct"] = bool(voice_sec["dynamic_emotion_instruct"])
+        elif "dynamic_emotion_instruct" in raw or "voice" in raw:
+            pass
+
+        imported_overrides: dict[str, Any] = {}
+        raw_prosody_sec = voice_sec.get("prosody")
+        imported_prosody: dict[str, float] = {}
+        if isinstance(raw_prosody_sec, dict):
+            for ak, av in raw_prosody_sec.items():
+                clean_ax = str(ak or "").strip().lower()
+                if clean_ax and isinstance(av, (int, float)) and not isinstance(av, bool) and math.isfinite(float(av)):
+                    clamped = round(max(-2.0, min(2.0, float(av))), 3)
+                    if abs(clamped) >= 1e-3:
+                        imported_prosody[clean_ax] = clamped
+        imported_overrides["tts_prosody"] = imported_prosody or None
+
+        raw_steer_sec = llm_sec.get("steering")
+        imported_steering: dict[str, float] = {}
+        if isinstance(raw_steer_sec, dict):
+            for ak, av in raw_steer_sec.items():
+                clean_ax = str(ak or "").strip().lower()
+                if clean_ax and isinstance(av, (int, float)) and not isinstance(av, bool) and math.isfinite(float(av)):
+                    clamped = round(max(-2.0, min(2.0, float(av))), 3)
+                    if abs(clamped) >= 1e-3:
+                        imported_steering[clean_ax] = clamped
+        imported_overrides["llm_steering"] = imported_steering or None
+
+        imported_temp: float | None = None
+        if "temperature" in llm_sec and llm_sec.get("temperature") is not None:
+            imported_temp = round(
+                _parse_bundle_finite_float(
+                    llm_sec.get("temperature"),
+                    field="llm.temperature",
+                    default=0.9,
+                    lo=0.0,
+                    hi=2.0,
+                ),
+                2,
+            )
+            imported_overrides["llm"] = {"temperature": imported_temp}
+        else:
+            imported_overrides["llm"] = None
 
         raw_preset_id = str(raw.get("heylook_preset_id") or "").strip() or None
         raw_preset_name = str(raw.get("heylook_preset_name") or "").strip() or None
@@ -2037,6 +2161,8 @@ class Repository:
 
         voice_bytes: bytes | None = None
         voice_digest: str | None = None
+        voice_ext = "wav"
+        voice_mime = "audio/wav"
         voice_rel = str(voice_sec.get("ref_audio") or "").strip()
         vfile = safe_bundle_path(root, voice_rel) if voice_rel else None
         missing_voice_ref = False
@@ -2044,6 +2170,15 @@ class Repository:
             missing_voice_ref = True
             warnings.append(f"Voice sample file {voice_rel!r} missing in bundle")
         elif vfile is not None:
+            voice_ext = vfile.suffix.lstrip(".").lower() or "wav"
+            voice_mime = {
+                "wav": "audio/wav",
+                "mp3": "audio/mpeg",
+                "flac": "audio/flac",
+                "ogg": "audio/ogg",
+                "m4a": "audio/mp4",
+                "webm": "audio/webm",
+            }.get(voice_ext, "audio/wav")
             try:
                 voice_bytes = vfile.read_bytes()
                 voice_digest = hashlib.sha256(voice_bytes).hexdigest()
@@ -2085,7 +2220,8 @@ class Repository:
             if effective_voice_ref is None:
                 voice_mode = "custom_voice"
                 voice_id = "default"
-                extras.pop("voice_source", None)
+                extras["voice_source"] = None
+                extras["voice_design_description"] = None
                 warnings.append("Cloned voice sample missing in bundle; defaulted to built-in voice")
             elif voice_id != "default":
                 voice_id = self._unique_cloned_voice_id(
@@ -2124,7 +2260,8 @@ class Repository:
             else:
                 change_note = _PERSONA_UPDATE_KEPT_NOTE
 
-        if is_update and active_existing is not None:
+        if is_update:
+            assert active_existing is not None
             eff_portrait_sha = (
                 portrait_digest
                 if portrait_digest is not None
@@ -2144,12 +2281,34 @@ class Repository:
                 k: v
                 for k, v in (existing_ver.get("extras") or {}).items()
                 if not (k == "dumb_mode" and not v)
+                and not (k == "show_own_portrait" and bool(v))
+                and not (k == "appearance_summary" and not str(v or "").strip())
             }
             next_extras = {
                 k: v
                 for k, v in {**cur_extras, **extras}.items()
-                if not (k == "dumb_mode" and not v)
+                if v is not None
+                and not (k == "dumb_mode" and not v)
+                and not (k == "show_own_portrait" and bool(v))
+                and not (k == "appearance_summary" and not str(v or "").strip())
             }
+            existing_hooks = [
+                str(h).strip()
+                for h in (existing_ver.get("starter_hooks") or [])
+                if str(h).strip()
+            ]
+            existing_prosody = dict(existing_ver.get("tts_prosody") or {})
+            existing_steering = dict(existing_ver.get("llm_steering") or {})
+            existing_temp = existing_ver.get("llm_temperature")
+            temp_matches = (
+                (imported_temp is None and existing_temp is None)
+                or (
+                    imported_temp is not None
+                    and isinstance(existing_temp, (int, float))
+                    and abs(float(imported_temp) - float(existing_temp)) <= 1e-6
+                )
+            )
+            hooks_match = (not raw_hooks and not existing_hooks) if "starter_hooks" not in raw else (starter_hooks == existing_hooks)
             existing_poses = {
                 str(p["pose_key"]): str(p["blob_sha256"])
                 for p in (active_existing.get("poses") or [])
@@ -2175,6 +2334,10 @@ class Repository:
                 and abs(speech_pitch - float(existing_ver.get("speech_pitch_semitones") or 0.0)) <= 1e-6
                 and voice_fx == str(existing_ver.get("voice_fx_preset") or "none")
                 and tags == list(active_existing.get("tags") or [])
+                and hooks_match
+                and imported_prosody == existing_prosody
+                and imported_steering == existing_steering
+                and temp_matches
                 and bool(memory_enabled) == bool(active_existing.get("memory_enabled", True))
                 and raw_preset_id == active_existing.get("heylook_preset_id")
                 and raw_preset_name == active_existing.get("heylook_preset_name")
@@ -2214,10 +2377,11 @@ class Repository:
         voice_sha: str | None = None
         if voice_bytes is not None:
             voice_sha = self._blobs.put_bytes(
-                voice_bytes, kind="audio_isolated", mime_type="audio/wav", ext="wav"
+                voice_bytes, kind="audio_isolated", mime_type=voice_mime, ext=voice_ext
             )
 
-        if is_update and active_existing is not None:
+        if is_update:
+            assert active_existing is not None
             updates: dict[str, Any] = {
                 "name": name,
                 "tagline": tagline,
@@ -2231,11 +2395,14 @@ class Repository:
                 "speech_pitch_semitones": speech_pitch,
                 "voice_fx_preset": voice_fx,
                 "tags": tags,
+                "engine_overrides": imported_overrides,
                 "memory_enabled": memory_enabled,
                 "heylook_preset_id": raw_preset_id,
                 "heylook_preset_name": raw_preset_name,
                 "heylook_preset_synced_sha256": None,
             }
+            if "starter_hooks" in raw:
+                updates["starter_hooks"] = starter_hooks
             if portrait_sha is not None:
                 updates["primary_portrait_sha256"] = portrait_sha
             if voice_sha is not None:
@@ -2255,6 +2422,8 @@ class Repository:
             )
             action = "updated"
         else:
+            clean_create_extras = {k: v for k, v in extras.items() if v is not None}
+            clean_create_overrides = {k: v for k, v in imported_overrides.items() if v is not None}
             char = self.create_character(
                 name=name,
                 slug=slug,
@@ -2263,6 +2432,7 @@ class Repository:
                 greeting=greeting,
                 system_prompt=system_prompt,
                 tags=tags,
+                starter_hooks=starter_hooks,
                 primary_portrait_sha256=portrait_sha,
                 voice_mode=voice_mode,
                 voice_id=voice_id,
@@ -2272,7 +2442,8 @@ class Repository:
                 speech_speed=speech_speed,
                 speech_pitch_semitones=speech_pitch,
                 voice_fx_preset=voice_fx,
-                extras=extras,
+                engine_overrides=clean_create_overrides,
+                extras=clean_create_extras,
                 heylook_preset_id=raw_preset_id,
                 heylook_preset_name=raw_preset_name,
                 heylook_preset_synced_sha256=None,
@@ -2621,22 +2792,6 @@ class Repository:
                 (job_id, artifact_key, blob_sha256, json.dumps(payload or {})),
             )
 
-    def get_ingest_artifacts(self, job_id: str) -> list[dict[str, Any]]:
-        with self._db.read_conn() as conn:
-            rows = conn.execute(
-                "SELECT job_id, artifact_key, blob_sha256, payload_json FROM ingest_artifacts WHERE job_id = ? ORDER BY artifact_key",
-                (job_id,),
-            ).fetchall()
-        return [
-            {
-                "job_id": r["job_id"],
-                "artifact_key": r["artifact_key"],
-                "blob_sha256": r["blob_sha256"],
-                "payload": _json_loads_safe(r["payload_json"], {}),
-            }
-            for r in rows
-        ]
-
     def upsert_derived_cache(
         self,
         cache_key: str,
@@ -2657,6 +2812,8 @@ class Repository:
                     external_ref, status, meta_json, created_at, last_used_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(cache_key) DO UPDATE SET
+                    source_blob_sha256 = excluded.source_blob_sha256,
+                    backend_id = excluded.backend_id,
                     backend_version = excluded.backend_version,
                     external_ref = excluded.external_ref,
                     status = excluded.status,

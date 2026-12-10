@@ -38,11 +38,12 @@ from typing import Any
 
 import numpy as np
 
+from talking_head.ingest import YUNET_FILENAME
+
 YUNET_MODEL_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/"
     "face_detection_yunet/face_detection_yunet_2023mar.onnx"
 )
-YUNET_FILENAME = "face_detection_yunet_2023mar.onnx"
 
 
 def sample_video_indices(src_frame_count: int, src_fps: float, target_fps: int) -> list[int]:

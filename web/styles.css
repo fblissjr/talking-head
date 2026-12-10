@@ -78,12 +78,6 @@ body {
   letter-spacing: -0.02em;
 }
 
-.brand-sub {
-  color: var(--muted);
-  font-size: 12px;
-  font-family: var(--mono);
-}
-
 .topbar-actions {
   display: flex;
   flex-wrap: wrap;
@@ -277,12 +271,6 @@ body {
   background: #000;
 }
 
-.call-controls {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
 .text-bar {
   display: flex;
   gap: 8px;
@@ -348,6 +336,12 @@ input[type="text"]:focus {
   padding: 5px 9px;
   font-size: 11px;
   border-radius: 7px;
+}
+
+.btn-xs {
+  padding: 3px 7px;
+  font-size: 10px;
+  border-radius: 6px;
 }
 
 .btn:disabled {
@@ -454,17 +448,6 @@ input[type="text"]:focus {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   align-items: end;
-}
-
-.control-primary-grid-4 {
-  grid-template-columns: 1.3fr 1fr 1fr 1.1fr;
-}
-
-.wire-title-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 .field {
@@ -1179,8 +1162,7 @@ select:disabled {
   .video-shell {
     max-height: 68dvh;
   }
-  .control-primary-grid,
-  .control-primary-grid-4 {
+  .control-primary-grid {
     grid-template-columns: 1fr;
   }
   .param-grid,
@@ -1320,10 +1302,6 @@ select:disabled {
 .ws-preset-row input[type="text"] {
   flex: 1 1 200px;
   min-width: 0;
-}
-
-.ws-grid-2 {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
 }
 
 .ws-voice-current {
@@ -1539,8 +1517,7 @@ select:disabled {
 }
 
 @media (max-width: 920px) {
-  .ws-source-tabs,
-  .ws-grid-2 {
+  .ws-source-tabs {
     grid-template-columns: 1fr;
   }
 }
@@ -1650,6 +1627,58 @@ select:disabled {
 
 .call-hint.attention {
   color: #fde68a;
+}
+
+.call-welcome {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(23, 28, 43, 0.55);
+}
+
+.call-greeting {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.starter-hooks-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.starter-hook-chip {
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  background: rgba(59, 130, 246, 0.12);
+  color: #dbeafe;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.starter-hook-chip:hover {
+  background: rgba(59, 130, 246, 0.24);
+  border-color: rgba(96, 165, 250, 0.7);
+}
+
+.ws-tuning-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ws-temp-field {
+  min-width: 160px;
+  flex: 0 1 200px;
 }
 
 .call-settings {

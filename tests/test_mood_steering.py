@@ -733,4 +733,59 @@ async def test_tts_voice_cache_header_propagates_to_turn_metrics() -> None:
         await renderer.aclose()
 
 
+@pytest.mark.asyncio
+async def test_standing_prosody_preserves_instruct_on_neutral_turns_and_suppresses_on_opposing() -> None:
+    from talking_head.clients.heylook import MockHeylookClient
+    from talking_head.protocol import Persona
+
+    mock_hl = MockHeylookClient()
+    infos = await mock_hl.list_model_info()
+    assert any(m.supports_steering and "warm" in m.steering_axes for m in infos)
+
+    persona = Persona(
+        id="tester",
+        name="Tester",
+        tagline="Test",
+        badge="TEST · LIVE",
+        system_prompt="You are Tester.",
+        voice="ryan",
+        tts_instruct="Bright warm storyteller",
+    )
+    mgr, renderer, _ = await _make_mgr(
+        _DeltaLLM(["Hello."]),
+        persona=persona,
+        tts_instruct_policy=lambda _m: (True, 512),
+    )
+    mgr._tts_prosody_policy = lambda _m: (True, list(DEFAULT_PROSODY_AXES), -2.0, 2.0, 16)
+    try:
+        mgr.tts_prosody = {"warm": 0.4}
+        assert mgr.effective_tts_instruct(mood="neutral") == "Bright warm storyteller"
+        assert mgr.effective_tts_instruct(mood="excited") == ""
+        mgr.tts_prosody = {"whisper": 0.6}
+        assert mgr.effective_tts_instruct(mood="neutral") == ""
+    finally:
+        await renderer.aclose()
+
+
+def test_audition_accepts_and_gates_tts_prosody(tmp_path: Path) -> None:
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=tmp_path / "audition_prosody_data",
+    )
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/characters/dirk/audition",
+            json={
+                "text": "Hello there!",
+                "voice_mode": "custom_voice",
+                "voice_id": "ryan",
+                "tts_instruct": "Warm and relaxed",
+                "tts_prosody": {"warm": 0.6, "whisper": 0.7},
+            },
+        )
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("audio/wav")
+
+
 

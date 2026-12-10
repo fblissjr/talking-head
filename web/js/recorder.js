@@ -188,7 +188,6 @@ export function createClipRecorder({ els, audioCtrl, webrtcCtrl, logEvent }) {
   }
 
   return {
-    isRecording: () => recording,
     toggle: () => (recording ? stop() : start()),
     stop,
   };

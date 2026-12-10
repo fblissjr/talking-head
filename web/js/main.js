@@ -193,6 +193,18 @@ let xrayOn = getStored("xray_open", xrayDefault) !== "false";
 let activeView = getStored("active_view", "call") || "call";
 let latestCharacters = [];
 let activeCharacterSlug = "";
+let activePersona = null;
+let conversationHasTurns = false;
+
+function handleUserInteraction() {
+  userInteracted = true;
+  if (webrtcCtrl.isActive() && els.avatarVideo.srcObject) {
+    els.avatarVideo.muted = audioCtrl.isMuted();
+    if (els.avatarVideo.paused) els.avatarVideo.play().catch(() => {});
+  } else if (!webrtcCtrl.isActive()) {
+    audioCtrl.ensureAudioContext();
+  }
+}
 
 function setView(view) {
   activeView = view === "workshop" ? "workshop" : "call";
@@ -304,10 +316,13 @@ const wsClient = createWsClient({
       case "session_ready":
         sessionId = msg.session_id || null;
         activeCharacterSlug = msg.persona?.id || "";
+        activePersona = msg.persona || null;
+        conversationHasTurns = false;
         webrtcVideoEncoder = msg.webrtc_video_encoder || "";
         renderBackendPills(msg.backends);
         xrayCtrl.applyConfigToControls(msg, { forceInputs: true });
         callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
+        callCtrl.renderPersonaWelcome(activePersona, { hasHistory: false });
         noteMissingPortrait();
         els.controlsStatus.textContent = msg.loading_model
           ? `loading ${msg.loading_model}...`
@@ -325,6 +340,12 @@ const wsClient = createWsClient({
         // Sync local audio_env preset only when user has explicitly chosen one
         if (callCtrl.hasStoredAudioEnv()) {
           wsClient.sendJson({ type: "set_config", audio_env: callCtrl.getAudioEnv() });
+        } else if (msg.audio_env) {
+          callCtrl.applyAudioEnvUi(msg.audio_env);
+        }
+        if (callCtrl.isWebcamActive()) {
+          const vMode = callCtrl.getVisionMode();
+          wsClient.sendJson({ type: "set_config", vision_enabled: vMode !== "off", vision_mode: vMode });
         }
         break;
 
@@ -349,18 +370,25 @@ const wsClient = createWsClient({
         xrayCtrl.renderVisionDecisions(msg);
         break;
 
-      case "config_updated":
-        activeCharacterSlug = msg.persona?.id || activeCharacterSlug;
+      case "config_updated": {
+        const nextSlug = msg.persona?.id || activeCharacterSlug;
+        const personaChanged = !!(msg.persona?.id && msg.persona.id !== activeCharacterSlug);
+        activeCharacterSlug = nextSlug;
+        if (msg.persona) activePersona = msg.persona;
+        if (personaChanged) conversationHasTurns = false;
         xrayCtrl.applyConfigToControls(msg);
         if (msg.tts_voice && els.ttsVoiceSelect && ![...els.ttsVoiceSelect.options].some((o) => o.value === msg.tts_voice)) {
           xrayCtrl.refreshModelsCatalog();
         }
+        if (msg.audio_env) callCtrl.applyAudioEnvUi(msg.audio_env);
         callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
+        callCtrl.renderPersonaWelcome(activePersona, { hasHistory: conversationHasTurns });
         noteMissingPortrait();
         xrayCtrl.logEvent(
           `Config updated: persona=${msg.persona.id}, voice=${msg.tts_voice || "default"}, env=${msg.audio_env || "speakers"}`
         );
         break;
+      }
 
       case "frame_stats":
         els.videoStats.textContent = msg.is_idle
@@ -418,6 +446,8 @@ const wsClient = createWsClient({
         els.turnIdLabel.textContent = `turn: ${msg.turn_id}`;
         els.wireStt.textContent = isProactive ? "[Proactive visual check...]" : "Transcribing...";
         if (!isProactive) {
+          conversationHasTurns = true;
+          callCtrl.renderPersonaWelcome(null, { hasHistory: true });
           audioCtrl.resetAudioQueue();
           audioCtrl.setTurnInFlight(true);
           clauseCount = 0;
@@ -467,6 +497,8 @@ const wsClient = createWsClient({
       case "llm_text":
         if (proactivePendingText) {
           proactivePendingText = false;
+          conversationHasTurns = true;
+          callCtrl.renderPersonaWelcome(null, { hasHistory: true });
           audioCtrl.resetAudioQueue();
           audioCtrl.setTurnInFlight(true);
           clauseCount = 0;
@@ -562,8 +594,10 @@ const wsClient = createWsClient({
         break;
 
       case "history_cleared":
+        conversationHasTurns = false;
         xrayCtrl.logEvent("Conversation cleared (saved memories are kept)");
         callCtrl.onHistoryCleared();
+        callCtrl.renderPersonaWelcome(activePersona, { hasHistory: false });
         break;
 
       case "banter_speaker":
@@ -599,7 +633,10 @@ const webrtcCtrl = createWebRTCController({
   avatarVideoEl: els.avatarVideo,
   audioCtrl,
   logEvent: (m) => xrayCtrl.logEvent(m),
-  onStateChange: () => renderBackendPills(latestBackends),
+  onStateChange: () => {
+    renderBackendPills(latestBackends);
+    callCtrl?.refreshCallHint?.();
+  },
 });
 
 xrayCtrl = createXrayController({
@@ -627,15 +664,7 @@ callCtrl = createCallController({
   getVisionMaxEdge: () => xrayCtrl.getVisionMaxEdge(),
   getVisionGeometry: () => xrayCtrl.getVisionGeometry(),
   clipRecorder,
-  onUserInteracted: () => {
-    userInteracted = true;
-    if (webrtcCtrl.isActive() && els.avatarVideo.srcObject) {
-      els.avatarVideo.muted = audioCtrl.isMuted();
-      if (els.avatarVideo.paused) els.avatarVideo.play().catch(() => {});
-    } else if (!webrtcCtrl.isActive()) {
-      audioCtrl.ensureAudioContext();
-    }
-  },
+  onUserInteracted: handleUserInteraction,
   onOpenWorkshop: () => setView("workshop"),
 });
 
@@ -712,6 +741,8 @@ els.addProfileBtn.addEventListener("click", async () => {
     const created = await createProfile(name.trim());
     setStored("profile_id", created.id);
     await loadProfilesPicker();
+    wsClient.reconnect();
+    workshopCtrl.reloadMemories().catch(() => {});
   } catch (err) {
     xrayCtrl.logEvent(`Create profile failed: ${err.message}`);
   }
@@ -721,9 +752,7 @@ els.tabCallBtn.addEventListener("click", () => setView("call"));
 els.tabWorkshopBtn.addEventListener("click", () => setView("workshop"));
 els.toggleXrayBtn.addEventListener("click", () => setXray(!xrayOn));
 
-document.addEventListener("pointerdown", () => {
-  userInteracted = true;
-});
+document.addEventListener("pointerdown", handleUserInteraction);
 
 document.addEventListener("visibilitychange", async () => {
   if (document.visibilityState !== "visible") return;

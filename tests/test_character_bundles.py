@@ -1131,3 +1131,67 @@ def test_safe_extract_zip_propagates_disk_write_oserror(
         safe_extract_zip(zbuf.getvalue(), tmp_path / "out")
     assert not isinstance(exc_info.value, BundleError)
     assert exc_info.value.errno == errno.ENOSPC
+
+
+def test_bundle_roundtrip_preserves_extended_studio_and_illusion_fields(tmp_path: Path) -> None:
+    src_app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=tmp_path / "src_ext",
+    )
+    with TestClient(src_app) as src_client:
+        c = src_client.post(
+            "/api/characters",
+            json={
+                "name": "Captain Ember",
+                "tagline": "Skyship navigator",
+                "badge": "EMBER · LIVE",
+                "greeting": "All aboard the cloud deck!",
+                "system_prompt": "You are Captain Ember.",
+                "appearance_summary": "Brass goggles and a teal cloak.",
+                "show_own_portrait": False,
+                "starter_hooks": ["Plot a course!", "Show me the clouds."],
+                "voice_mode": "custom_voice",
+                "voice_id": "ryan",
+                "tts_instruct": "Crisp upbeat navigator tone.",
+                "voice_design_description": "Young theatrical sky captain voice.",
+                "dynamic_emotion_instruct": True,
+                "tts_prosody": {"warm": 0.4, "energetic": 0.5},
+                "llm_steering": {"playful": 0.6},
+                "llm_temperature": 0.92,
+                "tags": ["skyship", "navigator"],
+            },
+        )
+        assert c.status_code == 200
+        created = c.json()
+        exp = src_client.get(f"/api/characters/{created['id']}/export.zip")
+        assert exp.status_code == 200
+        zip_bytes = exp.content
+
+    dst_app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=tmp_path / "dst_ext",
+    )
+    dst_repo = _find_repo(dst_app)
+    with TestClient(dst_app) as dst_client:
+        imp = dst_client.post(
+            "/api/characters/import?on_conflict=update",
+            content=zip_bytes,
+            headers={"Content-Type": "application/zip"},
+        )
+        assert imp.status_code == 200
+        assert imp.json()["created"] == 1
+
+        loaded = dst_repo.get_character(created["slug"])
+        assert loaded is not None
+        ver = loaded["active_version"]
+        assert ver["starter_hooks"] == ["Plot a course!", "Show me the clouds."]
+        assert ver["extras"]["appearance_summary"] == "Brass goggles and a teal cloak."
+        assert ver["extras"]["show_own_portrait"] is False
+        assert ver["extras"]["voice_design_description"] == "Young theatrical sky captain voice."
+        assert ver["extras"]["dynamic_emotion_instruct"] is True
+        assert ver["engine_overrides"]["tts_prosody"] == {"warm": 0.4, "energetic": 0.5}
+        assert ver["engine_overrides"]["llm_steering"] == {"playful": 0.6}
+        assert ver["engine_overrides"]["llm"]["temperature"] == pytest.approx(0.92)
+        assert loaded["tags"] == ["skyship", "navigator"]

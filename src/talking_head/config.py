@@ -48,6 +48,8 @@ class OrchestratorConfig(BaseModel):
     max_spoken_chars: int = 280
     # Seed/load 1-way Talking Head system presets on heylook at startup; None tracks `auto_tune_runtime`.
     sync_system_presets: bool | None = None
+    # Optional WebRTC ICE servers (e.g. [{"urls": ["stun:stun.l.google.com:19302"]}]).
+    ice_servers: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class HeylookConfig(BaseModel):
@@ -207,6 +209,11 @@ class VisionConfig(BaseModel):
     # Allow zero-MP4 2-4 frame video bursts when heylook advertises engine.vision.supports_video.
     allow_video_bursts: bool = True
     video_burst_fps: float = Field(default=2.0, ge=0.5, le=8.0)
+    video_burst_max_frames: int = Field(default=4, ge=2, le=8)
+    video_burst_max_tokens: int = Field(default=108, ge=32, le=512)
+    video_burst_max_edge: int = Field(default=384, ge=128, le=1024)
+    # Minimum free CUDA VRAM (MiB) required before loading local embeddinggemma-2.
+    classifier_min_free_vram_mb: int = Field(default=1300, ge=256, le=32768)
     # Bounded multi-turn camera/video history (excluding pinned system/Turn-0 avatar).
     # Retaining 2 media turns preserves KV prefixes across back-to-back camera turns on
     # heylook v2.0.346+ (prefix-scoped APC) and gives short-term visual comparison.

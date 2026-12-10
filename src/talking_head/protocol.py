@@ -66,6 +66,8 @@ class Persona(BaseModel):
     speech_pitch_semitones: float = 0.0
     voice_fx_preset: str = "none"
     badge: str = "WIDE · 1.00x"
+    greeting: str = ""
+    starter_hooks: list[str] = Field(default_factory=list)
     dumb_mode: bool = False
     appearance_summary: str = ""
     show_own_portrait: bool = True

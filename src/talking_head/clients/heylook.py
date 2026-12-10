@@ -1815,9 +1815,15 @@ class MockHeylookClient:
     async def list_model_info(self) -> list[HeylookModelInfo]:
         info = HeylookModelInfo(
             id="mock-mlx-qwen3-vl-8b",
-            capabilities={"chat", "vision", "thinking", "thinking_budget"},
+            capabilities={"chat", "vision", "thinking", "thinking_budget", "steering"},
             provider="mlx",
             decoding_mode="autoregressive",
+            steering_engine={
+                "source": "mock",
+                "axes": ["warm", "concise", "direct", "socratic", "skeptical", "playful"],
+                "min_weight": -2.0,
+                "max_weight": 2.0,
+            },
         )
         self._model_meta[info.id] = info
         return [info]

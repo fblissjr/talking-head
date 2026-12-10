@@ -24,7 +24,7 @@ VALID_VOICE_FX: tuple[str, ...] = ("none", "warm", "radio", "robot", "phone", "w
 class AudioDSPConfig:
     speech_speed: float = 1.0
     speech_pitch_semitones: float = 0.0
-    voice_fx_preset: str = "none"
+    voice_fx_preset: VoiceFXPreset | str = "none"
 
     def normalized(self) -> "AudioDSPConfig":
         spd = max(0.75, min(1.35, float(self.speech_speed or 1.0)))

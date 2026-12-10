@@ -56,7 +56,12 @@ class TTSClient(Protocol):
         top_p: float | None = None,
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
+        max_instruct_chars: int | None = None,
+        prosody_bounds: tuple[float, float] | None = None,
+        max_prosody_axes: int | None = None,
     ) -> AsyncIterator[TTSAudioChunk]: ...
+
+    async def abort_request(self, request_id: str) -> bool: ...
 
     async def abort_active(self, *, prefix: str | None = None) -> list[str]: ...
 
@@ -64,13 +69,20 @@ class TTSClient(Protocol):
         self,
         text: str,
         *,
-        voice: str | None = "default",
+        voice: str | None = None,
         model: str | None = None,
         instruct: str | None = None,
         prosody: Mapping[str, float] | None = None,
         language: str | None = None,
         request_id: str | None = None,
         include_ref_audio: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        streaming_interval: float | None = None,
+        max_instruct_chars: int | None = None,
+        prosody_bounds: tuple[float, float] | None = None,
+        max_prosody_axes: int | None = None,
     ) -> bytes: ...
 
     async def aclose(self) -> None: ...
@@ -217,11 +229,15 @@ class HTTPTTSClient:
         top_p: float | None = None,
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
+        max_instruct_chars: int | None = None,
+        prosody_bounds: tuple[float, float] | None = None,
+        max_prosody_axes: int | None = None,
     ) -> AsyncIterator[TTSAudioChunk]:
+        eff_voice = (voice or self._cfg.voice or "default").strip() or "default"
         payload: dict[str, Any] = {
             "model": model or self._cfg.model,
             "input": text,
-            "voice": voice or self._cfg.voice,
+            "voice": eff_voice,
             "response_format": "pcm",
             "stream": True,
         }
@@ -229,11 +245,18 @@ class HTTPTTSClient:
         clean_instruct = raw_instruct.strip()
         raw_lang = self._cfg.language if language is None else language
         clean_lang = (raw_lang or "").strip()
-        clean_prosody = sanitize_prosody_weights(prosody) if prosody else {}
-        # Only attach `instruct`, `prosody`, and extended knobs for heylook_audio (strict extra="forbid").
+        instruct_limit = max(1, int(max_instruct_chars)) if max_instruct_chars is not None else 512
+        p_lo, p_hi = prosody_bounds if prosody_bounds is not None else (-2.0, 2.0)
+        p_cap = max(1, int(max_prosody_axes)) if max_prosody_axes is not None else 16
+        clean_prosody = (
+            sanitize_prosody_weights(prosody, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap)
+            if prosody
+            else {}
+        )
+        # Only attach `instruct`, `prosody`, `ref_audio`, and extended knobs for heylook_audio.
         if self._cfg.backend == "heylook_audio":
             if clean_instruct:
-                payload["instruct"] = clean_instruct[:512]
+                payload["instruct"] = clean_instruct[:instruct_limit]
             if clean_prosody:
                 payload["prosody"] = clean_prosody
             if clean_lang:
@@ -246,11 +269,12 @@ class HTTPTTSClient:
                 payload["repetition_penalty"] = repetition_penalty
             if streaming_interval is not None:
                 payload["streaming_interval"] = streaming_interval
-        ref_audio = self._get_ref_audio()
-        if ref_audio is not None:
-            payload["ref_audio"] = ref_audio
-        if self._cfg.ref_text:
-            payload["ref_text"] = self._cfg.ref_text
+            if eff_voice == "default":
+                ref_audio = self._get_ref_audio()
+                if ref_audio is not None:
+                    payload["ref_audio"] = ref_audio
+                    if self._cfg.ref_text:
+                        payload["ref_text"] = self._cfg.ref_text
 
         # Eagerly flush chunk 1 at ~80 ms (aligned with heylook W1.4 adaptive chunk-1)
         # then stream ~160 ms steady-state slices so lip-sync starts right away.
@@ -348,6 +372,8 @@ class HTTPTTSClient:
 
     async def abort_request(self, request_id: str) -> bool:
         """Send server-side cancel via DELETE /v1/requests/{id} (supported by heylook)."""
+        if self._cfg.backend != "heylook_audio" or not request_id:
+            return False
         try:
             resp = await self._client.delete(f"/v1/requests/{request_id}", timeout=2.0)
             logger.info("TTS abort req=%s status=%d", request_id, resp.status_code)
@@ -378,39 +404,62 @@ class HTTPTTSClient:
         self,
         text: str,
         *,
-        voice: str | None = "default",
+        voice: str | None = None,
         model: str | None = None,
         instruct: str | None = None,
         prosody: Mapping[str, float] | None = None,
         language: str | None = None,
         request_id: str | None = None,
         include_ref_audio: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        streaming_interval: float | None = None,
+        max_instruct_chars: int | None = None,
+        prosody_bounds: tuple[float, float] | None = None,
+        max_prosody_axes: int | None = None,
     ) -> bytes:
         """Synthesize non-streaming WAV audio (ideal for VoiceDesign previews and Base locking)."""
+        eff_voice = (voice or self._cfg.voice or "default").strip() or "default"
         payload: dict[str, Any] = {
             "model": model or self._cfg.model,
             "input": text,
-            "voice": voice or "default",
+            "voice": eff_voice,
             "response_format": "wav",
             "stream": False,
         }
         clean_instruct = (self._cfg.instruct if instruct is None else instruct).strip()
         raw_lang = self._cfg.language if language is None else language
         clean_lang = (raw_lang or "").strip()
-        clean_prosody = sanitize_prosody_weights(prosody) if prosody else {}
+        instruct_limit = max(1, int(max_instruct_chars)) if max_instruct_chars is not None else 512
+        p_lo, p_hi = prosody_bounds if prosody_bounds is not None else (-2.0, 2.0)
+        p_cap = max(1, int(max_prosody_axes)) if max_prosody_axes is not None else 16
+        clean_prosody = (
+            sanitize_prosody_weights(prosody, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap)
+            if prosody
+            else {}
+        )
         if self._cfg.backend == "heylook_audio":
             if clean_instruct:
-                payload["instruct"] = clean_instruct[:512]
+                payload["instruct"] = clean_instruct[:instruct_limit]
             if clean_prosody:
                 payload["prosody"] = clean_prosody
             if clean_lang:
                 payload["language"] = clean_lang
-        if include_ref_audio:
-            ref_audio = self._get_ref_audio()
-            if ref_audio is not None:
-                payload["ref_audio"] = ref_audio
-            if self._cfg.ref_text:
-                payload["ref_text"] = self._cfg.ref_text
+            if temperature is not None:
+                payload["temperature"] = temperature
+            if top_p is not None:
+                payload["top_p"] = top_p
+            if repetition_penalty is not None:
+                payload["repetition_penalty"] = repetition_penalty
+            if streaming_interval is not None:
+                payload["streaming_interval"] = streaming_interval
+            if include_ref_audio:
+                ref_audio = self._get_ref_audio()
+                if ref_audio is not None:
+                    payload["ref_audio"] = ref_audio
+                    if self._cfg.ref_text:
+                        payload["ref_text"] = self._cfg.ref_text
 
         req_id = request_id or f"th-tts-wav-{uuid.uuid4().hex[:8]}"
         resp = await self._client.post(
@@ -460,6 +509,9 @@ class MockTTSClient:
         top_p: float | None = None,
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
+        max_instruct_chars: int | None = None,
+        prosody_bounds: tuple[float, float] | None = None,
+        max_prosody_axes: int | None = None,
     ) -> AsyncIterator[TTSAudioChunk]:
         self.last_call = {
             "text": text,
@@ -506,12 +558,21 @@ class MockTTSClient:
         finally:
             self._inflight_ids.discard(req_id)
 
+    async def abort_request(self, request_id: str) -> bool:
+        if not request_id or request_id not in self._inflight_ids:
+            return False
+        self._inflight_ids.discard(request_id)
+        self.aborted_ids.append(request_id)
+        return True
+
     async def abort_active(self, *, prefix: str | None = None) -> list[str]:
         active = [
             req_id
             for req_id in list(self._inflight_ids)
             if not prefix or req_id.startswith(prefix)
         ]
+        for req_id in active:
+            self._inflight_ids.discard(req_id)
         self.aborted_ids.extend(active)
         return active
 
@@ -519,13 +580,20 @@ class MockTTSClient:
         self,
         text: str,
         *,
-        voice: str | None = "default",
+        voice: str | None = None,
         model: str | None = None,
         instruct: str | None = None,
         prosody: Mapping[str, float] | None = None,
         language: str | None = None,
         request_id: str | None = None,
         include_ref_audio: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        streaming_interval: float | None = None,
+        max_instruct_chars: int | None = None,
+        prosody_bounds: tuple[float, float] | None = None,
+        max_prosody_axes: int | None = None,
     ) -> bytes:
         self.last_wav_call = {
             "text": text,
@@ -536,6 +604,10 @@ class MockTTSClient:
             "language": language,
             "request_id": request_id,
             "include_ref_audio": include_ref_audio,
+            "temperature": temperature,
+            "top_p": top_p,
+            "repetition_penalty": repetition_penalty,
+            "streaming_interval": streaming_interval,
         }
         parts: list[bytes] = []
         async for ch in self.synthesize_stream(
@@ -546,6 +618,10 @@ class MockTTSClient:
             prosody=prosody,
             language=language,
             request_id=request_id,
+            temperature=temperature,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            streaming_interval=streaming_interval,
         ):
             if ch.pcm16:
                 parts.append(ch.pcm16)

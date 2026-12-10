@@ -173,6 +173,17 @@ def test_mood_prefix_parser_cases() -> None:
     out10 = p10.push("Hello [") + p10.flush()
     assert out10 == "Hello ["
 
+    # Unclosed leading `[` followed by newline + inline `[tag]` still strips the later tag
+    p11 = MoodPrefixParser()
+    out11 = p11.push("[oops\n[neutral] Still clean!") + p11.flush()
+    assert p11.resolved is True
+    assert p11.mood == "neutral"
+    assert out11 == "[oops\nStill clean!"
+
+    p12 = MoodPrefixParser()
+    out12 = p12.push("[oops\n[neu") + p12.push("tral] Split clean!") + p12.flush()
+    assert out12 == "[oops\nSplit clean!"
+
 
 def test_build_system_prompt_and_compose_tts_instruct() -> None:
     default_sys = build_system_prompt("You are Dirk.")
@@ -656,11 +667,11 @@ async def test_turn_manager_zero_prefix_miss_prosody_steering_keeps_instruct_con
     assert tts.recorded[1][1] == ""
     assert tts.recorded[1][2] == {"warm": 0.55}
     assert tts.recorded[2][1] == ""
-    assert tts.recorded[2][2] == {"whisper": 0.8, "tender": 0.4}
+    assert tts.recorded[2][2] == {"whisper": 0.7, "tender": 0.4}
     cues = [e for e in events if e["type"] == "vocal_cue"]
     assert cues[0]["mood"] == "neutral" and cues[0]["steered"] is False
     assert cues[1]["steering_mode"] == "prosody" and cues[1]["prosody"] == {"warm": 0.55}
-    assert cues[2]["steering_mode"] == "prosody" and cues[2]["prosody"] == {"whisper": 0.8, "tender": 0.4}
+    assert cues[2]["steering_mode"] == "prosody" and cues[2]["prosody"] == {"whisper": 0.7, "tender": 0.4}
 
 
 def test_prosody_axis_normalization_is_case_insensitive() -> None:

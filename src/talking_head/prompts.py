@@ -88,11 +88,11 @@ MOOD_PROSODY_MAP: dict[str, dict[str, float]] = {
     "neutral": {},
     "warm": {"warm": 0.55},
     "amused": {"amused": 0.50, "warm": 0.20},
-    "laughing": {"amused": 0.65, "energetic": 0.40},
-    "excited": {"energetic": 0.70, "warm": 0.15},
+    "laughing": {"amused": 0.55, "energetic": 0.40},
+    "excited": {"energetic": 0.65, "warm": 0.15},
     "surprised": {"energetic": 0.65, "urgent": 0.35},
     "curious": {"warm": 0.40, "energetic": 0.30},
-    "whisper": {"whisper": 0.80},
+    "whisper": {"whisper": 0.70},
     "sympathetic": {"tender": 0.50, "warm": 0.20},
     "serious": {"stern": 0.70},
     "confused": {"sigh": 0.40, "urgent": 0.25},
@@ -337,6 +337,12 @@ class MoodPrefixParser:
 
             # Potential inline `[tag]` starting at `i`
             close = buf.find("]", i + 1)
+            next_open = buf.find("[", i + 1)
+            if next_open != -1 and (close == -1 or next_open < close):
+                # Unclosed `[` before another `[` -> emit up to the next `[` and re-evaluate
+                out.append(buf[i:next_open])
+                i = next_open
+                continue
             if close != -1:
                 inside = buf[i + 1 : close].strip().lower()
                 if (
@@ -426,7 +432,7 @@ class MoodPrefixParser:
             self.tag_present = False
             out = self._buf
             self._buf = ""
-            return out
+            return self._filter_inline(out)
 
         return ""
 

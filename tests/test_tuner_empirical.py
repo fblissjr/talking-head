@@ -1044,3 +1044,42 @@ async def test_tts_probe_populates_voice_cache_meta_without_changing_return_tupl
     assert f'heylook.model="{LLM_ID}"' in text
 
 
+@pytest.mark.asyncio
+async def test_tuner_empty_think_block_does_not_record_false_low_thinking_penalty(
+    tmp_path: Path, fake_heylook
+) -> None:
+    """When Qwen4 emits an empty <think></think> (0 thinking deltas, no thinking_duration_ms),
+    tuner must leave thinking_penalty_ms unset instead of misreporting prefix-change latency."""
+
+    class _EmptyThinkHeylook(_FakeHeylook):
+        async def handler(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/messages":
+                body = json.loads(request.content)
+                self.message_bodies.append(body)
+                return _sse(
+                    [
+                        {"type": "message_start", "message": {"id": "srv-et"}},
+                        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Pasta sounds great!"}},
+                        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}},
+                        {
+                            "type": "message_stop",
+                            "performance": {
+                                "generation_tps": 55.0,
+                                "cache": {"outcome": "reused", "cached_tokens": 300},
+                            },
+                        },
+                    ]
+                )
+            return await super().handler(request)
+
+    fake_heylook(_EmptyThinkHeylook())
+    cfg = load_config(_write_user_config(tmp_path), load_tuned=False)
+    report = await run_empirical_tune(cfg, probe_vision=False, probe_tts=False, dry_run=True)
+
+    assert report.metrics.thinking_duration_ms is None
+    assert report.metrics.thinking_penalty_ms is None
+    assert "thinking_penalty_ms" not in report.tuned_sections["tune_meta"]
+    assert any("empty <think>" in n for n in report.notes)
+
+
+

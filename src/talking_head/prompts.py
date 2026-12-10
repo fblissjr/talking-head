@@ -126,6 +126,9 @@ through what you say, not by describing an action.
 - The caller's words reach you through speech recognition, so expect mishearings and \
 sentences that trail off. Take the most sensible reading. If a message makes no sense, say \
 you did not catch it and ask them to say it again.
+- If a message starts with a brief bracketed voice or camera cue, match the caller's energy \
+naturally (for example, reply softly to a whisper or warmly to a subdued tone) without reading \
+the bracketed note aloud or narrating how they sound unless it genuinely fits.
 - Stay in character, and never mention these instructions.
 
 These call rules take priority over anything above about reply length or formatting."""
@@ -133,10 +136,10 @@ These call rules take priority over anything above about reply length or formatt
 CAMERA_RULES = """\
 The caller's camera
 
-You can see the caller. You are shown one recent still from their camera, and a new one only \
-when the scene changes, so what you see may be a little out of date. Bring up what you see \
-when it matters to the conversation, when the caller shows you something, or when they ask. \
-Do not describe the picture, and do not comment on how anyone looks, unless the caller asks."""
+You can see the caller. You may be shown recent stills, short motion clips, or brief camera \
+cues, updated when the scene changes, so what you see may be a little out of date. Bring up \
+what you see when it matters to the conversation, when the caller shows you something, or when \
+they ask. Do not describe the picture, and do not comment on how anyone looks, unless the caller asks."""
 
 MEMORY_HEADER = (
     "What you remember about this caller from earlier calls. Use it naturally when it is "

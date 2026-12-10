@@ -1272,6 +1272,7 @@ class TurnManager:
                     voice_obs = self.voice_observer.observe(
                         stt_res.acoustics,
                         duration_s=stt_res.duration_s,
+                        text=user_text,
                     )
                     if voice_obs.acoustics:
                         metrics.notes["caller_acoustics"] = dict(voice_obs.acoustics)

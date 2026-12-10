@@ -898,6 +898,7 @@ class _TurnProbe:
     first_text_ms: float | None = None
     generation_tps: float | None = None
     thinking_duration_ms: float | None = None
+    thinking_chars: int = 0
     cache_outcome: str | None = None
     cache_cause: str | None = None
     cache_read_tokens: int | None = None
@@ -932,7 +933,9 @@ async def _probe_turn(
         max_tokens=_PROBE_MAX_TOKENS,
         image_b64=image_b64,
     ):
-        if ev.kind == "text":
+        if ev.kind == "thinking":
+            probe.thinking_chars += len(ev.text or "")
+        elif ev.kind == "text":
             if probe.first_text_ms is None:
                 probe.first_text_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             parts.append(ev.text)
@@ -1255,6 +1258,12 @@ async def run_empirical_tune(
                         notes.append(
                             "The thinking probe produced no spoken text inside its token "
                             "ceiling, so the cost of thinking was not measured."
+                        )
+                    elif think[1].thinking_duration_ms is None and think[1].thinking_chars == 0:
+                        notes.append(
+                            "The thinking probe emitted an empty <think> block on this casual "
+                            "turn, so thinking penalty was not recorded (the raw latency delta "
+                            "reflects only the thinking-template prefix change)."
                         )
                     elif metrics.warm_ttft_ms is not None:
                         metrics.thinking_penalty_ms = round(

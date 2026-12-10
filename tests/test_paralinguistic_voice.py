@@ -197,8 +197,43 @@ def test_paralinguistic_observer_is_speaker_pitch_invariant_and_ignores_tiny_bur
         "hf_lf_db": -24.0,
         "words_per_sec": 3.0,
     }
-    assert obs.observe(child_normal).cues == []
-    assert obs.observe(child_normal).cues == []
+    assert obs.observe(child_normal, text="Hi how is your day going").cues == []
+    assert obs.observe(child_normal, text="That sounds super fun to me").cues == []
+    assert obs.turns_seen == 2
+
+    # Short 1-word backchannel ("Yeah." at 0.35 s) must NOT emit cues or pollute baseline
+    backchannel = {
+        "rms_db": -28.0,
+        "peak_db": -9.0,
+        "voiced_s": 0.35,
+        "voiced_ratio": 0.72,
+        "pause_ratio": 0.45,
+        "f0_median_hz": 120.0,
+        "f0_iqr_st": 1.2,
+        "hf_lf_db": -30.0,
+        "words_per_sec": 4.2,
+    }
+    o_bc = obs.observe(backchannel, duration_s=0.42, text="Yeah.")
+    assert o_bc.cues == []
+    assert obs.turns_seen == 2
+    assert obs.baseline_f0_hz == pytest.approx(290.0, abs=0.5)
+
+    # Short 2-word whisper ("psst wait") still catches hushed whisper cleanly
+    short_whisper = {
+        "rms_db": -25.0,
+        "peak_db": -6.0,
+        "voiced_s": 0.38,
+        "voiced_ratio": 0.48,
+        "pause_ratio": 0.2,
+        "f0_median_hz": 360.0,
+        "f0_iqr_st": 12.0,
+        "hf_lf_db": -7.0,
+        "words_per_sec": 2.5,
+    }
+    o_sw = obs.observe(short_whisper, duration_s=0.7, text="psst wait")
+    assert o_sw.is_whisper is True
+    assert o_sw.cues == ["hushed whisper"]
+    assert obs.turns_seen == 2
 
 
 @pytest.mark.asyncio
@@ -212,7 +247,7 @@ async def test_turn_manager_injects_caller_voice_cues_on_user_turn_not_system_pr
             super().__init__()
             self._items = [
                 STTResult(
-                    text="Hey there!",
+                    text="Hey there, how are you?",
                     latency_ms=80.0,
                     backend="heylook_audio",
                     model="cohere-ane",
@@ -293,7 +328,7 @@ async def test_turn_manager_injects_caller_voice_cues_on_user_turn_not_system_pr
         assert "[Caller voice:" not in calls[0]["system_prompt"]
 
         # Turn 1 neutral has clean user message; Turn 2 whisper injects [Caller voice: hushed whisper]
-        assert calls[0]["messages"][-1]["content"] == "Hey there!"
+        assert calls[0]["messages"][-1]["content"] == "Hey there, how are you?"
         assert calls[1]["messages"][-1]["content"] == "[Caller voice: hushed whisper]\nPsst, I have a secret."
         # Persisted transcript stays clean spoken words
         assert finished[1]["user_text"] == "Psst, I have a secret."

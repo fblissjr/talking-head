@@ -235,6 +235,28 @@ def test_paralinguistic_observer_is_speaker_pitch_invariant_and_ignores_tiny_bur
     assert o_sw.cues == ["hushed whisper"]
     assert obs.turns_seen == 2
 
+    # Truly unvoiced whisper (voiced_s ~0.08 over a 1.1 s utterance) must still be caught
+    unvoiced_whisper = {
+        "rms_db": -30.0,
+        "peak_db": -12.0,
+        "voiced_s": 0.08,
+        "voiced_ratio": 0.07,
+        "pause_ratio": 0.2,
+        "f0_median_hz": None,
+        "f0_iqr_st": None,
+        "hf_lf_db": -3.0,
+        "words_per_sec": 1.8,
+    }
+    o_uw = obs.observe(unvoiced_whisper, duration_s=1.1, text="Shhh, listen!")
+    assert o_uw.is_whisper is True
+    assert o_uw.cues == ["hushed whisper"]
+    assert obs.turns_seen == 2
+
+    # Empty transcript (cough / background noise) never emits cues or updates baseline
+    o_noise = obs.observe(child_normal, duration_s=1.5, text="")
+    assert o_noise.cues == []
+    assert obs.turns_seen == 2
+
 
 @pytest.mark.asyncio
 async def test_turn_manager_injects_caller_voice_cues_on_user_turn_not_system_prompt() -> None:

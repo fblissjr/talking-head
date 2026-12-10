@@ -1268,7 +1268,9 @@ class TurnManager:
                             self._active_warm_task = None
                 metrics.stt_ms = round(stt_res.latency_ms, 1)
                 user_text = stt_res.text
-                if stt_res.acoustics:
+                # Only transcribed speech may update the caller's voice baseline; a cough or
+                # TV burst that STT returns as "" must not shift it.
+                if user_text and stt_res.acoustics:
                     voice_obs = self.voice_observer.observe(
                         stt_res.acoustics,
                         duration_s=stt_res.duration_s,

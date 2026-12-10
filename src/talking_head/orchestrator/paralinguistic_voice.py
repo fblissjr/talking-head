@@ -56,12 +56,14 @@ class ParalinguisticVoiceObserver:
         min_words: int = 3,
         min_whisper_voiced_s: float = 0.30,
         min_whisper_words: int = 2,
+        min_whisper_duration_s: float = 0.45,
     ) -> None:
         self.ema_alpha = max(0.05, min(0.8, float(ema_alpha)))
         self.min_voiced_s = max(0.1, float(min_voiced_s))
         self.min_words = max(1, int(min_words))
         self.min_whisper_voiced_s = max(0.1, float(min_whisper_voiced_s))
         self.min_whisper_words = max(1, int(min_whisper_words))
+        self.min_whisper_duration_s = max(0.1, float(min_whisper_duration_s))
         self.reset()
 
     def reset(self) -> None:
@@ -137,10 +139,14 @@ class ParalinguisticVoiceObserver:
             clean["duration_s"] = round(float(duration_s), 2)
 
         word_count = len(text.split()) if isinstance(text, str) else None
-        enough_for_whisper = (
-            voiced_s is not None
-            and voiced_s >= self.min_whisper_voiced_s
-            and (word_count is None or word_count >= self.min_whisper_words)
+        # Whisper eligibility uses utterance length, not voiced time: a truly unvoiced whisper
+        # ("Shhh, listen!") can have voiced_s near zero while lasting a full second.
+        dur = clean.get("duration_s")
+        long_enough_for_whisper = (voiced_s is not None and voiced_s >= self.min_whisper_voiced_s) or (
+            dur is not None and dur >= self.min_whisper_duration_s
+        )
+        enough_for_whisper = long_enough_for_whisper and (
+            word_count is None or word_count >= self.min_whisper_words
         )
         enough_for_full = (
             voiced_s is not None

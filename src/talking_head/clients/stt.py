@@ -13,7 +13,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
@@ -31,6 +31,8 @@ class STTResult:
     backend: str
     model: str
     request_id: str | None = None
+    duration_s: float | None = None
+    acoustics: dict[str, Any] | None = None
 
 
 class STTClient(Protocol):
@@ -105,6 +107,14 @@ class HTTPSTTClient:
             )
         body = resp.json()
         text = (body.get("text") or "").strip()
+        raw_dur = body.get("duration_s")
+        duration_s = (
+            float(raw_dur)
+            if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool)
+            else None
+        )
+        raw_ac = body.get("acoustics")
+        acoustics = dict(raw_ac) if isinstance(raw_ac, dict) else None
         latency_ms = (time.perf_counter() - t0) * 1000.0
         logger.info("STT done req=%s latency_ms=%.1f chars=%d", req_id, latency_ms, len(text))
         return STTResult(
@@ -113,6 +123,8 @@ class HTTPSTTClient:
             backend=self._cfg.backend,
             model=self._cfg.model,
             request_id=req_id,
+            duration_s=duration_s,
+            acoustics=acoustics,
         )
 
     async def abort_request(self, request_id: str) -> bool:

@@ -31,6 +31,10 @@ from talking_head.orchestrator.decisions_vision import (
     _DETAIL_DEIXIS_RE,
     _MOTION_DEIXIS_RE,
 )
+from talking_head.orchestrator.paralinguistic_voice import (
+    ParalinguisticVoiceObserver,
+    VoiceCueObservation,
+)
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
 from talking_head.prompts import (
     PROACTIVE_PASS_TOKEN,
@@ -207,6 +211,7 @@ class TurnManager:
             # reprocesses the whole conversation each time, so it has to be asked for.
             self.vision_mode = "smart_kv" if vision_enabled else "off"
         self.vision_observer: VisionObserver = vision_observer or SmartVisionObserver()
+        self.voice_observer: ParalinguisticVoiceObserver = ParalinguisticVoiceObserver()
         self.chunking_enabled = chunking_enabled
         self.first_chunk_min_chars = first_chunk_min_chars
         self.chunk_min_chars = chunk_min_chars
@@ -647,6 +652,7 @@ class TurnManager:
         self._last_reply_entry = None
         if hasattr(self.vision_observer, "reset"):
             self.vision_observer.reset()
+        self.voice_observer.reset()
 
     async def on_renderer_frame(self, frame: RenderedFrameEvent) -> None:
         """Forward rendered avatar frames (to WebRTC bridge or WS) and record telemetry."""
@@ -1156,6 +1162,7 @@ class TurnManager:
         try:
             # ── Stage 1: STT (+ optional parallel Mac Metal prefix/visual warm) ──
             proactive_cue = ""
+            voice_obs = VoiceCueObservation()
             if is_proactive:
                 metrics.stt_ms = 0.0
                 proactive_cue = build_proactive_cue(
@@ -1261,6 +1268,15 @@ class TurnManager:
                             self._active_warm_task = None
                 metrics.stt_ms = round(stt_res.latency_ms, 1)
                 user_text = stt_res.text
+                if stt_res.acoustics:
+                    voice_obs = self.voice_observer.observe(
+                        stt_res.acoustics,
+                        duration_s=stt_res.duration_s,
+                    )
+                    if voice_obs.acoustics:
+                        metrics.notes["caller_acoustics"] = dict(voice_obs.acoustics)
+                    if voice_obs.cues:
+                        metrics.notes["caller_voice_cues"] = list(voice_obs.cues)
                 if carry_text:
                     # The caller kept talking after an earlier pause had already started a
                     # reply. That reply was dropped; answer both halves as one message.
@@ -1285,17 +1301,23 @@ class TurnManager:
                     video_fps = float(vision_decision.attach_video_fps or self.video_burst_fps)
                     metrics.vision_attached = bool(image_b64 or video_frames_b64)
                     metrics.vision_media_tier = vision_decision.media_tier
-                await self._emit(
-                    {
-                        "type": "stt_result",
-                        "turn_id": turn_id,
-                        "text": user_text,
-                        "latency_ms": metrics.stt_ms,
-                        "backend": stt_res.backend,
-                        "model": stt_res.model,
-                        "merged": bool(carry_text),
-                    }
-                )
+                stt_ev: dict[str, Any] = {
+                    "type": "stt_result",
+                    "turn_id": turn_id,
+                    "text": user_text,
+                    "latency_ms": metrics.stt_ms,
+                    "backend": stt_res.backend,
+                    "model": stt_res.model,
+                    "merged": bool(carry_text),
+                }
+                if voice_obs.acoustics:
+                    stt_ev["acoustics"] = dict(voice_obs.acoustics)
+                if voice_obs.cues:
+                    stt_ev["voice_cues"] = list(voice_obs.cues)
+                    stt_ev["voice_summary"] = voice_obs.summary
+                if voice_obs.deltas:
+                    stt_ev["voice_deltas"] = dict(voice_obs.deltas)
+                await self._emit(stt_ev)
             else:
                 metrics.stt_ms = 0.0
                 await self._emit(
@@ -1331,13 +1353,16 @@ class TurnManager:
                 llm_messages = base + [{"role": "user", "content": proactive_cue}]
             else:
                 assert user_text is not None
-                # Inject live Tier-1 camera cues into the USER turn (never system_prompt!) and
-                # store the exact string in history so Turn N+1 keeps 100% KV prefix cache reuse.
+                # Inject live Tier-1 camera and paralinguistic voice cues into the USER turn
+                # (never system_prompt!) and store the exact string in history so Turn N+1
+                # keeps 100% KV prefix cache reuse while persisted user_text stays clean.
+                cue_lines: list[str] = []
                 cue_prefix = (vision_decision.visual_summary or "").strip()
                 if cue_prefix.startswith("[Live camera cues:"):
-                    llm_user_text = f"{cue_prefix}\n{user_text}"
-                else:
-                    llm_user_text = user_text
+                    cue_lines.append(cue_prefix)
+                if voice_obs.summary:
+                    cue_lines.append(voice_obs.summary)
+                llm_user_text = "\n".join([*cue_lines, user_text]) if cue_lines else user_text
                 user_entry = {"role": "user", "content": llm_user_text}
                 if image_b64:
                     self._attach_image(user_entry, image_b64)

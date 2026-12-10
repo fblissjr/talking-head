@@ -84,6 +84,45 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     els.chipVram.textContent = m.renderer_vram_mb != null ? `${Math.round(m.renderer_vram_mb)} MiB` : "CPU/mock";
   }
 
+  function updateCallerAcoustics(msg) {
+    if (!els.chipCallerVoice || !msg) return;
+    const cues = Array.isArray(msg.voice_cues) ? msg.voice_cues : [];
+    const ac = msg.acoustics && typeof msg.acoustics === "object" ? msg.acoustics : null;
+    const deltas = msg.voice_deltas && typeof msg.voice_deltas === "object" ? msg.voice_deltas : null;
+    if (!ac && cues.length === 0) {
+      if (msg.backend === "text_input") {
+        els.chipCallerVoice.textContent = "--";
+        els.chipCallerVoice.title = "";
+      }
+      return;
+    }
+    if (cues.length > 0) {
+      els.chipCallerVoice.textContent = cues.join(", ");
+    } else if (ac) {
+      const f0 = ac.f0_median_hz != null ? `${Math.round(ac.f0_median_hz)}Hz` : "";
+      const wps = ac.words_per_sec != null ? `${Number(ac.words_per_sec).toFixed(1)}wps` : "";
+      const bits = [f0, wps].filter(Boolean).join(" · ");
+      els.chipCallerVoice.textContent = bits ? `neutral (${bits})` : "neutral";
+    }
+    if (ac) {
+      const parts = [];
+      if (ac.voiced_ratio != null) parts.push(`voiced=${Math.round(ac.voiced_ratio * 100)}%`);
+      if (ac.hf_lf_db != null) parts.push(`hf/lf=${Number(ac.hf_lf_db).toFixed(1)}dB`);
+      if (ac.rms_db != null) parts.push(`rms=${Number(ac.rms_db).toFixed(1)}dB`);
+      if (ac.f0_median_hz != null) parts.push(`f0=${Math.round(ac.f0_median_hz)}Hz`);
+      if (ac.f0_iqr_st != null) parts.push(`iqr=${Number(ac.f0_iqr_st).toFixed(1)}st`);
+      if (ac.pause_ratio != null) parts.push(`pause=${Math.round(ac.pause_ratio * 100)}%`);
+      if (ac.words_per_sec != null) parts.push(`wps=${Number(ac.words_per_sec).toFixed(1)}`);
+      if (deltas && deltas.f0_delta_st != null) {
+        const s = deltas.f0_delta_st >= 0 ? "+" : "";
+        parts.push(`Δf0=${s}${Number(deltas.f0_delta_st).toFixed(1)}st`);
+      }
+      els.chipCallerVoice.title = parts.join(" · ");
+    } else {
+      els.chipCallerVoice.title = "";
+    }
+  }
+
   function updateVisionGeometry(msg) {
     if (!msg) return;
     if (msg.vision_patch_align_px != null) {
@@ -919,6 +958,7 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
   return {
     logEvent,
     updateMetrics,
+    updateCallerAcoustics,
     applyConfigToControls,
     refreshModelsCatalog,
     refreshSystemPresets,

@@ -63,6 +63,7 @@ const els = {
   chipVram: $("chip-vram"),
   chipClauses: $("chip-clauses"),
   chipMood: $("chip-mood"),
+  chipCallerVoice: $("chip-caller-voice"),
   vdBackend: $("vd-backend"),
   vdGeom: $("vd-geom"),
   vdBars: $("vd-bars"),
@@ -441,10 +442,15 @@ const wsClient = createWsClient({
         xrayCtrl.logEvent(`Proactive check [PASS] (${msg.reason || "silent"})`);
         break;
 
-      case "stt_result":
-        els.wireStt.textContent = `${msg.text}  [${msg.backend}/${msg.model} · ${msg.latency_ms} ms]`;
-        xrayCtrl.logEvent(`STT (${msg.latency_ms} ms): "${msg.text}"`);
+      case "stt_result": {
+        const vCues = Array.isArray(msg.voice_cues) && msg.voice_cues.length
+          ? ` · voice: ${msg.voice_cues.join(", ")}`
+          : "";
+        els.wireStt.textContent = `${msg.text}  [${msg.backend}/${msg.model} · ${msg.latency_ms} ms${vCues}]`;
+        xrayCtrl.updateCallerAcoustics(msg);
+        xrayCtrl.logEvent(`STT (${msg.latency_ms} ms): "${msg.text}"${vCues}`);
         break;
+      }
 
       case "llm_thinking":
         els.wireThinking.textContent += msg.delta;

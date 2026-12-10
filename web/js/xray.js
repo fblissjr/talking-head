@@ -607,11 +607,22 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
   }
 
   function applyConfigToControls(msg, { forceInputs = false } = {}) {
-    const useForce = forceInputs || forceNextConfigSync;
+    const prevPersonaId = (currentConfig.persona && currentConfig.persona.id) || "";
+    const nextPersonaId = (msg.persona && msg.persona.id) || "";
+    const personaChanged = !!(nextPersonaId && nextPersonaId !== prevPersonaId);
+    const useForce = forceInputs || forceNextConfigSync || personaChanged;
     forceNextConfigSync = false;
     currentConfig = { ...currentConfig, ...msg };
     const isDumb = msg.dumb_mode != null ? !!msg.dumb_mode : !!currentConfig.dumb_mode;
     if (msg.persona) {
+      if (![...els.personaSelect.options].some((o) => o.value === msg.persona.id)) {
+        const opt = document.createElement("option");
+        opt.value = msg.persona.id;
+        opt.textContent = msg.persona.tagline
+          ? `${msg.persona.name} — ${msg.persona.tagline}`
+          : msg.persona.name;
+        els.personaSelect.appendChild(opt);
+      }
       els.personaSelect.value = msg.persona.id;
       setInputValueSafe(els.systemPrompt, msg.persona.system_prompt, useForce);
       const baseBadge = msg.persona.badge || "WIDE · 1.00x";

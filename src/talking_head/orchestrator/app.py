@@ -188,6 +188,10 @@ class CharacterCreateRequest(BaseModel):
     speech_speed: float = 1.0
     speech_pitch_semitones: float = 0.0
     voice_fx_preset: str = "none"
+    tts_prosody: dict[str, float] | None = None
+    llm_steering: dict[str, float] | None = None
+    llm_temperature: float | None = None
+    dynamic_emotion_instruct: bool | None = None
     starter_hooks: list[str] = Field(default_factory=list)
     raw_idea_text: str = ""
     input_extras: dict[str, Any] | None = None
@@ -237,6 +241,10 @@ class CharacterPatchRequest(BaseModel):
     speech_speed: float | None = None
     speech_pitch_semitones: float | None = None
     voice_fx_preset: str | None = None
+    tts_prosody: dict[str, float] | None = None
+    llm_steering: dict[str, float] | None = None
+    llm_temperature: float | None = None
+    dynamic_emotion_instruct: bool | None = None
     tags: list[str] | None = None
     starter_hooks: list[str] | None = None
     memory_enabled: bool | None = None
@@ -2151,6 +2159,21 @@ def create_orchestrator_app(
             init_extras["show_own_portrait"] = False
         if req.voice_design_description.strip():
             init_extras["voice_design_description"] = req.voice_design_description.strip()
+        if req.dynamic_emotion_instruct is not None:
+            init_extras["dynamic_emotion_instruct"] = bool(req.dynamic_emotion_instruct)
+        init_engine_overrides: dict[str, Any] = {}
+        if req.tts_prosody:
+            clean_p = sanitize_prosody_weights(req.tts_prosody)
+            if clean_p:
+                init_engine_overrides["tts_prosody"] = clean_p
+        if req.llm_steering:
+            clean_s = sanitize_steering_weights(req.llm_steering)
+            if clean_s:
+                init_engine_overrides["llm_steering"] = clean_s
+        if req.llm_temperature is not None and math.isfinite(float(req.llm_temperature)):
+            init_engine_overrides["llm"] = {
+                "temperature": round(max(0.0, min(2.0, float(req.llm_temperature))), 2)
+            }
         merged_input_extras = dict(req.input_extras or {})
         if req.guided_session_id and req.guided_session_id.strip():
             merged_input_extras["guided_session_id"] = req.guided_session_id.strip()
@@ -2171,6 +2194,7 @@ def create_orchestrator_app(
             speech_speed=req.speech_speed,
             speech_pitch_semitones=req.speech_pitch_semitones,
             voice_fx_preset=req.voice_fx_preset,
+            engine_overrides=init_engine_overrides,
             starter_hooks=req.starter_hooks,
             extras=init_extras,
             input_extras=merged_input_extras,
@@ -2582,6 +2606,10 @@ def create_orchestrator_app(
                 "appearance_summary",
                 "show_own_portrait",
                 "voice_design_description",
+                "tts_prosody",
+                "llm_steering",
+                "llm_temperature",
+                "dynamic_emotion_instruct",
             },
         )
         extras_patch: dict[str, Any] = {}
@@ -2593,9 +2621,22 @@ def create_orchestrator_app(
             extras_patch["show_own_portrait"] = bool(req.show_own_portrait)
         if req.voice_design_description is not None:
             extras_patch["voice_design_description"] = req.voice_design_description.strip()
+        if req.dynamic_emotion_instruct is not None:
+            extras_patch["dynamic_emotion_instruct"] = bool(req.dynamic_emotion_instruct)
         if extras_patch:
             updates["extras"] = extras_patch
         existing_ver = existing.get("active_version") or {}
+        engine_ov_patch: dict[str, Any] = {}
+        if req.tts_prosody is not None:
+            engine_ov_patch["tts_prosody"] = sanitize_prosody_weights(req.tts_prosody)
+        if req.llm_steering is not None:
+            engine_ov_patch["llm_steering"] = sanitize_steering_weights(req.llm_steering)
+        if req.llm_temperature is not None and math.isfinite(float(req.llm_temperature)):
+            prev_llm_ov = dict((existing_ver.get("engine_overrides") or {}).get("llm") or {})
+            prev_llm_ov["temperature"] = round(max(0.0, min(2.0, float(req.llm_temperature))), 2)
+            engine_ov_patch["llm"] = prev_llm_ov
+        if engine_ov_patch:
+            updates["engine_overrides"] = engine_ov_patch
         prev_prompt = str(existing_ver.get("system_prompt") or "")
         prev_synced_sha = str(existing.get("heylook_preset_synced_sha256") or "").strip()
         # Resolve the voice on every save, including saves that do not mention it: a
@@ -3852,10 +3893,14 @@ def create_orchestrator_app(
             )
 
         vc = await voice_catalog()
-        live_speakers = list((vc.get("builtin") or {}).get("voices") or [])
+        builtin_info = vc.get("builtin") or {}
+        live_speakers = list(builtin_info.get("voices") or [])
         prompt_speakers = live_speakers if live_speakers else list(KNOWN_TTS_SPEAKER_HINTS.keys())
         voice_clone_avail = bool((vc.get("clone") or {}).get("available"))
         voice_design_avail = bool((vc.get("design") or {}).get("available"))
+        tts_mid = str(builtin_info.get("model") or config.tts.model or "").strip() or None
+        _p_ok, prosody_axes, p_lo, p_hi, p_cap = _tts_prosody_policy(tts_mid)
+        _s_ok, steering_axes, s_lo, s_hi = _llm_steering_policy(active_mid)
 
         try:
             await _ensure_system_presets_synced()
@@ -3887,6 +3932,8 @@ def create_orchestrator_app(
             voice_clone_available=voice_clone_avail,
             voice_design_available=voice_design_avail,
             available_speakers=prompt_speakers,
+            prosody_axes=prosody_axes,
+            steering_axes=steering_axes,
             qa_history=qa_history,
             skipped_early=bool(req.skipped_early),
         )
@@ -3931,6 +3978,10 @@ def create_orchestrator_app(
             has_voice_clip=bool(session.get("voice_ref_sha256")),
             use_voice_clip=bool(session.get("use_voice_clip")),
             mirror_fallback_summary=mirror_fallback,
+            prosody_axes=prosody_axes,
+            prosody_bounds=(p_lo, p_hi, p_cap),
+            steering_axes=steering_axes,
+            steering_bounds=(s_lo, s_hi),
         )
         repo.update_guided_session(
             session["id"],
@@ -4411,6 +4462,56 @@ def create_orchestrator_app(
         session_dumb_override: bool | None = None
         session_overrides: dict[str, Any] = {}
 
+        def _apply_persona_live_controls(
+            persona_obj: Any,
+            *,
+            explicit_keys: Iterable[str] = (),
+            reset_dynamic_default: bool = False,
+        ) -> None:
+            keys = set(explicit_keys)
+            if "tts_prosody" not in keys:
+                raw_p = getattr(persona_obj, "tts_prosody", None)
+                if isinstance(raw_p, dict) and raw_p:
+                    _p_ok, p_axes, p_lo, p_hi, p_cap = _tts_prosody_policy(manager.tts_model)
+                    manager.tts_prosody = sanitize_prosody_weights(
+                        raw_p,
+                        allowed_axes=p_axes if p_axes else None,
+                        weight_min=p_lo,
+                        weight_max=p_hi,
+                        max_axes=p_cap,
+                    )
+                else:
+                    manager.tts_prosody = {}
+            if "llm_steering" not in keys:
+                raw_s = getattr(persona_obj, "llm_steering", None)
+                if isinstance(raw_s, dict) and raw_s:
+                    _s_ok, s_axes, s_lo, s_hi = _llm_steering_policy(manager.model)
+                    if isinstance(llm, HeylookMessagesClient) and (not _s_ok or not s_axes):
+                        manager.llm_steering = {}
+                    else:
+                        manager.llm_steering = sanitize_steering_weights(
+                            raw_s,
+                            allowed_axes=s_axes if s_axes else None,
+                            weight_min=s_lo,
+                            weight_max=s_hi,
+                        )
+                else:
+                    manager.llm_steering = {}
+            if "temperature" not in keys:
+                raw_t = getattr(persona_obj, "llm_temperature", None)
+                if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(float(raw_t)):
+                    manager.temperature = round(max(0.0, min(2.0, float(raw_t))), 2)
+                else:
+                    manager.temperature = config.heylook.temperature
+            if "dynamic_emotion_instruct" not in keys:
+                raw_dyn = getattr(persona_obj, "dynamic_emotion_instruct", None)
+                if isinstance(raw_dyn, bool):
+                    manager.dynamic_emotion_instruct = raw_dyn
+                elif reset_dynamic_default:
+                    manager.dynamic_emotion_instruct = bool(config.tts.dynamic_emotion_instruct)
+
+        _apply_persona_live_controls(default_persona)
+
         def _apply_session_overrides_to_persona(
             base_persona: Any,
             *,
@@ -4520,6 +4621,7 @@ def create_orchestrator_app(
             manager.tts_voice = eff_voice
             manager.set_persona(next_persona)
             manager.dumb_mode = bool(next_persona.dumb_mode or session_dumb_override)
+            _apply_persona_live_controls(next_persona)
             session_state["character_version_id"] = char_row["active_version_id"]
             repo.update_session(
                 session_id,
@@ -5384,6 +5486,11 @@ def create_orchestrator_app(
                                     manager.set_persona(next_persona)
                                     if "dumb_mode" not in msg:
                                         manager.dumb_mode = bool(next_persona.dumb_mode or session_dumb_override)
+                                    _apply_persona_live_controls(
+                                        next_persona,
+                                        explicit_keys=msg.keys(),
+                                        reset_dynamic_default=True,
+                                    )
                                     session_state["character_id"] = char_row["id"]
                                     session_state["character_version_id"] = char_row["active_version_id"]
                                     session_state["portrait_sha256"] = None
@@ -5423,6 +5530,11 @@ def create_orchestrator_app(
                                 manager.set_avatar_portrait(None)
                                 if "dumb_mode" not in msg:
                                     manager.dumb_mode = bool(fallback_p.dumb_mode or session_dumb_override)
+                                _apply_persona_live_controls(
+                                    fallback_p,
+                                    explicit_keys=msg.keys(),
+                                    reset_dynamic_default=True,
+                                )
                                 await renderer.configure(persona_id=manager.persona.id)
                                 manager.schedule_system_prewarm()
                         if "system_prompt" in msg and isinstance(msg["system_prompt"], str):

@@ -7,6 +7,8 @@ import re
 from typing import Any
 
 from talking_head.audio_dsp import VALID_VOICE_FX
+from talking_head.clients.heylook import sanitize_steering_weights
+from talking_head.clients.tts import sanitize_prosody_weights
 from talking_head.prompts import (
     KNOWN_TTS_SPEAKER_HINTS,
     build_guided_followup_message,
@@ -406,6 +408,109 @@ def _normalize_starter_hooks(
     return hooks[:3]
 
 
+def _parse_axis_weights(raw: str) -> dict[str, float]:
+    """Parse `axis=0.4, other: -0.2` pairs from a free-form XML tag."""
+    clean = (raw or "").strip()
+    if not clean or clean.lower() in ("none", "neutral", "off", "default", "n/a"):
+        return {}
+    out: dict[str, float] = {}
+    for part in re.split(r"[,;\n]+", clean):
+        item = part.strip()
+        if not item:
+            continue
+        sep = "=" if "=" in item else (":" if ":" in item else None)
+        if sep is None:
+            continue
+        k, v = item.split(sep, 1)
+        axis = k.strip().lower()
+        try:
+            fv = float(v.strip())
+        except ValueError:
+            continue
+        if axis and math.isfinite(fv):
+            out[axis] = fv
+    return out
+
+
+def _infer_prosody_weights(
+    clue_text: str,
+    allowed_axes: list[str],
+    *,
+    weight_min: float = -2.0,
+    weight_max: float = 2.0,
+    max_axes: int = 16,
+) -> dict[str, float]:
+    """Derive a safe, non-flat baseline prosody blend from character tone when axes exist."""
+    if not allowed_axes:
+        return {}
+    low = clue_text.lower()
+    raw: dict[str, float] = {}
+    if any(k in low for k in ("excited", "eager", "lively", "energetic", "jittery", "hyper", "brisk")):
+        raw["energetic"] = 0.35
+    if any(k in low for k in ("urgent", "nervous", "frantic", "anxious", "panicked", "desperate")):
+        raw["urgent"] = 0.25
+    if any(k in low for k in ("playful", "funny", "witty", "teasing", "amused", "impostor", "cheeky")):
+        raw["amused"] = 0.3
+    if any(k in low for k in ("whisper", "hushed", "secret", "stealth", "quiet")):
+        raw["whisper"] = 0.4
+    if any(k in low for k in ("serious", "stern", "strict", "stoic", "deadpan", "gruff")):
+        raw["stern"] = 0.35
+    if any(k in low for k in ("gentle", "tender", "sweet", "soothing", "caring", "cozy")):
+        raw["tender"] = 0.25
+    if any(k in low for k in ("warm", "friendly", "welcoming", "kind", "sunny", "cheerful")):
+        raw["warm"] = 0.25 if ("amused" in raw or "tender" in raw) else 0.35
+    if not raw:
+        raw["warm"] = 0.25
+    # Cap correlated pairs <= 0.65 combined weight.
+    for a, b in (("warm", "amused"), ("warm", "tender"), ("whisper", "tender")):
+        if a in raw and b in raw and (raw[a] + raw[b]) > 0.65:
+            scale = 0.65 / (raw[a] + raw[b])
+            raw[a] = round(raw[a] * scale, 2)
+            raw[b] = round(raw[b] * scale, 2)
+    return sanitize_prosody_weights(
+        raw,
+        allowed_axes=allowed_axes,
+        weight_min=max(weight_min, -0.8),
+        weight_max=min(weight_max, 0.8),
+        max_axes=max_axes,
+    )
+
+
+def _infer_steering_weights(
+    clue_text: str,
+    allowed_axes: list[str],
+    *,
+    weight_min: float = -2.0,
+    weight_max: float = 2.0,
+) -> dict[str, float]:
+    """Derive subtle decode-time LLM steering weights in ±0.3..0.6 when axes exist."""
+    if not allowed_axes:
+        return {}
+    low = clue_text.lower()
+    raw: dict[str, float] = {}
+    if any(k in low for k in ("playful", "funny", "goofy", "silly", "witty", "impostor", "pirate", "comedy")):
+        raw["playful"] = 0.5
+    if any(k in low for k in ("warm", "kind", "friendly", "gentle", "cozy", "wholesome")):
+        raw["warm"] = 0.35
+    if any(k in low for k in ("skeptical", "suspicious", "detective", "dry", "cynical", "dubious")):
+        raw["skeptical"] = 0.4
+    if any(k in low for k in ("teacher", "mentor", "curious", "question", "coach", "riddle")):
+        raw["socratic"] = 0.35
+    if any(k in low for k in ("direct", "brisk", "no-nonsense", "captain", "sharp", "blunt")):
+        raw["direct"] = 0.35
+    if any(k in low for k in ("terse", "concise", "brief", "short")):
+        raw["concise"] = 0.35
+    if not raw:
+        raw["warm"] = 0.3
+        raw["playful"] = 0.3
+    return sanitize_steering_weights(
+        raw,
+        allowed_axes=allowed_axes,
+        weight_min=max(weight_min, -1.0),
+        weight_max=min(weight_max, 1.0),
+    )
+
+
 def parse_guided_synthesis(
     raw_text: str,
     *,
@@ -419,6 +524,10 @@ def parse_guided_synthesis(
     has_voice_clip: bool = False,
     use_voice_clip: bool = False,
     mirror_fallback_summary: str = "",
+    prosody_axes: list[str] = (),
+    prosody_bounds: tuple[float, float, int] = (-2.0, 2.0, 16),
+    steering_axes: list[str] = (),
+    steering_bounds: tuple[float, float] = (-2.0, 2.0),
 ) -> dict[str, Any]:
     """Parse and guarantee 100% populated Character Studio fields from guided synthesis output."""
     text = strip_code_fences(raw_text)
@@ -532,6 +641,60 @@ def parse_guided_synthesis(
     raw_fx = _extract_tag(text, "voice_fx_preset").lower().strip()
     voice_fx_preset = raw_fx if raw_fx in VALID_VOICE_FX else "none"
 
+    clue_all = f"{clue_for_voice}\n{tts_instruct}"
+    p_lo, p_hi, p_cap = prosody_bounds
+    p_list = [str(a).strip() for a in (prosody_axes or ()) if str(a).strip()]
+    parsed_prosody = _parse_axis_weights(_extract_tag(text, "tts_prosody"))
+    tts_prosody = sanitize_prosody_weights(
+        parsed_prosody,
+        allowed_axes=p_list if p_list else None,
+        weight_min=max(p_lo, -1.0),
+        weight_max=min(p_hi, 1.0),
+        max_axes=p_cap,
+    )
+    if not tts_prosody and p_list:
+        tts_prosody = _infer_prosody_weights(
+            clue_all, p_list, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap
+        )
+
+    s_lo, s_hi = steering_bounds
+    s_list = [str(a).strip() for a in (steering_axes or ()) if str(a).strip()]
+    parsed_steering = _parse_axis_weights(_extract_tag(text, "llm_steering"))
+    llm_steering = sanitize_steering_weights(
+        parsed_steering,
+        allowed_axes=s_list if s_list else None,
+        weight_min=max(s_lo, -1.2),
+        weight_max=min(s_hi, 1.2),
+    )
+    if not llm_steering and s_list:
+        llm_steering = _infer_steering_weights(
+            clue_all, s_list, weight_min=s_lo, weight_max=s_hi
+        )
+
+    llm_temperature: float
+    raw_temp = _extract_tag(text, "llm_temperature")
+    parsed_temp: float | None = None
+    if raw_temp:
+        try:
+            tf = float(raw_temp)
+            if math.isfinite(tf):
+                parsed_temp = round(max(0.3, min(1.3, tf)), 2)
+        except ValueError:
+            pass
+    if parsed_temp is not None:
+        llm_temperature = parsed_temp
+    elif dumb_mode or any(k in clue_all.lower() for k in ("chaotic", "quirky", "absurd", "whirlwind", "goofy")):
+        llm_temperature = 1.05
+    elif any(k in clue_all.lower() for k in ("serious", "calm", "stoic", "grounded", "stern")):
+        llm_temperature = 0.75
+    else:
+        llm_temperature = 0.9
+
+    default_dyn = not any(k in clue_all.lower() for k in ("monotone", "deadpan", "robotic", "emotionless"))
+    dynamic_emotion_instruct = _parse_bool_tag(
+        _extract_tag(text, "dynamic_emotion_instruct"), default=default_dyn
+    )
+
     starter_hooks = _normalize_starter_hooks(
         _extract_tag(text, "starter_hooks"),
         name=name,
@@ -559,6 +722,10 @@ def parse_guided_synthesis(
         "speech_speed": speech_speed,
         "speech_pitch_semitones": speech_pitch,
         "voice_fx_preset": voice_fx_preset,
+        "tts_prosody": tts_prosody,
+        "llm_steering": llm_steering,
+        "llm_temperature": llm_temperature,
+        "dynamic_emotion_instruct": dynamic_emotion_instruct,
         "tags": tags,
         "starter_hooks": starter_hooks,
         "summary": summary,

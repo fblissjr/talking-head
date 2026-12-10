@@ -551,4 +551,95 @@ def test_guided_creator_works_end_to_end_in_mock_mode_and_enforces_builtin_rbac(
         assert draft["badge"] == "NAVIGATOR · LIVE"
         assert draft["voice"] in ("ryan", "default")
         assert draft["voice_fx_preset"] == "none"
+        assert draft["tts_prosody"] == {"warm": 0.3, "energetic": 0.3}
+        assert draft["llm_steering"] == {"playful": 0.5, "warm": 0.3}
+        assert draft["llm_temperature"] == pytest.approx(0.95)
+        assert draft["dynamic_emotion_instruct"] is True
         assert len(draft["starter_hooks"]) == 3
+
+        # Persist created character and verify WS set_config immediately applies all Live Illusion Controls
+        # and switching back to `dirk` resets prosody/steering/temperature cleanly.
+        r_create = client.post(
+            "/api/characters",
+            json={
+                "name": draft["name"],
+                "tagline": draft["tagline"],
+                "badge": draft["badge"],
+                "greeting": draft["greeting"],
+                "system_prompt": draft["system_prompt"],
+                "appearance_summary": draft["appearance_summary"],
+                "show_own_portrait": draft["show_own_portrait"],
+                "dumb_mode": draft["dumb_mode"],
+                "voice_mode": "custom_voice",
+                "voice_id": draft["voice"],
+                "tts_instruct": draft["tts_instruct"],
+                "voice_design_description": draft["voice_design_description"],
+                "speech_speed": draft["speech_speed"],
+                "speech_pitch_semitones": draft["speech_pitch_semitones"],
+                "voice_fx_preset": draft["voice_fx_preset"],
+                "tts_prosody": draft["tts_prosody"],
+                "llm_steering": draft["llm_steering"],
+                "llm_temperature": draft["llm_temperature"],
+                "dynamic_emotion_instruct": draft["dynamic_emotion_instruct"],
+                "tags": draft["tags"],
+                "starter_hooks": draft["starter_hooks"],
+                "guided_session_id": sid,
+            },
+        )
+        assert r_create.status_code == 200
+        created = r_create.json()
+        av = created["active_version"]
+        assert av["tts_prosody"] == {"warm": 0.3, "energetic": 0.3}
+        assert av["llm_steering"] == {"playful": 0.5, "warm": 0.3}
+        assert av["llm_temperature"] == pytest.approx(0.95)
+        assert av["dynamic_emotion_instruct"] is True
+
+        def _recv_until(ws, target_type: str) -> dict[str, Any]:
+            for _ in range(40):
+                msg = ws.receive_json()
+                if msg.get("type") == target_type:
+                    return msg
+            raise AssertionError(f"Did not receive {target_type!r}")
+
+        with client.websocket_connect("/ws/session") as ws:
+            ready = _recv_until(ws, "session_ready")
+            assert ready["persona"]["id"] == "dirk"
+            assert ready["tts_prosody"] == {}
+            assert ready["llm_steering"] == {}
+
+            ws.send_json({"type": "set_config", "character_id": created["id"]})
+            upd = _recv_until(ws, "config_updated")
+            assert upd["persona"]["id"] == created["slug"]
+            assert upd["persona"]["name"] == "Captain Ember"
+            assert upd["tts_instruct"] == draft["tts_instruct"]
+            assert upd["tts_prosody"] == {"warm": 0.3, "energetic": 0.3}
+            assert upd["llm_steering"] == {"playful": 0.5, "warm": 0.3}
+            assert upd["temperature"] == pytest.approx(0.95)
+            assert upd["dynamic_emotion_instruct"] is True
+
+            # Switching back to dirk must clear the guided character's prosody/steering/temperature
+            ws.send_json({"type": "set_config", "character_id": "dirk"})
+            upd_dirk = _recv_until(ws, "config_updated")
+            assert upd_dirk["persona"]["id"] == "dirk"
+            assert upd_dirk["tts_prosody"] == {}
+            assert upd_dirk["llm_steering"] == {}
+            assert upd_dirk["temperature"] is None
+
+
+def test_guided_synthesis_infers_prosody_and_steering_when_omitted_on_advertised_axes() -> None:
+    syn = parse_guided_synthesis(
+        "<name>Sheldon</name><system_prompt>You are Sheldon, a nervous green turtle in a bear suit.</system_prompt>"
+        "<tts_instruct>Eager, jittery, and playful.</tts_instruct>",
+        idea="A nervous turtle pretending to be a bear",
+        available_speakers=["ryan", "aiden"],
+        prosody_axes=["warm", "energetic", "urgent", "amused", "whisper", "tender", "sigh", "stern"],
+        prosody_bounds=(-2.0, 2.0, 8),
+        steering_axes=["warm", "concise", "direct", "socratic", "skeptical", "playful"],
+        steering_bounds=(-2.0, 2.0),
+    )
+    assert syn["tts_prosody"]
+    assert set(syn["tts_prosody"]).issubset({"warm", "energetic", "urgent", "amused", "whisper", "tender", "sigh", "stern"})
+    assert syn["llm_steering"]
+    assert set(syn["llm_steering"]).issubset({"warm", "concise", "direct", "socratic", "skeptical", "playful"})
+    assert 0.3 <= syn["llm_temperature"] <= 1.3
+    assert isinstance(syn["dynamic_emotion_instruct"], bool)

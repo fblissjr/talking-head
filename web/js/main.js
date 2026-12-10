@@ -352,6 +352,9 @@ const wsClient = createWsClient({
       case "config_updated":
         activeCharacterSlug = msg.persona?.id || activeCharacterSlug;
         xrayCtrl.applyConfigToControls(msg);
+        if (msg.tts_voice && els.ttsVoiceSelect && ![...els.ttsVoiceSelect.options].some((o) => o.value === msg.tts_voice)) {
+          xrayCtrl.refreshModelsCatalog();
+        }
         callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
         noteMissingPortrait();
         xrayCtrl.logEvent(
@@ -653,6 +656,9 @@ const workshopCtrl = createWorkshopController({
     callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
     noteMissingPortrait();
     loadPersonasDropdown();
+  },
+  onCharacterActivated: () => {
+    xrayCtrl.refreshModelsCatalog();
   },
   onCallCharacter: () => setView("call"),
 });

@@ -113,7 +113,7 @@ function referenceKindOf(v) {
   return v.voice_mode === "cloned_voice" ? "clone" : null;
 }
 
-export function createWorkshopController({ els, sendJson, logEvent, getProfileId, onCastUpdated, onCallCharacter }) {
+export function createWorkshopController({ els, sendJson, logEvent, getProfileId, onCastUpdated, onCharacterActivated, onCallCharacter }) {
   // Elements added with the voice rework are looked up here; main.js keeps the original map.
   const ui = {
     newForm: byId("ws-new-form"),
@@ -211,6 +211,11 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
   let designObjectUrl = null;
   let pendingTags = null;
   let pendingStarterHooks = null;
+  let pendingTtsProsody = null;
+  let pendingLlmSteering = null;
+  let pendingLlmTemperature = null;
+  let pendingDynamicMood = null;
+  let activateOnNextSave = false;
 
   // ── Status ────────────────────────────────────────────────────────────
 
@@ -603,6 +608,11 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     fieldsDirty = false;
     pendingTags = null;
     pendingStarterHooks = null;
+    pendingTtsProsody = null;
+    pendingLlmSteering = null;
+    pendingLlmTemperature = null;
+    pendingDynamicMood = null;
+    activateOnNextSave = false;
     clearPendingMedia();
     clearPendingVoice();
     if (ui.presetCreateRow) ui.presetCreateRow.classList.add("hidden");
@@ -1832,6 +1842,10 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           voice_design_description: ui.voiceDesc ? ui.voiceDesc.value.trim() : undefined,
           tags: Array.isArray(pendingTags) ? pendingTags : undefined,
           starter_hooks: Array.isArray(pendingStarterHooks) ? pendingStarterHooks : undefined,
+          tts_prosody: pendingTtsProsody != null ? pendingTtsProsody : undefined,
+          llm_steering: pendingLlmSteering != null ? pendingLlmSteering : undefined,
+          llm_temperature: pendingLlmTemperature != null ? pendingLlmTemperature : undefined,
+          dynamic_emotion_instruct: pendingDynamicMood != null ? pendingDynamicMood : undefined,
           speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
           speech_pitch_semitones: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
           voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
@@ -1872,12 +1886,18 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         const hasPortrait = !!(pendingPortraitB64 || pendingPortraitSha);
         let updated = selectedChar;
         let savedFields = false;
+        const shouldActivateAfterSave = activateOnNextSave;
         if (!needsVoiceStep || fieldsDirty || hasPortrait) {
           updated = await patchCharacter(selectedChar.id, payload);
           savedFields = true;
           fieldsDirty = false;
           pendingTags = null;
           pendingStarterHooks = null;
+          pendingTtsProsody = null;
+          pendingLlmSteering = null;
+          pendingLlmTemperature = null;
+          pendingDynamicMood = null;
+          activateOnNextSave = false;
           clearPendingMedia();
           lastLookFile = null;
           logEvent(`Saved ${updated.display_name} v${updated.active_version?.version_num}`);
@@ -1940,6 +1960,10 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         };
         const viewedSource = selectedSource;
         await refreshCatalog(updated.id);
+        if (shouldActivateAfterSave && !voiceError) {
+          sendJson({ type: "set_config", character_id: updated.id });
+          onCharacterActivated?.(updated);
+        }
         if (presetSyncOverride) renderPresetBox(presetSyncOverride);
         if (keep.sha) {
           pendingVoiceRefSha = keep.sha;
@@ -2213,6 +2237,19 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           designSample = null;
           pendingTags = Array.isArray(draft.tags) ? draft.tags : null;
           pendingStarterHooks = Array.isArray(draft.starter_hooks) ? draft.starter_hooks : null;
+          pendingTtsProsody =
+            draft.tts_prosody && typeof draft.tts_prosody === "object" ? draft.tts_prosody : {};
+          pendingLlmSteering =
+            draft.llm_steering && typeof draft.llm_steering === "object" ? draft.llm_steering : {};
+          pendingLlmTemperature =
+            typeof draft.llm_temperature === "number" && Number.isFinite(draft.llm_temperature)
+              ? draft.llm_temperature
+              : null;
+          pendingDynamicMood =
+            typeof draft.dynamic_emotion_instruct === "boolean"
+              ? draft.dynamic_emotion_instruct
+              : null;
+          activateOnNextSave = true;
 
           els.wsName.value = draft.name || "";
           els.wsTagline.value = draft.tagline || "";
@@ -2305,6 +2342,18 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           speech_pitch_semitones:
             typeof draft.speech_pitch_semitones === "number" ? draft.speech_pitch_semitones : 0.0,
           voice_fx_preset: draft.voice_fx_preset || "none",
+          tts_prosody:
+            draft.tts_prosody && typeof draft.tts_prosody === "object" ? draft.tts_prosody : undefined,
+          llm_steering:
+            draft.llm_steering && typeof draft.llm_steering === "object" ? draft.llm_steering : undefined,
+          llm_temperature:
+            typeof draft.llm_temperature === "number" && Number.isFinite(draft.llm_temperature)
+              ? draft.llm_temperature
+              : undefined,
+          dynamic_emotion_instruct:
+            typeof draft.dynamic_emotion_instruct === "boolean"
+              ? draft.dynamic_emotion_instruct
+              : undefined,
           tags: Array.isArray(draft.tags) ? draft.tags : [],
           starter_hooks: Array.isArray(draft.starter_hooks) ? draft.starter_hooks : [],
           primary_portrait_sha256: (media && media.portrait_sha256) || undefined,
@@ -2353,6 +2402,8 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
 
         fieldsDirty = false;
         await refreshCatalog(created.id);
+        sendJson({ type: "set_config", character_id: created.id });
+        onCharacterActivated?.(created);
         logEvent(`Guided creator built ${created.display_name} (${sessionId})`);
         if (voiceNotice) {
           setStatus(`${created.display_name} created! ${voiceNotice}`, "warn");
@@ -2368,6 +2419,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
 
     const openNewGuided = () => {
       if (!confirmDiscard("Open Guided Creator for a new character")) return;
+      closeNewForm();
       guidedCtrl.open({ mode: "create" });
     };
     if (ui.guidedNewBtn) ui.guidedNewBtn.addEventListener("click", openNewGuided);

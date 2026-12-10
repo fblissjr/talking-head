@@ -918,13 +918,43 @@ class Repository:
         if char is None or not char.get("active_version"):
             return None
         v = char["active_version"]
-        qtts = (v.get("engine_overrides") or {}).get("qwen3_tts") or {}
+        overrides = v.get("engine_overrides") or {}
+        qtts = overrides.get("qwen3_tts") or {}
         tts_overrides = {
             k: qtts[k]
             for k in ("language", "temperature", "top_p", "repetition_penalty", "streaming_interval")
             if k in qtts and qtts[k] is not None
         }
+        raw_prosody = overrides.get("tts_prosody")
+        tts_prosody = (
+            {
+                str(k): float(val)
+                for k, val in raw_prosody.items()
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+            }
+            if isinstance(raw_prosody, dict)
+            else {}
+        )
+        raw_steering = overrides.get("llm_steering")
+        llm_steering = (
+            {
+                str(k): float(val)
+                for k, val in raw_steering.items()
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+            }
+            if isinstance(raw_steering, dict)
+            else {}
+        )
+        llm_ov = overrides.get("llm") if isinstance(overrides.get("llm"), dict) else {}
+        raw_temp = llm_ov.get("temperature")
+        llm_temperature = (
+            float(raw_temp)
+            if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool) and math.isfinite(float(raw_temp))
+            else None
+        )
         extras = v.get("extras") or {}
+        raw_dyn = extras.get("dynamic_emotion_instruct")
+        dynamic_emotion_instruct = raw_dyn if isinstance(raw_dyn, bool) else None
         return Persona(
             id=char["slug"],
             name=v["name"],
@@ -936,6 +966,10 @@ class Repository:
             voice_ref_text=str(v.get("voice_ref_text") or ""),
             tts_instruct=str(qtts.get("instruct") or ""),
             tts_overrides=tts_overrides,
+            tts_prosody=tts_prosody,
+            llm_steering=llm_steering,
+            llm_temperature=llm_temperature,
+            dynamic_emotion_instruct=dynamic_emotion_instruct,
             speech_speed=float(v.get("speech_speed") or 1.0),
             speech_pitch_semitones=float(v.get("speech_pitch_semitones") or 0.0),
             voice_fx_preset=str(v.get("voice_fx_preset") or "none"),
@@ -996,6 +1030,26 @@ class Repository:
                 "appearance_summary": str(extras.get("appearance_summary") or "").strip(),
                 "show_own_portrait": bool(extras.get("show_own_portrait", True)),
                 "voice_design_description": str(extras.get("voice_design_description") or "").strip(),
+                "tts_prosody": (
+                    dict(overrides.get("tts_prosody") or {})
+                    if isinstance(overrides.get("tts_prosody"), dict)
+                    else {}
+                ),
+                "llm_steering": (
+                    dict(overrides.get("llm_steering") or {})
+                    if isinstance(overrides.get("llm_steering"), dict)
+                    else {}
+                ),
+                "llm_temperature": (
+                    (overrides.get("llm") or {}).get("temperature")
+                    if isinstance(overrides.get("llm"), dict)
+                    else None
+                ),
+                "dynamic_emotion_instruct": (
+                    extras.get("dynamic_emotion_instruct")
+                    if isinstance(extras.get("dynamic_emotion_instruct"), bool)
+                    else None
+                ),
             }
             if row["active_version_id"]
             else None,

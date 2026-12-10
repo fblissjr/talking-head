@@ -1913,7 +1913,7 @@ class TurnManager:
                 )
                 return
 
-            if not reply_truncated and not mood_parser.resolved:
+            if not reply_truncated:
                 if await _handle_stream_text("", flush_parser=True):
                     reply_truncated = True
 

@@ -71,7 +71,9 @@ MOOD_TAGS: tuple[str, ...] = tuple(MOOD_INSTRUCT_MAP.keys())
 _MOOD_TAG_CANDIDATE_RE = re.compile(r"[a-z_-]{1,20}")
 
 # Zero-prefix-miss L8..L20 prosody axis blends (heylook v2.0.353+ CustomVoice `prosody` field).
-# Maps the 11 `[mood]` tags onto the 8 trained orthogonal axes so `TalkerPrefixCache` stays hot.
+# Maps the 11 `[mood]` tags onto the 8 trained axes so `TalkerPrefixCache` stays hot.
+# Correlated slow/chuckle pairs (`amused↔warm`, `warm↔tender`, `whisper↔tender`) are capped
+# around <=0.70 combined weight so built-in speakers (`ryan`) do not enter chuckle/breath tails.
 DEFAULT_PROSODY_AXES: tuple[str, ...] = (
     "warm",
     "whisper",
@@ -84,16 +86,16 @@ DEFAULT_PROSODY_AXES: tuple[str, ...] = (
 )
 MOOD_PROSODY_MAP: dict[str, dict[str, float]] = {
     "neutral": {},
-    "warm": {"warm": 0.85},
-    "amused": {"amused": 0.85, "warm": 0.35},
-    "laughing": {"amused": 1.15, "energetic": 0.65},
-    "excited": {"energetic": 1.05, "warm": 0.35},
-    "surprised": {"energetic": 0.85, "urgent": 0.55},
-    "curious": {"warm": 0.45, "energetic": 0.35},
-    "whisper": {"whisper": 1.15},
-    "sympathetic": {"tender": 0.9, "warm": 0.45},
-    "serious": {"stern": 0.85},
-    "confused": {"sigh": 0.45, "urgent": 0.3},
+    "warm": {"warm": 0.55},
+    "amused": {"amused": 0.50, "warm": 0.20},
+    "laughing": {"amused": 0.65, "energetic": 0.40},
+    "excited": {"energetic": 0.70, "warm": 0.15},
+    "surprised": {"energetic": 0.65, "urgent": 0.35},
+    "curious": {"warm": 0.40, "energetic": 0.30},
+    "whisper": {"whisper": 0.80},
+    "sympathetic": {"tender": 0.50, "warm": 0.20},
+    "serious": {"stern": 0.70},
+    "confused": {"sigh": 0.40, "urgent": 0.25},
 }
 
 _PLAIN_SPOKEN_RULE = (
@@ -283,32 +285,99 @@ def text_after_mood_tag(text: str, *, max_prefix_chars: int = 24) -> tuple[str, 
 
 
 class MoodPrefixParser:
-    """Zero-stall streaming parser for a single opening `[mood]` tag at reply start.
+    """Zero-stall streaming parser for opening `[mood]` tags and stray inline `[tag]` echoes.
 
-    Buffer only while leading whitespace or `[...` is incomplete (capped at `max_prefix_chars`).
-    Any reply not opening with `[` passes through immediately on token 1 (0 ms added latency).
+    Buffers only while leading whitespace or an inline `[...` candidate is incomplete
+    (capped at `max_prefix_chars`). Any normal text without `[` passes through immediately
+    on token 1 (0 ms added latency).
     """
 
-    def __init__(self, *, max_prefix_chars: int = 24) -> None:
+    def __init__(self, *, max_prefix_chars: int = 24, strip_inline_tags: bool = True) -> None:
         self.max_prefix_chars = max_prefix_chars
+        self.strip_inline_tags = strip_inline_tags
         self.resolved: bool = False
         self.mood: str = "neutral"
         self.raw_tag: str | None = None
         self.tag_present: bool = False
         self._buf: str = ""
+        self._inline_buf: str = ""
         self._strip_next_ws: bool = False
 
+    def _filter_inline(self, text: str) -> str:
+        """Strip stray mid-reply single-word `[mood]` tags without stalling normal text."""
+        if not self.strip_inline_tags:
+            return text
+        if not text:
+            return ""
+        if not self._inline_buf and "[" not in text:
+            return text
+
+        buf = self._inline_buf + text
+        self._inline_buf = ""
+        out: list[str] = []
+        i = 0
+        n = len(buf)
+        while i < n:
+            if self._strip_next_ws:
+                while i < n and buf[i] in (" ", "\t"):
+                    i += 1
+                if i < n:
+                    self._strip_next_ws = False
+                else:
+                    break
+            ch = buf[i]
+            if ch != "[":
+                nxt = buf.find("[", i)
+                if nxt == -1:
+                    out.append(buf[i:])
+                    break
+                out.append(buf[i:nxt])
+                i = nxt
+                continue
+
+            # Potential inline `[tag]` starting at `i`
+            close = buf.find("]", i + 1)
+            if close != -1:
+                inside = buf[i + 1 : close].strip().lower()
+                if (
+                    inside
+                    and (close - i) <= self.max_prefix_chars
+                    and (inside in MOOD_INSTRUCT_MAP or _MOOD_TAG_CANDIDATE_RE.fullmatch(inside))
+                ):
+                    i = close + 1
+                    self._strip_next_ws = True
+                    continue
+                # Not a mood tag (e.g. `[item 1]` or `[123]`) -> emit verbatim
+                out.append(buf[i : close + 1])
+                i = close + 1
+                continue
+
+            tail = buf[i:]
+            if "\n" in tail or len(tail) >= self.max_prefix_chars:
+                out.append(tail)
+                break
+            # Check whether prefix so far could still match `[a-z_-]+]`
+            inner = tail[1:].lstrip()
+            if inner and not re.fullmatch(r"[a-zA-Z_-]+", inner):
+                out.append(tail)
+                break
+            self._inline_buf = tail
+            break
+
+        return "".join(out)
+
     def push(self, delta: str) -> str:
-        """Consume one LLM text delta and return spoken text with any opening mood tag stripped."""
+        """Consume one LLM text delta and return spoken text with mood tags stripped."""
         if not delta:
             return ""
         if self.resolved:
-            if self._strip_next_ws:
+            if self._strip_next_ws and not self._inline_buf:
                 trimmed = delta.lstrip(" \t")
-                if trimmed:
-                    self._strip_next_ws = False
-                return trimmed
-            return delta
+                if not trimmed:
+                    return ""
+                self._strip_next_ws = False
+                return self._filter_inline(trimmed)
+            return self._filter_inline(delta)
 
         self._buf += delta
         stripped = self._buf.lstrip()
@@ -326,7 +395,7 @@ class MoodPrefixParser:
             self.tag_present = False
             out = self._buf
             self._buf = ""
-            return out
+            return self._filter_inline(out)
 
         if "]" in stripped:
             close_idx = stripped.index("]")
@@ -343,13 +412,13 @@ class MoodPrefixParser:
                     self._strip_next_ws = rest == ""
                 else:
                     self._strip_next_ws = True
-                return rest
+                return self._filter_inline(rest)
             self.resolved = True
             self.mood = "neutral"
             self.tag_present = False
             out = self._buf
             self._buf = ""
-            return out
+            return self._filter_inline(out)
 
         if "\n" in stripped or len(stripped) >= self.max_prefix_chars:
             self.resolved = True
@@ -362,16 +431,19 @@ class MoodPrefixParser:
         return ""
 
     def flush(self) -> str:
-        """Release any held prefix if the LLM stream ends before resolving a tag."""
-        if self.resolved or not self._buf:
+        """Release any held prefix or incomplete inline bracket at stream end."""
+        if not self.resolved:
             self.resolved = True
-            return ""
-        self.resolved = True
-        self.mood = "neutral"
-        self.tag_present = False
-        out = self._buf
-        self._buf = ""
-        return out
+            self.mood = "neutral"
+            self.tag_present = False
+            out = self._buf
+            self._buf = ""
+            return out
+        if self._inline_buf:
+            out = self._inline_buf
+            self._inline_buf = ""
+            return out
+        return ""
 
 
 def build_system_prompt(

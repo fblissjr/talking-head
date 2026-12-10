@@ -273,7 +273,7 @@ function noteMissingPortrait() {
   portraitNoticeShown.add(c.id);
   const name = (c.active_version || {}).name || c.display_name || "This character";
   showCallNotice(
-    `${name} has no portrait yet, so the default face is shown. Add one in Character Studio.`
+    `${name} has no portrait yet, so the default face is shown. Add one in Workshop.`
   );
 }
 
@@ -498,7 +498,7 @@ const wsClient = createWsClient({
 
       case "tts_fallback":
         showCallNotice(
-          `This character's voice (${msg.failed_voice}) could not be used, so the default voice is speaking. Pick a working voice in Character Studio.`
+          `This character's voice (${msg.failed_voice}) could not be used, so the default voice is speaking. Pick a working voice in Workshop.`
         );
         xrayCtrl.logEvent(`TTS fallback: ${msg.failed_voice} -> ${msg.fallback_voice} (${msg.message})`);
         break;

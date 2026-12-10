@@ -491,6 +491,10 @@ input[type="text"]:focus {
   font-size: 10px;
   color: var(--accent);
   font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .field.is-disabled {

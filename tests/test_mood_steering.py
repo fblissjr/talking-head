@@ -156,6 +156,23 @@ def test_mood_prefix_parser_cases() -> None:
     assert p7.flush() == "["
     assert p7.resolved is True
 
+    # 7. Stray mid-reply mood tags (single-chunk and split across tokens) are stripped cleanly
+    p8 = MoodPrefixParser()
+    out8 = p8.push("[amused] Moon fact!\n\n[neutral] Want another one?") + p8.flush()
+    assert p8.mood == "amused"
+    assert out8 == "Moon fact!\n\nWant another one?"
+
+    p9 = MoodPrefixParser()
+    chunks9 = ["[warm] Hello there!\n\n", "[", "frien", "dly]", " Want ", "more? [item 1]"]
+    out9 = "".join(p9.push(c) for c in chunks9) + p9.flush()
+    assert p9.mood == "warm"
+    assert out9 == "Hello there!\n\nWant more? [item 1]"
+
+    # Trailing dangling '[' at stream end is flushed without loss
+    p10 = MoodPrefixParser()
+    out10 = p10.push("Hello [") + p10.flush()
+    assert out10 == "Hello ["
+
 
 def test_build_system_prompt_and_compose_tts_instruct() -> None:
     default_sys = build_system_prompt("You are Dirk.")
@@ -504,7 +521,7 @@ def test_prosody_map_sanitization_and_model_parsing() -> None:
         weight_min=-2.0,
         weight_max=2.0,
     )
-    assert blended == {"amused": 0.85, "warm": 0.85, "whisper": 0.7}
+    assert blended == {"amused": 0.5, "warm": 0.7, "whisper": 0.7}
 
     # HeylookModelInfo parses supports_tts_prosody, tts_prosody_axes, and tts_prosody_bounds
     info = HeylookModelInfo.from_api_dict(
@@ -637,13 +654,13 @@ async def test_turn_manager_zero_prefix_miss_prosody_steering_keeps_instruct_con
     assert tts.recorded[0][1] == "Warm, cheerful studio voice."
     assert tts.recorded[0][2] is None
     assert tts.recorded[1][1] == ""
-    assert tts.recorded[1][2] == {"warm": 0.85}
+    assert tts.recorded[1][2] == {"warm": 0.55}
     assert tts.recorded[2][1] == ""
-    assert tts.recorded[2][2] == {"whisper": 1.15, "tender": 0.4}
+    assert tts.recorded[2][2] == {"whisper": 0.8, "tender": 0.4}
     cues = [e for e in events if e["type"] == "vocal_cue"]
     assert cues[0]["mood"] == "neutral" and cues[0]["steered"] is False
-    assert cues[1]["steering_mode"] == "prosody" and cues[1]["prosody"] == {"warm": 0.85}
-    assert cues[2]["steering_mode"] == "prosody" and cues[2]["prosody"] == {"whisper": 1.15, "tender": 0.4}
+    assert cues[1]["steering_mode"] == "prosody" and cues[1]["prosody"] == {"warm": 0.55}
+    assert cues[2]["steering_mode"] == "prosody" and cues[2]["prosody"] == {"whisper": 0.8, "tender": 0.4}
 
 
 def test_prosody_axis_normalization_is_case_insensitive() -> None:
@@ -655,7 +672,7 @@ def test_prosody_axis_normalization_is_case_insensitive() -> None:
         "whisper": -0.4,
     }
     assert compose_tts_prosody("warm", overrides={"Warm": 0.3, "Tender": 0.25}, allowed_axes=["warm", "tender"]) == {
-        "warm": 1.15,
+        "warm": 0.85,
         "tender": 0.25,
     }
 

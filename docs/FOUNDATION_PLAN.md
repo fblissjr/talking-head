@@ -58,6 +58,14 @@ how it was established:
 | B9 | With the avatar talking, some interruptions at a typical caller level never register, and others register only after the caller has been speaking for a while. During playback a frame counts toward barge-in only above `rms_threshold * barge_in_rms_multiplier`, and the bench clips sit near that line at the level real callers speak (their `caller_acoustics.rms_db` in this database's turns). The gate exists to keep open-speaker echo from interrupting the avatar, so lowering it is a trade-off, not a fix. | reproduced by the bench, every repeat (`bench/results/2026-12-11-0534982-bench-baseline.json`, `barge_in` trials with status `not_interrupted` or a long `barge_in_to_abort_ms`) | `orchestrator/vad.py` (the `speaking_playback` branch), `config.py::VADConfig` |
 | B10 | An interruption that takes a while to register loses its first words: speech below the barge-in gate only goes to the look-back buffer (`pre_roll_ms`), so whatever came earlier is not in the transcript. In the bench, "Can you explain..." arrives as "Explain..." and "Okay, give me..." as "Give me...". | reproduced (bench turns' `user_text` after the slow barge-ins) | `orchestrator/vad.py` (`_barge_in_chunks`, `_append_pre_roll`) |
 
+Changed (B9, B10): `orchestrator/vad.py` holds a look-back from where the plain detector first
+heard speech (`VADConfig.barge_in_lookback_ms`, closed by a pause longer than
+`barge_in_onset_hold_ms`), and learns the speaker leak from playback nobody interrupted, lowering
+the barge-in level toward it (`barge_in_adaptive`, `barge_in_echo_margin`) but never above today's
+level or below `rms_threshold`. Tests: `tests/test_barge_in_lookback.py`. The bench check (before
+and after on one heylook version, plus `talking-head-bench --echo-db` runs for self-interruption)
+is pending.
+
 B9 and B10 share a cause and want one fix: while the avatar talks, keep the caller's audio
 from the point the normal (non-barge) detector would have called it speech, and decide barge-in
 on more than level alone (for example the level relative to what the avatar is playing, which

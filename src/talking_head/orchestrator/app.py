@@ -149,6 +149,7 @@ _AUDIO_ENV_PRESETS: dict[str, dict[str, Any]] = {
         "barge_in_grace_ms": 50,
         "silero_barge_in_threshold": 0.55,
         "silence_ms": 600,
+        "barge_in_adaptive": True,
     },
     "speakers": {
         "barge_in_rms_multiplier": 2.4,
@@ -156,6 +157,7 @@ _AUDIO_ENV_PRESETS: dict[str, dict[str, Any]] = {
         "barge_in_grace_ms": 750,
         "silero_barge_in_threshold": 0.85,
         "silence_ms": 650,
+        "barge_in_adaptive": True,
     },
     "noisy": {
         "barge_in_rms_multiplier": 3.2,
@@ -163,6 +165,7 @@ _AUDIO_ENV_PRESETS: dict[str, dict[str, Any]] = {
         "barge_in_grace_ms": 900,
         "silero_barge_in_threshold": 0.90,
         "silence_ms": 950,
+        "barge_in_adaptive": True,
     },
     "ptt": {
         "barge_in_rms_multiplier": 99.0,
@@ -170,6 +173,7 @@ _AUDIO_ENV_PRESETS: dict[str, dict[str, Any]] = {
         "barge_in_grace_ms": 750,
         "silero_barge_in_threshold": 0.99,
         "silence_ms": 650,
+        "barge_in_adaptive": False,
     },
 }
 
@@ -5204,6 +5208,8 @@ def create_orchestrator_app(
                     vad_cfg.rms_threshold = cal["rms_threshold"]
                     vad_cfg.barge_in_rms_multiplier = cal["barge_in_rms_multiplier"]
                     vad_cfg.silero_barge_in_threshold = cal["silero_barge_in_threshold"]
+                    # A freshly measured room starts without the old room's speaker leak.
+                    vad.forget_echo_level()
                     await emit({"type": "room_calibrated", **cal})
                 return
             if ptt_active:
@@ -5585,6 +5591,8 @@ def create_orchestrator_app(
                     vad_cfg.rms_threshold = cal["rms_threshold"]
                     vad_cfg.barge_in_rms_multiplier = cal["barge_in_rms_multiplier"]
                     vad_cfg.silero_barge_in_threshold = cal["silero_barge_in_threshold"]
+                    # A freshly measured room starts without the old room's speaker leak.
+                    vad.forget_echo_level()
                     logger.info(
                         "Room calibrated session=%s ambient_db=%.1f rms_threshold=%.5f mult=%.2f",
                         session_id,
@@ -5830,6 +5838,8 @@ def create_orchestrator_app(
                                     setattr(vad_cfg, k, getattr(config.vad, k))
                                 else:
                                     setattr(vad_cfg, k, v)
+                            # What the mic picked up from the speakers belongs to the old setup.
+                            vad.forget_echo_level()
                             repo.update_session(str(session_state["db_session_id"]), audio_env_preset=env_name)
                             logger.info("Updated audio_env=%s session=%s", env_name, session_id)
                         if "dumb_mode" in msg:

@@ -12,6 +12,7 @@ Supports two modes:
 
 from __future__ import annotations
 
+import logging
 import math
 from collections import deque
 from dataclasses import dataclass
@@ -20,6 +21,8 @@ from typing import Any
 import numpy as np
 
 from talking_head.config import VADConfig
+
+logger = logging.getLogger(__name__)
 
 _SR = 16000
 _SMART_TURN_SECONDS = 8
@@ -308,6 +311,15 @@ def load_shared_vad_sessions(config: VADConfig) -> tuple[Any | None, SmartTurnV3
     return silero_session, smart_turn
 
 
+# Echo learning: a stretch of playback shorter than this says too little about the leak level
+# (reasoned), and the leak level is the 95th percentile of the mic's frame level over it, so a
+# click or two doesn't count. The highest of the last few stretches is used.
+_ECHO_LEARN_MIN_SPAN_MS = 1500.0
+_ECHO_LEARN_PERCENTILE = 95.0
+_ECHO_LEVELS_KEPT = 3
+_ECHO_SPAN_MAX_FRAMES = 3000
+
+
 class TurnEndpointDetector:
     """Streaming 16 kHz PCM16 voice activity + Smart Turn v3.2 end-of-turn detector."""
 
@@ -335,6 +347,16 @@ class TurnEndpointDetector:
         self._pre_roll: deque[bytes] = deque()
         self._pre_roll_bytes = 0
         self._max_pre_roll_bytes = max(0, int(sample_rate * 2 * (config.pre_roll_ms / 1000.0)))
+        # Look-back for an interruption: frames since the plain detector heard speech (B10).
+        self._onset: deque[bytes] = deque()
+        self._onset_ms = 0.0
+        self._onset_quiet_ms = 0.0
+        # What the mic hears while the avatar talks and nobody interrupts (B9). Kept across
+        # reset(): it describes the room, not one utterance.
+        self._echo_levels: deque[float] = deque(maxlen=_ECHO_LEVELS_KEPT)
+        self._span_rms: list[float] = []
+        self._span_ms = 0.0
+        self._span_interrupted = False
 
         self._silero: SileroVADOnnx | None = silero_runner
         self._smart_turn: SmartTurnV3Onnx | None = smart_turn_runner
@@ -383,8 +405,73 @@ class TurnEndpointDetector:
         self._buffer.clear()
         self._pre_roll.clear()
         self._pre_roll_bytes = 0
+        self._clear_onset()
         if self._silero is not None:
             self._silero.reset()
+
+    def forget_echo_level(self) -> None:
+        """Drop what was learned about speaker leak, e.g. after switching speakers/headphones."""
+        self._echo_levels.clear()
+        self._span_rms.clear()
+        self._span_ms = 0.0
+        self._span_interrupted = False
+
+    def barge_in_rms_threshold(self) -> float:
+        """The level a frame must reach to count toward interrupting the avatar."""
+        static = self._cfg.rms_threshold * self._cfg.barge_in_rms_multiplier
+        if not self._cfg.barge_in_adaptive or not self._echo_levels:
+            return static
+        learned = max(self._echo_levels) * self._cfg.barge_in_echo_margin
+        return min(static, max(self._cfg.rms_threshold, learned))
+
+    def _note_playback(self, rms: float, chunk_ms: float, speaking_playback: bool) -> None:
+        if speaking_playback:
+            if self._speaking:
+                self._span_interrupted = True
+            elif len(self._span_rms) < _ECHO_SPAN_MAX_FRAMES:
+                self._span_rms.append(rms)
+            self._span_ms += chunk_ms
+            return
+        if self._span_ms <= 0.0:
+            return
+        if not self._span_interrupted and self._span_ms >= _ECHO_LEARN_MIN_SPAN_MS and self._span_rms:
+            level = float(np.percentile(self._span_rms, _ECHO_LEARN_PERCENTILE))
+            self._echo_levels.append(level)
+            logger.debug(
+                "Speaker leak level %.4f; barge-in level now %.4f",
+                level,
+                self.barge_in_rms_threshold(),
+            )
+        self._span_rms.clear()
+        self._span_ms = 0.0
+        self._span_interrupted = False
+
+    def _clear_onset(self) -> None:
+        self._onset.clear()
+        self._onset_ms = 0.0
+        self._onset_quiet_ms = 0.0
+
+    def _track_onset(self, pcm16: bytes, chunk_ms: float, plain_speech: bool) -> bool:
+        """Keep the frame if it belongs to a possible interruption; True when it was kept."""
+        if plain_speech:
+            self._onset_quiet_ms = 0.0
+        elif not self._onset:
+            return False
+        else:
+            self._onset_quiet_ms += chunk_ms
+            if self._onset_quiet_ms > self._cfg.barge_in_onset_hold_ms:
+                # Not an interruption after all: what was held becomes ordinary pre-roll.
+                for frame in self._onset:
+                    self._append_pre_roll(frame)
+                self._clear_onset()
+                return False
+        self._onset.append(pcm16)
+        self._onset_ms += chunk_ms
+        limit = float(self._cfg.barge_in_lookback_ms)
+        while len(self._onset) > 1 and self._onset_ms > limit:
+            dropped = self._onset.popleft()
+            self._onset_ms -= (len(dropped) / 2 / self._sr) * 1000.0
+        return True
 
     def _append_pre_roll(self, pcm16: bytes) -> None:
         if self._max_pre_roll_bytes <= 0:
@@ -434,8 +521,9 @@ class TurnEndpointDetector:
         vad_prob: float | None = None
         if self._silero is not None:
             vad_prob = self._silero.score_chunk(samples)
+            plain_speech = vad_prob >= self._cfg.silero_threshold and rms >= self._cfg.rms_threshold
             if speaking_playback and not self._speaking:
-                barge_rms_thresh = self._cfg.rms_threshold * self._cfg.barge_in_rms_multiplier
+                barge_rms_thresh = self.barge_in_rms_threshold()
                 is_speech_frame = (
                     vad_prob >= self._cfg.silero_barge_in_threshold
                     and rms >= barge_rms_thresh
@@ -450,12 +538,20 @@ class TurnEndpointDetector:
             else:
                 is_speech_frame = vad_prob >= self._cfg.silero_threshold
         else:
+            plain_speech = rms >= self._cfg.rms_threshold
             rms_thresh = (
-                self._cfg.rms_threshold * self._cfg.barge_in_rms_multiplier
+                self.barge_in_rms_threshold()
                 if (speaking_playback and not self._speaking)
                 else self._cfg.rms_threshold
             )
             is_speech_frame = rms >= rms_thresh
+
+        self._note_playback(rms, chunk_ms, speaking_playback)
+        # While the avatar talks (or right after, if a look-back is open), frames the plain
+        # detector calls speech are held so an interruption keeps its first words.
+        held = False
+        if not self._speaking and (speaking_playback or self._onset):
+            held = self._track_onset(pcm16, chunk_ms, plain_speech)
 
         events: list[VADEvent] = [
             VADEvent(
@@ -496,16 +592,26 @@ class TurnEndpointDetector:
                     self._buffer.extend(pre)
                 self._pre_roll.clear()
                 self._pre_roll_bytes = 0
-                if self._barge_in_chunks:
+                if self._onset:
+                    # The held look-back already contains this frame and every barge-in frame.
+                    for frame in self._onset:
+                        self._buffer.extend(frame)
+                elif self._barge_in_chunks:
                     for bchunk in self._barge_in_chunks:
                         self._buffer.extend(bchunk)
-                    self._speech_ms = self._barge_in_ms
+                else:
+                    self._buffer.extend(pcm16)
+                if self._barge_in_chunks:
+                    # The held look-back is speech too (with at most onset_hold gaps inside).
+                    self._speech_ms = max(self._barge_in_ms, self._onset_ms)
                     self._barge_in_ms = 0.0
                     self._barge_in_gap_ms = 0.0
                     self._barge_in_chunks.clear()
                 else:
-                    self._buffer.extend(pcm16)
                     self._speech_ms += chunk_ms
+                self._clear_onset()
+                if speaking_playback:
+                    self._span_interrupted = True
                 events.append(
                     VADEvent(
                         kind="speech_start",
@@ -593,8 +699,9 @@ class TurnEndpointDetector:
                     # interrupting the avatar a matter of luck.
                     self._barge_in_chunks.append(pcm16)
                     return events
-                for bchunk in self._barge_in_chunks:
-                    self._append_pre_roll(bchunk)
+                if not self._onset:
+                    for bchunk in self._barge_in_chunks:
+                        self._append_pre_roll(bchunk)
                 self._barge_in_chunks.clear()
                 self._barge_in_ms = 0.0
                 self._barge_in_gap_ms = 0.0
@@ -607,5 +714,6 @@ class TurnEndpointDetector:
                         vad_prob=round(vad_prob, 3) if vad_prob is not None else None,
                     )
                 )
-            self._append_pre_roll(pcm16)
+            if not held:
+                self._append_pre_roll(pcm16)
         return events

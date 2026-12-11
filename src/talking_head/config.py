@@ -130,6 +130,18 @@ class VADConfig(BaseModel):
     # before the count restarts: two Silero frames, enough to ride through a stop consonant.
     # Without it, interrupting needed an unbroken run of loud frames.
     barge_in_gap_ms: int = 64
+    # While the avatar talks, how far back an interruption's audio reaches: from where the plain
+    # detector (silero_threshold, rms_threshold) first heard speech, so words spoken before the
+    # strict thresholds were crossed reach the transcript (reasoned: a lead-in like "Okay, can
+    # you"). A quiet stretch longer than barge_in_onset_hold_ms ends that look-back.
+    barge_in_lookback_ms: int = 1500
+    barge_in_onset_hold_ms: int = 300
+    # Learn how much of the avatar's own voice reaches the mic: after a stretch of playback
+    # nobody interrupted, the barge-in level drops toward that leak level times
+    # barge_in_echo_margin, never above rms_threshold * barge_in_rms_multiplier (today's level)
+    # and never below rms_threshold. Off for push-to-talk, where voice barge-in is disabled.
+    barge_in_adaptive: bool = True
+    barge_in_echo_margin: float = 2.0
     silero_onnx_path: str = ""
     silero_threshold: float = 0.5
     silero_barge_in_threshold: float = 0.85

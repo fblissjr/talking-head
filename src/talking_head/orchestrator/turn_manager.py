@@ -64,6 +64,22 @@ from talking_head.vision_geometry import (
 EventSink = Callable[[dict[str, Any]], Awaitable[None]]
 TurnFinishedCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
+# Persona fields that only shape the voice. Changing them leaves the LLM's system prompt, and so
+# a prewarmed prompt cache, untouched.
+VOICE_ONLY_PERSONA_FIELDS: frozenset[str] = frozenset(
+    {
+        "voice",
+        "voice_mode",
+        "voice_ref_text",
+        "tts_instruct",
+        "tts_overrides",
+        "tts_prosody",
+        "speech_speed",
+        "speech_pitch_semitones",
+        "voice_fx_preset",
+    }
+)
+
 logger = logging.getLogger(__name__)
 
 # Conversation window. It is trimmed in blocks rather than one message per turn: a window that
@@ -597,7 +613,13 @@ class TurnManager:
                 self._prewarm_req_id = None
 
     def set_persona(self, persona: Persona) -> None:
-        self.cancel_system_prewarm()
+        # A voice-only change keeps the prewarm: its signature has no voice in it, and
+        # cancelling it before the first turn would cost that turn its warm prompt cache.
+        prompt_changed = persona.model_dump(exclude=set(VOICE_ONLY_PERSONA_FIELDS)) != (
+            self.persona.model_dump(exclude=set(VOICE_ONLY_PERSONA_FIELDS))
+        )
+        if prompt_changed:
+            self.cancel_system_prewarm()
         self.persona = persona.model_copy(deep=True)
         # A new or re-saved character gets a fresh chance at its own voice.
         self._tts_failed_key = None

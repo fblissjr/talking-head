@@ -378,3 +378,19 @@ def test_prompt_changes_before_the_first_turn_restart_the_prewarm(tmp_path: Path
             ws.send_json({"type": "set_config", "tts_voice": "some-other-voice"})
             _drain_until(ws, "config_updated")
             assert len(scheduled) == 1, "a voice change does not touch the system prompt"
+
+
+def test_voice_only_changes_keep_the_prewarm_and_prompt_changes_cancel_it() -> None:
+    mgr = _manager(prosody=True, instruct=True)
+    cancelled: list[int] = []
+    mgr.cancel_system_prewarm = lambda: cancelled.append(1)
+    for update in (
+        {"voice": "vivian"},
+        {"tts_instruct": "Softly."},
+        {"speech_speed": 1.2},
+        {"voice_fx_preset": "radio"},
+    ):
+        mgr.set_persona(mgr.persona.model_copy(update=update))
+    assert cancelled == [], "the prewarm's signature has no voice in it"
+    mgr.set_persona(mgr.persona.model_copy(update={"system_prompt": "Someone else."}))
+    assert cancelled == [1]

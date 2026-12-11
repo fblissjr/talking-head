@@ -91,7 +91,7 @@ from talking_head.orchestrator.guided_creator import (
     parse_guided_question,
     parse_guided_synthesis,
 )
-from talking_head.orchestrator.turn_manager import TurnManager
+from talking_head.orchestrator.turn_manager import VOICE_ONLY_PERSONA_FIELDS, TurnManager
 from talking_head.orchestrator.vision_observer import VISION_MODES
 from talking_head.orchestrator.vad import (
     SileroVADOnnx,
@@ -4791,22 +4791,9 @@ def create_orchestrator_app(
                 manager.dynamic_emotion_instruct = res.dynamic_emotion_instruct
             return persona_changed
 
-        # Persona fields that only shape the voice, not the LLM's system prompt.
-        voice_only_fields = {
-            "voice",
-            "voice_mode",
-            "voice_ref_text",
-            "tts_instruct",
-            "tts_overrides",
-            "tts_prosody",
-            "speech_speed",
-            "speech_pitch_semitones",
-            "voice_fx_preset",
-        }
-
         def _prompt_inputs() -> tuple[Any, ...]:
             return (
-                manager.persona.model_dump(exclude=voice_only_fields),
+                manager.persona.model_dump(exclude=set(VOICE_ONLY_PERSONA_FIELDS)),
                 manager.dumb_mode,
                 manager.supports_dynamic_emotion(),
             )

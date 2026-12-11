@@ -56,6 +56,10 @@ how it was established:
 | B7 | The memory cap at turn time is a literal copy of `prompts.py::MAX_MEMORY_FACTS`. | read | `app.py::_memories_for_turn` |
 | B8 | Turn `seq_num` keeps counting across rotated session rows instead of restarting per conversation. Cosmetic in the database. | read | `app.py::_begin_conversation` |
 
+Fixed: B1 to B3 and B5 by step 2 (settings layers); B6 to B8 directly, tests in
+`tests/test_background_failures.py` (B8). B6 is browser-only and has no automated test (T4).
+B4 is a decision, not a bug.
+
 ### F. Silent failures
 
 These are background tasks whose errors leave no trace at the default log level.
@@ -68,6 +72,14 @@ These are background tasks whose errors leave no trace at the default log level.
 | F4 | `clients/renderer_client.py::WebSocketRendererClient._recv_loop` | Any error logs one warning and ends the loop. After that the call gets no frames. | read |
 | F5 | `turn_manager.py` (`on_before_turn_start`), `dreamer.py::MemoryDreamer.abort_active` | A failed dream abort, logged at DEBUG, can leave a dream holding heylook's generation slot during a live turn. | inferred |
 | F6 | `app.py` (`_bg_dream`, reflex-pose revert, `_warm_vision_bg`, `_broadcast`), `decisions_vision.py` (`_safe_align_jpeg`, motion embed) | DEBUG only. | read |
+
+Fixed ahead of step 4: `background.py` holds `spawn` (a fire-and-forget task with a kept
+reference and its failure logged with a traceback) and `ThrottledWarning` (per-frame paths:
+the first failure in full, then one line per interval with a count). Every site above uses one
+of them, at WARNING or above. F4 also isolates each renderer message, so one bad message or
+callback costs that message only, and a lost renderer connection is logged as an error; it
+does not reconnect, which belongs to step 3's `RenderConnection`. Tests:
+`tests/test_background_failures.py`.
 
 ### S. Structure
 
@@ -241,7 +253,8 @@ New module `orchestrator/call_session.py`.
   passed in, not captured from `create_orchestrator_app`. So tests build a `CallSession`
   directly (T2).
 - **Background tasks:** every one goes through one helper. It names the task, logs any
-  failure with a traceback, and says what state the call falls back to (F1 to F6).
+  failure with a traceback, and says what state the call falls back to (F1 to F6). The helper
+  exists (`background.py::spawn`); `CallSession` adopts it for the tasks it owns.
 
 ### 3. Renderer: one connection class, and every request names its face
 

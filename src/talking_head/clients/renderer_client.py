@@ -19,6 +19,7 @@ from typing import Awaitable, Callable, Protocol
 import websockets
 from websockets.asyncio.client import ClientConnection
 
+from talking_head.background import ThrottledWarning
 from talking_head.protocol import (
     BoundedIdSet,
     RenderAbortRequest,
@@ -76,6 +77,8 @@ class WebSocketRendererClient:
         self._recv_task: asyncio.Task[None] | None = None
         self._on_frame: FrameCallback | None = None
         self._on_idle_clip: IdleClipCallback | None = None
+        self._closing = False
+        self._message_failed = ThrottledWarning(logger, "Handling a renderer message failed")
 
     async def connect(
         self,
@@ -92,20 +95,34 @@ class WebSocketRendererClient:
         assert self._ws is not None and self._on_frame is not None
         try:
             async for raw in self._ws:
-                if isinstance(raw, bytes):
-                    raw = raw.decode("utf-8")
-                data = json.loads(raw)
-                msg_type = data.get("type")
-                if msg_type == "frame":
-                    await self._on_frame(RenderedFrameEvent.model_validate(data))
-                elif msg_type == "idle_clip" and self._on_idle_clip is not None:
-                    await self._on_idle_clip(RenderedIdleClipEvent.model_validate(data))
+                # One bad message, or a callback that raises on it, costs that message only.
+                # It used to end the loop, and the call got no frames from then on.
+                try:
+                    await self._dispatch(raw)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._message_failed(exc)
         except asyncio.CancelledError:
             raise
-        except websockets.ConnectionClosed:
-            return
-        except Exception as exc:
-            logger.warning("WebSocketRendererClient receive loop error: %s", exc)
+        except websockets.ConnectionClosed as exc:
+            if not self._closing:
+                logger.error(
+                    "Renderer connection %s closed (%s); this call gets no more frames",
+                    self._ws_url,
+                    exc,
+                )
+
+    async def _dispatch(self, raw: str | bytes) -> None:
+        assert self._on_frame is not None
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        data = json.loads(raw)
+        msg_type = data.get("type")
+        if msg_type == "frame":
+            await self._on_frame(RenderedFrameEvent.model_validate(data))
+        elif msg_type == "idle_clip" and self._on_idle_clip is not None:
+            await self._on_idle_clip(RenderedIdleClipEvent.model_validate(data))
 
     async def configure(
         self,
@@ -151,6 +168,7 @@ class WebSocketRendererClient:
         await self._ws.send(RenderAbortRequest(turn_id=turn_id).model_dump_json())
 
     async def aclose(self) -> None:
+        self._closing = True
         if self._recv_task:
             self._recv_task.cancel()
             try:

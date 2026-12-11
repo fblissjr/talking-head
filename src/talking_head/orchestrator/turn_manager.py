@@ -20,6 +20,7 @@ from collections import OrderedDict
 from typing import Any, Awaitable, Callable
 
 from talking_head.audio_dsp import AudioDSPConfig, AudioDSPProcessor
+from talking_head.background import ThrottledWarning
 from talking_head.chunking import SpeechChunker, clean_for_speech, ends_sentence
 from talking_head.clients.heylook import UNSET, LLMClient, sanitize_steering_weights
 from talking_head.clients.renderer_client import RendererClient
@@ -300,6 +301,9 @@ class TurnManager:
         self._on_turn_metrics_late = on_turn_metrics_late
         self._turn_clocks: OrderedDict[str, _TurnClock] = OrderedDict()
         self._memories_provider = memories_provider
+        self._memory_read_failed = ThrottledWarning(
+            logger, "Reading memories failed; the reply goes without them"
+        )
         self._on_before_turn_start = on_before_turn_start
         self.avatar_awareness_mode: str = (avatar_awareness_mode or "auto").strip().lower()
         self.vision_geometry: VisionGeometry = vision_geometry or VisionGeometry()
@@ -643,13 +647,19 @@ class TurnManager:
         if task is not None and not task.done():
             task.cancel()
 
+    def _read_memories(self) -> list[str]:
+        """The character's saved memories for the system prompt. A failed read is logged and
+        the turn goes on without them: it is still answered, but without what it remembers."""
+        if self._memories_provider is None:
+            return []
+        try:
+            return list(self._memories_provider() or [])
+        except Exception as exc:
+            self._memory_read_failed(exc)
+            return []
+
     async def _run_system_prewarm(self) -> Any:
-        raw_facts: list[str] = []
-        if self._memories_provider is not None:
-            try:
-                raw_facts = list(self._memories_provider() or [])
-            except Exception:
-                raw_facts = []
+        raw_facts = self._read_memories()
         avatar_sys_text, avatar_portrait_b64, avatar_portrait_mode = (
             self._effective_avatar_awareness()
         )
@@ -817,6 +827,10 @@ class TurnManager:
         if mood and self.supports_dynamic_emotion(tts_model) and not self.supports_tts_prosody(tts_model):
             return compose_tts_instruct(raw, mood, max_chars=limit)
         return raw[:limit] if raw else ""
+
+    def restart_turn_numbering(self) -> None:
+        """Number the next turn 1: called when a new conversation row begins."""
+        self._turn_seq = 0
 
     def clear_history(self) -> None:
         self.cancel_system_prewarm()
@@ -995,7 +1009,9 @@ class TurnManager:
         try:
             await self._on_before_turn_start()
         except Exception as exc:
-            logger.debug("on_before_turn_start hook failed: %s", exc)
+            # This hook frees heylook from background work (a memory pass) before a live turn;
+            # if it fails, the turn may queue behind that work.
+            logger.warning("Freeing heylook before a turn failed: %s", exc)
 
     def _take_carry(self, sample_rate: int, *, kind: str = "voice") -> tuple[str, bytes]:
         """Pop the words (text and/or audio) left by a turn of this kind that got no reply.
@@ -1331,12 +1347,7 @@ class TurnManager:
 
         # Assemble system prompt & avatar awareness once per turn (used by both speculative
         # warm during STT and the main LLM call so prefixes are byte-identical).
-        raw_facts: list[str] = []
-        if self._memories_provider is not None:
-            try:
-                raw_facts = list(self._memories_provider() or [])
-            except Exception as exc:
-                logger.debug("memories_provider failed: %s", exc)
+        raw_facts = self._read_memories()
         avatar_sys_text, avatar_portrait_b64, avatar_portrait_mode = (
             self._effective_avatar_awareness()
         )

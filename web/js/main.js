@@ -618,7 +618,11 @@ const wsClient = createWsClient({
             : "Conversation cleared (saved memories are kept)"
         );
         callCtrl.onHistoryCleared();
-        callCtrl.renderPersonaWelcome(activePersona, { hasHistory: false });
+        // A character switch is followed by config_updated with the new persona, which draws
+        // the welcome; drawing it here would flash the old character first (B6).
+        if (msg.reason !== "character_switch") {
+          callCtrl.renderPersonaWelcome(activePersona, { hasHistory: false });
+        }
         break;
 
       case "banter_speaker":

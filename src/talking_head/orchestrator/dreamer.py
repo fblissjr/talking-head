@@ -129,7 +129,8 @@ class MemoryDreamer:
                 await self._llm.abort_request(req_id)
                 aborted.append(req_id)
             except Exception as exc:
-                logger.debug("Dream abort failed for %s: %s", req_id, exc)
+                # The memory pass may keep heylook's generation slot during the live turn.
+                logger.warning("Aborting memory pass request %s failed: %s", req_id, exc)
         return aborted
 
     def _lock_for(self, character_id: str, profile_id: str) -> asyncio.Lock:

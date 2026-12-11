@@ -35,6 +35,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import numpy as np
 from PIL import Image
 
+from talking_head.background import ThrottledWarning
 from talking_head.interfaces import VisionDecision
 from talking_head.orchestrator.vision_observer import SmartVisionObserver
 from talking_head.vision_geometry import (
@@ -44,6 +45,11 @@ from talking_head.vision_geometry import (
 )
 
 logger = logging.getLogger(__name__)
+# Per-frame paths: report a persistent fault without one line per frame.
+_motion_embed_failed = ThrottledWarning(logger, "2-frame motion embedding failed; using the still")
+_align_failed = ThrottledWarning(
+    logger, "Patch-aligning a camera frame failed; sending it unaligned (more vision tokens)"
+)
 
 # Visual deixis phrases where the caller explicitly asks the avatar to inspect pixels closely.
 _DETAIL_DEIXIS_RE = re.compile(
@@ -1609,7 +1615,7 @@ class DecisionsVisionObserver:
                             pair, request_id=f"{rid}-m"
                         )
                     except Exception as exc:
-                        logger.debug("2-frame motion embed skipped: %s", exc)
+                        _motion_embed_failed(exc)
             embed_ms = (time.monotonic() - t0) * 1000.0
             obs = self._engine.score_vector(
                 vec,
@@ -1672,7 +1678,8 @@ class DecisionsVisionObserver:
                 quality=85,
             )
             return aligned
-        except Exception:
+        except Exception as exc:
+            _align_failed(exc)
             return strip_data_url_prefix(jpeg_b64)
 
     async def inspect_turn(

@@ -176,3 +176,37 @@ def test_new_connection_never_shows_another_connections_face(monkeypatch: Any) -
             with client.websocket_connect("/ws/render") as d:
                 r, g, b_ = _first_frame_rgb(d)
                 assert max(r, g, b_) - min(r, g, b_) < 40, f"expected the grey startup face, got {(r, g, b_)}"
+
+
+def test_a_failing_request_is_logged_and_the_connection_keeps_going(
+    monkeypatch: Any, caplog: Any
+) -> None:
+    from talking_head.renderer.mock_backend import MockAvatarBackend
+
+    monkeypatch.setattr("talking_head.renderer.server.UNCONFIGURED_GRACE_S", 30.0)
+    real_configure = MockAvatarBackend.configure
+    calls = {"n": 0}
+
+    async def flaky_configure(self: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("portrait encode blew up")
+        return await real_configure(self, **kwargs)
+
+    monkeypatch.setattr(MockAvatarBackend, "configure", flaky_configure)
+    app = create_renderer_app(RendererConfig(backend="mock", target_fps=25))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/render") as ws:
+            ws.send_text(json.dumps({"type": "configure", "persona_id": "red", "portrait_b64": _solid_b64((220, 20, 20))}))
+            # The failure is logged and the connection shows the startup face, not nothing
+            # (the 30 s grace timer cannot be what produced this frame).
+            r, g, b = _first_frame_rgb(ws)
+            assert max(r, g, b) - min(r, g, b) < 40
+            assert any("Renderer request failed (configure)" in rec.getMessage() for rec in caplog.records)
+
+            # The worker is still alive: the next configure is applied.
+            ws.send_text(json.dumps({"type": "configure", "persona_id": "green", "portrait_b64": _solid_b64((20, 200, 20))}))
+            while True:
+                r, g, _ = _first_frame_rgb(ws)
+                if g > 180 and r < 60:
+                    break

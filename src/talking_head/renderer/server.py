@@ -152,61 +152,95 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                     break
                 await send_json_safe(frame.model_dump_json())
 
-        async def worker_loop() -> None:
-            """Strict FIFO consumer: guarantees in-order frames and zero CUDA races."""
+        async def _show_own_or_default_face() -> None:
+            frame = await backend.render_idle_frame(0, **_pose_kwargs())
+            await send_json_safe(frame.model_dump_json())
+            await sync_idle_clip()
+
+        async def _handle_request(req: Any) -> None:
             nonlocal current_turn_id, current_render_task, configuring, has_face, pose_gen
+            if req is _SHOW_DEFAULT_FACE:
+                if not has_face:
+                    _adopt_pose(backend.default_pose_key())
+                    has_face = True
+                    await _show_own_or_default_face()
+                return
+            if isinstance(req, RenderConfigureRequest):
+                configuring = True
+                pose_gen += 1
+                try:
+                    new_key = await backend.configure(
+                        portrait_b64=req.portrait_b64,
+                        persona_id=req.persona_id,
+                        show_inpaint_box=req.show_inpaint_box,
+                    )
+                    if new_key is not None:
+                        _adopt_pose(new_key)
+                    elif conn_pose_key is None:
+                        # A configure that named no portrait (only the inpaint overlay,
+                        # say) still must not fall through to another call's face.
+                        _adopt_pose(backend.default_pose_key())
+                    has_face = True
+                    await _show_own_or_default_face()
+                finally:
+                    configuring = False
+                return
+            if req.turn_id in aborted_turns:
+                speaking_turns.discard(req.turn_id)
+                return
+
+            current_turn_id = req.turn_id
+            speaking_turns.add(req.turn_id)
+            current_render_task = asyncio.create_task(render_one_chunk(req))
+            failed = False
+            try:
+                await current_render_task
+            except asyncio.CancelledError:
+                if disconnected:
+                    raise
+            except Exception:
+                failed = True
+                raise
+            finally:
+                current_render_task = None
+                current_turn_id = None
+                # A failed chunk ends its turn: left in `speaking_turns`, the idle loop would
+                # wait on a turn that never finishes and the face would freeze.
+                if failed or req.is_final or req.turn_id in aborted_turns:
+                    speaking_turns.discard(req.turn_id)
+
+        async def worker_loop() -> None:
+            """Strict FIFO consumer: guarantees in-order frames and zero CUDA races.
+
+            One failing request is logged and skipped. Letting it end this task stopped the
+            connection's frames for good, with nothing in the log to say why.
+            """
+            nonlocal has_face
             try:
                 while True:
                     req = await chunk_queue.get()
                     if req is None:
                         break
-                    if req is _SHOW_DEFAULT_FACE:
-                        if not has_face:
-                            _adopt_pose(backend.default_pose_key())
-                            has_face = True
-                            frame = await backend.render_idle_frame(0, **_pose_kwargs())
-                            await send_json_safe(frame.model_dump_json())
-                            await sync_idle_clip()
-                        continue
-                    if isinstance(req, RenderConfigureRequest):
-                        configuring = True
-                        pose_gen += 1
-                        try:
-                            new_key = await backend.configure(
-                                portrait_b64=req.portrait_b64,
-                                persona_id=req.persona_id,
-                                show_inpaint_box=req.show_inpaint_box,
-                            )
-                            if new_key is not None:
-                                _adopt_pose(new_key)
-                            elif conn_pose_key is None:
-                                # A configure that named no portrait (only the inpaint overlay,
-                                # say) still must not fall through to another call's face.
-                                _adopt_pose(backend.default_pose_key())
-                            has_face = True
-                            frame = await backend.render_idle_frame(0, **_pose_kwargs())
-                            await send_json_safe(frame.model_dump_json())
-                            await sync_idle_clip()
-                        finally:
-                            configuring = False
-                        continue
-                    if req.turn_id in aborted_turns:
-                        speaking_turns.discard(req.turn_id)
-                        continue
-
-                    current_turn_id = req.turn_id
-                    speaking_turns.add(req.turn_id)
-                    current_render_task = asyncio.create_task(render_one_chunk(req))
                     try:
-                        await current_render_task
+                        await _handle_request(req)
                     except asyncio.CancelledError:
-                        if disconnected:
-                            raise
-                    finally:
-                        current_render_task = None
-                        current_turn_id = None
-                        if req.is_final or req.turn_id in aborted_turns:
-                            speaking_turns.discard(req.turn_id)
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "Renderer request failed (%s); connection continues",
+                            "configure" if isinstance(req, RenderConfigureRequest)
+                            else "startup face" if req is _SHOW_DEFAULT_FACE
+                            else f"audio chunk turn={getattr(req, 'turn_id', '?')}",
+                        )
+                        if not has_face and not disconnected:
+                            # A connection whose first configure failed would otherwise stay
+                            # blank; show the startup face rather than nothing.
+                            try:
+                                _adopt_pose(backend.default_pose_key())
+                                has_face = True
+                                await _show_own_or_default_face()
+                            except Exception:
+                                logger.exception("Renderer startup-face fallback failed")
             except asyncio.CancelledError:
                 if current_render_task is not None and not current_render_task.done():
                     current_render_task.cancel()

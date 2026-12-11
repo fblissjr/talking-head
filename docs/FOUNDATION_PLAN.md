@@ -189,9 +189,17 @@ CharacterSettings        what the Workshop saved (a typed view of LoadedCharacte
 - **Dumb mode becomes a layer.** Its LLM part is the prompt add-on and sampler changes. Its
   voice part follows the capability split `TurnManager.effective_tts_instruct` already uses (B3):
   - On TTS models that support prosody, the dumb voice is a prosody nudge, plus pace or pitch
-    through the DSP if chosen. The style text stays the character's own and constant.
-    heylook damps prosody when style text is stacked on it, and a style-text change costs a
-    TTS prefix-cache miss where a prosody change doesn't (heylookitsanllm
+    through the DSP if chosen. While dumb mode is on, its prosody counts as an active mood in
+    `TurnManager.effective_tts_instruct`, so the style text is blanked on every turn. heylook
+    caps prosody lower when style text is stacked on it (heylookitsanllm
+    `src/heylook_llm/audio_runtime.py`, `DEFAULT_PROSODY_STACKED_INSTRUCT_MAX_REL_NORM` vs
+    `DEFAULT_PROSODY_MAX_REL_NORM`), so keeping a standing style cue would make the dumb voice
+    weak on neutral turns. Both prefix variants stay cached (`TalkerPrefixCache` there), so
+    blanking costs no cache churn. The cost is that a character's style direction, such as an
+    accent cue, drops while dumb mode is on. Check by ear on a character whose style text
+    carries an accent before settling it.
+  - Mode and mood changes never edit the style text itself: a style-text change costs a TTS
+    prefix-cache miss where a prosody change doesn't (heylookitsanllm
     `docs/sampling_and_steering_recipes.md`).
   - On models with style text but no prosody, a dumb style cue is appended instead.
   - Cloned and built-in voices are treated alike. On CustomVoice checkpoints with a speaker
@@ -316,8 +324,9 @@ moves.
 7. **`_turn_t0` and `llm_t0` don't move.** If they must, old telemetry gets a marker so
    history stays comparable.
 8. **NVENC stays the encoder,** and `torch.compile` warmup keeps both chunk shapes warm.
-9. **The TTS style text stays constant within a call** unless the caller changes it. Per-turn
-   mood and mode changes go through prosody, which keeps heylook's TTS prefix cache hot.
+9. **The TTS style text is either the character's own or blank,** never rewritten per turn
+   unless the caller edits it. Per-turn mood and mode changes go through prosody, which keeps
+   heylook's TTS prefix cache hot.
 
 ## Order of work
 

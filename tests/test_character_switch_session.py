@@ -231,3 +231,58 @@ def test_live_tweaks_survive_workshop_save_and_banter_but_not_a_switch(tmp_path:
             # A different character starts from its own saved settings.
             _switch(ws, "teacher")
             assert manager.temperature != 0.33
+
+
+def test_reselecting_the_current_character_keeps_the_callers_tweaks(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/session") as ws:
+            ws.receive_json()
+            manager = _the_session(app)["manager"]
+            ws.send_json(
+                {
+                    "type": "set_config",
+                    "temperature": 0.33,
+                    "system_prompt": "Tweaked mid-call",
+                    "speech_speed": 1.2,
+                }
+            )
+            _drain_until(ws, "config_updated")
+            _talk(ws)
+
+            # "Call now" / activate-on-save re-send the character that is already on the call.
+            assert "history_cleared" not in _switch(ws, "dirk")
+            assert manager.temperature == 0.33
+            assert manager.persona.system_prompt == "Tweaked mid-call"
+            assert manager.persona.speech_speed == 1.2
+            assert manager.history, "the conversation continues"
+
+
+def test_a_failing_cleanup_step_still_closes_the_conversation(tmp_path: Path, monkeypatch: Any) -> None:
+    from talking_head.transport.webrtc import WebRTCManager
+
+    async def broken_close(self: Any, session_id: str) -> None:
+        raise RuntimeError("peer connection teardown failed")
+
+    monkeypatch.setattr(WebRTCManager, "close_session", broken_close)
+    app = _app(tmp_path, auto_dream=True)
+    dreamed: list[str] = []
+    with TestClient(app) as client:
+        dreamer = next(o for o in _closure_values(app) if isinstance(o, MemoryDreamer))
+        cfg = next(o for o in _closure_values(app) if isinstance(o, AppConfig))
+
+        async def _record(character_id: str, **_: Any) -> None:
+            dreamed.append(character_id)
+
+        dreamer.dream = _record  # type: ignore[method-assign]
+        with client.websocket_connect("/ws/session") as ws:
+            ws.receive_json()
+            row_id = _the_session(app)["session_state"]["db_session_id"]
+            cfg.heylook.backend = "heylook_messages"
+            _talk(ws)
+        deadline = time.monotonic() + 10.0
+        while not dreamed and time.monotonic() < deadline:
+            time.sleep(0.05)
+    cfg.heylook.backend = "mock"
+    assert dreamed == ["dirk"]
+    assert _db_rows(tmp_path, "SELECT ended_at IS NOT NULL FROM sessions WHERE id = ?", (row_id,)) == [(1,)]

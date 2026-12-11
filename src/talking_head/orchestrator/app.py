@@ -5795,24 +5795,30 @@ def create_orchestrator_app(
                         if char_lookup:
                             _cancel_reflex_revert()
                             await _cancel_banter()
-                            session_overrides.clear()
-                            session_state["custom_portrait_b64"] = None
-                            vision_observer.reset()
                             next_load = await _load_character(str(char_lookup), model_id=manager.model)
                             if next_load is not None:
                                 if next_load.char_id != session_state.get("character_id"):
-                                    # A different character starts a new conversation. Keeping
-                                    # the history let the new character answer the old one's
-                                    # last question.
+                                    # A different character starts a new conversation from its
+                                    # own saved settings. Keeping the history let the new
+                                    # character answer the old one's last question.
+                                    session_overrides.clear()
+                                    session_state["custom_portrait_b64"] = None
                                     await _start_new_conversation(
                                         "character_switch",
                                         next_character=next_load,
                                         explicit_keys=msg.keys(),
                                     )
                                 else:
-                                    # Re-sending the current character (Workshop save, "Call
-                                    # now") reloads it and keeps the conversation.
-                                    await _apply_character(next_load, explicit_keys=msg.keys())
+                                    # Re-selecting the character already on the call ("Call
+                                    # now", a save that activates) picks up its saved version
+                                    # and keeps the conversation and the caller's tweaks,
+                                    # like any other reload of the same character.
+                                    await _apply_character(
+                                        next_load,
+                                        keep_overrides=True,
+                                        explicit_keys=msg.keys(),
+                                        portrait="if_changed",
+                                    )
                         if "system_prompt" in msg and isinstance(msg["system_prompt"], str):
                             session_overrides["system_prompt"] = msg["system_prompt"]
                             updated = manager.persona.model_copy(
@@ -6018,11 +6024,23 @@ def create_orchestrator_app(
                     pass
             active_sessions.pop(session_id, None)
             manager.set_media_bridge(None)
-            await _cancel_banter()
-            await webrtc.close_session(session_id)
-            await manager.abort_active_turn(reason="disconnect", notify=False)
-            await renderer.aclose()
-            _end_conversation()
+            # Each step runs even if an earlier one fails, and the conversation is closed
+            # (row ended, memory pass) even if this cleanup is cancelled part-way, as happens
+            # at server shutdown. One chain of awaits used to skip everything after the
+            # first failure or cancellation, including the memory pass.
+            try:
+                for step_name, step in (
+                    ("banter", _cancel_banter),
+                    ("webrtc", lambda: webrtc.close_session(session_id)),
+                    ("turn abort", lambda: manager.abort_active_turn(reason="disconnect", notify=False)),
+                    ("renderer", renderer.aclose),
+                ):
+                    try:
+                        await step()
+                    except Exception:
+                        logger.exception("Call cleanup step %r failed session=%s", step_name, session_id)
+            finally:
+                _end_conversation()
 
     return app
 

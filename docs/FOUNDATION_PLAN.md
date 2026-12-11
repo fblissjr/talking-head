@@ -47,10 +47,10 @@ how it was established:
 
 | # | Issue | Evidence | Pointer |
 |---|---|---|---|
-| B1 | Turning dumb mode off doesn't stick. The next reload of the same character (Workshop save, banter restore, re-select) turns it back on, because the saved value and the session choice are combined with OR. | reproduced | `app.py::ws_session` (`session_dumb_override`, `_set_character_state`) |
+| B1 | Turning dumb mode off doesn't stick. The next reload of the same character (Workshop save, banter restore, re-select) turns it back on, because the saved value and the session choice are combined with OR. Turning it *on* is meant to carry across character switches: the call-screen button applies to any character, and `tests/test_review_hardening.py::test_dumb_mode_modifies_prompt_and_llm_runtime_knobs` pins that. | reproduced | `app.py::ws_session` (`session_dumb_override`, `_set_character_state`) |
 | B2 | Dumb mode raises temperature to a floor even when the caller set a temperature on purpose. | read | `turn_manager.py::TurnManager._run_turn` (the `eff_temperature` block) |
 | B3 | Dumb mode changes only the LLM side; the voice is unchanged. The intent is "dumb in both TTS and LLM". | read | `prompts.py::build_system_prompt`; nothing in `_tts_target` reads it |
-| B4 | The memory pass reads only voice, text and push-to-talk turns, so banter and proactive-vision turns never produce memories. This may be intended for banter (two characters talking), less clearly for proactive turns. Listed under decisions. | read | `db/repository.py::list_undreamed_turns` |
+| B4 | The memory pass reads only voice, text and push-to-talk turns with non-empty caller text, so banter and proactive-vision turns never produce memories. Proactive turns are stored with empty caller text, so adding their trigger kind alone would change nothing. Recommendation: keep both excluded (banter is two characters talking; a proactive turn only yields caller facts once the caller answers in a normal turn). | read | `db/repository.py::list_undreamed_turns` |
 | B5 | TTS prosody overrides are not re-sanitised when the TTS model changes, so axes the new model doesn't support stay set. | read | `set_config` handler, `tts_model` branch |
 | B6 | On "New conversation", the browser redraws the welcome with the old persona before `config_updated` arrives. | read | `web/js/main.js` (`history_cleared` handler) |
 | B7 | The memory cap at turn time is a literal copy of `prompts.py::MAX_MEMORY_FACTS`. | read | `app.py::_memories_for_turn` |
@@ -79,7 +79,7 @@ These are background tasks whose errors leave no trace at the default log level.
 | S4 | The renderer connection logic exists twice: the server and the in-process client each have an idle loop, face setup and idle-clip sync. | This round's face-leak and crash fixes cover only the server. `--mock` and the tests still run the old behaviour. | `renderer/server.py`, `clients/renderer_client.py::InProcessRendererClient` |
 | S5 | Backends keep a process-wide "current face" (`_active_pose_key` and friends), and render calls may omit the face. | This is the shape that allowed the face leak. FlashHead needs one face loaded on the GPU at a time, but callers shouldn't be able to inherit it. | `renderer/flashhead_backend.py`, `renderer/mock_backend.py`, `renderer/musetalk_backend.py` |
 | S6 | The LLM client interface doesn't match what the app calls. `app.py` checks for the concrete heylook class in many places and calls methods the interface doesn't declare. | Mock runs skip real code paths. This accounts for most existing Pyright errors. | `grep -c "isinstance(llm, HeylookMessagesClient)" src/talking_head/orchestrator/app.py` |
-| S7 | Characters have several identifiers: persona id is the slug, the session uses the database id, built-ins use their dict key. | Every comparison must remember to accept either. No bug found yet. | `app.py::_load_character`, `web/js/main.js` |
+| S7 | Characters have several identifiers: persona id is the slug, the session uses the database id, built-ins use their dict key. The browser stores the slug as `active_character`. | Every comparison must remember to accept either. No bug found yet. When the database id becomes the only identifier, keep a one-time slug fallback, or browsers that remembered a slug start as the default character. | `app.py::_load_character`, `web/js/main.js` |
 | S8 | `set_config` is one long chain of `if "key" in msg` branches covering samplers, vision, voice, character, audio and debug flags. | Adding a setting means finding the right spot in that chain and remembering its survival rule (S2). | `app.py::ws_session`, `set_config` handler |
 | S9 | The browser dispatches every server message in one large switch, with no tests. | B6-style ordering bugs are invisible. | `web/js/main.js` |
 
@@ -119,6 +119,7 @@ Each was checked with `grep -rw` over `src/` and `web/`.
   - the "refresh model info, swallow errors" block, repeated across `app.py`
   - `_AUDIO_ENV_PRESETS["speakers"]` restates the `VADConfig` defaults by hand
   - the memory assembly copied between `_run_system_prewarm` and `_run_turn`. The two must stay byte-identical, so a copy is a latency hazard.
+  - the banter restore sets `manager.tts_model` again right after `_set_character_state` has set it from the same snapshot (`app.py::ws_session`, banter `finally`). Harmless; it goes away with the settings layers.
 - **Stale docstrings:**
   - The `dreamer.py` docstring promises dreams "on idle"; only manual and session-close triggers exist.
   - The `prompts.py` module docstring lists fewer layers than `build_system_prompt` builds.
@@ -180,10 +181,22 @@ CharacterSettings        what the Workshop saved (a typed view of LoadedCharacte
   - Switching character clears `CallOverrides`.
   - Reloading the same character (Workshop save, banter restore, re-select) keeps it.
   - "New conversation" keeps it.
+  - Call-wide modes are separate from `CallOverrides` and survive switches. Dumb mode is
+    one: not set (each character uses its saved setting), on (every character), or off
+    (no character).
 
   This replaces the special cases spread through `app.py` and fixes S2 and B1 by construction.
 - **Dumb mode becomes a layer.** Its LLM part is the prompt add-on and sampler changes. Its
-  voice part is style text and a prosody nudge, plus pace, pitch or effect if chosen (B3).
+  voice part follows the capability split `TurnManager.effective_tts_instruct` already uses (B3):
+  - On TTS models that support prosody, the dumb voice is a prosody nudge, plus pace or pitch
+    through the DSP if chosen. The style text stays the character's own and constant.
+    heylook damps prosody when style text is stacked on it, and a style-text change costs a
+    TTS prefix-cache miss where a prosody change doesn't (heylookitsanllm
+    `docs/sampling_and_steering_recipes.md`).
+  - On models with style text but no prosody, a dumb style cue is appended instead.
+  - Cloned and built-in voices are treated alike. On CustomVoice checkpoints with a speaker
+    encoder, cloned voices accept both (heylookitsanllm `docs/frontend_v3_spec.md`,
+    `POST /v1/audio/speech`), so `ModelCaps` is the only gate.
   - A temperature the caller set wins over the mode's floor (B2).
   - Voice parts the model can't use are dropped by `ModelCaps`, not by scattered checks.
 - **One voice field.** The `TurnManager` stops holding its own copies of persona, voice, dumb
@@ -230,12 +243,10 @@ New module `orchestrator/call_session.py`.
   FlashHead keeps its single loaded face as a private cache and switches on demand under the
   GPU lock. Nothing outside the backend can see "the current face", so the face leak can't
   return (S5).
-- **Two frame formats on loopback:**
-  - Raw frames for the WebRTC path. Loopback bandwidth makes them affordable, and they remove
-    a JPEG encode, a decode and a lossy step (P5).
-  - JPEG only when the call uses WS-PTS.
-
-  Move whatever encoding remains out of the GPU lock (P4).
+- **Frame encoding:** move JPEG encoding out of the GPU lock first (P4). Only if the harness
+  shows the JPEG round trip on the WebRTC path matters (P5), add a second loopback format:
+  binary WebSocket messages in the encoder's planar YUV format, with JPEG kept for WS-PTS.
+  Raw frames inside the current JSON text messages would cost more than JPEG does.
 - **Backend contract:** MuseTalk either implements the full `AvatarBackend` contract or is
   retired. Shared helpers such as `_pushd` move to a common module.
 
@@ -277,8 +288,8 @@ harness.
 |---|---|---|---|
 | 1 | Re-warm on `prompt_signature` change, using the session's thinking settings | P1, P2 | none: same prompt, warmed earlier |
 | 2 | Barge-in order: `bridge.abort()`, then `renderer.abort` and `turn_aborted`, then the heylook aborts and persistence | P7 | none |
-| 3 | First clause sized to cover at least one renderer slice of audio; tuner made aware of the slice; next clause's TTS request started while the current one streams, with output kept in order | P3 | none if clause boundaries stay at punctuation |
-| 4 | Raw frames on loopback for WebRTC, encoding out of the GPU lock | P4, P5 | positive: one fewer lossy step |
+| 3 | Start the next clause's TTS request while the current one streams, with output kept in order and barge-in cancelling every queued request through the existing per-turn request-id prefix. Making the tuner aware of the renderer slice is secondary: raising the first-clause minimum mostly moves the wait upstream to the LLM. | P3 | none if clause boundaries stay at punctuation |
+| 4 | First move JPEG encoding out of the GPU lock (low risk). Only if the harness shows the encode-decode round trip matters: send WebRTC-path frames as binary WebSocket messages in the encoder's planar YUV format. Raw frames inside the current JSON text protocol would cost more than JPEG. | P4, P5 | positive: one fewer lossy step |
 | 5 | Hoist per-turn work into `ResolvedSettings` and a memory cache invalidated on write | P12 | none |
 | 6 | Move VAD inference and WebRTC frame conversion off the event loop if the harness shows loop stalls | P6 | none |
 | 7 | Coalesce `llm_text` deltas and decouple UI emits from media emits | P8 | none |
@@ -305,19 +316,26 @@ moves.
 7. **`_turn_t0` and `llm_t0` don't move.** If they must, old telemetry gets a marker so
    history stays comparable.
 8. **NVENC stays the encoder,** and `torch.compile` warmup keeps both chunk shapes warm.
+9. **The TTS style text stays constant within a call** unless the caller changes it. Per-turn
+   mood and mode changes go through prosody, which keeps heylook's TTS prefix cache hot.
 
 ## Order of work
 
-Each step is its own commit, and the full suite passes at every step. Steps 2 onward are gated
-on the harness from step 1.
+Each step is its own commit, and the full suite passes at every step. The settings layers
+fix live bugs and are pure Python, so they don't wait for the bench. The speed work and the
+renderer and `CallSession` moves do.
 
-1. **Tests and measurement:** the wait-with-timeout helper (T1); the `CallSession` test
-   fixture, at first wrapping the closure; the browser-side metrics and percentiles; the bench
-   command and a baseline results file. No behaviour change.
+1. **Test safety net:** the wait-with-timeout helper (T1); a test that the system prompt is
+   byte-identical across turns while settings are unchanged; and a baseline export of
+   recent `/api/telemetry/turns` rows (first-token time, cache outcome) to compare against.
+   No behaviour change.
 2. **Settings layers:** `call_settings.py` with unit tests, the turn manager reading
-   `ResolvedSettings`, and dumb mode as a layer with a voice part (B1, B2, B3, S2, S3). Then
-   speed items 1 and 5.
-3. **Renderer:** `RenderConnection`, required face keys, raw frames on loopback (S4, S5).
+   `ResolvedSettings`, and dumb mode as a layer with a voice part (B1, B2, B3, S2, S3).
+   Checked against the step 1 baseline: cache outcome and first-token time must not get
+   worse.
+2b. **Measurement:** the browser-side metrics, percentiles, the bench command and its first
+   dated results file (section M). Everything below is gated on it. Then speed items 1 and 5.
+3. **Renderer:** `RenderConnection` and required face keys (S4, S5).
    Then speed items 3 and 4. This step stays out of `app.py`, so it can run alongside other
    work.
 4. **`CallSession`:** moved out of `app.py` in stages: services and registry, then
@@ -340,10 +358,11 @@ B6 and T4 can be fixed in place).
    - spacey: slow, drawly, sighing.
 
    Also: one voice for every character, or a per-character override?
-2. **Whether cloned voices accept style text and prosody** on the heylook TTS model in use.
-   This decides how much of the dumb voice a cloned character gets. Check with the TTS model's
-   capability flags.
+2. *(Settled: cloned voices take the same style text and prosody as built-in voices on
+   CustomVoice checkpoints with a speaker encoder. The model's capability flags are the only
+   gate.)*
 3. **The unused routes and `ptt_audio`:** keep for scripts, or delete.
 4. **MuseTalk:** bring it up to the backend contract, or retire it.
-5. **Which turns feed memories (B4):** whether banter and proactive-vision turns should.
+5. **Which turns feed memories (B4):** the recommendation is to keep banter and proactive
+   turns excluded, as today.
 6. **Coordination for step 4:** when the other agents pause work in `ws_session`.

@@ -16,6 +16,12 @@
 #   bash scripts/setup_4090.sh flashhead    # env + SoulX-FlashHead-1.3B Lite only
 #   bash scripts/setup_4090.sh musetalk     # env + MuseTalk 1.5 only
 #   CUDA_TAG=cu134 bash scripts/setup_4090.sh flashhead
+#   MODEL_STORE=/path/to/models bash scripts/setup_4090.sh
+#
+# MODEL_STORE (optional): keep model weights outside the repo. Each model goes to
+# ${MODEL_STORE}/<org>_<repo> (Hugging Face naming) and its vendor/ path becomes a symlink
+# to it, so talking-head.toml and the code keep using the vendor/ paths. Weights already
+# under vendor/ are moved there on the first run with it set.
 
 set -euo pipefail
 
@@ -98,11 +104,45 @@ if [ ! -x "${HF_CLI}" ]; then
   HF_CLI="${VENV_DIR}/bin/huggingface-cli"
 fi
 
+MODEL_STORE="${MODEL_STORE:-}"
+# Make sure a model folder exists at <vendor path>. With MODEL_STORE set, it lives at
+# ${MODEL_STORE}/<name> with a symlink at <vendor path>; an existing real folder there is moved
+# into the store first. Without MODEL_STORE, it is a plain folder as before.
+model_dir() {
+  local vendor_path="$1" store_name="$2"
+  if [ -z "${MODEL_STORE}" ]; then
+    mkdir -p "${vendor_path}"
+    return
+  fi
+  local dest="${MODEL_STORE%/}/${store_name}"
+  if [ -L "${vendor_path}" ]; then
+    if [ "$(readlink -f "${vendor_path}")" != "$(readlink -f "${dest}" 2>/dev/null || echo "${dest}")" ]; then
+      echo "    NOTE: ${vendor_path} already links to $(readlink "${vendor_path}"); leaving it" >&2
+    fi
+    mkdir -p "$(readlink -f "${vendor_path}")"
+    return
+  fi
+  mkdir -p "${MODEL_STORE%/}"
+  if [ -d "${vendor_path}" ]; then
+    if [ -e "${dest}" ]; then
+      echo "ERROR: both ${vendor_path} and ${dest} exist; merge them by hand, then re-run" >&2
+      exit 1
+    fi
+    echo "    Moving ${vendor_path} -> ${dest}"
+    mv -- "${vendor_path}" "${dest}"
+  fi
+  mkdir -p "${dest}" "$(dirname "${vendor_path}")"
+  ln -s "${dest}" "${vendor_path}"
+  echo "    ${vendor_path} -> ${dest}"
+}
+
 if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "flashhead" ]; then
   FH_STACK="${REPO_ROOT}/vendor/flashhead-stack"
   FH_REPO="${FH_STACK}/SoulX-FlashHead"
   FH_CKPT="${FH_STACK}/checkpoints"
   mkdir -p "${FH_CKPT}"
+  model_dir "${FH_CKPT}/SoulX-FlashHead-1_3B" "Soul-AILab_SoulX-FlashHead-1_3B"
+  model_dir "${FH_CKPT}/wav2vec2-base-960h" "facebook_wav2vec2-base-960h"
 
   echo "==> Setting up SoulX-FlashHead-1.3B Lite in ${FH_STACK}"
   if [ ! -d "${FH_REPO}/.git" ]; then
@@ -128,6 +168,9 @@ if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "musetalk" ]; then
   else
     echo "    (MuseTalk already cloned; skipping)"
   fi
+  # MuseTalk expects sd-vae, whisper, yunet and face-parse inside its models/ folder, so they
+  # stay together under one store entry.
+  model_dir "${MT_MODELS}" "TMElyralab_MuseTalk"
   mkdir -p "${MT_MODELS}/musetalkV15" "${MT_MODELS}/sd-vae" "${MT_MODELS}/whisper" \
            "${MT_MODELS}/yunet" "${MT_MODELS}/face-parse-bisent"
 

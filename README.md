@@ -94,6 +94,14 @@ bash scripts/setup_4090.sh musetalk
 bash scripts/setup_4090.sh all
 ```
 
+To keep model weights outside the repo, set `MODEL_STORE`. Each model then lives at
+`$MODEL_STORE/<org>_<repo>` with a symlink at its `vendor/` path, so the config paths are
+unchanged. Weights already under `vendor/` move there on the first run:
+
+```bash
+MODEL_STORE=/path/to/models bash scripts/setup_4090.sh all
+```
+
 ### 3. Create `talking-head.toml`
 
 Copy [`talking-head.example.toml`](talking-head.example.toml) to `talking-head.toml` (gitignored) and set:

@@ -104,9 +104,11 @@ Each was checked with `grep -rw` over `src/` and `web/`.
   - the `"auto"` branch in `doctor.py::check_vision`, which `VisionConfig.classifier_backend` can never hold
 - **Unused by the UI:**
   - the `ptt_audio` message handler (the browser sends `ptt_start` and `ptt_end`)
-  - the routes `/api/status`, `/api/profile`, `/api/workshop/mirror`, `GET /api/workshop/guided/{id}`, `/api/characters/{id}/dream-jobs` and `POST /api/characters/{id}/export`
+  - the routes `/api/profile`, `/api/workshop/mirror`, `GET /api/workshop/guided/{id}` and
+    `POST /api/characters/{id}/export`
 
-  Some may be used by scripts. Decide each before deleting.
+  Some may be used by scripts. Decide each before deleting. `/api/status` and
+  `/api/characters/{id}/dream-jobs` are kept: `bench.py` uses them.
 - **Write-only:**
   - The ingest stage cache: `ingest_jobs` and `ingest_artifacts` are written but never read, so a re-upload re-extracts.
   - The `ingest_jobs.stage` CHECK allows stages that are never written.

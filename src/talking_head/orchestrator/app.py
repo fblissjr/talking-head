@@ -4508,9 +4508,16 @@ def create_orchestrator_app(
         else:
             renderer = WebSocketRendererClient(config.renderer.ws_url)
 
-        initial_char = repo.get_character(config.orchestrator.default_persona)
+        # The browser names the character it last had (`?character_id=`), so a reload or
+        # reconnect starts as that character. Starting as the configured default and switching
+        # once the client caught up showed the default's portrait at the start of every call.
+        start_char_key = config.orchestrator.default_persona
+        requested_char = str(ws.query_params.get("character_id") or "").strip()
+        if requested_char and repo.to_persona(requested_char) is not None:
+            start_char_key = requested_char
+        initial_char = repo.get_character(start_char_key)
         default_persona = (
-            repo.to_persona(config.orchestrator.default_persona)
+            repo.to_persona(start_char_key)
             or DEFAULT_PERSONAS.get(
                 config.orchestrator.default_persona, DEFAULT_PERSONAS["teacher"]
             ).model_copy(deep=True)
@@ -5723,6 +5730,19 @@ def create_orchestrator_app(
                             session_state["custom_portrait_b64"] = None
                             char_row = repo.get_character(str(char_lookup))
                             vision_observer.reset()
+                            next_char_id = (
+                                char_row["id"]
+                                if char_row is not None
+                                else (str(char_lookup) if str(char_lookup) in DEFAULT_PERSONAS else None)
+                            )
+                            if next_char_id is not None and next_char_id != session_state.get("character_id"):
+                                # A different character starts a new conversation. Keeping the
+                                # history let the new character answer the old one's last
+                                # question. Re-sending the current character (Workshop save,
+                                # "Call now") keeps the conversation.
+                                await manager.abort_active_turn(reason="character_switch")
+                                manager.clear_history()
+                                await emit({"type": "history_cleared", "reason": "character_switch"})
                             if char_row is not None:
                                 next_persona = repo.to_persona(char_row["id"])
                                 if next_persona is not None:

@@ -11,7 +11,7 @@ function triggerWsAuthReload() {
   }
 }
 
-export function createWsClient({ onOpen, onClose, onMessage, getProfileId }) {
+export function createWsClient({ onOpen, onClose, onMessage, getProfileId, getCharacterId }) {
   let ws = null;
   let reconnectTimer = null;
   let manualClose = false;
@@ -40,7 +40,12 @@ export function createWsClient({ onOpen, onClose, onMessage, getProfileId }) {
     clearTimeout(reconnectTimer);
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const pid = typeof getProfileId === "function" ? getProfileId() : "";
-    const qs = pid ? `?profile_id=${encodeURIComponent(pid)}` : "";
+    const cid = typeof getCharacterId === "function" ? getCharacterId() : "";
+    const params = new URLSearchParams();
+    if (pid) params.set("profile_id", pid);
+    // The server starts the session as this character instead of its configured default.
+    if (cid) params.set("character_id", cid);
+    const qs = params.toString() ? `?${params}` : "";
     ws = new WebSocket(`${proto}://${location.host}/ws/session${qs}`);
 
     ws.onopen = () => {

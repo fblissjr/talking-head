@@ -301,6 +301,7 @@ let xrayCtrl = null;
 
 const wsClient = createWsClient({
   getProfileId: () => getStored("profile_id", "family"),
+  getCharacterId: () => getStored("active_character", ""),
   onOpen: () => {
     els.connDot.classList.add("ok");
     xrayCtrl.logEvent("Connected to orchestrator /ws/session");
@@ -316,6 +317,7 @@ const wsClient = createWsClient({
       case "session_ready":
         sessionId = msg.session_id || null;
         activeCharacterSlug = msg.persona?.id || "";
+        if (activeCharacterSlug) setStored("active_character", activeCharacterSlug);
         activePersona = msg.persona || null;
         conversationHasTurns = false;
         webrtcVideoEncoder = msg.webrtc_video_encoder || "";
@@ -374,6 +376,7 @@ const wsClient = createWsClient({
         const nextSlug = msg.persona?.id || activeCharacterSlug;
         const personaChanged = !!(msg.persona?.id && msg.persona.id !== activeCharacterSlug);
         activeCharacterSlug = nextSlug;
+        if (activeCharacterSlug) setStored("active_character", activeCharacterSlug);
         if (msg.persona) activePersona = msg.persona;
         if (personaChanged) conversationHasTurns = false;
         xrayCtrl.applyConfigToControls(msg);
@@ -595,7 +598,13 @@ const wsClient = createWsClient({
 
       case "history_cleared":
         conversationHasTurns = false;
-        xrayCtrl.logEvent("Conversation cleared (saved memories are kept)");
+        audioCtrl.setTurnInFlight(false);
+        setCaption(null);
+        xrayCtrl.logEvent(
+          msg.reason === "character_switch"
+            ? "New character: conversation started fresh (saved memories are kept)"
+            : "Conversation cleared (saved memories are kept)"
+        );
         callCtrl.onHistoryCleared();
         callCtrl.renderPersonaWelcome(activePersona, { hasHistory: false });
         break;

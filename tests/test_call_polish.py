@@ -780,3 +780,39 @@ def test_mock_cli_run_does_not_open_the_configured_data_directory(tmp_path: Any,
     app_mod.main()
     # Passing data_dir explicitly would skip create_orchestrator_app's mock temp directory.
     assert seen.get("data_dir") is None
+
+
+class _HeylookLikeLLM(ScriptedLLM):
+    """After an abort, stops within a token and still sends usage and the cache result, as
+    heylook does (checked against heylook 2.0.404 with a DELETE mid-stream)."""
+
+    async def stream_turn(self, **kwargs: Any) -> AsyncIterator[LLMStreamEvent]:
+        self.calls.append({**kwargs, "messages": [dict(m) for m in kwargs.get("messages", [])]})
+        yield LLMStreamEvent(kind="request_id", request_id=kwargs.get("request_id"))
+        for word in self.reply.split(" "):
+            if self.aborted:
+                break
+            self.words_sent += 1
+            yield LLMStreamEvent(kind="text", text=word + " ")
+        yield LLMStreamEvent(
+            kind="usage",
+            usage={"input_tokens": 1234, "output_tokens": self.words_sent, "cache_read_input_tokens": 1200},
+        )
+        yield LLMStreamEvent(kind="performance", performance={"cache": {"outcome": "reused"}})
+        yield LLMStreamEvent(kind="done")
+
+    async def abort_request(self, request_id: str) -> bool:
+        self.aborted.append(request_id)
+        return True
+
+
+async def test_a_cut_off_reply_keeps_its_cache_result_and_token_counts() -> None:
+    llm = _HeylookLikeLLM(LONG_REPLY)
+    mgr, events = await _make_manager(llm, max_spoken_chars=60)
+    await mgr.start_text_turn("Tell me everything")
+    metrics = await mgr.wait_active_turn()
+    assert any(e["type"] == "reply_truncated" for e in events)
+    assert metrics is not None
+    assert metrics.llm_cache_outcome == "reused"
+    assert metrics.llm_prompt_tokens == 1234
+    assert metrics.llm_cache_read_tokens == 1200

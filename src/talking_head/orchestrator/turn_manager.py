@@ -184,6 +184,54 @@ class TTSFailure(RuntimeError):
     """The character's voice could not be synthesised (after any fallback was tried)."""
 
 
+# After an abort, heylook stops within a few tokens and still sends its usage and cache
+# result; this bounds the wait for them (reasoned, not measured) so a stalled stream can't
+# hold the turn.
+LLM_TAIL_DRAIN_S = 2.0
+
+
+def _record_llm_accounting(metrics: TurnMetrics, ev: Any) -> None:
+    """Token counts and heylook's performance block (cache outcome, speed) for a turn."""
+    if ev.kind == "usage":
+        metrics.llm_prompt_tokens = int(ev.usage.get("input_tokens") or 0)
+        metrics.llm_output_tokens = int(ev.usage.get("output_tokens") or 0)
+        cache_read = ev.usage.get("cache_read_input_tokens")
+        if cache_read is not None:
+            metrics.llm_cache_read_tokens = int(cache_read)
+    elif ev.kind == "performance":
+        metrics.heylook_perf = ev.performance
+        tps = ev.performance.get("generation_tps")
+        if tps is None:
+            tps = ev.performance.get("tokens_per_second")
+        if tps is not None:
+            metrics.llm_tok_per_sec = round(float(tps), 1)
+        cache_info = ev.performance.get("cache")
+        if isinstance(cache_info, dict):
+            if cache_info.get("outcome") is not None:
+                metrics.llm_cache_outcome = str(cache_info["outcome"])
+            if cache_info.get("cause") is not None:
+                metrics.llm_cache_cause = str(cache_info["cause"])
+            if (
+                metrics.llm_cache_read_tokens is None
+                and cache_info.get("cached_tokens") is not None
+            ):
+                metrics.llm_cache_read_tokens = int(cache_info["cached_tokens"])
+            v_cached = cache_info.get("vision_cached_images")
+            if v_cached is None:
+                v_cached = cache_info.get("vision_cached")
+            if v_cached is not None:
+                metrics.vision_cached = int(v_cached)
+            v_total = cache_info.get("vision_total_images")
+            if v_total is None:
+                v_total = cache_info.get("vision_total")
+            if v_total is not None:
+                metrics.vision_total = int(v_total)
+        dec_info = ev.performance.get("decoding")
+        if isinstance(dec_info, dict) and isinstance(dec_info.get("steering"), dict):
+            if dec_info["steering"]:
+                metrics.notes["llm_steering"] = dict(dec_info["steering"])
+
+
 class TurnManager:
     def __init__(
         self,
@@ -827,6 +875,28 @@ class TurnManager:
         if mood and self.supports_dynamic_emotion(tts_model) and not self.supports_tts_prosody(tts_model):
             return compose_tts_instruct(raw, mood, max_chars=limit)
         return raw[:limit] if raw else ""
+
+    async def _drain_llm_tail(self, stream: Any, metrics: TurnMetrics) -> None:
+        """Read what heylook sends after an abort: its usage and cache result, for the record.
+        Without this a cut-off reply was saved with no cache outcome and no token counts."""
+        try:
+            async with asyncio.timeout(LLM_TAIL_DRAIN_S):
+                async for ev in stream:
+                    if self._abort_reason is not None or ev.kind == "done":
+                        break
+                    if ev.kind in ("usage", "performance"):
+                        _record_llm_accounting(metrics, ev)
+        except TimeoutError:
+            logger.debug("No usage from heylook within %.1fs of an abort", LLM_TAIL_DRAIN_S)
+        except Exception as exc:
+            logger.debug("Reading the stream after an abort failed: %s", exc)
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
     def restart_turn_numbering(self) -> None:
         """Number the next turn 1: called when a new conversation row begins."""
@@ -2004,48 +2074,25 @@ class TurnManager:
                         if await _handle_stream_text(emit_delta):
                             reply_truncated = True
                             break
-                    elif ev.kind == "usage":
-                        metrics.llm_prompt_tokens = int(ev.usage.get("input_tokens") or 0)
-                        metrics.llm_output_tokens = int(ev.usage.get("output_tokens") or 0)
-                        cache_read = ev.usage.get("cache_read_input_tokens")
-                        if cache_read is not None:
-                            metrics.llm_cache_read_tokens = int(cache_read)
-                    elif ev.kind == "performance":
-                        metrics.heylook_perf = ev.performance
-                        tps = ev.performance.get("generation_tps")
-                        if tps is None:
-                            tps = ev.performance.get("tokens_per_second")
-                        if tps is not None:
-                            metrics.llm_tok_per_sec = round(float(tps), 1)
-                        cache_info = ev.performance.get("cache")
-                        if isinstance(cache_info, dict):
-                            if cache_info.get("outcome") is not None:
-                                metrics.llm_cache_outcome = str(cache_info["outcome"])
-                            if cache_info.get("cause") is not None:
-                                metrics.llm_cache_cause = str(cache_info["cause"])
-                            if (
-                                metrics.llm_cache_read_tokens is None
-                                and cache_info.get("cached_tokens") is not None
-                            ):
-                                metrics.llm_cache_read_tokens = int(cache_info["cached_tokens"])
-                            v_cached = cache_info.get("vision_cached_images")
-                            if v_cached is None:
-                                v_cached = cache_info.get("vision_cached")
-                            if v_cached is not None:
-                                metrics.vision_cached = int(v_cached)
-                            v_total = cache_info.get("vision_total_images")
-                            if v_total is None:
-                                v_total = cache_info.get("vision_total")
-                            if v_total is not None:
-                                metrics.vision_total = int(v_total)
-                        dec_info = ev.performance.get("decoding")
-                        if isinstance(dec_info, dict) and isinstance(dec_info.get("steering"), dict):
-                            if dec_info["steering"]:
-                                metrics.notes["llm_steering"] = dict(dec_info["steering"])
+                    elif ev.kind in ("usage", "performance"):
+                        _record_llm_accounting(metrics, ev)
                     elif ev.kind == "done":
                         self._active_heylook_req_id = None
                 else:
                     self._active_heylook_req_id = None
+                if (reply_truncated or proactive_passed) and self._active_heylook_req_id:
+                    # The loop stopped early (spoken-length cap, or [PASS]): stop generation,
+                    # then read heylook's usage and cache result before the stream closes.
+                    # Only once heylook confirms the stop; otherwise the stream is closed at
+                    # once, which also ends generation on heylook's side.
+                    req_id, self._active_heylook_req_id = self._active_heylook_req_id, None
+                    try:
+                        stopped = await self._llm.abort_request(req_id)
+                    except Exception as exc:
+                        stopped = False
+                        logger.debug("abort_request after an early stop failed: %s", exc)
+                    if stopped:
+                        await self._drain_llm_tail(llm_stream, metrics)
             except Exception as exc:
                 if self._abort_reason is not None:
                     raise asyncio.CancelledError() from exc

@@ -1,0 +1,1510 @@
+{
+  "kind": "bench",
+  "created_at": "2026-12-11T22:42:42+00:00",
+  "commit": "0534982",
+  "dirty": false,
+  "label": "baseline",
+  "transport": "ws_pts",
+  "profile_name": "bench",
+  "memories_deactivated": 1,
+  "repeat": 3,
+  "gap_s": 1.5,
+  "barge_delay_s": 1.0,
+  "utterance_set": {
+    "dir": "bench/utterances",
+    "files": [
+      {
+        "name": "00",
+        "sha256": "94363c1fbfd8a61269644d72d1a93dbf782e7c29599cea0c6cb08c143c14cb82",
+        "speech_ms": 1580.0
+      },
+      {
+        "name": "01",
+        "sha256": "7f5f0933024eb4fa62792feeaa17f5a90a44786f10012742f2ecda2d3db2c073",
+        "speech_ms": 1600.0
+      },
+      {
+        "name": "02",
+        "sha256": "25a34673d3f38b0c6c1ccb62b01c0545717c05ba26d6c4f3919756d0e4d1d5b8",
+        "speech_ms": 3580.0
+      },
+      {
+        "name": "03",
+        "sha256": "e6023fa6ae35a550be583720559a7ae0e2bbb022562cdb2a6f3ab4225d168f88",
+        "speech_ms": 4220.0
+      },
+      {
+        "name": "04",
+        "sha256": "ee92114378868e4200e0032336fdbab1aed53c50b75dd78a1e6b3978e6b831f1",
+        "speech_ms": 2380.0
+      },
+      {
+        "name": "05",
+        "sha256": "5b6608d9f6785da381f7bf9a8636e4efc414316a9f212db73b141fd6610b47ed",
+        "speech_ms": 5760.0
+      },
+      {
+        "name": "06",
+        "sha256": "1b8c93a87e1fef9194779b750b3ae893a742cfc22579fa923184df88a8f2cdca",
+        "speech_ms": 3020.0
+      },
+      {
+        "name": "07",
+        "sha256": "61a5debe0db23a5a6d29de4db15074e5f584102362fe5a34cac1702e5449d00f",
+        "speech_ms": 1480.0
+      }
+    ],
+    "set_sha256": "154e3de7580cda5530f901e173b90155da3e8a2d277c240f47b308ceab4fc8ea"
+  },
+  "versions": {
+    "heylook_server_version": "2.0.404",
+    "renderer_health": {
+      "status": "ok",
+      "backend": "flashhead_lite",
+      "target_fps": 25,
+      "vram_mb": 4074.3,
+      "pose_bank": {
+        "size": 1,
+        "capacity": 24,
+        "hits": 3,
+        "misses": 1,
+        "active_key": "39a0bea8730061cf",
+        "idle_clips_cached": 1
+      }
+    }
+  },
+  "server_status": {
+    "backends": {
+      "llm": {
+        "backend": "heylook_messages",
+        "model": "Qwen4-35B-A3B-MLX-8bit-e4bit",
+        "reasoning_effort": "low"
+      },
+      "stt": {
+        "backend": "heylook_audio",
+        "model": "cohere-transcribe-2.0-nano_q8_ane"
+      },
+      "tts": {
+        "backend": "heylook_audio",
+        "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+        "voice": "ryan"
+      },
+      "vad": {
+        "backend": "silero_smart_turn",
+        "silence_ms": 650
+      },
+      "renderer": {
+        "mode": "remote_ws",
+        "backend": "flashhead_lite",
+        "ws_url": "ws://127.0.0.1:8766/ws/render"
+      }
+    },
+    "thinking_enabled": false,
+    "vision": {
+      "classifier_backend": "local_cuda",
+      "avatar_awareness_mode": "auto",
+      "geometry": {
+        "patch_align_px": 32,
+        "min_pixels": 65536,
+        "max_pixels": 16777216,
+        "native_grid_px": 768,
+        "temporal_patch_size": 2,
+        "supports_system_media": true,
+        "supports_video": true
+      }
+    },
+    "webrtc_video_encoder": "h264_nvenc"
+  },
+  "session_config": {
+    "webrtc_available": true,
+    "webrtc_video_encoder": "h264_nvenc",
+    "character_id": "dirk",
+    "character_version_id": "ver-6af982605a",
+    "audio_env": "speakers",
+    "dumb_mode": false,
+    "model": "Qwen4-35B-A3B-MLX-8bit-e4bit",
+    "tts_model": "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+    "tts_voice": "uncle_fu",
+    "tts_instruct": "Speak in a warm, friendly, relaxed conversational tone with playful energy and natural timing.",
+    "tts_prosody": {},
+    "dynamic_emotion_instruct": false,
+    "thinking_enabled": false,
+    "thinking_budget_tokens": 256,
+    "reasoning_effort": "low",
+    "thinking_max_wait_seconds": null,
+    "max_tokens": 512,
+    "temperature": 0.9,
+    "top_p": 0.92,
+    "top_k": 40,
+    "min_p": 0.05,
+    "presence_penalty": null,
+    "layer_contrast": null,
+    "llm_steering": {},
+    "vision_enabled": false,
+    "vision_mode": "off",
+    "vision_max_edge": 576,
+    "vision_patch_align_px": 32,
+    "vision_min_pixels": 65536,
+    "vision_ambient_max_tokens": 128,
+    "vision_detail_max_tokens": 260,
+    "supports_system_media": true,
+    "supports_video": true,
+    "classifier_backend": "local_cuda",
+    "classifier_poll_ms": 400,
+    "classifier_max_edge": 384,
+    "pause_classifier_during_speech": false,
+    "avatar_awareness_mode": "auto",
+    "chunking_enabled": true,
+    "first_chunk_min_chars": 40,
+    "chunk_min_chars": 40,
+    "chunk_max_chars": 160,
+    "show_inpaint_box": false,
+    "loading_model": null,
+    "drift_reasons": [],
+    "backends": {
+      "llm": "heylook_messages",
+      "stt": "heylook_audio",
+      "tts": "heylook_audio",
+      "vad": "silero_smart_turn",
+      "renderer": "flashhead_lite"
+    },
+    "persona_id": "dirk",
+    "system_prompt_sha256": "5ea6f2555554e66365b0553c70f4636bee8146987b5d44453fe589bc258957c3"
+  },
+  "summary": {
+    "all_turns": {
+      "speech_end_to_utterance_ready_ms": {
+        "n": 24,
+        "mean": 953.3,
+        "p50": 743.5,
+        "p90": 1831.0
+      },
+      "speech_end_to_turn_start_ms": {
+        "n": 24,
+        "mean": 953.7,
+        "p50": 743.9,
+        "p90": 1831.4
+      },
+      "speech_end_to_first_frame_ms": {
+        "n": 24,
+        "mean": 2477.0,
+        "p50": 2313.1,
+        "p90": 3375.6
+      },
+      "speech_end_to_turn_complete_ms": {
+        "n": 24,
+        "mean": 7376.6,
+        "p50": 7350.1,
+        "p90": 9915.6
+      },
+      "vad_endpoint_ms": {
+        "n": 24,
+        "mean": 852.5,
+        "p50": 660.0,
+        "p90": 1738.0
+      },
+      "stt_ms": {
+        "n": 24,
+        "mean": 241.6,
+        "p50": 242.4,
+        "p90": 283.5
+      },
+      "llm_ttft_ms": {
+        "n": 24,
+        "mean": 285.3,
+        "p50": 265.1,
+        "p90": 444.1
+      },
+      "llm_total_ms": {
+        "n": 24,
+        "mean": 1184.3,
+        "p50": 1040.8,
+        "p90": 1710.7
+      },
+      "tts_first_audio_ms": {
+        "n": 24,
+        "mean": 887.9,
+        "p50": 881.2,
+        "p90": 1091.0
+      },
+      "renderer_first_frame_ms": {
+        "n": 24,
+        "mean": 1522.2,
+        "p50": 1499.5,
+        "p90": 1716.3
+      },
+      "delivery_first_frame_ms": {
+        "n": 24,
+        "mean": 1523.3,
+        "p50": 1500.6,
+        "p90": 1717.4
+      },
+      "e2e_turn_ms": {
+        "n": 24,
+        "mean": 6422.8,
+        "p50": 5805.4,
+        "p90": 9171.6
+      }
+    },
+    "first_turn": {
+      "speech_end_to_utterance_ready_ms": {
+        "n": 3,
+        "mean": 777.0,
+        "p50": 789.0,
+        "p90": 797.2
+      },
+      "speech_end_to_turn_start_ms": {
+        "n": 3,
+        "mean": 777.4,
+        "p50": 789.6,
+        "p90": 797.6
+      },
+      "speech_end_to_first_frame_ms": {
+        "n": 3,
+        "mean": 2153.7,
+        "p50": 2118.8,
+        "p90": 2204.6
+      },
+      "speech_end_to_turn_complete_ms": {
+        "n": 3,
+        "mean": 4993.8,
+        "p50": 5026.2,
+        "p90": 5289.2
+      },
+      "vad_endpoint_ms": {
+        "n": 3,
+        "mean": 660.0,
+        "p50": 660.0,
+        "p90": 660.0
+      },
+      "stt_ms": {
+        "n": 3,
+        "mean": 235.6,
+        "p50": 241.1,
+        "p90": 259.7
+      },
+      "llm_ttft_ms": {
+        "n": 3,
+        "mean": 179.4,
+        "p50": 182.1,
+        "p90": 190.4
+      },
+      "llm_total_ms": {
+        "n": 3,
+        "mean": 811.3,
+        "p50": 784.3,
+        "p90": 855.2
+      },
+      "tts_first_audio_ms": {
+        "n": 3,
+        "mean": 753.0,
+        "p50": 690.5,
+        "p90": 842.7
+      },
+      "renderer_first_frame_ms": {
+        "n": 3,
+        "mean": 1375.3,
+        "p50": 1328.3,
+        "p90": 1451.2
+      },
+      "delivery_first_frame_ms": {
+        "n": 3,
+        "mean": 1376.3,
+        "p50": 1329.3,
+        "p90": 1452.3
+      },
+      "e2e_turn_ms": {
+        "n": 3,
+        "mean": 4216.2,
+        "p50": 4225.9,
+        "p90": 4534.7
+      }
+    },
+    "later_turns": {
+      "speech_end_to_utterance_ready_ms": {
+        "n": 21,
+        "mean": 978.5,
+        "p50": 743.4,
+        "p90": 2270.9
+      },
+      "speech_end_to_turn_start_ms": {
+        "n": 21,
+        "mean": 978.9,
+        "p50": 743.8,
+        "p90": 2271.2
+      },
+      "speech_end_to_first_frame_ms": {
+        "n": 21,
+        "mean": 2523.1,
+        "p50": 2407.7,
+        "p90": 3721.2
+      },
+      "speech_end_to_turn_complete_ms": {
+        "n": 21,
+        "mean": 7717.0,
+        "p50": 8073.2,
+        "p90": 9959.0
+      },
+      "vad_endpoint_ms": {
+        "n": 21,
+        "mean": 880.0,
+        "p50": 660.0,
+        "p90": 2200.0
+      },
+      "stt_ms": {
+        "n": 21,
+        "mean": 242.5,
+        "p50": 243.7,
+        "p90": 285.0
+      },
+      "llm_ttft_ms": {
+        "n": 21,
+        "mean": 300.5,
+        "p50": 271.3,
+        "p90": 469.8
+      },
+      "llm_total_ms": {
+        "n": 21,
+        "mean": 1237.6,
+        "p50": 1091.3,
+        "p90": 1721.8
+      },
+      "tts_first_audio_ms": {
+        "n": 21,
+        "mean": 907.2,
+        "p50": 918.9,
+        "p90": 1096.0
+      },
+      "renderer_first_frame_ms": {
+        "n": 21,
+        "mean": 1543.2,
+        "p50": 1530.6,
+        "p90": 1736.3
+      },
+      "delivery_first_frame_ms": {
+        "n": 21,
+        "mean": 1544.3,
+        "p50": 1531.6,
+        "p90": 1737.4
+      },
+      "e2e_turn_ms": {
+        "n": 21,
+        "mean": 6738.1,
+        "p50": 6442.6,
+        "p90": 9215.0
+      }
+    },
+    "barge_in": {
+      "barge_in_to_abort_ms": {
+        "n": 18,
+        "mean": 1008.6,
+        "p50": 722.8,
+        "p90": 3082.2
+      },
+      "barge_in_to_last_old_frame_ms": {
+        "n": 24,
+        "mean": 1651.3,
+        "p50": 751.5,
+        "p90": 4511.8
+      }
+    },
+    "statuses": {
+      "completed": 24,
+      "aborted": 18,
+      "not_interrupted": 6
+    },
+    "llm_cache_outcome": {
+      "reused": 18
+    },
+    "per_repeat_p50": {
+      "0": {
+        "speech_end_to_utterance_ready_ms": {
+          "n": 8,
+          "mean": 944.7,
+          "p50": 742.9,
+          "p90": 1245.3
+        },
+        "speech_end_to_turn_start_ms": {
+          "n": 8,
+          "mean": 945.0,
+          "p50": 743.2,
+          "p90": 1245.6
+        },
+        "speech_end_to_first_frame_ms": {
+          "n": 8,
+          "mean": 2544.6,
+          "p50": 2331.6,
+          "p90": 2995.0
+        },
+        "speech_end_to_turn_complete_ms": {
+          "n": 8,
+          "mean": 7997.1,
+          "p50": 7616.7,
+          "p90": 11885.6
+        },
+        "vad_endpoint_ms": {
+          "n": 8,
+          "mean": 852.5,
+          "p50": 660.0,
+          "p90": 1122.0
+        },
+        "stt_ms": {
+          "n": 8,
+          "mean": 257.8,
+          "p50": 260.2,
+          "p90": 287.6
+        },
+        "llm_ttft_ms": {
+          "n": 8,
+          "mean": 307.2,
+          "p50": 269.0,
+          "p90": 485.5
+        },
+        "llm_total_ms": {
+          "n": 8,
+          "mean": 1289.4,
+          "p50": 1166.5,
+          "p90": 2057.8
+        },
+        "tts_first_audio_ms": {
+          "n": 8,
+          "mean": 964.6,
+          "p50": 946.9,
+          "p90": 1141.8
+        },
+        "renderer_first_frame_ms": {
+          "n": 8,
+          "mean": 1598.5,
+          "p50": 1565.1,
+          "p90": 1815.1
+        },
+        "delivery_first_frame_ms": {
+          "n": 8,
+          "mean": 1599.6,
+          "p50": 1566.2,
+          "p90": 1816.2
+        },
+        "e2e_turn_ms": {
+          "n": 8,
+          "mean": 7052.0,
+          "p50": 6070.8,
+          "p90": 11136.3
+        }
+      },
+      "1": {
+        "speech_end_to_utterance_ready_ms": {
+          "n": 8,
+          "mean": 969.6,
+          "p50": 794.5,
+          "p90": 1244.6
+        },
+        "speech_end_to_turn_start_ms": {
+          "n": 8,
+          "mean": 970.1,
+          "p50": 795.2,
+          "p90": 1244.9
+        },
+        "speech_end_to_first_frame_ms": {
+          "n": 8,
+          "mean": 2447.8,
+          "p50": 2293.2,
+          "p90": 2819.0
+        },
+        "speech_end_to_turn_complete_ms": {
+          "n": 8,
+          "mean": 6925.6,
+          "p50": 7343.8,
+          "p90": 9030.6
+        },
+        "vad_endpoint_ms": {
+          "n": 8,
+          "mean": 852.5,
+          "p50": 660.0,
+          "p90": 1122.0
+        },
+        "stt_ms": {
+          "n": 8,
+          "mean": 243.3,
+          "p50": 236.6,
+          "p90": 270.7
+        },
+        "llm_ttft_ms": {
+          "n": 8,
+          "mean": 268.2,
+          "p50": 264.7,
+          "p90": 313.6
+        },
+        "llm_total_ms": {
+          "n": 8,
+          "mean": 1140.1,
+          "p50": 999.4,
+          "p90": 1618.2
+        },
+        "tts_first_audio_ms": {
+          "n": 8,
+          "mean": 838.9,
+          "p50": 802.1,
+          "p90": 1000.2
+        },
+        "renderer_first_frame_ms": {
+          "n": 8,
+          "mean": 1476.7,
+          "p50": 1426.7,
+          "p90": 1628.2
+        },
+        "delivery_first_frame_ms": {
+          "n": 8,
+          "mean": 1477.8,
+          "p50": 1427.8,
+          "p90": 1629.3
+        },
+        "e2e_turn_ms": {
+          "n": 8,
+          "mean": 5955.5,
+          "p50": 6071.4,
+          "p90": 8161.9
+        }
+      },
+      "2": {
+        "speech_end_to_utterance_ready_ms": {
+          "n": 8,
+          "mean": 945.6,
+          "p50": 739.8,
+          "p90": 1270.0
+        },
+        "speech_end_to_turn_start_ms": {
+          "n": 8,
+          "mean": 946.0,
+          "p50": 740.0,
+          "p90": 1270.7
+        },
+        "speech_end_to_first_frame_ms": {
+          "n": 8,
+          "mean": 2438.5,
+          "p50": 2313.1,
+          "p90": 2867.0
+        },
+        "speech_end_to_turn_complete_ms": {
+          "n": 8,
+          "mean": 7207.2,
+          "p50": 7094.9,
+          "p90": 9760.0
+        },
+        "vad_endpoint_ms": {
+          "n": 8,
+          "mean": 852.5,
+          "p50": 660.0,
+          "p90": 1122.0
+        },
+        "stt_ms": {
+          "n": 8,
+          "mean": 223.8,
+          "p50": 210.1,
+          "p90": 281.2
+        },
+        "llm_ttft_ms": {
+          "n": 8,
+          "mean": 280.6,
+          "p50": 262.2,
+          "p90": 341.6
+        },
+        "llm_total_ms": {
+          "n": 8,
+          "mean": 1123.5,
+          "p50": 1040.4,
+          "p90": 1602.5
+        },
+        "tts_first_audio_ms": {
+          "n": 8,
+          "mean": 860.4,
+          "p50": 853.5,
+          "p90": 1084.3
+        },
+        "renderer_first_frame_ms": {
+          "n": 8,
+          "mean": 1491.4,
+          "p50": 1494.2,
+          "p90": 1689.7
+        },
+        "delivery_first_frame_ms": {
+          "n": 8,
+          "mean": 1492.5,
+          "p50": 1495.3,
+          "p90": 1690.8
+        },
+        "e2e_turn_ms": {
+          "n": 8,
+          "mean": 6261.0,
+          "p50": 5609.9,
+          "p90": 9021.0
+        }
+      }
+    }
+  },
+  "trials": [
+    {
+      "kind": "turn",
+      "utterance": "00",
+      "speech_ms": 1580.0,
+      "turn_id": "6b2ff259f0",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 742.7,
+      "speech_end_to_turn_start_ms": 743.0,
+      "speech_end_to_first_frame_ms": 2226.0,
+      "speech_end_to_turn_complete_ms": 5354.9,
+      "reply_audio_ms": 8640.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 264.4,
+      "llm_ttft_ms": 163.6,
+      "llm_total_ms": 784.3,
+      "tts_first_audio_ms": 880.7,
+      "renderer_first_frame_ms": 1481.9,
+      "delivery_first_frame_ms": 1483.0,
+      "e2e_turn_ms": 4611.9,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 1,
+      "llm_output_tokens": 37,
+      "repeat": 0,
+      "index": 0
+    },
+    {
+      "kind": "turn",
+      "utterance": "01",
+      "speech_ms": 1600.0,
+      "turn_id": "090a9afd8b",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 737.1,
+      "speech_end_to_turn_start_ms": 737.3,
+      "speech_end_to_first_frame_ms": 2255.5,
+      "speech_end_to_turn_complete_ms": 5503.9,
+      "reply_audio_ms": 9600.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 223.8,
+      "llm_ttft_ms": 276.3,
+      "llm_total_ms": 795.8,
+      "tts_first_audio_ms": 918.9,
+      "renderer_first_frame_ms": 1517.0,
+      "delivery_first_frame_ms": 1518.2,
+      "e2e_turn_ms": 4766.7,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 19,
+      "llm_output_tokens": 34,
+      "repeat": 0,
+      "index": 1
+    },
+    {
+      "kind": "turn",
+      "utterance": "02",
+      "speech_ms": 3580.0,
+      "turn_id": "2d2b2f6f71",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 761.6,
+      "speech_end_to_turn_start_ms": 761.9,
+      "speech_end_to_first_frame_ms": 2241.5,
+      "speech_end_to_turn_complete_ms": 14210.0,
+      "reply_audio_ms": 31680.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 293.8,
+      "llm_ttft_ms": 239.0,
+      "llm_total_ms": 2554.3,
+      "tts_first_audio_ms": 840.5,
+      "renderer_first_frame_ms": 1478.6,
+      "delivery_first_frame_ms": 1479.7,
+      "e2e_turn_ms": 13448.1,
+      "llm_cache_outcome": null,
+      "llm_prompt_tokens": 0,
+      "llm_output_tokens": 0,
+      "repeat": 0,
+      "index": 2
+    },
+    {
+      "kind": "turn",
+      "utterance": "03",
+      "speech_ms": 4220.0,
+      "turn_id": "6281f9b223",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 743.1,
+      "speech_end_to_turn_start_ms": 743.4,
+      "speech_end_to_first_frame_ms": 2544.3,
+      "speech_end_to_turn_complete_ms": 10889.5,
+      "reply_audio_ms": 23040.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 249.9,
+      "llm_ttft_ms": 522.0,
+      "llm_total_ms": 1845.0,
+      "tts_first_audio_ms": 1110.6,
+      "renderer_first_frame_ms": 1799.9,
+      "delivery_first_frame_ms": 1801.0,
+      "e2e_turn_ms": 10145.5,
+      "llm_cache_outcome": null,
+      "llm_prompt_tokens": 0,
+      "llm_output_tokens": 0,
+      "repeat": 0,
+      "index": 3
+    },
+    {
+      "kind": "turn",
+      "utterance": "04",
+      "speech_ms": 2380.0,
+      "turn_id": "112a524026",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 717.3,
+      "speech_end_to_turn_start_ms": 717.5,
+      "speech_end_to_first_frame_ms": 2569.2,
+      "speech_end_to_turn_complete_ms": 7160.2,
+      "reply_audio_ms": 13440.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 285.0,
+      "llm_ttft_ms": 469.8,
+      "llm_total_ms": 1263.0,
+      "tts_first_audio_ms": 1214.6,
+      "renderer_first_frame_ms": 1850.5,
+      "delivery_first_frame_ms": 1851.6,
+      "e2e_turn_ms": 6442.6,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 85,
+      "llm_output_tokens": 43,
+      "repeat": 0,
+      "index": 4
+    },
+    {
+      "kind": "turn",
+      "utterance": "05",
+      "speech_ms": 5760.0,
+      "turn_id": "e8846a79e8",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 743.4,
+      "speech_end_to_turn_start_ms": 743.8,
+      "speech_end_to_first_frame_ms": 2407.7,
+      "speech_end_to_turn_complete_ms": 9814.2,
+      "reply_audio_ms": 20160.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 280.1,
+      "llm_ttft_ms": 283.8,
+      "llm_total_ms": 1519.2,
+      "tts_first_audio_ms": 1003.0,
+      "renderer_first_frame_ms": 1663.0,
+      "delivery_first_frame_ms": 1664.0,
+      "e2e_turn_ms": 9070.4,
+      "llm_cache_outcome": null,
+      "llm_prompt_tokens": 0,
+      "llm_output_tokens": 0,
+      "repeat": 0,
+      "index": 5
+    },
+    {
+      "kind": "turn",
+      "utterance": "06",
+      "speech_ms": 3020.0,
+      "turn_id": "b0e0c99e69",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 2373.9,
+      "speech_end_to_turn_start_ms": 2374.1,
+      "speech_end_to_first_frame_ms": 3988.4,
+      "speech_end_to_turn_complete_ms": 8073.2,
+      "reply_audio_ms": 11520.0,
+      "vad_endpoint_ms": 2200.0,
+      "stt_ms": 209.0,
+      "llm_ttft_ms": 261.7,
+      "llm_total_ms": 1069.9,
+      "tts_first_audio_ms": 974.9,
+      "renderer_first_frame_ms": 1613.2,
+      "delivery_first_frame_ms": 1614.3,
+      "e2e_turn_ms": 5699.0,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 32,
+      "llm_output_tokens": 47,
+      "repeat": 0,
+      "index": 6
+    },
+    {
+      "kind": "turn",
+      "utterance": "07",
+      "speech_ms": 1480.0,
+      "turn_id": "b76510d5e9",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 738.6,
+      "speech_end_to_turn_start_ms": 738.9,
+      "speech_end_to_first_frame_ms": 2124.0,
+      "speech_end_to_turn_complete_ms": 2971.0,
+      "reply_audio_ms": 2880.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 256.0,
+      "llm_ttft_ms": 241.2,
+      "llm_total_ms": 483.7,
+      "tts_first_audio_ms": 773.6,
+      "renderer_first_frame_ms": 1384.0,
+      "delivery_first_frame_ms": 1385.1,
+      "e2e_turn_ms": 2232.1,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 18,
+      "llm_output_tokens": 14,
+      "repeat": 0,
+      "index": 7
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "00",
+      "interrupt": "01",
+      "turn_id": "3a8ddf015d",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 747.4,
+      "barge_in_to_last_old_frame_ms": 743.0,
+      "repeat": 0,
+      "index": 0
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "01",
+      "interrupt": "02",
+      "turn_id": "6c7ae10169",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 370.3,
+      "barge_in_to_last_old_frame_ms": 311.4,
+      "repeat": 0,
+      "index": 1
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "02",
+      "interrupt": "03",
+      "turn_id": "18277cba60",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 953.4,
+      "barge_in_to_last_old_frame_ms": 888.7,
+      "repeat": 0,
+      "index": 2
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "03",
+      "interrupt": "04",
+      "turn_id": "fb938f2f16",
+      "status": "not_interrupted",
+      "barge_in_to_abort_ms": null,
+      "barge_in_to_last_old_frame_ms": 4476.9,
+      "repeat": 0,
+      "index": 3
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "04",
+      "interrupt": "05",
+      "turn_id": "4eb30c231e",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 3084.0,
+      "barge_in_to_last_old_frame_ms": 2862.0,
+      "repeat": 0,
+      "index": 4
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "05",
+      "interrupt": "06",
+      "turn_id": "ac9e4a2674",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 344.8,
+      "barge_in_to_last_old_frame_ms": 68.2,
+      "repeat": 0,
+      "index": 5
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "06",
+      "interrupt": "07",
+      "turn_id": "91ee507d4d",
+      "status": "not_interrupted",
+      "barge_in_to_abort_ms": null,
+      "barge_in_to_last_old_frame_ms": 5958.0,
+      "repeat": 0,
+      "index": 6
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "07",
+      "interrupt": "00",
+      "turn_id": "e4b538dfd9",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 282.9,
+      "barge_in_to_last_old_frame_ms": 208.2,
+      "repeat": 0,
+      "index": 7
+    },
+    {
+      "kind": "turn",
+      "utterance": "00",
+      "speech_ms": 1580.0,
+      "turn_id": "272600cc0d",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 789.0,
+      "speech_end_to_turn_start_ms": 789.6,
+      "speech_end_to_first_frame_ms": 2118.8,
+      "speech_end_to_turn_complete_ms": 4600.3,
+      "reply_audio_ms": 6720.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 241.1,
+      "llm_ttft_ms": 192.5,
+      "llm_total_ms": 872.9,
+      "tts_first_audio_ms": 687.9,
+      "renderer_first_frame_ms": 1328.3,
+      "delivery_first_frame_ms": 1329.3,
+      "e2e_turn_ms": 3810.8,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 15,
+      "llm_output_tokens": 35,
+      "repeat": 1,
+      "index": 0
+    },
+    {
+      "kind": "turn",
+      "utterance": "01",
+      "speech_ms": 1600.0,
+      "turn_id": "57c54c279d",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 800.1,
+      "speech_end_to_turn_start_ms": 800.8,
+      "speech_end_to_first_frame_ms": 2167.5,
+      "speech_end_to_turn_complete_ms": 6305.2,
+      "reply_audio_ms": 11520.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 224.7,
+      "llm_ttft_ms": 243.1,
+      "llm_total_ms": 956.0,
+      "tts_first_audio_ms": 704.5,
+      "renderer_first_frame_ms": 1365.6,
+      "delivery_first_frame_ms": 1366.8,
+      "e2e_turn_ms": 5504.5,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 19,
+      "llm_output_tokens": 42,
+      "repeat": 1,
+      "index": 1
+    },
+    {
+      "kind": "turn",
+      "utterance": "02",
+      "speech_ms": 3580.0,
+      "turn_id": "0deadd9877",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 782.0,
+      "speech_end_to_turn_start_ms": 782.3,
+      "speech_end_to_first_frame_ms": 2415.8,
+      "speech_end_to_turn_complete_ms": 8707.3,
+      "reply_audio_ms": 17280.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 222.3,
+      "llm_ttft_ms": 239.5,
+      "llm_total_ms": 1721.8,
+      "tts_first_audio_ms": 999.2,
+      "renderer_first_frame_ms": 1632.4,
+      "delivery_first_frame_ms": 1633.5,
+      "e2e_turn_ms": 7925.1,
+      "llm_cache_outcome": null,
+      "llm_prompt_tokens": 0,
+      "llm_output_tokens": 0,
+      "repeat": 1,
+      "index": 2
+    },
+    {
+      "kind": "turn",
+      "utterance": "03",
+      "speech_ms": 4220.0,
+      "turn_id": "e94e690ec7",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 804.7,
+      "speech_end_to_turn_start_ms": 805.1,
+      "speech_end_to_first_frame_ms": 2413.8,
+      "speech_end_to_turn_complete_ms": 8317.6,
+      "reply_audio_ms": 16320.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 268.0,
+      "llm_ttft_ms": 384.3,
+      "llm_total_ms": 1573.8,
+      "tts_first_audio_ms": 957.1,
+      "renderer_first_frame_ms": 1607.8,
+      "delivery_first_frame_ms": 1608.9,
+      "e2e_turn_ms": 7512.5,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 97,
+      "llm_output_tokens": 59,
+      "repeat": 1,
+      "index": 3
+    },
+    {
+      "kind": "turn",
+      "utterance": "04",
+      "speech_ms": 2380.0,
+      "turn_id": "409783197a",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 804.6,
+      "speech_end_to_turn_start_ms": 804.9,
+      "speech_end_to_first_frame_ms": 2432.3,
+      "speech_end_to_turn_complete_ms": 6369.9,
+      "reply_audio_ms": 11520.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 232.0,
+      "llm_ttft_ms": 268.4,
+      "llm_total_ms": 1011.7,
+      "tts_first_audio_ms": 1002.4,
+      "renderer_first_frame_ms": 1626.4,
+      "delivery_first_frame_ms": 1627.5,
+      "e2e_turn_ms": 5565.0,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 20,
+      "llm_output_tokens": 42,
+      "repeat": 1,
+      "index": 4
+    },
+    {
+      "kind": "turn",
+      "utterance": "05",
+      "speech_ms": 5760.0,
+      "turn_id": "a936189c67",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 739.4,
+      "speech_end_to_turn_start_ms": 739.6,
+      "speech_end_to_first_frame_ms": 2140.4,
+      "speech_end_to_turn_complete_ms": 9454.2,
+      "reply_audio_ms": 19200.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 258.2,
+      "llm_ttft_ms": 283.3,
+      "llm_total_ms": 1499.1,
+      "tts_first_audio_ms": 755.7,
+      "renderer_first_frame_ms": 1399.7,
+      "delivery_first_frame_ms": 1400.8,
+      "e2e_turn_ms": 8714.5,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 31,
+      "llm_output_tokens": 65,
+      "repeat": 1,
+      "index": 5
+    },
+    {
+      "kind": "turn",
+      "utterance": "06",
+      "speech_ms": 3020.0,
+      "turn_id": "7eadd713b1",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 2270.9,
+      "speech_end_to_turn_start_ms": 2271.2,
+      "speech_end_to_first_frame_ms": 3721.2,
+      "speech_end_to_turn_complete_ms": 8849.0,
+      "reply_audio_ms": 14400.0,
+      "vad_endpoint_ms": 2200.0,
+      "stt_ms": 223.3,
+      "llm_ttft_ms": 273.4,
+      "llm_total_ms": 987.1,
+      "tts_first_audio_ms": 780.2,
+      "renderer_first_frame_ms": 1448.9,
+      "delivery_first_frame_ms": 1450.0,
+      "e2e_turn_ms": 6577.8,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 32,
+      "llm_output_tokens": 46,
+      "repeat": 1,
+      "index": 6
+    },
+    {
+      "kind": "turn",
+      "utterance": "07",
+      "speech_ms": 1480.0,
+      "turn_id": "8908a55e0a",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 766.5,
+      "speech_end_to_turn_start_ms": 767.2,
+      "speech_end_to_first_frame_ms": 2172.7,
+      "speech_end_to_turn_complete_ms": 2801.1,
+      "reply_audio_ms": 1920.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 277.0,
+      "llm_ttft_ms": 261.0,
+      "llm_total_ms": 498.6,
+      "tts_first_audio_ms": 824.1,
+      "renderer_first_frame_ms": 1404.5,
+      "delivery_first_frame_ms": 1405.6,
+      "e2e_turn_ms": 2034.0,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 20,
+      "llm_output_tokens": 14,
+      "repeat": 1,
+      "index": 7
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "00",
+      "interrupt": "01",
+      "turn_id": "7da1b6df2d",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 719.8,
+      "barge_in_to_last_old_frame_ms": 506.0,
+      "repeat": 1,
+      "index": 0
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "01",
+      "interrupt": "02",
+      "turn_id": "c548c34d88",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 347.7,
+      "barge_in_to_last_old_frame_ms": 97.4,
+      "repeat": 1,
+      "index": 1
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "02",
+      "interrupt": "03",
+      "turn_id": "7756470088",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 945.1,
+      "barge_in_to_last_old_frame_ms": 760.0,
+      "repeat": 1,
+      "index": 2
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "03",
+      "interrupt": "04",
+      "turn_id": "4527c314bd",
+      "status": "not_interrupted",
+      "barge_in_to_abort_ms": null,
+      "barge_in_to_last_old_frame_ms": 3474.0,
+      "repeat": 1,
+      "index": 3
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "04",
+      "interrupt": "05",
+      "turn_id": "e4edf54dc6",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 3082.1,
+      "barge_in_to_last_old_frame_ms": 2789.4,
+      "repeat": 1,
+      "index": 4
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "05",
+      "interrupt": "06",
+      "turn_id": "6a62791556",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 365.7,
+      "barge_in_to_last_old_frame_ms": 227.9,
+      "repeat": 1,
+      "index": 5
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "06",
+      "interrupt": "07",
+      "turn_id": "c70e87f837",
+      "status": "not_interrupted",
+      "barge_in_to_abort_ms": null,
+      "barge_in_to_last_old_frame_ms": 4526.7,
+      "repeat": 1,
+      "index": 6
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "07",
+      "interrupt": "00",
+      "turn_id": "28fd39e5b9",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 1122.9,
+      "barge_in_to_last_old_frame_ms": 0.0,
+      "repeat": 1,
+      "index": 7
+    },
+    {
+      "kind": "turn",
+      "utterance": "00",
+      "speech_ms": 1580.0,
+      "turn_id": "b25ee7e1dc",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 799.2,
+      "speech_end_to_turn_start_ms": 799.6,
+      "speech_end_to_first_frame_ms": 2116.3,
+      "speech_end_to_turn_complete_ms": 5026.2,
+      "reply_audio_ms": 8640.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 201.2,
+      "llm_ttft_ms": 182.1,
+      "llm_total_ms": 776.6,
+      "tts_first_audio_ms": 690.5,
+      "renderer_first_frame_ms": 1315.7,
+      "delivery_first_frame_ms": 1316.7,
+      "e2e_turn_ms": 4225.9,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 15,
+      "llm_output_tokens": 37,
+      "repeat": 2,
+      "index": 0
+    },
+    {
+      "kind": "turn",
+      "utterance": "01",
+      "speech_ms": 1600.0,
+      "turn_id": "c6775913be",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 742.0,
+      "speech_end_to_turn_start_ms": 742.2,
+      "speech_end_to_first_frame_ms": 2273.9,
+      "speech_end_to_turn_complete_ms": 6050.5,
+      "reply_audio_ms": 10560.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 219.0,
+      "llm_ttft_ms": 274.3,
+      "llm_total_ms": 1091.3,
+      "tts_first_audio_ms": 881.7,
+      "renderer_first_frame_ms": 1530.6,
+      "delivery_first_frame_ms": 1531.6,
+      "e2e_turn_ms": 5308.1,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 19,
+      "llm_output_tokens": 38,
+      "repeat": 2,
+      "index": 1
+    },
+    {
+      "kind": "turn",
+      "utterance": "02",
+      "speech_ms": 3580.0,
+      "turn_id": "2a3803bbca",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 735.8,
+      "speech_end_to_turn_start_ms": 736.1,
+      "speech_end_to_first_frame_ms": 2352.3,
+      "speech_end_to_turn_complete_ms": 9674.7,
+      "reply_audio_ms": 20160.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 298.7,
+      "llm_ttft_ms": 246.3,
+      "llm_total_ms": 1684.7,
+      "tts_first_audio_ms": 966.6,
+      "renderer_first_frame_ms": 1614.8,
+      "delivery_first_frame_ms": 1616.2,
+      "e2e_turn_ms": 8937.9,
+      "llm_cache_outcome": null,
+      "llm_prompt_tokens": 0,
+      "llm_output_tokens": 0,
+      "repeat": 2,
+      "index": 2
+    },
+    {
+      "kind": "turn",
+      "utterance": "03",
+      "speech_ms": 4220.0,
+      "turn_id": "8c93081fbf",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 717.3,
+      "speech_end_to_turn_start_ms": 717.5,
+      "speech_end_to_first_frame_ms": 2454.9,
+      "speech_end_to_turn_complete_ms": 9004.1,
+      "reply_audio_ms": 17280.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 243.7,
+      "llm_ttft_ms": 497.9,
+      "llm_total_ms": 1567.2,
+      "tts_first_audio_ms": 1096.0,
+      "renderer_first_frame_ms": 1736.3,
+      "delivery_first_frame_ms": 1737.4,
+      "e2e_turn_ms": 8286.5,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 97,
+      "llm_output_tokens": 54,
+      "repeat": 2,
+      "index": 3
+    },
+    {
+      "kind": "turn",
+      "utterance": "04",
+      "speech_ms": 2380.0,
+      "turn_id": "91ef1264f0",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 737.6,
+      "speech_end_to_turn_start_ms": 737.9,
+      "speech_end_to_first_frame_ms": 2408.7,
+      "speech_end_to_turn_complete_ms": 6649.7,
+      "reply_audio_ms": 12200.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 190.5,
+      "llm_ttft_ms": 274.6,
+      "llm_total_ms": 989.5,
+      "tts_first_audio_ms": 1079.3,
+      "renderer_first_frame_ms": 1669.7,
+      "delivery_first_frame_ms": 1670.8,
+      "e2e_turn_ms": 5911.8,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 25,
+      "llm_output_tokens": 40,
+      "repeat": 2,
+      "index": 4
+    },
+    {
+      "kind": "turn",
+      "utterance": "05",
+      "speech_ms": 5760.0,
+      "turn_id": "49a31ad89b",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 743.7,
+      "speech_end_to_turn_start_ms": 744.0,
+      "speech_end_to_first_frame_ms": 2052.4,
+      "speech_end_to_turn_complete_ms": 9959.0,
+      "reply_audio_ms": 20160.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 189.0,
+      "llm_ttft_ms": 253.2,
+      "llm_total_ms": 1455.5,
+      "tts_first_audio_ms": 625.5,
+      "renderer_first_frame_ms": 1307.3,
+      "delivery_first_frame_ms": 1308.5,
+      "e2e_turn_ms": 9215.0,
+      "llm_cache_outcome": null,
+      "llm_prompt_tokens": 0,
+      "llm_output_tokens": 0,
+      "repeat": 2,
+      "index": 5
+    },
+    {
+      "kind": "turn",
+      "utterance": "06",
+      "speech_ms": 3020.0,
+      "turn_id": "228871369f",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 2368.6,
+      "speech_end_to_turn_start_ms": 2369.8,
+      "speech_end_to_first_frame_ms": 3828.7,
+      "speech_end_to_turn_complete_ms": 7540.1,
+      "reply_audio_ms": 10560.0,
+      "vad_endpoint_ms": 2200.0,
+      "stt_ms": 273.7,
+      "llm_ttft_ms": 271.3,
+      "llm_total_ms": 844.7,
+      "tts_first_audio_ms": 825.4,
+      "renderer_first_frame_ms": 1457.9,
+      "delivery_first_frame_ms": 1459.0,
+      "e2e_turn_ms": 5170.4,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 32,
+      "llm_output_tokens": 39,
+      "repeat": 2,
+      "index": 6
+    },
+    {
+      "kind": "turn",
+      "utterance": "07",
+      "speech_ms": 1480.0,
+      "turn_id": "e9c3282374",
+      "status": "completed",
+      "speech_end_to_utterance_ready_ms": 720.3,
+      "speech_end_to_turn_start_ms": 720.8,
+      "speech_end_to_first_frame_ms": 2020.8,
+      "speech_end_to_turn_complete_ms": 3753.2,
+      "reply_audio_ms": 4800.0,
+      "vad_endpoint_ms": 660.0,
+      "stt_ms": 174.3,
+      "llm_ttft_ms": 245.1,
+      "llm_total_ms": 578.1,
+      "tts_first_audio_ms": 717.9,
+      "renderer_first_frame_ms": 1298.8,
+      "delivery_first_frame_ms": 1299.9,
+      "e2e_turn_ms": 3032.3,
+      "llm_cache_outcome": "reused",
+      "llm_prompt_tokens": 20,
+      "llm_output_tokens": 21,
+      "repeat": 2,
+      "index": 7
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "00",
+      "interrupt": "01",
+      "turn_id": "9caf1a4899",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 725.7,
+      "barge_in_to_last_old_frame_ms": 524.3,
+      "repeat": 2,
+      "index": 0
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "01",
+      "interrupt": "02",
+      "turn_id": "711bb86a19",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 387.1,
+      "barge_in_to_last_old_frame_ms": 52.1,
+      "repeat": 2,
+      "index": 1
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "02",
+      "interrupt": "03",
+      "turn_id": "01ddaca7db",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 944.5,
+      "barge_in_to_last_old_frame_ms": 850.6,
+      "repeat": 2,
+      "index": 2
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "03",
+      "interrupt": "04",
+      "turn_id": "f92af2b44a",
+      "status": "not_interrupted",
+      "barge_in_to_abort_ms": null,
+      "barge_in_to_last_old_frame_ms": 5078.9,
+      "repeat": 2,
+      "index": 3
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "04",
+      "interrupt": "05",
+      "turn_id": "55f52ea08f",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 3082.6,
+      "barge_in_to_last_old_frame_ms": 2588.0,
+      "repeat": 2,
+      "index": 4
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "05",
+      "interrupt": "06",
+      "turn_id": "2bc05335c7",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 345.9,
+      "barge_in_to_last_old_frame_ms": 111.5,
+      "repeat": 2,
+      "index": 5
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "06",
+      "interrupt": "07",
+      "turn_id": "4e1de7b870",
+      "status": "not_interrupted",
+      "barge_in_to_abort_ms": null,
+      "barge_in_to_last_old_frame_ms": 2522.9,
+      "repeat": 2,
+      "index": 6
+    },
+    {
+      "kind": "barge_in",
+      "utterance": "07",
+      "interrupt": "00",
+      "turn_id": "18740d1c24",
+      "status": "aborted",
+      "barge_in_to_abort_ms": 303.1,
+      "barge_in_to_last_old_frame_ms": 5.8,
+      "repeat": 2,
+      "index": 7
+    }
+  ]
+}

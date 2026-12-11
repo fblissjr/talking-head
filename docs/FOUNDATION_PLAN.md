@@ -55,6 +55,13 @@ how it was established:
 | B6 | On "New conversation", the browser redraws the welcome with the old persona before `config_updated` arrives. | read | `web/js/main.js` (`history_cleared` handler) |
 | B7 | The memory cap at turn time is a literal copy of `prompts.py::MAX_MEMORY_FACTS`. | read | `app.py::_memories_for_turn` |
 | B8 | Turn `seq_num` keeps counting across rotated session rows instead of restarting per conversation. Cosmetic in the database. | read | `app.py::_begin_conversation` |
+| B9 | With the avatar talking, some interruptions at a typical caller level never register, and others register only after the caller has been speaking for a while. During playback a frame counts toward barge-in only above `rms_threshold * barge_in_rms_multiplier`, and the bench clips sit near that line at the level real callers speak (their `caller_acoustics.rms_db` in this database's turns). The gate exists to keep open-speaker echo from interrupting the avatar, so lowering it is a trade-off, not a fix. | reproduced by the bench, every repeat (`bench/results/2026-12-11-0534982-bench-baseline.json`, `barge_in` trials with status `not_interrupted` or a long `barge_in_to_abort_ms`) | `orchestrator/vad.py` (the `speaking_playback` branch), `config.py::VADConfig` |
+| B10 | An interruption that takes a while to register loses its first words: speech below the barge-in gate only goes to the look-back buffer (`pre_roll_ms`), so whatever came earlier is not in the transcript. In the bench, "Can you explain..." arrives as "Explain..." and "Okay, give me..." as "Give me...". | reproduced (bench turns' `user_text` after the slow barge-ins) | `orchestrator/vad.py` (`_barge_in_chunks`, `_append_pre_roll`) |
+
+B9 and B10 share a cause and want one fix: while the avatar talks, keep the caller's audio
+from the point the normal (non-barge) detector would have called it speech, and decide barge-in
+on more than level alone (for example the level relative to what the avatar is playing, which
+the server knows). Measure with the bench's barge-in trials before and after.
 
 Fixed: B1 to B3 and B5 by step 2 (settings layers); B6 to B8 directly, tests in
 `tests/test_background_failures.py` (B8). B6 is browser-only and has no automated test (T4).
@@ -144,8 +151,8 @@ Each was checked with `grep -rw` over `src/` and `web/`.
 
 ### P. Latency and performance
 
-None of these has been measured yet, so each is a candidate to confirm with the harness in
-section M before changing anything.
+Except where the evidence says reproduced, none of these has been measured yet, so each is a
+candidate to confirm with the harness in section M before changing anything.
 
 | # | Finding | Effect on a turn | Evidence | Pointer |
 |---|---|---|---|---|
@@ -161,6 +168,7 @@ section M before changing anything.
 | P10 | heylook is reached over HTTPS. After the keep-alive expiry, the next turn pays a new TCP and TLS handshake. Nothing keeps the connection warm during long pauses. | An extra handshake on the first turn after a pause. | inferred | `clients/heylook.py::build_http_async_client` (`DEFAULT_HTTP_KEEPALIVE_EXPIRY_S`) |
 | P11 | Every request re-serialises the full history, retained media and the portrait. | LAN bytes and JSON work grow with the call. heylook's prompt cache saves recompute, not transfer. | read | `clients/heylook.py::build_messages_payload` |
 | P12 | Per-turn work that only changes when settings change: the memory read (synchronous SQLite on the loop), the system prompt build, and a new DSP graph per clause. | Small each, but all on the critical path. | read | `app.py::_memories_for_turn`, `TurnManager._run_turn`, `AudioDSPProcessor` |
+| P14 | The end-of-turn model treats some complete questions as unfinished, so the caller waits the full `max_incomplete_silence_ms` before the turn starts. In the bench, "Do you remember what we were just talking about?" does this in every repeat. | That turn starts later than the others by most of the timeout. | reproduced (`vad_endpoint_ms` of utterance `06` in `bench/results/2026-12-11-0534982-bench-baseline.json`) | `orchestrator/vad.py` (Smart Turn), `config.py::VADConfig.smart_turn_threshold` |
 | P13 | Measurement gaps: nothing measured end-of-turn wait, browser display time or playback end, and telemetry reported averages only. Addressed by step 2b. | You couldn't see the waits callers actually feel. | read | `protocol.py::TurnMetrics`, `telemetry.py` |
 
 ### X. Docs drift
@@ -362,7 +370,7 @@ renderer and `CallSession` moves do.
    `ResolvedSettings` object directly belongs with step 4.
    To check against the step 1 baseline after real calls on this code: export again with
    `--since` set to the deploy time and compare cache outcome and first-token time.
-2b. **Measurement** *(built; first results file pending)*: the end-of-turn wait, delivery
+2b. **Measurement** *(built; baseline recorded)*: the end-of-turn wait, delivery
    and browser timings per turn (`protocol.py::TurnMetrics`, migration
    `006_delivery_metrics.sql`, `web/js/turn_timing.js`); percentiles in
    `telemetry.py::latency_summary`; and `talking-head-bench` (`bench.py`, tests in
@@ -372,6 +380,11 @@ renderer and `CallSession` moves do.
    and its run-to-run noise. The bench drives the WS-PTS path; WebRTC delivery is covered by
    the per-turn telemetry from real calls. Everything below is gated on that baseline. Then
    speed items 1 and 5.
+   Baseline: `bench/results/2026-12-11-0534982-bench-baseline.json`, on heylook `2.0.404`
+   (recorded in the file; compare only against runs on the same heylook version). It found
+   B9, B10 and P14. Its replies cut at the spoken-length cap lack a cache outcome; that gap was
+   closed right after the run (the turn now reads heylook's usage after the abort), so later
+   runs have it.
 3. **Renderer:** `RenderConnection` and required face keys (S4, S5).
    Then speed items 3 and 4. This step stays out of `app.py`, so it can run alongside other
    work.

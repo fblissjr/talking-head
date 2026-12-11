@@ -38,6 +38,14 @@ from talking_head.renderer.base import AvatarBackend, create_renderer_backend, q
 logger = logging.getLogger(__name__)
 
 
+# How long a new connection waits for its own `configure` before it is shown the renderer's
+# startup face. The orchestrator configures right after connecting, so it never waits this out.
+UNCONFIGURED_GRACE_S = 2.0
+
+# Queued by the grace timer: show the startup face to a connection that never configured.
+_SHOW_DEFAULT_FACE = object()
+
+
 def create_renderer_app(config: RendererConfig) -> FastAPI:
     backend: AvatarBackend = create_renderer_backend(config)
 
@@ -65,7 +73,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
     async def ws_render(ws: WebSocket) -> None:
         await ws.accept()
         send_lock = asyncio.Lock()
-        chunk_queue: asyncio.Queue[RenderChunkRequest | RenderConfigureRequest | None] = asyncio.Queue()
+        chunk_queue: asyncio.Queue[Any] = asyncio.Queue()
         aborted_turns = BoundedIdSet(256)
         speaking_turns: set[str] = set()
         current_turn_id: str | None = None
@@ -73,9 +81,29 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
         configuring = False
         disconnected = False
         conn_pose_key: str | None = None
+        # Nothing is drawn for a connection until it has a face of its own (or, if it never
+        # names one, the startup face). Drawing straight away used the pose another connection
+        # configured last, so a new call showed someone else's face until its own was ready.
+        has_face = False
+        configure_seen = False
         pose_gen = 0
         sent_idle_clip_key = ""
         idle_clip_lock = asyncio.Lock()
+
+        def _adopt_pose(key: str | None) -> None:
+            nonlocal conn_pose_key, pose_gen
+            if key is None or key == conn_pose_key:
+                return
+            backend.pin_pose_key(key)
+            if conn_pose_key is not None:
+                backend.unpin_pose_key(conn_pose_key)
+            conn_pose_key = key
+            pose_gen += 1
+
+        async def _default_face_after_grace() -> None:
+            await asyncio.sleep(UNCONFIGURED_GRACE_S)
+            if not configure_seen and not disconnected:
+                await chunk_queue.put(_SHOW_DEFAULT_FACE)
 
         def _pose_kwargs() -> dict[str, str]:
             return {"pose_key": conn_pose_key} if conn_pose_key is not None else {}
@@ -126,12 +154,20 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
 
         async def worker_loop() -> None:
             """Strict FIFO consumer: guarantees in-order frames and zero CUDA races."""
-            nonlocal current_turn_id, current_render_task, configuring, conn_pose_key, pose_gen
+            nonlocal current_turn_id, current_render_task, configuring, has_face, pose_gen
             try:
                 while True:
                     req = await chunk_queue.get()
                     if req is None:
                         break
+                    if req is _SHOW_DEFAULT_FACE:
+                        if not has_face:
+                            _adopt_pose(backend.default_pose_key())
+                            has_face = True
+                            frame = await backend.render_idle_frame(0, **_pose_kwargs())
+                            await send_json_safe(frame.model_dump_json())
+                            await sync_idle_clip()
+                        continue
                     if isinstance(req, RenderConfigureRequest):
                         configuring = True
                         pose_gen += 1
@@ -141,12 +177,13 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
                                 persona_id=req.persona_id,
                                 show_inpaint_box=req.show_inpaint_box,
                             )
-                            if new_key is not None and new_key != conn_pose_key:
-                                backend.pin_pose_key(new_key)
-                                if conn_pose_key is not None:
-                                    backend.unpin_pose_key(conn_pose_key)
-                                conn_pose_key = new_key
-                                pose_gen += 1
+                            if new_key is not None:
+                                _adopt_pose(new_key)
+                            elif conn_pose_key is None:
+                                # A configure that named no portrait (only the inpaint overlay,
+                                # say) still must not fall through to another call's face.
+                                _adopt_pose(backend.default_pose_key())
+                            has_face = True
                             frame = await backend.render_idle_frame(0, **_pose_kwargs())
                             await send_json_safe(frame.model_dump_json())
                             await sync_idle_clip()
@@ -183,7 +220,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
             try:
                 while not disconnected:
                     await asyncio.sleep(0.25)
-                    if not speaking_turns and chunk_queue.empty() and not configuring:
+                    if has_face and not speaking_turns and chunk_queue.empty() and not configuring:
                         try:
                             gen_before = pose_gen
                             pose_kw = _pose_kwargs()
@@ -218,13 +255,11 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
             except asyncio.CancelledError:
                 raise
 
-        # Send initial idle frame (and pre-baked clip if ready) immediately so caller UI paints right away
-        idle0 = await backend.render_idle_frame(0)
-        await send_json_safe(idle0.model_dump_json())
-        await sync_idle_clip()
-
+        # The first frame is sent once this connection has a face (its configure, or the
+        # startup face after the grace period), not immediately with whatever face is current.
         worker_task = asyncio.create_task(worker_loop())
         idle_task = asyncio.create_task(idle_loop())
+        grace_task = asyncio.create_task(_default_face_after_grace())
 
         try:
             while True:
@@ -234,6 +269,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
 
                 if msg_type == "configure":
                     cfg_req = RenderConfigureRequest.model_validate(data)
+                    configure_seen = True
                     await chunk_queue.put(cfg_req)
                 elif msg_type == "audio_chunk":
                     chunk_req = RenderChunkRequest.model_validate(data)
@@ -256,9 +292,10 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
             pass
         finally:
             disconnected = True
+            grace_task.cancel()
             idle_task.cancel()
             worker_task.cancel()
-            for t in (idle_task, worker_task):
+            for t in (grace_task, idle_task, worker_task):
                 try:
                     await t
                 except asyncio.CancelledError:

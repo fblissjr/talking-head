@@ -86,6 +86,14 @@ class AvatarBackend(ABC):
         """Release a pin held by a session on ``pose_key``."""
         return None
 
+    def default_pose_key(self) -> str | None:
+        """Pose of the renderer's own startup portrait, if it has one.
+
+        A connection that has not named its own portrait is drawn with this, never with the
+        pose another connection configured last.
+        """
+        return None
+
     async def aclose(self) -> None:
         return None
 

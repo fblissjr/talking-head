@@ -66,6 +66,11 @@ class MockAvatarBackend(AvatarBackend):
         self._pinned_pose_counts: dict[str, int] = {}
         self._active_pose_key: str | None = None
         self._max_poses: int = 32
+        # The procedural startup face, kept so unconfigured connections never borrow the
+        # pose another connection configured last.
+        self._default_key = f"{self._persona_id}:procedural"
+        self._store_pose(self._default_key, self._persona_id, None)
+        self.pin_pose_key(self._default_key)
 
     def pin_pose_key(self, pose_key: str) -> None:
         if pose_key:
@@ -90,6 +95,9 @@ class MockAvatarBackend(AvatarBackend):
                     del self._poses[cand]
                     if len(self._poses) <= self._max_poses:
                         break
+
+    def default_pose_key(self) -> str | None:
+        return self._default_key
 
     def _resolve_pose(self, pose_key: str | None) -> tuple[str, Image.Image | None]:
         if pose_key and pose_key in self._poses:

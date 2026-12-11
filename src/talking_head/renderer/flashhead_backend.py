@@ -527,6 +527,9 @@ class FlashHeadLiteBackend(AvatarBackend):
             "idle_clips_cached": len(self._idle_clip_bank),
         }
 
+    def default_pose_key(self) -> str | None:
+        return self._default_pose_key
+
     def get_idle_clip(self, *, pose_key: str | None = None) -> RenderedIdleClipEvent | None:
         target_key = pose_key or self._active_pose_key
         if not target_key:

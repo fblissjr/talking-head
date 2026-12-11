@@ -1,5 +1,7 @@
 import base64
+import io
 import json
+from typing import Any
 
 import numpy as np
 from fastapi.testclient import TestClient
@@ -17,7 +19,7 @@ def test_renderer_ws_streams_frames_and_health() -> None:
         assert health.json()["backend"] == "mock"
 
         with client.websocket_connect("/ws/render") as ws:
-            # Initial idle frame on connect
+            # A client that never configures still gets the startup face after the grace period
             idle = json.loads(ws.receive_text())
             assert idle["type"] == "frame"
             assert idle["is_idle"] is True
@@ -57,7 +59,7 @@ def test_renderer_ws_preserves_fifo_order_and_inpaint_box_overlay() -> None:
     app = create_renderer_app(RendererConfig(backend="mock", target_fps=25))
     with TestClient(app) as client:
         with client.websocket_connect("/ws/render") as ws:
-            _idle = json.loads(ws.receive_text())
+            # The first frame waits for the connection's configure, so it already carries it.
             ws.send_text(json.dumps({"type": "configure", "show_inpaint_box": True}))
             cfg_idle = json.loads(ws.receive_text())
             assert cfg_idle["inpaint_bbox"] is not None
@@ -136,3 +138,41 @@ def test_orchestrator_clean_disconnect_mid_turn() -> None:
             ev = json.loads(ws.receive_text())
             assert ev["type"] in {"frame", "turn_start", "stt_result"}
 
+
+
+def _solid_b64(rgb: tuple[int, int, int]) -> str:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (256, 256), rgb).save(buf, "JPEG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _first_frame_rgb(ws: Any) -> tuple[int, int, int]:
+    from PIL import Image
+
+    while (msg := ws.receive_json()).get("type") != "frame":
+        pass
+    img = Image.open(io.BytesIO(base64.b64decode(msg["jpeg_b64"]))).convert("RGB")
+    r, g, b = np.asarray(img).reshape(-1, 3).mean(0)
+    return int(r), int(g), int(b)
+
+
+def test_new_connection_never_shows_another_connections_face(monkeypatch: Any) -> None:
+    """The renderer is shared: one call's portrait must not leak into the next call's video."""
+    monkeypatch.setattr("talking_head.renderer.server.UNCONFIGURED_GRACE_S", 0.2)
+    app = create_renderer_app(RendererConfig(backend="mock", target_fps=25))
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/render") as a:
+            a.send_text(json.dumps({"type": "configure", "persona_id": "red", "portrait_b64": _solid_b64((220, 20, 20))}))
+            assert _first_frame_rgb(a)[0] > 200, "A's first frame is already A's own face"
+
+            with client.websocket_connect("/ws/render") as b:
+                b.send_text(json.dumps({"type": "configure", "persona_id": "green", "portrait_b64": _solid_b64((20, 200, 20))}))
+                r, g, _ = _first_frame_rgb(b)
+                assert g > 180 and r < 60, "B's first frame is B's face, not A's"
+
+            # A connection that never configures gets the startup face, not the last one used.
+            with client.websocket_connect("/ws/render") as d:
+                r, g, b_ = _first_frame_rgb(d)
+                assert max(r, g, b_) - min(r, g, b_) < 40, f"expected the grey startup face, got {(r, g, b_)}"

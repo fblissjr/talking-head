@@ -207,6 +207,11 @@ class MediaSyncBridge:
         self._audio_resampler: Any = None
         self._audio_resampler_src_rate: int = 0
         self._prev_resample_sample: float | None = None
+        # Called as `(turn_id, metric field, time.perf_counter())` when a turn's first spoken
+        # frame is pulled by the video track and when its audio has all been sent.
+        self.on_turn_event: Callable[[str, str, float], None] | None = None
+        self._first_frame_sent_turn: str | None = None
+        self._final_queued_turn: str | None = None
 
         w, h = default_size
         self._fallback_rgb = np.full((h, w, 3), 18, dtype=np.uint8)
@@ -442,6 +447,9 @@ class MediaSyncBridge:
             rgb = self._decode_jpeg_rgb(frame.jpeg_b64)
             if rgb is not None and len(self._settle_queue) < 24:
                 self._settle_queue.append(rgb)
+            if frame.is_turn_final:
+                # With settle frames (FlashHead's default) the turn ends on one, not on speech.
+                self._final_queued_turn = frame.turn_id
             return
 
         rgb = self._decode_jpeg_rgb(frame.jpeg_b64)
@@ -488,6 +496,15 @@ class MediaSyncBridge:
                 self._audio_queue.append(np.concatenate([self._audio_remainder, pad]))
                 self._audio_remainder = np.zeros(0, dtype=np.int16)
             self._reset_audio_resampler()
+            self._final_queued_turn = frame.turn_id
+
+    def _report_turn_event(self, turn_id: str, field: str) -> None:
+        if self.on_turn_event is None:
+            return
+        try:
+            self.on_turn_event(turn_id, field, time.perf_counter())
+        except Exception:
+            logger.exception("Turn timing callback failed for %s", field)
 
     def set_duck_gain(self, gain: float) -> None:
         """Set target playback gain for 2-stage Soft-Duck (ramped smoothly per 20 ms packet)."""
@@ -503,6 +520,7 @@ class MediaSyncBridge:
         self._video_queue.clear()
         self._settle_queue.clear()
         self._active_turn_id = None
+        self._final_queued_turn = None
         self._last_spoken_rgb = None
         self._audio_clock_ms = 0.0
         self._duck_gain = 1.0
@@ -530,6 +548,11 @@ class MediaSyncBridge:
                 pkt = np.clip(np.round(pkt.astype(np.float32) * ramp), -32768, 32767).astype(np.int16)
                 self._duck_gain = self._target_duck_gain
             return pkt, True
+        final_turn = self._final_queued_turn
+        if final_turn is not None and final_turn == self._active_turn_id:
+            # The turn's last audio packet went out on the previous call.
+            self._final_queued_turn = None
+            self._report_turn_event(final_turn, "delivery_playback_end_ms")
         return np.zeros(_WEBRTC_SAMPLES_PER_FRAME, dtype=np.int16), False
 
     def pop_video_rgb(self) -> np.ndarray:
@@ -537,6 +560,11 @@ class MediaSyncBridge:
         while self._video_queue and self._video_queue[0][0] <= self._audio_clock_ms + 25.0:
             _, rgb = self._video_queue.popleft()
             self._last_spoken_rgb = rgb
+            turn_id = self._active_turn_id
+            if turn_id is not None and self._first_frame_sent_turn != turn_id:
+                # Queues are cleared on every turn change, so a queued frame is this turn's.
+                self._first_frame_sent_turn = turn_id
+                self._report_turn_event(turn_id, "delivery_first_frame_ms")
 
         if self._audio_queue or self._video_queue:
             if self._last_spoken_rgb is not None:

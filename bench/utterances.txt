@@ -1,0 +1,12 @@
+# One utterance per line, spoken into calls by talking-head-bench. Build the audio once with
+#   uv run talking-head-bench --synthesize
+# and keep it: the gate compares runs over the same recordings (the results file records each
+# file's hash). Changing a line changes the set, so start a new baseline when you do.
+Hey, how's it going today?
+What did you have for breakfast?
+Tell me a quick story about a dragon who is afraid of the dark.
+Can you explain how a rainbow forms, in a couple of sentences?
+What's your favorite thing about winter?
+Okay, give me three ideas for a rainy afternoon.
+Do you remember what we were just talking about?
+Thanks, that's all for now.

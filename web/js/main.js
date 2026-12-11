@@ -1,6 +1,7 @@
 import { createProfile, fetchMe, fetchPersonas, fetchProfiles, triggerAuthReload } from "./api.js";
 import { createAudioController } from "./audio.js";
 import { createCallController } from "./call.js";
+import { createTurnTiming } from "./turn_timing.js";
 import { createClipRecorder } from "./recorder.js";
 import { getStored, setStored } from "./storage.js";
 import { createWebRTCController } from "./webrtc.js";
@@ -297,7 +298,11 @@ const audioCtrl = createAudioController({
   videoStatsEl: els.videoStats,
   avatarVideoEl: els.avatarVideo,
   onCaption: (text) => setCaption(text),
+  onFrameShown: (turnId) => turnTiming?.onFrameShown(turnId),
+  onPlaybackEnd: (turnId) => turnTiming?.onPlaybackEnd(turnId),
 });
+// Created once the WS client and WebRTC controller exist, further down.
+let turnTiming = null;
 
 let callCtrl = null;
 let xrayCtrl = null;
@@ -450,6 +455,7 @@ const wsClient = createWsClient({
         const isProactive = msg.trigger_kind === "proactive_vision";
         proactivePendingText = isProactive;
         activeTurnId = msg.turn_id;
+        turnTiming?.onTurnStart(msg.turn_id);
         els.turnIdLabel.textContent = `turn: ${msg.turn_id}`;
         els.wireStt.textContent = isProactive ? "[Proactive visual check...]" : "Transcribing...";
         if (!isProactive) {
@@ -584,6 +590,7 @@ const wsClient = createWsClient({
       }
 
       case "turn_complete":
+        turnTiming?.onTurnComplete(msg.turn_id);
         proactivePendingText = false;
         audioCtrl.setTurnInFlight(false);
         xrayCtrl.updateMetrics(msg.metrics);
@@ -592,6 +599,7 @@ const wsClient = createWsClient({
         break;
 
       case "turn_aborted":
+        turnTiming?.onTurnAborted(msg.turn_id);
         proactivePendingText = false;
         audioCtrl.setTurnInFlight(false);
         audioCtrl.resetAudioQueue();
@@ -652,6 +660,11 @@ const webrtcCtrl = createWebRTCController({
     renderBackendPills(latestBackends);
     callCtrl?.refreshCallHint?.();
   },
+});
+
+turnTiming = createTurnTiming({
+  sendJson: wsClient.sendJson,
+  getPeerConnection: () => webrtcCtrl.getPeerConnection(),
 });
 
 xrayCtrl = createXrayController({

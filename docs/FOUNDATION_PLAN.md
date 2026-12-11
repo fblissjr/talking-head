@@ -147,7 +147,7 @@ section M before changing anything.
 | P10 | heylook is reached over HTTPS. After the keep-alive expiry, the next turn pays a new TCP and TLS handshake. Nothing keeps the connection warm during long pauses. | An extra handshake on the first turn after a pause. | inferred | `clients/heylook.py::build_http_async_client` (`DEFAULT_HTTP_KEEPALIVE_EXPIRY_S`) |
 | P11 | Every request re-serialises the full history, retained media and the portrait. | LAN bytes and JSON work grow with the call. heylook's prompt cache saves recompute, not transfer. | read | `clients/heylook.py::build_messages_payload` |
 | P12 | Per-turn work that only changes when settings change: the memory read (synchronous SQLite on the loop), the system prompt build, and a new DSP graph per clause. | Small each, but all on the critical path. | read | `app.py::_memories_for_turn`, `TurnManager._run_turn`, `AudioDSPProcessor` |
-| P13 | Measurement gaps: nothing measures end-of-turn wait, browser display time or playback end. Telemetry reports averages only. | You can't see the waits callers actually feel. | read | `protocol.py::TurnMetrics`, `db/repository.py::summarize_turns` |
+| P13 | Measurement gaps: nothing measured end-of-turn wait, browser display time or playback end, and telemetry reported averages only. Addressed by step 2b. | You couldn't see the waits callers actually feel. | read | `protocol.py::TurnMetrics`, `telemetry.py` |
 
 ### X. Docs drift
 
@@ -347,8 +347,16 @@ renderer and `CallSession` moves do.
    `ResolvedSettings` object directly belongs with step 4.
    To check against the step 1 baseline after real calls on this code: export again with
    `--since` set to the deploy time and compare cache outcome and first-token time.
-2b. **Measurement:** the browser-side metrics, percentiles, the bench command and its first
-   dated results file (section M). Everything below is gated on it. Then speed items 1 and 5.
+2b. **Measurement** *(built; first results file pending)*: the end-of-turn wait, delivery
+   and browser timings per turn (`protocol.py::TurnMetrics`, migration
+   `006_delivery_metrics.sql`, `web/js/turn_timing.js`); percentiles in
+   `telemetry.py::latency_summary`; and `talking-head-bench` (`bench.py`, tests in
+   `tests/test_bench.py` and `tests/test_turn_delivery_metrics.py`). Remaining, on the live
+   rig: build the utterance set (`talking-head-bench --synthesize`, from
+   `bench/utterances.txt`), then run with `--repeat` and `--barge-in` to record the baseline
+   and its run-to-run noise. The bench drives the WS-PTS path; WebRTC delivery is covered by
+   the per-turn telemetry from real calls. Everything below is gated on that baseline. Then
+   speed items 1 and 5.
 3. **Renderer:** `RenderConnection` and required face keys (S4, S5).
    Then speed items 3 and 4. This step stays out of `app.py`, so it can run alongside other
    work.

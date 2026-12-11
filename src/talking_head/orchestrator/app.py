@@ -4720,6 +4720,7 @@ def create_orchestrator_app(
             fallback_tts_model=config.tts.model or None,
             fallback_tts_voice=config.tts.voice or None,
             on_turn_finished=_persist_turn,
+            on_turn_metrics_late=repo.update_turn_delivery,
             memories_provider=_memories_for_turn,
             on_before_turn_start=dreamer.abort_active,
             avatar_portrait_b64=initial_portrait_b64,
@@ -5236,7 +5237,11 @@ def create_orchestrator_app(
                             "smart_turn_prob": vad_ev.smart_turn_prob,
                         }
                     )
-                    await manager.start_audio_turn(vad_ev.pcm16, sample_rate=16000)
+                    await manager.start_audio_turn(
+                        vad_ev.pcm16,
+                        sample_rate=16000,
+                        vad_endpoint_ms=vad_ev.trailing_silence_ms,
+                    )
 
         active_sessions[session_id] = {
             "profile_id": str(profile["id"]),
@@ -5594,6 +5599,26 @@ def create_orchestrator_app(
                 elif mtype == "abort":
                     await _cancel_banter()
                     await manager.abort_active_turn(reason="manual_interrupt")
+
+                elif mtype == "client_turn_timing":
+                    # The browser's own view of a reply: when its first spoken frame was shown
+                    # and when its audio ended (WS-PTS), counted from its receipt of turn_start,
+                    # and the receiver's jitter-buffer delay (WebRTC).
+                    timing_turn = str(msg.get("turn_id") or "")
+                    for key, field in (
+                        ("first_frame_ms", "client_first_frame_ms"),
+                        ("playback_end_ms", "client_playback_end_ms"),
+                    ):
+                        val = msg.get(key)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool) and 0 <= val < 600_000:
+                            manager.record_client_timing(timing_turn, field, float(val))
+                    for key, field in (
+                        ("rtc_audio_jitter_ms", "client_rtc_audio_jitter_ms"),
+                        ("rtc_video_jitter_ms", "client_rtc_video_jitter_ms"),
+                    ):
+                        val = msg.get(key)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool) and 0 <= val < 60_000:
+                            manager.record_turn_value(timing_turn, field, float(val))
 
                 elif mtype == "reset_history":
                     await _cancel_banter()

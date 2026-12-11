@@ -63,6 +63,7 @@ talking-head-prep-avatar = "talking_head.renderer.prep_avatar:main"
 talking-head-check = "talking_head.doctor:main"
 talking-head-tune = "talking_head.tuner:main"
 talking-head-characters = "talking_head.characters_cli:main"
+talking-head-bench = "talking_head.bench:main"
 
 [tool.setuptools.package-dir]
 "" = "src"

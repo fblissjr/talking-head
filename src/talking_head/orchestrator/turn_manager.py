@@ -63,6 +63,36 @@ from talking_head.vision_geometry import (
 
 EventSink = Callable[[dict[str, Any]], Awaitable[None]]
 TurnFinishedCallback = Callable[[dict[str, Any]], Awaitable[None]]
+# (turn_id, {metric field: value}) for timings that arrive after the turn was saved.
+LateMetricsCallback = Callable[[str, dict[str, float]], None]
+
+# Timings measured after the turn's text is done: delivery to the browser and what the browser
+# reports. They may arrive before or after the turn is saved.
+DELIVERY_METRIC_FIELDS: frozenset[str] = frozenset(
+    {
+        "delivery_first_frame_ms",
+        "delivery_playback_end_ms",
+        "client_first_frame_ms",
+        "client_playback_end_ms",
+        "client_rtc_audio_jitter_ms",
+        "client_rtc_video_jitter_ms",
+    }
+)
+# How many recent turns keep their clock for late timings. Reasoned: a reply plays out within a
+# few turns, and a report about an older turn is too stale to trust.
+_TURN_CLOCKS_KEPT = 16
+
+
+class _TurnClock:
+    """When a turn started (`_turn_t0`), when `turn_start` went to the browser, and whether
+    its metrics row has been written."""
+
+    __slots__ = ("t0", "turn_start_at", "saved")
+
+    def __init__(self, t0: float) -> None:
+        self.t0 = t0
+        self.turn_start_at: float | None = None
+        self.saved = False
 
 # Persona fields that only shape the voice. Changing them leaves the LLM's system prompt, and so
 # a prewarmed prompt cache, untouched.
@@ -196,6 +226,7 @@ class TurnManager:
         fallback_tts_model: str | None = None,
         fallback_tts_voice: str | None = None,
         on_turn_finished: TurnFinishedCallback | None = None,
+        on_turn_metrics_late: LateMetricsCallback | None = None,
         memories_provider: Callable[[], list[str]] | None = None,
         on_before_turn_start: Callable[[], Awaitable[Any]] | None = None,
         avatar_portrait_b64: str | None = None,
@@ -266,6 +297,8 @@ class TurnManager:
         self.fallback_tts_model = fallback_tts_model
         self.fallback_tts_voice = fallback_tts_voice
         self._on_turn_finished = on_turn_finished
+        self._on_turn_metrics_late = on_turn_metrics_late
+        self._turn_clocks: OrderedDict[str, _TurnClock] = OrderedDict()
         self._memories_provider = memories_provider
         self._on_before_turn_start = on_before_turn_start
         self.avatar_awareness_mode: str = (avatar_awareness_mode or "auto").strip().lower()
@@ -349,9 +382,59 @@ class TurnManager:
                 frames=frames,
             )
 
+    def _set_turn_metric(self, turn_id: str, field: str, value: float) -> None:
+        """Set a delivery timing once, on the live metrics or, once saved, on the stored row."""
+        clock = self._turn_clocks.get(turn_id)
+        if clock is None or field not in DELIVERY_METRIC_FIELDS:
+            return
+        value = round(float(value), 1)
+        metrics = self._active_metrics
+        if not clock.saved:
+            if metrics is not None and metrics.turn_id == turn_id and getattr(metrics, field) is None:
+                setattr(metrics, field, value)
+            return
+        if self._on_turn_metrics_late is None:
+            return
+        try:
+            # Off the caller's stack: this can be called from the WebRTC media pull, which must
+            # not wait on a database write.
+            asyncio.get_running_loop().call_soon(self._save_late_metric, turn_id, field, value)
+        except RuntimeError:
+            self._save_late_metric(turn_id, field, value)
+
+    def _save_late_metric(self, turn_id: str, field: str, value: float) -> None:
+        if self._on_turn_metrics_late is None:
+            return
+        try:
+            self._on_turn_metrics_late(turn_id, {field: value})
+        except Exception:
+            logger.exception("Saving a late %s for turn %s failed", field, turn_id)
+
+    def record_turn_timing(self, turn_id: str, field: str, at: float) -> None:
+        """Record when (a `time.perf_counter()` reading) something happened to a turn's media,
+        as milliseconds since the turn started, like the other `TurnMetrics` timings."""
+        clock = self._turn_clocks.get(turn_id)
+        if clock is not None:
+            self._set_turn_metric(turn_id, field, (at - clock.t0) * 1000.0)
+
+    def record_client_timing(self, turn_id: str, field: str, after_turn_start_ms: float) -> None:
+        """Record a browser-measured time, given as milliseconds after the browser received
+        `turn_start`. One-way LAN delay between the two clocks is not included."""
+        clock = self._turn_clocks.get(turn_id)
+        if clock is None or clock.turn_start_at is None:
+            return
+        start_ms = (clock.turn_start_at - clock.t0) * 1000.0
+        self._set_turn_metric(turn_id, field, start_ms + float(after_turn_start_ms))
+
+    def record_turn_value(self, turn_id: str, field: str, value: float) -> None:
+        """Record a per-turn measurement that is not a time since the turn started."""
+        self._set_turn_metric(turn_id, field, value)
+
     def set_media_bridge(self, bridge: Any | None) -> None:
         """Attach or detach a WebRTC MediaSyncBridge (suppresses redundant WS frame payloads)."""
         self._media_bridge = bridge
+        if bridge is not None and hasattr(bridge, "on_turn_event"):
+            bridge.on_turn_event = self.record_turn_timing
         if bridge is None:
             task = self._idle_clip_decode_task
             self._idle_clip_decode_task = None
@@ -787,6 +870,8 @@ class TurnManager:
             return
 
         await self._emit(frame.model_dump())
+        if not frame.is_idle and not frame.is_settle:
+            self.record_turn_timing(frame.turn_id, "delivery_first_frame_ms", time.perf_counter())
 
     async def abort_active_turn(self, reason: str = "barge_in", *, notify: bool = True) -> None:
         """Immediately cancel any in-flight turn across STT, heylook, TTS, WebRTC, and the 4090 renderer."""
@@ -944,7 +1029,12 @@ class TurnManager:
         self._last_reply_entry = None
 
     async def start_audio_turn(
-        self, pcm16: bytes, *, sample_rate: int = 16000, trigger_kind: str = "voice"
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int = 16000,
+        trigger_kind: str = "voice",
+        vad_endpoint_ms: float | None = None,
     ) -> str:
         """Kick off a full STT -> LLM -> TTS -> Renderer turn from captured speech."""
         await self._notify_before_turn_start()
@@ -968,6 +1058,7 @@ class TurnManager:
                 user_text=None,
                 trigger_kind_override=clean_trigger if clean_trigger != "voice" else None,
                 carry_text=carry_text,
+                vad_endpoint_ms=vad_endpoint_ms,
             )
         )
         return turn_id
@@ -1100,8 +1191,12 @@ class TurnManager:
         trigger_kind_override: str | None = None,
         assistant_history_prefix: str = "",
         carry_text: str = "",
+        vad_endpoint_ms: float | None = None,
     ) -> None:
         self._turn_t0 = time.perf_counter()
+        self._turn_clocks[turn_id] = _TurnClock(self._turn_t0)
+        while len(self._turn_clocks) > _TURN_CLOCKS_KEPT:
+            self._turn_clocks.popitem(last=False)
         self._frame_times_ms = []
         self._active_heylook_req_id = None
         self._abort_reason = None
@@ -1193,6 +1288,7 @@ class TurnManager:
             vision_attached=bool(image_b64 or video_frames_b64),
             vision_media_tier=vision_decision.media_tier or ("still_ambient" if image_b64 else "none"),
             chunking_enabled=use_chunking,
+            vad_endpoint_ms=vad_endpoint_ms,
         )
         self._active_metrics = metrics
         logger.info(
@@ -1209,6 +1305,9 @@ class TurnManager:
         )
 
         preview_b64 = image_b64 or (video_frames_b64[-1] if video_frames_b64 else "")
+        turn_clock = self._turn_clocks.get(turn_id)
+        if turn_clock is not None:
+            turn_clock.turn_start_at = time.perf_counter()
         await self._emit(
             {
                 "type": "turn_start",
@@ -2176,6 +2275,10 @@ class TurnManager:
             if metrics.notes:
                 metrics.heylook_perf = {**(metrics.heylook_perf or {}), "talking_head": dict(metrics.notes)}
             if self._on_turn_finished is not None and (user_text or is_proactive):
+                # The row is written without yielding to the event loop, so a timing that
+                # arrives from here on must update the saved row instead.
+                if turn_id in self._turn_clocks:
+                    self._turn_clocks[turn_id].saved = True
                 try:
                     await self._on_turn_finished(
                         {

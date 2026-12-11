@@ -114,6 +114,8 @@ def test_smart_turn_holds_incomplete_pause_then_finalizes() -> None:
     ready = [e for e in evs_done if e.kind == "utterance_ready"]
     assert len(ready) == 1
     assert ready[0].smart_turn_prob == pytest.approx(0.89, abs=1e-3)
+    # The wait it ended on: the held pause plus the re-check interval, 32 ms frames throughout.
+    assert ready[0].trailing_silence_ms == pytest.approx(448.0)
     assert st_sess.shapes == [(1, 80, 800), (1, 80, 800)]
 
 

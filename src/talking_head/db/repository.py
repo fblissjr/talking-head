@@ -14,6 +14,7 @@ from typing import Any
 
 import tomllib
 
+from talking_head.telemetry import latency_summary
 from talking_head.audio_dsp import VALID_VOICE_FX
 from talking_head.db.blobs import BlobStore
 from talking_head.db.bundles import safe_bundle_path
@@ -1561,8 +1562,11 @@ class Repository:
                     vision_attached, llm_tok_per_sec, llm_prompt_tokens, llm_output_tokens,
                     llm_cache_read_tokens, llm_cache_outcome, llm_cache_cause,
                     heylook_stt_req_id, heylook_llm_req_id, heylook_tts_req_ids_json,
-                    extra_perf_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    extra_perf_json, vad_endpoint_ms, delivery_first_frame_ms,
+                    delivery_playback_end_ms, client_first_frame_ms, client_playback_end_ms,
+                    client_rtc_audio_jitter_ms, client_rtc_video_jitter_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(turn_id) DO UPDATE SET
                     llm_total_ms = excluded.llm_total_ms,
                     e2e_turn_ms = excluded.e2e_turn_ms,
@@ -1592,7 +1596,39 @@ class Repository:
                     metrics.heylook_request_id,
                     json.dumps(metrics.heylook_tts_req_ids),
                     json.dumps(metrics.heylook_perf or {}),
+                    metrics.vad_endpoint_ms,
+                    metrics.delivery_first_frame_ms,
+                    metrics.delivery_playback_end_ms,
+                    metrics.client_first_frame_ms,
+                    metrics.client_playback_end_ms,
+                    metrics.client_rtc_audio_jitter_ms,
+                    metrics.client_rtc_video_jitter_ms,
                 ),
+            )
+
+    # Turn metrics that may be measured after the row is written (delivery to the browser and
+    # what the browser reports). Only these can be set by `update_turn_delivery`.
+    LATE_TURN_METRIC_COLUMNS: frozenset[str] = frozenset(
+        {
+            "delivery_first_frame_ms",
+            "delivery_playback_end_ms",
+            "client_first_frame_ms",
+            "client_playback_end_ms",
+            "client_rtc_audio_jitter_ms",
+            "client_rtc_video_jitter_ms",
+        }
+    )
+
+    def update_turn_delivery(self, turn_id: str, values: dict[str, float]) -> None:
+        """Fill late delivery timings on a saved turn; a value already set is kept."""
+        cols = [c for c in values if c in self.LATE_TURN_METRIC_COLUMNS]
+        if not cols:
+            return
+        assignments = ", ".join(f"{c} = COALESCE({c}, ?)" for c in cols)
+        with self._db.write_tx() as conn:
+            conn.execute(
+                f"UPDATE turn_metrics SET {assignments} WHERE turn_id = ?",
+                (*[float(values[c]) for c in cols], turn_id),
             )
 
     def list_recent_turns(
@@ -1641,7 +1677,10 @@ class Repository:
                    m.renderer_fps, m.e2e_first_frame_ms, m.e2e_turn_ms,
                    m.vision_attached, m.llm_tok_per_sec, m.llm_cache_outcome,
                    m.llm_cache_cause, m.llm_cache_read_tokens,
-                   m.heylook_stt_req_id, m.heylook_llm_req_id
+                   m.heylook_stt_req_id, m.heylook_llm_req_id,
+                   m.vad_endpoint_ms, m.delivery_first_frame_ms, m.delivery_playback_end_ms,
+                   m.client_first_frame_ms, m.client_playback_end_ms,
+                   m.client_rtc_audio_jitter_ms, m.client_rtc_video_jitter_ms
             FROM turns t
             {join_sql}
             {where}
@@ -1669,6 +1708,7 @@ class Repository:
             "cache_hit_rate": round(hits / len(cache_outcomes), 3) if cache_outcomes else None,
             "passed_count": sum(1 for r in rows if r.get("status") == "passed"),
             "banter_count": sum(1 for r in rows if r.get("trigger_kind") == "banter"),
+            "latency": latency_summary(rows),
         }
 
     # ── Portable character.toml Bundle Export / Import ────────────────────

@@ -185,6 +185,7 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
   }
 
   return {
+    getPeerConnection: () => (webrtcActive ? pc : null),
     isActive: () => webrtcActive,
     hasFailedOnce: () => webrtcFailedOnce,
     startWebRTC,

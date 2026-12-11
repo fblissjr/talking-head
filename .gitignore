@@ -15,3 +15,6 @@ internal/
 data/
 logs/
 models/
+
+# talking-head-bench audio (built locally with --synthesize; results files are committed)
+bench/utterances/

@@ -1,7 +1,7 @@
 // How long the last caption stays up after the final frame of a turn has played.
 const CAPTION_LINGER_SEC = 0.6;
 
-export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl, onCaption }) {
+export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl, onCaption, onFrameShown, onPlaybackEnd }) {
   let audioCtx = null;
   let masterGainNode = null;
   // Listener volume (0..1) and the momentary duck applied while the caller may be cutting in.
@@ -26,6 +26,8 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
   let audioMuted = false;
   let wsTurnInFlight = false;
   let wsTurnAudioStarted = false;
+  // When the current reply's last scheduled audio ends, in media-clock seconds.
+  let turnEnd = null;
   let wsWorkletPlaying = false;
   // Caption cues for the WebSocket transport. A cue names the offset (ms into the turn's
   // audio) where its clause starts; it is pinned to the play time of the first frame at or
@@ -129,6 +131,7 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     }
     pendingFrames.length = 0;
     turnClockOrigin = null;
+    turnEnd = null;
     wsTurnAudioStarted = false;
     clearCaptions();
     nextAudioTime = mediaClockSec() - 1.0;
@@ -258,7 +261,11 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
       }
     }
     if (msg.is_turn_final) {
-      captionHideAt = framePlayAt + (msg.duration_ms || 40) / 1000.0 + CAPTION_LINGER_SEC;
+      const frameEnd = framePlayAt + (msg.duration_ms || 40) / 1000.0;
+      captionHideAt = frameEnd + CAPTION_LINGER_SEC;
+      // A settle frame (the mouth closing after speech) can be the final one; playback ends
+      // with the audio, not with that visual tail.
+      turnEnd = { turnId: msg.turn_id, at: msg.is_settle ? nextAudioTime : Math.max(frameEnd, nextAudioTime) };
     }
   }
 
@@ -295,6 +302,12 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
     if (latestDue) {
       avatarImgEl.src = `data:image/jpeg;base64,${latestDue.jpeg_b64}`;
       videoStatsEl.textContent = latestDue.statsText;
+      onFrameShown?.(latestDue.turnId);
+    }
+    if (turnEnd && now >= turnEnd.at) {
+      const ended = turnEnd.turnId;
+      turnEnd = null;
+      onPlaybackEnd?.(ended);
     }
     pumpCaptions(now);
     requestAnimationFrame(pumpVideoQueue);

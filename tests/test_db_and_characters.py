@@ -27,7 +27,11 @@ _PNG_1X1_DATA_URL = "data:image/png;base64," + base64.b64encode(_PNG_1X1).decode
 def test_sqlite_database_pragmas_strict_checks_and_reader_isolation(tmp_path: Path) -> None:
     db = Database(tmp_path / "th.db")
     applied = db.migrate()
-    assert applied == [1, 2, 3, 4, 5]
+    # Every numbered migration on disk, in order: a fresh database applies them all.
+    migrations_dir = Path(__file__).resolve().parents[1] / "src" / "talking_head" / "db" / "migrations"
+    on_disk = sorted(int(p.stem.split("_", 1)[0]) for p in migrations_dir.glob("[0-9]*_*.sql"))
+    assert on_disk[:6] == [1, 2, 3, 4, 5, 6]
+    assert applied == on_disk
     assert db.migrate() == []  # idempotent
 
     with db.read_conn() as rconn:

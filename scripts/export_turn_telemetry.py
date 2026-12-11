@@ -14,24 +14,17 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-import statistics
 import subprocess
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from talking_head.telemetry import LATENCY_FIELDS, latency_summary
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-TIMING_FIELDS = (
-    "stt_ms",
-    "llm_ttft_ms",
-    "llm_total_ms",
-    "tts_first_audio_ms",
-    "renderer_first_frame_ms",
-    "e2e_first_frame_ms",
-    "e2e_turn_ms",
-)
+TIMING_FIELDS = (*LATENCY_FIELDS, "llm_total_ms", "e2e_first_frame_ms")
 ROW_FIELDS = (
     "created_at",
     "seq_num",
@@ -45,7 +38,6 @@ ROW_FIELDS = (
     "llm_cache_cause",
     "vision_attached",
 )
-PERCENTILES = (50, 90)
 
 
 def _git_commit() -> str:
@@ -62,24 +54,8 @@ def _git_commit() -> str:
         return "unknown"
 
 
-def _percentile(sorted_vals: list[float], pct: int) -> float:
-    if len(sorted_vals) == 1:
-        return sorted_vals[0]
-    cut = statistics.quantiles(sorted_vals, n=100, method="inclusive")
-    return cut[pct - 1]
-
-
 def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {"turns": len(rows)}
-    for field in TIMING_FIELDS:
-        vals = sorted(float(r[field]) for r in rows if r.get(field) is not None)
-        if not vals:
-            continue
-        out[field] = {
-            "n": len(vals),
-            "mean": round(statistics.fmean(vals), 1),
-            **{f"p{p}": round(_percentile(vals, p), 1) for p in PERCENTILES},
-        }
+    out: dict[str, Any] = {"turns": len(rows), **latency_summary(rows, TIMING_FIELDS)}
     out["llm_cache_outcome"] = dict(Counter(str(r.get("llm_cache_outcome")) for r in rows))
     return out
 

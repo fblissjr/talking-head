@@ -52,6 +52,14 @@ Re-run the built-in auto-tuner and stack doctor (optional — Layer 1 also adapt
 .venv/bin/talking-head-check --config talking-head.toml --probe-tts
 ```
 
+Measure a running call end to end (docs/FOUNDATION_PLAN.md, section M). Build the utterance set
+once with heylook's TTS, then replay it; each run writes a dated file to `bench/results/`:
+
+```bash
+.venv/bin/talking-head-bench --config talking-head.toml --synthesize
+.venv/bin/talking-head-bench --config talking-head.toml --repeat 3 --barge-in --label baseline
+```
+
 ### Offline / Zero-GPU Mock Mode
 
 Test the entire UI, WebSocket framing, barge-in abort, and X-Ray latency waterfall with no Mac or GPU:

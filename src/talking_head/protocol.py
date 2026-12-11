@@ -156,6 +156,19 @@ class TurnMetrics(BaseModel):
     renderer_vram_mb: float | None = None
     e2e_first_frame_ms: float | None = None
     e2e_turn_ms: float | None = None
+    # Silence the end-of-turn detector waited before it ended the caller's turn, in audio time.
+    # It happens before `started_at_ms`, so it is not part of the other timings.
+    vad_endpoint_ms: float | None = None
+    # When the first spoken frame left the orchestrator for the browser (WebRTC: handed to the
+    # video track; WS-PTS: sent), and when the last speech audio was sent (WebRTC only).
+    delivery_first_frame_ms: float | None = None
+    delivery_playback_end_ms: float | None = None
+    # Reported by the browser. WS-PTS: when the first spoken frame was shown and when the
+    # reply's audio ended. WebRTC: the receiver's average jitter-buffer delay over the turn.
+    client_first_frame_ms: float | None = None
+    client_playback_end_ms: float | None = None
+    client_rtc_audio_jitter_ms: float | None = None
+    client_rtc_video_jitter_ms: float | None = None
     aborted: bool = False
     vision_attached: bool = False
     vision_media_tier: str | None = None

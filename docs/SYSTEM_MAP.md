@@ -87,7 +87,7 @@ The stages below run from "the caller stops speaking" to "the first frame reache
 | Stage | Code | Order | Hop | Measured by (`protocol.py::TurnMetrics`) |
 |---|---|---|---|---|
 | Mic in (WebRTC Opus, or WS `audio_pcm`) | `transport/webrtc.py` (`_consume_mic`), `app.py` (`process_mic_pcm16`) | continuous | LAN | nothing |
-| End-of-turn detection (Silero, then Smart Turn after the silence window) | `vad.py::TurnEndpointDetector.push_pcm16` | sequential gate | in process (on the event loop) | nothing |
+| End-of-turn detection (Silero, then Smart Turn after the silence window) | `vad.py::TurnEndpointDetector.push_pcm16` | sequential gate | in process (on the event loop) | `vad_endpoint_ms` (the trailing silence it waited, in audio time; before `_turn_t0`) |
 | Turn start: abort any dream, abort a busy turn, start `_run_turn` | `TurnManager.start_audio_turn` | sequential | LAN for aborts | nothing (before `_turn_t0`) |
 | Vision choice for this turn (camera on) | `DecisionsVisionObserver.inspect_turn` | sequential, before STT | in process, or LAN with the heylook embedder | `vision_media_tier`, `vision_attached` |
 | System prompt and memories | `prompts.py::build_system_prompt`, `app.py::_memories_for_turn` | sequential | in process (SQLite) | nothing |
@@ -99,7 +99,8 @@ The stages below run from "the caller stops speaking" to "the first frame reache
 | Text to speech, one clause at a time | `turn_manager.py` (`tts_and_render_worker`, `_tts_target`), `clients/tts.py::HTTPTTSClient.synthesize_stream` | pipelined with the LLM, serial across clauses | LAN | `tts_first_audio_ms`, `tts_voice_cache` |
 | Speed, pitch and effects | `audio_dsp.py::AudioDSPProcessor` (one graph per clause) | inline | in process | inside `tts_first_audio_ms` |
 | Audio to renderer, frames back | `clients/renderer_client.py`, `renderer/server.py::_handle_request`, `renderer/flashhead_backend.py::FlashHeadLiteBackend.render_audio_chunk` | overlapped; the first frame waits for one full FlashHead audio slice | loopback | `renderer_first_frame_ms`, `renderer_avg_frame_ms` |
-| Delivery (WebRTC encode, or WS-PTS) | `MediaSyncBridge.push_frame`, `AvatarVideoTrack.recv` | overlapped | LAN | nothing (`frame_stats` events only) |
+| Delivery (WebRTC encode, or WS-PTS) | `MediaSyncBridge.push_frame`, `AvatarVideoTrack.recv` | overlapped | LAN | `delivery_first_frame_ms` (WebRTC: pulled by the video track; WS-PTS: sent), `delivery_playback_end_ms` (WebRTC: last speech audio sent) |
+| Display and playback in the browser | `web/js/audio.js` (`pumpVideoQueue`), `web/js/turn_timing.js` | overlapped | LAN back (`client_turn_timing`) | WS-PTS: `client_first_frame_ms`, `client_playback_end_ms`; WebRTC: `client_rtc_audio_jitter_ms`, `client_rtc_video_jitter_ms` |
 | Barge-in | `TurnManager.abort_active_turn` | sequential chain | all three | `aborted` |
 
 What the metrics do and do not cover:
@@ -110,9 +111,17 @@ What the metrics do and do not cover:
 - `e2e_first_frame_ms` is stamped when the *orchestrator* receives the first spoken frame, not
   when the browser shows it. `e2e_turn_ms` ends when all audio is handed to the renderer, not
   when playback ends.
-- Nothing measures the end-of-turn wait, mic transport, or delivery to the browser.
-- `/api/telemetry/turns` (`db/repository.py::summarize_turns`) reports averages only, with no
-  percentiles.
+- The delivery and `client_*` fields can arrive after the turn is saved; they are written
+  to the stored row then (`TurnManager._set_turn_metric`, `Repository.update_turn_delivery`),
+  first value wins. Browser times are sent as offsets from its receipt of `turn_start` and
+  stored from `_turn_t0`; the one-way LAN delay between the two clocks is not included.
+- Nothing measures mic transport. On WebRTC the browser can't tell which video frame starts
+  a reply, so it reports jitter-buffer delay instead of display time.
+- `/api/telemetry/turns` (`db/repository.py::summarize_turns`), the export script and the
+  bench share `telemetry.py::latency_summary`: mean, p50 and p90 per field.
+- `talking-head-bench` (`bench.py`) replays recorded utterances into a live call over the
+  WS-PTS path and times the caller's wait from the end of their speech, plus barge-in. It
+  writes `bench/results/<date>-<commit>-bench-<label>.json`.
 
 ## What stays warm, and for how long
 

@@ -243,6 +243,8 @@ class VADEvent:
     duration_ms: float = 0.0
     smart_turn_prob: float | None = None
     vad_prob: float | None = None
+    # utterance_ready only: the trailing silence waited before ending the turn.
+    trailing_silence_ms: float | None = None
 
 
 def calibrate_noise_floor(pcm16: bytes, sample_rate: int = _SR) -> dict[str, float]:
@@ -558,6 +560,7 @@ class TurnEndpointDetector:
                 if should_finalize:
                     utterance = bytes(self._buffer)
                     duration_ms = self._speech_ms
+                    trailing_silence_ms = self._silence_ms
                     self.reset()
                     if duration_ms >= self._cfg.min_speech_ms:
                         events.append(
@@ -566,6 +569,7 @@ class TurnEndpointDetector:
                                 rms=round(rms, 5),
                                 pcm16=utterance,
                                 duration_ms=round(duration_ms, 1),
+                                trailing_silence_ms=round(trailing_silence_ms, 1),
                                 smart_turn_prob=(
                                     round(turn_prob, 3) if turn_prob is not None else None
                                 ),

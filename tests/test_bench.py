@@ -1,0 +1,185 @@
+"""talking-head-bench end to end against a mock orchestrator on a real port."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import socket
+import threading
+import time
+import wave
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import uvicorn
+
+from talking_head import bench
+from talking_head.config import AppConfig, OrchestratorConfig
+from talking_head.orchestrator.app import create_orchestrator_app
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _write_wav(path: Path, *, rate: int, lead_s: float, tone_s: float, tail_s: float) -> None:
+    t = np.arange(int(rate * tone_s)) / rate
+    tone = (np.sin(2 * np.pi * 220 * t) * 9000).astype("<i2")
+    pcm = np.concatenate(
+        [np.zeros(int(rate * lead_s), "<i2"), tone, np.zeros(int(rate * tail_s), "<i2")]
+    )
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(pcm.tobytes())
+
+
+def test_load_utterance_trims_and_resamples(tmp_path: Path) -> None:
+    path = tmp_path / "a.wav"
+    _write_wav(path, rate=24000, lead_s=0.3, tone_s=0.8, tail_s=0.5)
+    utt = bench.load_utterance(path)
+    # Trimmed to the tone, give or take one 20 ms window at each edge.
+    assert utt.speech_ms == pytest.approx(800.0, abs=40.0)
+    assert len(utt.pcm16) % 2 == 0
+
+
+@pytest.fixture
+def mock_server(tmp_path: Path) -> Any:
+    cfg = AppConfig(orchestrator=OrchestratorConfig(default_persona="dirk")).with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    port = _free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 30
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise AssertionError("mock server did not start")
+        time.sleep(0.05)
+    yield cfg, f"http://127.0.0.1:{port}"
+    server.should_exit = True
+    thread.join(timeout=10)
+
+
+def test_bench_replays_utterances_times_barge_in_and_writes_results(
+    tmp_path: Path, mock_server: Any, monkeypatch: Any
+) -> None:
+    cfg, url = mock_server
+
+    async def _no_versions(_cfg: AppConfig) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(bench, "_versions", _no_versions)
+    utt_dir = tmp_path / "utts"
+    utt_dir.mkdir()
+    _write_wav(utt_dir / "00.wav", rate=16000, lead_s=0.1, tone_s=0.8, tail_s=0.3)
+    _write_wav(utt_dir / "01.wav", rate=24000, lead_s=0.1, tone_s=0.6, tail_s=0.3)
+    args = argparse.Namespace(
+        config=None,
+        url=url,
+        utterances=str(utt_dir),
+        character=None,
+        profile_name="bench",
+        repeat=1,
+        barge_in=True,
+        barge_delay=0.3,
+        gap=0.3,
+        timeout=30.0,
+        label="test",
+        out_dir=str(tmp_path / "results"),
+    )
+    path = asyncio.run(bench.run_bench(args, cfg))
+    out = json.loads(path.read_text())
+
+    assert path.name.endswith("-bench-test.json")
+    turns = [t for t in out["trials"] if t["kind"] == "turn"]
+    assert [t["status"] for t in turns] == ["completed", "completed"]
+    for t in turns:
+        # The caller's wait runs from the end of their speech: the end-of-turn silence first.
+        assert t["speech_end_to_utterance_ready_ms"] >= 0
+        assert t["speech_end_to_first_frame_ms"] >= t["speech_end_to_turn_start_ms"]
+        assert t["vad_endpoint_ms"] is not None
+        assert t["delivery_first_frame_ms"] is not None
+    # Mock replies run for seconds, so each one is interrupted and stops.
+    barges = [t for t in out["trials"] if t["kind"] == "barge_in"]
+    assert [t["status"] for t in barges] == ["aborted", "aborted"]
+    assert all(t["barge_in_to_abort_ms"] > 0 for t in barges)
+    summary = out["summary"]["all_turns"]
+    assert summary["speech_end_to_first_frame_ms"]["n"] == 2
+    assert out["utterance_set"]["set_sha256"]
+    assert out["session_config"]["persona_id"] == "dirk"
+    assert "system_prompt" not in json.dumps(out["session_config"]).replace(
+        "system_prompt_sha256", ""
+    )
+
+
+def test_memories_are_quieted_before_each_repeat(mock_server: Any) -> None:
+    _cfg, url = mock_server
+
+    async def _run() -> tuple[int, list[Any]]:
+        import httpx
+
+        async with httpx.AsyncClient(base_url=url, timeout=30.0) as http:
+            profile_id = await bench._bench_profile(http, "bench")
+            resp = await http.post(
+                "/api/characters/dirk/memories",
+                json={"fact_text": "The caller likes kites.", "profile_id": profile_id},
+            )
+            resp.raise_for_status()
+            count = await bench._quiet_memories(http, "dirk", profile_id)
+            left = (
+                await http.get("/api/characters/dirk/memories", params={"profile_id": profile_id})
+            ).json()["memories"]
+            return count, left
+
+    count, left = asyncio.run(_run())
+    assert count == 1
+    assert left == [], "an active memory would change the next repeat's prompt"
+
+
+def test_barge_in_waits_for_the_abort_not_for_turn_complete() -> None:
+    """On a fast rig turn_complete arrives before the interruption; the abort comes later."""
+
+    class _Mic:
+        def play(self, _pcm: bytes) -> tuple[Any, Any]:
+            loop = asyncio.get_running_loop()
+            started, ended = loop.create_future(), loop.create_future()
+            now = time.perf_counter()
+            started.set_result(now)
+            ended.set_result(now)
+            return started, ended
+
+    async def _run() -> dict[str, Any]:
+        rx = bench.Receiver(ws=None)
+        utt = bench.Utterance("u", b"\x00\x00" * 160, "x")
+
+        async def _server() -> None:
+            await asyncio.sleep(0.05)
+            trace = bench.TurnTrace("t1", time.perf_counter())
+            rx.turns["t1"], rx.order = trace, ["t1"]
+            rx.new_turn.set()
+            trace.first_frame = time.perf_counter()
+            trace.audio_ms = 5000.0  # a long reply, still playing when interrupted
+            trace.first_frame_seen.set()
+            trace.complete = time.perf_counter()
+            trace.done.set()  # generation finished at once
+            await asyncio.sleep(1.2)  # the abort lands well after the interruption starts
+            trace.aborted = time.perf_counter()
+            trace.aborted_seen.set()
+
+        server = asyncio.create_task(_server())
+        row = await bench.run_barge_in(
+            _Mic(), rx, utt, utt, delay_s=0.1, timeout_s=0.5, gap_s=0.0  # type: ignore[arg-type]
+        )
+        await server
+        return row
+
+    row = asyncio.run(_run())
+    assert row["status"] == "aborted"
+    assert row["barge_in_to_abort_ms"] == pytest.approx(1100.0, abs=150.0)

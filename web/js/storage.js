@@ -7,6 +7,7 @@ const ALLOWLIST = new Set([
   "speaker_volume",
   "xray_open",
   "active_view",
+  "active_character",
 ]);
 
 const PREFIX = "talking_head.";

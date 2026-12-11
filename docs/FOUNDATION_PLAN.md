@@ -334,14 +334,19 @@ Each step is its own commit, and the full suite passes at every step. The settin
 fix live bugs and are pure Python, so they don't wait for the bench. The speed work and the
 renderer and `CallSession` moves do.
 
-1. **Test safety net:** the wait-with-timeout helper (T1); a test that the system prompt is
-   byte-identical across turns while settings are unchanged; and a baseline export of
-   recent `/api/telemetry/turns` rows (first-token time, cache outcome) to compare against.
-   No behaviour change.
-2. **Settings layers:** `call_settings.py` with unit tests, the turn manager reading
-   `ResolvedSettings`, and dumb mode as a layer with a voice part (B1, B2, B3, S2, S3).
-   Checked against the step 1 baseline: cache outcome and first-token time must not get
-   worse.
+1. **Test safety net** *(done)*: a per-test timeout through `pytest-timeout`
+   (`pyproject.toml`, `[tool.pytest.ini_options]` `timeout`) in place of a per-call helper (T1); a test that the system prompt is
+   byte-identical across turns while settings are unchanged
+   (`tests/test_prompt_prefix_stability.py`); and a baseline export of recorded turn
+   telemetry (`scripts/export_turn_telemetry.py`, first record
+   `bench/results/2026-12-11-7bc0cad-baseline.json`). No behaviour change.
+2. **Settings layers** *(done, except as noted)*: `call_settings.py` with unit tests
+   (`tests/test_call_settings.py`), and dumb mode as a call-wide mode with a voice part (B1,
+   B2, B3, B5, S2, S3). Remaining: the TurnManager still holds its own copies of the resolved
+   values, which `app.py::ws_session` hands over through `_apply_resolved`; taking a
+   `ResolvedSettings` object directly belongs with step 4.
+   To check against the step 1 baseline after real calls on this code: export again with
+   `--since` set to the deploy time and compare cache outcome and first-token time.
 2b. **Measurement:** the browser-side metrics, percentiles, the bench command and its first
    dated results file (section M). Everything below is gated on it. Then speed items 1 and 5.
 3. **Renderer:** `RenderConnection` and required face keys (S4, S5).

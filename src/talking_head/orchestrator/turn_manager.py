@@ -37,6 +37,8 @@ from talking_head.orchestrator.paralinguistic_voice import (
 )
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
 from talking_head.prompts import (
+    DUMB_VOICE_INSTRUCT,
+    DUMB_VOICE_PROSODY,
     PROACTIVE_PASS_TOKEN,
     MoodPrefixParser,
     build_avatar_portrait_label,
@@ -234,6 +236,9 @@ class TurnManager:
         )
         self.max_tokens = max_tokens
         self.temperature = temperature
+        # True when the caller set `temperature` during the call. Dumb mode raises a
+        # temperature that came from config or the character to its floor, never the caller's.
+        self.temperature_from_caller = False
         self.top_p = top_p
         self.top_k = top_k
         self.min_p = min_p
@@ -643,9 +648,13 @@ class TurnManager:
         supported, axes, lo, hi, cap = self._tts_prosody_policy(tts_model or self.tts_model)
         if not supported or not axes:
             return {}
+        standing = dict(self.tts_prosody)
+        if self.dumb_mode:
+            for axis, weight in DUMB_VOICE_PROSODY.items():
+                standing[axis] = standing.get(axis, 0.0) + weight
         return compose_tts_prosody(
             mood if self.supports_dynamic_emotion(tts_model) else None,
-            overrides=self.tts_prosody,
+            overrides=standing,
             allowed_axes=axes,
             weight_min=lo,
             weight_max=hi,
@@ -674,7 +683,10 @@ class TurnManager:
           delivery axis (`whisper`, `stern`, `sigh`) is strongly active (>= 0.5).
         - On neutral turns with only standing baseline prosody, keep `persona.tts_instruct` so
           accent and character voice direction remain intact.
-        Falls back to `compose_tts_instruct` when `tts_prosody` is unavailable.
+        - Dumb mode counts as an active mood: its prosody layer would be capped lower under
+          stacked style text, so the style text is blanked while it is on.
+        Falls back to `compose_tts_instruct` when `tts_prosody` is unavailable; there, dumb
+        mode appends `DUMB_VOICE_INSTRUCT` to the character's style text instead.
         """
         eff_prosody = self.effective_tts_prosody(tts_model, mood=mood)
         if eff_prosody:
@@ -684,9 +696,13 @@ class TurnManager:
             opposing_axis = any(
                 float(eff_prosody.get(ax, 0.0)) >= 0.5 for ax in ("whisper", "stern", "sigh")
             )
-            if active_mood or opposing_axis:
+            if active_mood or opposing_axis or self.dumb_mode:
                 return ""
         raw = (self.persona.tts_instruct or "").strip()
+        if self.dumb_mode and not self.supports_tts_prosody(tts_model):
+            # Only where prosody can't carry the dumb voice: on a prosody model the style text
+            # stays the character's own or blank, never rewritten (FOUNDATION_PLAN invariant 9).
+            raw = f"{raw.rstrip(' .')}. {DUMB_VOICE_INSTRUCT}" if raw else DUMB_VOICE_INSTRUCT
         max_chars = 512
         if self._tts_instruct_policy is not None:
             supported, max_chars = self._tts_instruct_policy(tts_model or self.tts_model)
@@ -1699,7 +1715,7 @@ class TurnManager:
             if self.dumb_mode:
                 if eff_temperature is UNSET or eff_temperature is None:
                     eff_temperature = 1.05
-                else:
+                elif not self.temperature_from_caller:
                     eff_temperature = max(1.05, float(eff_temperature))
 
             llm_req_id = f"th-{turn_id}-llm"

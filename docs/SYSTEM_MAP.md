@@ -48,7 +48,7 @@ use that mode.
 | Proactive turns | The character speaks unprompted when the scene changes; the model may answer with a pass token to stay silent | `TurnManager.start_proactive_vision_turn`, `prompts.py::build_proactive_cue` | none |
 | Avatar awareness | The character knows what its own portrait looks like ("mirror") | `/mirror`, `prompts.py::AVATAR_APPEARANCE_HEADER` | `workshop.js` |
 | Memories ("dreams") | After a conversation, or on request, the character keeps durable facts about this caller | `orchestrator/dreamer.py::MemoryDreamer`, `/api/characters/{id}/dream` | `workshop.js` |
-| Dumb AI mode | A comedy preset that makes any character clueless and gullible. Today it changes the LLM side only. | `prompts.py::DUMB_AI_MODE_RULES`; sampler changes in `TurnManager._run_turn` | `call.js`, `xray.js`, `workshop.js` |
+| Dumb AI mode | A call-wide comedy preset that makes any character clueless and gullible, in what it says and how it sounds | `prompts.py::DUMB_AI_MODE_RULES` and `DUMB_VOICE_PROSODY` / `DUMB_VOICE_INSTRUCT`; sampler changes in `TurnManager._run_turn`; voice layer in `TurnManager.effective_tts_prosody` and `effective_tts_instruct` | `call.js`, `xray.js`, `workshop.js` |
 | Banter | Two characters talk to each other for a few rounds while the caller watches | `banter_turn` handler and `_run_banter_relay` in `app.py::ws_session` | `call.js` |
 | Soundboard | Play a sound effect; the character can react to it | `soundboard_sfx` handler, `prompts.py::build_sfx_cue` | `web/js/soundboard.js` |
 | Clip recorder | Save a highlight clip of the call, entirely in the browser | none | `web/js/recorder.js` |
@@ -70,9 +70,12 @@ The database schema is in `db/migrations/*.sql`, applied in order by `db/databas
 - **Conversation:** `_start_new_conversation`, `_begin_conversation` and `_end_conversation`
   define the boundary. A different character or "New conversation" closes the session row,
   runs the memory pass for the character being left, and starts a fresh history and row.
-- **In-call changes:** they are kept in `session_overrides` (persona fields and the
-  `LIVE_OVERRIDE_KEYS` live controls) and survive reloads of the same character. Dumb mode
-  is still kept separately in `session_dumb_override` (see the foundation plan, issue B1).
+- **In-call changes:** `orchestrator/call_settings.py::resolve_call_settings` combines the
+  character as loaded (`session_state["base_load"]`), the call-wide modes (`CallModes`, dumb
+  mode) and the caller's tweaks (`CallOverrides`). Every change re-resolves from that base
+  (`_refresh_settings`). A switch clears the tweaks; a reload of the same character and "New
+  conversation" keep them; modes survive all three. The TurnManager still holds its own
+  copies of the resolved values (see the foundation plan, step 4).
 - **Shared registry:** `active_sessions` is a dict of dicts. REST endpoints use it to reach
   open calls (WebRTC attach, Workshop refresh, tune apply).
 

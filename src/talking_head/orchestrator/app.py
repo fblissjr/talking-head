@@ -13,7 +13,6 @@ import argparse
 import asyncio
 import base64
 import binascii
-import copy
 import hashlib
 import json
 import logging
@@ -114,6 +113,14 @@ from talking_head.prompts import (
     build_guided_seed_message,
     build_guided_synthesize_prompt,
     build_sfx_cue,
+)
+from talking_head.orchestrator.call_settings import (
+    LIVE_OVERRIDE_FIELDS,
+    CallModes,
+    CallOverrides,
+    ResolvedSettings,
+    resolve_call_settings,
+    settings_keys,
 )
 from talking_head.protocol import DEFAULT_PERSONAS, Persona
 from talking_head.vision_geometry import VisionGeometry, prepare_aligned_jpeg_b64
@@ -376,7 +383,6 @@ class WebRTCOfferRequest(BaseModel):
 
 # Live controls a caller can tweak mid-call; kept as session overrides like prompt and voice.
 # Each name is both the set_config key and the TurnManager attribute.
-LIVE_OVERRIDE_KEYS = ("temperature", "tts_prosody", "llm_steering", "dynamic_emotion_instruct")
 
 
 class LoadedCharacter(BaseModel):
@@ -4732,89 +4738,94 @@ def create_orchestrator_app(
         )
         session_vision_max_edge = config.orchestrator.vision_max_edge
         session_pause_classifier_during_speech = bool(config.vision.pause_classifier_during_speech)
-        session_dumb_override: bool | None = None
-        session_overrides: dict[str, Any] = {}
+        # In-call settings (orchestrator/call_settings.py): the caller's tweaks, the call-wide
+        # modes, and the character on the call as loaded, before any tweak. Every change
+        # re-resolves from that base, so no setting depends on the order of earlier changes.
+        call_overrides = CallOverrides()
+        call_modes = CallModes()
+        session_state["base_load"] = start_load
 
-        def _apply_persona_live_controls(
-            persona_obj: Any,
+        def _resolve_settings(load: LoadedCharacter, *, with_overrides: bool) -> ResolvedSettings:
+            return resolve_call_settings(
+                persona=load.persona,
+                tts_model=load.tts_model,
+                voice=load.voice,
+                overrides=call_overrides if with_overrides else None,
+                modes=call_modes,
+                llm_model=manager.model,
+                prosody_policy=_tts_prosody_policy,
+                steering_policy=_llm_steering_policy,
+                strict_caps=isinstance(llm, HeylookMessagesClient),
+                default_tts_model=config.tts.model or None,
+                default_temperature=config.heylook.temperature,
+                default_dynamic_emotion=bool(config.tts.dynamic_emotion_instruct),
+            )
+
+        def _apply_resolved(
+            res: ResolvedSettings,
             *,
             explicit_keys: Iterable[str] = (),
-            reset_dynamic_default: bool = False,
-        ) -> None:
+            persona: Literal["always", "if_changed"] = "always",
+        ) -> bool:
+            """Hand resolved settings to the TurnManager; True when the persona changed.
+
+            `explicit_keys` are settings the current message already set on the manager, which
+            the resolved values must not overwrite before they are recorded as overrides.
+            """
             keys = set(explicit_keys)
+            manager.tts_model = res.tts_model
+            manager.tts_voice = res.voice
+            persona_changed = res.persona != manager.persona
+            if persona == "always" or persona_changed:
+                manager.set_persona(res.persona)
+            if "dumb_mode" not in keys:
+                manager.dumb_mode = res.dumb_mode
             if "tts_prosody" not in keys:
-                raw_p = getattr(persona_obj, "tts_prosody", None)
-                if isinstance(raw_p, dict) and raw_p:
-                    _p_ok, p_axes, p_lo, p_hi, p_cap = _tts_prosody_policy(manager.tts_model)
-                    if isinstance(llm, HeylookMessagesClient) and (not _p_ok or not p_axes):
-                        manager.tts_prosody = {}
-                    else:
-                        manager.tts_prosody = sanitize_prosody_weights(
-                            raw_p,
-                            allowed_axes=p_axes if p_axes else None,
-                            weight_min=p_lo,
-                            weight_max=p_hi,
-                            max_axes=p_cap,
-                        )
-                else:
-                    manager.tts_prosody = {}
+                manager.tts_prosody = dict(res.tts_prosody)
             if "llm_steering" not in keys:
-                raw_s = getattr(persona_obj, "llm_steering", None)
-                if isinstance(raw_s, dict) and raw_s:
-                    _s_ok, s_axes, s_lo, s_hi = _llm_steering_policy(manager.model)
-                    if isinstance(llm, HeylookMessagesClient) and (not _s_ok or not s_axes):
-                        manager.llm_steering = {}
-                    else:
-                        manager.llm_steering = sanitize_steering_weights(
-                            raw_s,
-                            allowed_axes=s_axes if s_axes else None,
-                            weight_min=s_lo,
-                            weight_max=s_hi,
-                        )
-                else:
-                    manager.llm_steering = {}
+                manager.llm_steering = dict(res.llm_steering)
             if "temperature" not in keys:
-                raw_t = getattr(persona_obj, "llm_temperature", None)
-                if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(float(raw_t)):
-                    manager.temperature = round(max(0.0, min(2.0, float(raw_t))), 2)
-                else:
-                    manager.temperature = config.heylook.temperature
+                manager.temperature = res.temperature
+                manager.temperature_from_caller = res.temperature_from_caller
             if "dynamic_emotion_instruct" not in keys:
-                raw_dyn = getattr(persona_obj, "dynamic_emotion_instruct", None)
-                if isinstance(raw_dyn, bool):
-                    manager.dynamic_emotion_instruct = raw_dyn
-                elif reset_dynamic_default:
-                    manager.dynamic_emotion_instruct = bool(config.tts.dynamic_emotion_instruct)
+                manager.dynamic_emotion_instruct = res.dynamic_emotion_instruct
+            return persona_changed
 
-        _apply_persona_live_controls(default_persona)
+        # Persona fields that only shape the voice, not the LLM's system prompt.
+        voice_only_fields = {
+            "voice",
+            "voice_mode",
+            "voice_ref_text",
+            "tts_instruct",
+            "tts_overrides",
+            "tts_prosody",
+            "speech_speed",
+            "speech_pitch_semitones",
+            "voice_fx_preset",
+        }
 
-        def _apply_session_overrides_to_persona(
-            base_persona: Any,
-            *,
-            synced_tts: str | None,
-            synced_voice: str,
-        ) -> tuple[Any, str | None, str]:
-            eff_voice = (
-                str(session_overrides["tts_voice"])
-                if "tts_voice" in session_overrides
-                else synced_voice
+        def _prompt_inputs() -> tuple[Any, ...]:
+            return (
+                manager.persona.model_dump(exclude=voice_only_fields),
+                manager.dumb_mode,
+                manager.supports_dynamic_emotion(),
             )
-            eff_tts = (
-                str(session_overrides["tts_model"])
-                if "tts_model" in session_overrides
-                else synced_tts
+
+        def _refresh_settings(prompt_before: tuple[Any, ...]) -> None:
+            """Re-resolve the character on the call after the caller changed a setting.
+
+            `prompt_before` is `_prompt_inputs()` from before the change. Before the first
+            turn, a change to anything that shapes the system prompt restarts the prewarm, so
+            the first turn hits a cache warmed with the prompt it will send.
+            """
+            _apply_resolved(
+                _resolve_settings(session_state["base_load"], with_overrides=True),
+                persona="if_changed",
             )
-            updates: dict[str, Any] = {"voice": eff_voice}
-            for field_name in (
-                "system_prompt",
-                "tts_instruct",
-                "speech_speed",
-                "speech_pitch_semitones",
-                "voice_fx_preset",
-            ):
-                if field_name in session_overrides:
-                    updates[field_name] = session_overrides[field_name]
-            return base_persona.model_copy(update=updates), eff_tts, eff_voice
+            if not manager.history and _prompt_inputs() != prompt_before:
+                manager.schedule_system_prewarm()
+
+        _apply_resolved(_resolve_settings(start_load, with_overrides=True), persona="if_changed")
 
         def _session_config_fields() -> dict[str, Any]:
             prof_now: RuntimeProfile | None = runtime_state.get("profile")
@@ -4885,24 +4896,17 @@ def create_orchestrator_app(
             explicit_keys: Iterable[str] = (),
             temporary: bool = False,
         ) -> None:
-            """Synchronous half of `_apply_character`: everything except the portrait."""
-            persona, tts_model, voice = load.persona, load.tts_model, load.voice
-            if keep_overrides:
-                persona, tts_model, voice = _apply_session_overrides_to_persona(
-                    persona, synced_tts=tts_model, synced_voice=voice
-                )
-            if tts_model:
-                manager.tts_model = tts_model
-            manager.tts_voice = voice
-            manager.set_persona(persona)
-            keys = set(explicit_keys)
-            if "dumb_mode" not in keys:
-                manager.dumb_mode = bool(persona.dumb_mode or session_dumb_override)
-            _apply_persona_live_controls(persona, explicit_keys=keys, reset_dynamic_default=True)
-            if keep_overrides:
-                for live_key in LIVE_OVERRIDE_KEYS:
-                    if live_key in session_overrides and live_key not in keys:
-                        setattr(manager, live_key, copy.deepcopy(session_overrides[live_key]))
+            """Synchronous half of `_apply_character`: everything except the portrait.
+
+            `temporary` (banter) leaves the database row alone and does not make `load` the
+            base that later setting changes re-resolve from.
+            """
+            _apply_resolved(
+                _resolve_settings(load, with_overrides=keep_overrides),
+                explicit_keys=explicit_keys,
+            )
+            if not temporary:
+                session_state["base_load"] = load
             session_state["character_id"] = load.char_id
             session_state["character_version_id"] = load.version_id
             if not temporary:
@@ -5353,16 +5357,11 @@ def create_orchestrator_app(
                         raw_hp = blobs.read_bytes(str(host_portrait_sha))
                         if raw_hp is not None:
                             host_portrait_b64 = base64.b64encode(raw_hp).decode("ascii")
-                    # The host exactly as it is on the call now, session tweaks included, so
-                    # its rounds and the restore afterwards bring back the same character.
-                    host_snapshot = LoadedCharacter(
-                        char_id=str(host_id),
-                        version_id=host_ver_id,
-                        persona=manager.persona.model_copy(deep=True),
-                        tts_model=manager.tts_model,
-                        voice=manager.tts_voice or manager.persona.voice or "default",
-                        portrait_sha256=host_portrait_sha,
-                        portrait_b64=host_portrait_b64,
+                    # The host as saved, with the portrait it shows now. Its rounds and the
+                    # restore afterwards re-apply the caller's tweaks on top, like any reload.
+                    host_base: LoadedCharacter = session_state["base_load"]
+                    host_snapshot = host_base.model_copy(
+                        update={"portrait_sha256": host_portrait_sha, "portrait_b64": host_portrait_b64}
                     )
                     host_persona = host_snapshot.persona
                     partner_persona = partner_load.persona
@@ -5439,7 +5438,6 @@ def create_orchestrator_app(
                             # never leaves the session stuck on the banter guest character.
                             session_state["custom_portrait_b64"] = host_custom_portrait_b64
                             _set_character_state(host_snapshot, keep_overrides=True, temporary=True)
-                            manager.tts_model = host_snapshot.tts_model
                             restored: LoadedCharacter = host_snapshot
 
                             if not disconnected and not banter_cancelled:
@@ -5615,6 +5613,8 @@ def create_orchestrator_app(
                     await _start_new_conversation("reset")
 
                 elif mtype == "set_config":
+                    config_error = False
+                    prompt_before = _prompt_inputs()
                     try:
                         if "reset_samplers" in msg:
                             mode = msg["reset_samplers"]
@@ -5787,8 +5787,9 @@ def create_orchestrator_app(
                             repo.update_session(str(session_state["db_session_id"]), audio_env_preset=env_name)
                             logger.info("Updated audio_env=%s session=%s", env_name, session_id)
                         if "dumb_mode" in msg:
-                            session_dumb_override = bool(msg["dumb_mode"])
-                            manager.dumb_mode = session_dumb_override
+                            # Call-wide: it stays through character switches until changed.
+                            call_modes.dumb_mode = bool(msg["dumb_mode"])
+                            manager.dumb_mode = call_modes.dumb_mode
                         if "dynamic_emotion_instruct" in msg:
                             manager.dynamic_emotion_instruct = bool(msg["dynamic_emotion_instruct"])
                         char_lookup = msg.get("character_id") or msg.get("persona_id")
@@ -5801,7 +5802,7 @@ def create_orchestrator_app(
                                     # A different character starts a new conversation from its
                                     # own saved settings. Keeping the history let the new
                                     # character answer the old one's last question.
-                                    session_overrides.clear()
+                                    call_overrides.clear()
                                     session_state["custom_portrait_b64"] = None
                                     await _start_new_conversation(
                                         "character_switch",
@@ -5820,7 +5821,7 @@ def create_orchestrator_app(
                                         portrait="if_changed",
                                     )
                         if "system_prompt" in msg and isinstance(msg["system_prompt"], str):
-                            session_overrides["system_prompt"] = msg["system_prompt"]
+                            call_overrides.set("system_prompt", msg["system_prompt"])
                             updated = manager.persona.model_copy(
                                 update={"system_prompt": msg["system_prompt"]}
                             )
@@ -5828,7 +5829,7 @@ def create_orchestrator_app(
                         if "tts_instruct" in msg:
                             val = msg["tts_instruct"]
                             clean_inst = str(val).strip() if val is not None else ""
-                            session_overrides["tts_instruct"] = clean_inst
+                            call_overrides.set("tts_instruct", clean_inst)
                             updated = manager.persona.model_copy(
                                 update={"tts_instruct": clean_inst}
                             )
@@ -5838,24 +5839,25 @@ def create_orchestrator_app(
                             clean_v = str(val).strip() if val else ""
                             manager.tts_voice = clean_v or None
                             if clean_v:
-                                session_overrides["tts_voice"] = clean_v
+                                call_overrides.set("tts_voice", clean_v)
                             else:
-                                session_overrides.pop("tts_voice", None)
+                                # Back to the character's own voice, as checked when loaded.
+                                call_overrides.unset("tts_voice")
                         if "speech_speed" in msg:
                             val = _parse_opt_float(msg["speech_speed"], lo=0.75, hi=1.35)
                             if val is not None:
-                                session_overrides["speech_speed"] = val
+                                call_overrides.set("speech_speed", val)
                                 manager.set_persona(manager.persona.model_copy(update={"speech_speed": val}))
                         if "speech_pitch_semitones" in msg:
                             val = _parse_opt_float(msg["speech_pitch_semitones"], lo=-6.0, hi=6.0)
                             if val is not None:
-                                session_overrides["speech_pitch_semitones"] = val
+                                call_overrides.set("speech_pitch_semitones", val)
                                 manager.set_persona(
                                     manager.persona.model_copy(update={"speech_pitch_semitones": val})
                                 )
                         if "voice_fx_preset" in msg:
                             fx_val = str(msg["voice_fx_preset"] or "none").strip().lower()
-                            session_overrides["voice_fx_preset"] = fx_val
+                            call_overrides.set("voice_fx_preset", fx_val)
                             manager.set_persona(
                                 manager.persona.model_copy(update={"voice_fx_preset": fx_val})
                             )
@@ -5874,7 +5876,7 @@ def create_orchestrator_app(
                             else:
                                 new_tts = msg["tts_model"].strip()
                                 manager.tts_model = new_tts
-                                session_overrides["tts_model"] = new_tts
+                                call_overrides.set("tts_model", new_tts)
                                 repo.update_session(str(session_state["db_session_id"]), active_tts_model=new_tts)
                                 if (
                                     isinstance(llm, HeylookMessagesClient)
@@ -5916,8 +5918,10 @@ def create_orchestrator_app(
                                         and manager.tts_voice != "default"
                                         and manager.tts_voice not in tts_info.audio_voices
                                     ):
+                                        # The new model lacks this voice; keep the
+                                        # fallback for as long as the model override lasts.
                                         manager.tts_voice = "default"
-                                        session_overrides.pop("tts_voice", None)
+                                        call_overrides.set("tts_voice", "default")
                         if "portrait_b64" in msg and isinstance(msg["portrait_b64"], str) and msg["portrait_b64"].strip():
                             _cancel_reflex_revert()
                             raw_p, _ = _decode_data_url(msg["portrait_b64"])
@@ -6001,15 +6005,30 @@ def create_orchestrator_app(
                                             }
                                         )
                     except (TypeError, ValueError) as exc:
+                        config_error = True
                         await emit({"type": "error", "message": f"Invalid config value: {exc}"})
-                    # Remember live tweaks as session overrides (after any character switch in
-                    # the same message cleared the old ones), so reloading the same character
-                    # (Workshop save, banter) keeps them instead of resetting to saved values.
-                    tweaked = [k for k in LIVE_OVERRIDE_KEYS if k in msg]
-                    if msg.get("reset_samplers"):
-                        tweaked += ["temperature", "llm_steering"]
-                    for live_key in tweaked:
-                        session_overrides[live_key] = copy.deepcopy(getattr(manager, live_key))
+                    # Remember live tweaks as overrides (after any character switch in the same
+                    # message cleared the old ones), so reloading the same character (Workshop
+                    # save, banter) keeps them instead of resetting to saved values.
+                    # A message that failed validation records nothing: its values may not have
+                    # reached the manager, and the old value must not become a "choice".
+                    if not config_error:
+                        reset_keys = (
+                            ["temperature", "llm_steering"] if msg.get("reset_samplers") else []
+                        )
+                        for live_key in reset_keys:
+                            # A reset value is the caller's setting but not a number they picked,
+                            # so dumb mode's temperature floor still applies to it.
+                            call_overrides.set(live_key, getattr(manager, live_key), chosen=False)
+                        for live_key in LIVE_OVERRIDE_FIELDS:
+                            if live_key in msg:
+                                call_overrides.set(live_key, getattr(manager, live_key))
+                    # Re-resolve once from the base character so every rule (dumb mode, voice
+                    # fallback, prosody re-checked against the TTS model that will speak) holds
+                    # after any change, a switch in the same message included. During banter
+                    # the guest is speaking, and the host restore picks the changes up.
+                    if settings_keys(msg.keys()) and (banter_task is None or banter_task.done()):
+                        _refresh_settings(prompt_before)
                     await _emit_config_updated()
         except WebSocketDisconnect:
             pass

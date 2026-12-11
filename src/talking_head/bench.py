@@ -110,10 +110,15 @@ def trim_silence(pcm16: bytes) -> bytes:
 
 
 class Mic:
-    """A live mic: 20 ms frames in real time, silence unless an utterance is playing."""
+    """A live mic: 20 ms frames in real time, silence unless an utterance is playing.
 
-    def __init__(self, ws: Any) -> None:
+    With an echo gain, it also hears the avatar: each reply frame's audio is added back at that
+    gain, standing in for what open speakers leak into a real mic after echo cancellation."""
+
+    def __init__(self, ws: Any, *, echo_gain: float | None = None) -> None:
         self._ws = ws
+        self._echo_gain = echo_gain
+        self._echo = np.zeros(0, dtype=np.float32)
         self._pending: list[bytes] = []
         self._current: bytes = b""
         self._offset = 0
@@ -126,6 +131,28 @@ class Mic:
         self._started, self._ended = loop.create_future(), loop.create_future()
         self._pending.append(pcm16)
         return self._started, self._ended
+
+    def hear_avatar(self, pcm16_b64: str, sample_rate: int) -> None:
+        if self._echo_gain is None or not pcm16_b64:
+            return
+        pcm = base64.b64decode(pcm16_b64)
+        if sample_rate != SAMPLE_RATE:
+            pcm = resample_pcm16_mono(pcm, sample_rate, SAMPLE_RATE).astype("<i2").tobytes()
+        leak = np.frombuffer(pcm, dtype="<i2").astype(np.float32) * self._echo_gain
+        self._echo = np.concatenate([self._echo, leak])
+
+    def stop_hearing_avatar(self) -> None:
+        """The reply was aborted: like the browser dropping its queued audio, the leak stops."""
+        self._echo = np.zeros(0, dtype=np.float32)
+
+    def _mix_echo(self, chunk: bytes) -> bytes:
+        if self._echo_gain is None or len(self._echo) == 0:
+            return chunk
+        n = min(FRAME_SAMPLES, len(self._echo))
+        mixed = np.frombuffer(chunk, dtype="<i2").astype(np.float32)
+        mixed[:n] += self._echo[:n]
+        self._echo = self._echo[n:]
+        return np.clip(mixed, -32768, 32767).astype("<i2").tobytes()
 
     async def run(self) -> None:
         frame_bytes = FRAME_SAMPLES * 2
@@ -151,6 +178,7 @@ class Mic:
                 chunk = chunk.ljust(frame_bytes, b"\x00")
             else:
                 chunk = silence
+            chunk = self._mix_echo(chunk)
             await self._ws.send(
                 json.dumps({"type": "audio_pcm", "pcm16_b64": _b64(chunk), "sample_rate": SAMPLE_RATE})
             )
@@ -183,8 +211,9 @@ class TurnTrace:
 class Receiver:
     """Reads the session's messages and keeps per-turn traces."""
 
-    def __init__(self, ws: Any) -> None:
+    def __init__(self, ws: Any, mic: Mic | None = None) -> None:
         self._ws = ws
+        self._mic = mic
         self.turns: dict[str, TurnTrace] = {}
         self.order: list[str] = []
         self.utterance_ready_at: list[float] = []
@@ -204,6 +233,10 @@ class Receiver:
                 self.order.append(tid)
                 self.new_turn.set()
             elif kind == "frame" and not msg.get("is_idle"):
+                if self._mic is not None:
+                    self._mic.hear_avatar(
+                        str(msg.get("pcm16_b64") or ""), int(msg.get("sample_rate") or 24000)
+                    )
                 trace = self.turns.get(str(msg.get("turn_id")))
                 if trace is None:
                     continue
@@ -224,6 +257,8 @@ class Receiver:
                     trace.complete = now
                     trace.metrics = dict(msg.get("metrics") or {})
                 elif kind == "turn_aborted":
+                    if self._mic is not None:
+                        self._mic.stop_hearing_avatar()
                     if trace.aborted is None:
                         trace.aborted = now
                     trace.aborted_seen.set()
@@ -294,6 +329,10 @@ async def run_trial(
         **{k: trace.metrics.get(k) for k in SERVER_FIELDS},
     )
     await _settle(trace, gap_s)
+    # Nobody interrupted this reply: an abort, or a turn the bench didn't start, means the
+    # avatar's own voice (with --echo-db) was taken for the caller's.
+    row["self_interrupted"] = trace.aborted is not None
+    row["extra_turns"] = max(0, len(rx.order) - before - 1)
     return row
 
 
@@ -499,8 +538,8 @@ async def run_bench(args: argparse.Namespace, cfg: AppConfig | None = None) -> P
             async with httpx.AsyncClient(base_url=base, timeout=30.0) as http:
                 deactivated += await _quiet_memories(http, character_id, profile_id)
         ws, ready = await _open_session(ws_url, params)
-        rx = Receiver(ws)
-        mic = Mic(ws)
+        mic = Mic(ws, echo_gain=None if args.echo_db is None else 10 ** (args.echo_db / 20.0))
+        rx = Receiver(ws, mic)
         tasks = [asyncio.create_task(rx.run()), asyncio.create_task(mic.run())]
         try:
             await asyncio.sleep(args.gap)
@@ -539,6 +578,8 @@ async def run_bench(args: argparse.Namespace, cfg: AppConfig | None = None) -> P
         "later_turns": latency_summary(later, fields),
         "barge_in": latency_summary([r for r in rows if r["kind"] == "barge_in"], fields),
         "statuses": _count(r.get("status") for r in rows),
+        "self_interrupted": sum(1 for r in rows if r.get("self_interrupted")),
+        "extra_turns": sum(int(r.get("extra_turns") or 0) for r in rows),
         "llm_cache_outcome": _count(r.get("llm_cache_outcome") for r in turn_rows),
     }
     if args.repeat > 1:
@@ -563,6 +604,7 @@ async def run_bench(args: argparse.Namespace, cfg: AppConfig | None = None) -> P
         "repeat": args.repeat,
         "gap_s": args.gap,
         "barge_delay_s": args.barge_delay if args.barge_in else None,
+        "echo_db": args.echo_db,
         "utterance_set": {
             "dir": str(args.utterances),
             "files": [
@@ -595,10 +637,13 @@ def _count(values: Any) -> dict[str, int]:
 def _progress(row: dict[str, Any]) -> str:
     if row["kind"] == "barge_in":
         return f"barge_in {row['utterance']}: {row.get('status')} abort={row.get('barge_in_to_abort_ms')} ms"
+    flags = " SELF-INTERRUPTED" if row.get("self_interrupted") else ""
+    if row.get("extra_turns"):
+        flags += f" extra_turns={row['extra_turns']}"
     return (
         f"turn {row['utterance']}: {row.get('status')} "
         f"first_frame={row.get('speech_end_to_first_frame_ms')} ms "
-        f"cache={row.get('llm_cache_outcome')}"
+        f"cache={row.get('llm_cache_outcome')}{flags}"
     )
 
 
@@ -645,6 +690,12 @@ def main() -> None:
     parser.add_argument("--barge-in", action="store_true", help="Also time interrupting replies")
     parser.add_argument(
         "--barge-delay", type=float, default=1.0, help="Seconds after a reply's first frame to interrupt"
+    )
+    parser.add_argument(
+        "--echo-db",
+        type=float,
+        default=None,
+        help="Feed the avatar's audio back into the mic this many dB down (e.g. -20): speaker leak",
     )
     parser.add_argument("--gap", type=float, default=1.5, help="Seconds of silence between trials")
     parser.add_argument("--timeout", type=float, default=60.0, help="Seconds to wait for a turn")

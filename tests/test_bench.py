@@ -89,6 +89,7 @@ def test_bench_replays_utterances_times_barge_in_and_writes_results(
         repeat=1,
         barge_in=True,
         barge_delay=0.3,
+        echo_db=None,
         gap=0.3,
         timeout=30.0,
         label="test",
@@ -183,3 +184,29 @@ def test_barge_in_waits_for_the_abort_not_for_turn_complete() -> None:
     row = asyncio.run(_run())
     assert row["status"] == "aborted"
     assert row["barge_in_to_abort_ms"] == pytest.approx(1100.0, abs=150.0)
+
+
+def test_mic_echo_feeds_the_avatar_back_at_the_given_level() -> None:
+    import base64
+
+    import numpy as np
+
+    t = np.arange(480) / 24000.0  # one 20 ms frame of avatar audio at 24 kHz
+    tone = (np.sin(2 * np.pi * 220 * t) * 0.5 * 32767).astype("<i2").tobytes()
+    silence = bytes(bench.FRAME_SAMPLES * 2)
+
+    quiet = bench.Mic(None, echo_gain=10 ** (-20 / 20.0))
+    quiet.hear_avatar(base64.b64encode(tone).decode(), 24000)
+    mixed = np.frombuffer(quiet._mix_echo(silence), dtype="<i2").astype(np.float32) / 32768
+    out_rms = float(np.sqrt(np.mean(mixed**2)))
+    assert abs(20 * np.log10(out_rms / (0.5 / np.sqrt(2)))) - 20 < 1.5, "about 20 dB down"
+    assert quiet._mix_echo(silence) == silence, "the leak is used once"
+
+    aborted = bench.Mic(None, echo_gain=0.1)
+    aborted.hear_avatar(base64.b64encode(tone).decode(), 24000)
+    aborted.stop_hearing_avatar()
+    assert aborted._mix_echo(silence) == silence, "an aborted reply stops leaking"
+
+    off = bench.Mic(None)
+    off.hear_avatar(base64.b64encode(tone).decode(), 24000)
+    assert off._mix_echo(silence) == silence

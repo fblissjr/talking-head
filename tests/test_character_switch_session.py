@@ -197,3 +197,37 @@ def test_session_starts_as_the_character_the_browser_names(tmp_path: Path) -> No
         with client.websocket_connect("/ws/session?character_id=deleted-long-ago") as ws:
             ready = ws.receive_json()
             assert ready["persona"]["id"] == "dirk"
+
+
+def test_live_tweaks_survive_workshop_save_and_banter_but_not_a_switch(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/session") as ws:
+            ws.receive_json()
+            manager = _the_session(app)["manager"]
+            ws.send_json({"type": "set_config", "temperature": 0.33, "dynamic_emotion_instruct": True})
+            _drain_until(ws, "config_updated")
+            assert manager.temperature == 0.33
+
+            # A Workshop save of the character on the call reloads it and keeps the tweaks.
+            current = next(c for c in client.get("/api/characters").json()["characters"] if c["id"] == "dirk")
+            saved = client.patch(
+                "/api/characters/dirk",
+                json={"tagline": "Saved mid-call", "row_version": current["row_version"]},
+            )
+            assert saved.status_code == 200, saved.text
+            assert manager.persona.tagline == "Saved mid-call", "the save reached the call"
+            assert manager.temperature == 0.33
+            assert manager.dynamic_emotion_instruct is True
+
+            # Banter swaps the guest in and the host back; the host's tweaks come back with it.
+            ws.send_json({"type": "banter_turn", "partner_character_id": "teacher", "rounds": 1})
+            _drain_until(ws, "banter_complete")
+            _drain_until(ws, "config_updated")
+            assert manager.persona.id == "dirk"
+            assert manager.temperature == 0.33
+            assert manager.dynamic_emotion_instruct is True
+
+            # A different character starts from its own saved settings.
+            _switch(ws, "teacher")
+            assert manager.temperature != 0.33

@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import base64
 import binascii
+import copy
 import hashlib
 import json
 import logging
@@ -371,6 +372,11 @@ class WebRTCOfferRequest(BaseModel):
     session_id: str
     sdp: str
     type: str = "offer"
+
+
+# Live controls a caller can tweak mid-call; kept as session overrides like prompt and voice.
+# Each name is both the set_config key and the TurnManager attribute.
+LIVE_OVERRIDE_KEYS = ("temperature", "tts_prosody", "llm_steering", "dynamic_emotion_instruct")
 
 
 class LoadedCharacter(BaseModel):
@@ -4893,6 +4899,10 @@ def create_orchestrator_app(
             if "dumb_mode" not in keys:
                 manager.dumb_mode = bool(persona.dumb_mode or session_dumb_override)
             _apply_persona_live_controls(persona, explicit_keys=keys, reset_dynamic_default=True)
+            if keep_overrides:
+                for live_key in LIVE_OVERRIDE_KEYS:
+                    if live_key in session_overrides and live_key not in keys:
+                        setattr(manager, live_key, copy.deepcopy(session_overrides[live_key]))
             session_state["character_id"] = load.char_id
             session_state["character_version_id"] = load.version_id
             if not temporary:
@@ -5362,7 +5372,10 @@ def create_orchestrator_app(
                         role_label: str,
                         round_idx: int,
                     ) -> None:
-                        await _apply_character(load, temporary=True)
+                        # The host keeps the caller's session tweaks; the guest uses its own.
+                        await _apply_character(
+                            load, keep_overrides=role_label == "host", temporary=True
+                        )
                         await emit(
                             {
                                 "type": "banter_speaker",
@@ -5425,7 +5438,7 @@ def create_orchestrator_app(
                             # Restore in-memory host state synchronously first so a DB/TTS error
                             # never leaves the session stuck on the banter guest character.
                             session_state["custom_portrait_b64"] = host_custom_portrait_b64
-                            _set_character_state(host_snapshot, temporary=True)
+                            _set_character_state(host_snapshot, keep_overrides=True, temporary=True)
                             manager.tts_model = host_snapshot.tts_model
                             restored: LoadedCharacter = host_snapshot
 
@@ -5983,6 +5996,14 @@ def create_orchestrator_app(
                                         )
                     except (TypeError, ValueError) as exc:
                         await emit({"type": "error", "message": f"Invalid config value: {exc}"})
+                    # Remember live tweaks as session overrides (after any character switch in
+                    # the same message cleared the old ones), so reloading the same character
+                    # (Workshop save, banter) keeps them instead of resetting to saved values.
+                    tweaked = [k for k in LIVE_OVERRIDE_KEYS if k in msg]
+                    if msg.get("reset_samplers"):
+                        tweaked += ["temperature", "llm_steering"]
+                    for live_key in tweaked:
+                        session_overrides[live_key] = copy.deepcopy(getattr(manager, live_key))
                     await _emit_config_updated()
         except WebSocketDisconnect:
             pass

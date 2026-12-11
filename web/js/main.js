@@ -195,6 +195,9 @@ let latestCharacters = [];
 let activeCharacterSlug = "";
 let activePersona = null;
 let conversationHasTurns = false;
+// While a banter runs, the call's persona is the guest's on alternate rounds. Saving it as the
+// active character would make a reload mid-banter start as the guest.
+let banterActive = false;
 
 function handleUserInteraction() {
   userInteracted = true;
@@ -317,6 +320,7 @@ const wsClient = createWsClient({
       case "session_ready":
         sessionId = msg.session_id || null;
         activeCharacterSlug = msg.persona?.id || "";
+        banterActive = false;
         if (activeCharacterSlug) setStored("active_character", activeCharacterSlug);
         activePersona = msg.persona || null;
         conversationHasTurns = false;
@@ -376,7 +380,7 @@ const wsClient = createWsClient({
         const nextSlug = msg.persona?.id || activeCharacterSlug;
         const personaChanged = !!(msg.persona?.id && msg.persona.id !== activeCharacterSlug);
         activeCharacterSlug = nextSlug;
-        if (activeCharacterSlug) setStored("active_character", activeCharacterSlug);
+        if (activeCharacterSlug && !banterActive) setStored("active_character", activeCharacterSlug);
         if (msg.persona) activePersona = msg.persona;
         if (personaChanged) conversationHasTurns = false;
         xrayCtrl.applyConfigToControls(msg);
@@ -610,6 +614,7 @@ const wsClient = createWsClient({
         break;
 
       case "banter_speaker":
+        banterActive = true;
         activeCharacterSlug = msg.slug || msg.character_id || activeCharacterSlug;
         callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
         els.frameBadge.textContent = `${msg.name} · BANTER ${msg.round}/${msg.rounds}`;
@@ -617,6 +622,7 @@ const wsClient = createWsClient({
         break;
 
       case "banter_complete":
+        banterActive = false;
         activeCharacterSlug = msg.restored_persona || activeCharacterSlug;
         callCtrl.renderCastStrip(latestCharacters, activeCharacterSlug);
         xrayCtrl.logEvent("2-character banter complete; host restored");

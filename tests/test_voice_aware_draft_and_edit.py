@@ -239,8 +239,10 @@ def test_call_time_sync_persona_voice_falls_back_when_speaker_missing(
                     ready = ev
                     break
             assert ready is not None
-            assert ready["persona"]["voice"] == "vivian"
-            # Teacher's saved "vivian" isn't in ["alloy", "nova"] -> falls back to config.tts.voice ("alloy")
+            # Teacher's saved "vivian" isn't in ["alloy", "nova"] -> falls back to config.tts.voice ("alloy").
+            # The live persona carries the voice that plays, as after any switch, so clearing a
+            # manual voice override falls back to a speaker the TTS model actually offers.
+            assert ready["persona"]["voice"] == "alloy"
             assert ready["tts_voice"] == "alloy"
 
 

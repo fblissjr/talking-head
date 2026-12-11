@@ -114,7 +114,7 @@ from talking_head.prompts import (
     build_guided_synthesize_prompt,
     build_sfx_cue,
 )
-from talking_head.protocol import DEFAULT_PERSONAS
+from talking_head.protocol import DEFAULT_PERSONAS, Persona
 from talking_head.vision_geometry import VisionGeometry, prepare_aligned_jpeg_b64
 from talking_head.renderer.base import create_renderer_backend
 from talking_head.transport.webrtc import MediaSyncBridge, WebRTCManager
@@ -371,6 +371,19 @@ class WebRTCOfferRequest(BaseModel):
     session_id: str
     sdp: str
     type: str = "offer"
+
+
+class LoadedCharacter(BaseModel):
+    """Everything a call needs to show and voice one character, resolved in one place."""
+
+    # Characters table id, or the built-in persona key for a character not in the database.
+    char_id: str
+    version_id: str | None = None
+    persona: Persona
+    tts_model: str | None = None
+    voice: str = "default"
+    portrait_sha256: str | None = None
+    portrait_b64: str | None = None
 
 
 class TuneRequest(BaseModel):
@@ -1278,6 +1291,55 @@ def create_orchestrator_app(
                         logger.warning("Self-healing register_voice failed for %s: %s", safe_name, exc)
         return target_tts, voice_name
 
+    async def _load_character(key: str, *, model_id: str | None = None) -> LoadedCharacter | None:
+        """Resolve a character id, slug or built-in persona key into what a call needs.
+
+        Every path that puts a character on a call (session start, switching, a Workshop save,
+        banter) goes through here, so the voice, portrait, appearance summary and config-wide
+        overrides are worked out the same way everywhere.
+        """
+        key = str(key or "").strip()
+        if not key:
+            return None
+        char_row = repo.get_character(key)
+        persona = repo.to_persona(key) if char_row is not None else None
+        if persona is None:
+            if key not in DEFAULT_PERSONAS:
+                return None
+            char_row = None
+            persona = DEFAULT_PERSONAS[key].model_copy(deep=True)
+        if config.tts.instruct.strip():
+            # A configured instruct replaces every character's own cue, not only the first one's.
+            persona = persona.model_copy(update={"tts_instruct": config.tts.instruct.strip()})
+        tts_model, synced_voice = await _sync_persona_voice(persona)
+        voice = (
+            synced_voice
+            if (persona.voice_mode == "cloned_voice" or synced_voice != "default")
+            else (config.tts.voice or "default")
+        )
+        persona = persona.model_copy(update={"voice": voice})
+        portrait_sha: str | None = None
+        portrait_b64: str | None = None
+        if char_row is not None:
+            portrait_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
+            if portrait_sha:
+                raw_portrait = blobs.read_bytes(portrait_sha)
+                if raw_portrait is not None:
+                    portrait_b64 = base64.b64encode(raw_portrait).decode("ascii")
+            if not persona.appearance_summary and portrait_sha:
+                cached_app = _cached_mirror_summary(portrait_sha, model_id=model_id)
+                if cached_app:
+                    persona = persona.model_copy(update={"appearance_summary": cached_app})
+        return LoadedCharacter(
+            char_id=char_row["id"] if char_row is not None else key,
+            version_id=char_row["active_version_id"] if char_row is not None else None,
+            persona=persona,
+            tts_model=tts_model,
+            voice=voice,
+            portrait_sha256=portrait_sha,
+            portrait_b64=portrait_b64,
+        )
+
     def _tts_instruct_policy(tts_model_id: str | None) -> tuple[bool, int]:
         if config.tts.backend == "mock":
             return True, 512
@@ -1807,12 +1869,14 @@ def create_orchestrator_app(
         def _on_connected() -> None:
             if active_sessions.get(req.session_id) is sess:
                 manager.set_media_bridge(bridge)
-                repo.update_session(req.session_id, transport_mode="webrtc")
+                sess["session_state"]["transport_mode"] = "webrtc"
+                repo.update_session(sess["session_state"]["db_session_id"], transport_mode="webrtc")
 
         def _on_disconnected() -> None:
             if active_sessions.get(req.session_id) is sess:
                 manager.set_media_bridge(None)
-                repo.update_session(req.session_id, transport_mode="ws_pts")
+                sess["session_state"]["transport_mode"] = "ws_pts"
+                repo.update_session(sess["session_state"]["db_session_id"], transport_mode="ws_pts")
 
         answer = await webrtc.handle_offer(
             session_id=req.session_id,
@@ -4508,36 +4572,6 @@ def create_orchestrator_app(
         else:
             renderer = WebSocketRendererClient(config.renderer.ws_url)
 
-        # The browser names the character it last had (`?character_id=`), so a reload or
-        # reconnect starts as that character. Starting as the configured default and switching
-        # once the client caught up showed the default's portrait at the start of every call.
-        start_char_key = config.orchestrator.default_persona
-        requested_char = str(ws.query_params.get("character_id") or "").strip()
-        if requested_char and repo.to_persona(requested_char) is not None:
-            start_char_key = requested_char
-        initial_char = repo.get_character(start_char_key)
-        default_persona = (
-            repo.to_persona(start_char_key)
-            or DEFAULT_PERSONAS.get(
-                config.orchestrator.default_persona, DEFAULT_PERSONAS["teacher"]
-            ).model_copy(deep=True)
-        )
-        if config.tts.instruct.strip():
-            default_persona.tts_instruct = config.tts.instruct.strip()
-
-        init_sha = (
-            (initial_char.get("active_version") or {}).get("primary_portrait_sha256")
-            if initial_char is not None
-            else None
-        )
-        session_state: dict[str, Any] = {
-            "character_id": initial_char["id"] if initial_char else None,
-            "character_version_id": initial_char["active_version_id"] if initial_char else None,
-            "portrait_sha256": init_sha,
-            "custom_portrait_b64": None,
-            "audio_env": "speakers",
-        }
-
         if (
             isinstance(llm, HeylookMessagesClient)
             and config.tts.backend == "heylook_audio"
@@ -4548,34 +4582,42 @@ def create_orchestrator_app(
             except Exception:
                 pass
 
-        initial_portrait_b64: str | None = None
-        initial_tts_model: str | None = config.tts.model or None
-        initial_tts_voice: str | None = config.tts.voice or None
-        if initial_char is not None:
-            init_sha = (initial_char.get("active_version") or {}).get("primary_portrait_sha256")
-            if init_sha:
-                raw_init_p = blobs.read_bytes(init_sha)
-                if raw_init_p is not None:
-                    initial_portrait_b64 = base64.b64encode(raw_init_p).decode("ascii")
-            init_tts, init_voice = await _sync_persona_voice(default_persona)
-            if default_persona.voice_mode == "cloned_voice":
-                if init_tts:
-                    initial_tts_model = init_tts
-                initial_tts_voice = init_voice
-                default_persona = default_persona.model_copy(update={"voice": init_voice})
-            elif default_persona.voice and default_persona.voice != "default":
-                initial_tts_voice = init_voice
-            if not default_persona.appearance_summary and init_sha:
-                cached_app = _cached_mirror_summary(init_sha)
-                if cached_app:
-                    default_persona = default_persona.model_copy(
-                        update={"appearance_summary": cached_app}
-                    )
+        # The browser names the character it last had (`?character_id=`), so a reload or
+        # reconnect starts as that character. Starting as the configured default and switching
+        # once the client caught up showed the default's portrait at the start of every call.
+        start_load: LoadedCharacter | None = None
+        for start_key in (
+            str(ws.query_params.get("character_id") or ""),
+            config.orchestrator.default_persona,
+            "teacher",
+        ):
+            start_load = await _load_character(start_key)
+            if start_load is not None:
+                break
+        assert start_load is not None, "the built-in teacher persona always resolves"
+        default_persona = start_load.persona
 
+        session_state: dict[str, Any] = {
+            "character_id": start_load.char_id,
+            "character_version_id": start_load.version_id,
+            "portrait_sha256": start_load.portrait_sha256,
+            "custom_portrait_b64": None,
+            "audio_env": "speakers",
+            # The database session row for the current conversation. A new character or
+            # "New conversation" starts a new row; `session_id` stays the connection's id.
+            "db_session_id": session_id,
+            "transport_mode": "ws_pts",
+        }
+        initial_portrait_b64 = start_load.portrait_b64
+        initial_tts_model: str | None = start_load.tts_model or config.tts.model or None
+        initial_tts_voice: str | None = start_load.voice
+        # Counted per conversation (database session row), not per connection.
         session_completed_turns = 0
+        session_recorded_turns = 0
 
         async def _persist_turn(record: dict[str, Any]) -> None:
-            nonlocal session_completed_turns
+            nonlocal session_completed_turns, session_recorded_turns
+            session_recorded_turns += 1
             if record.get("status") == "completed" and record.get("trigger_kind") in (
                 "voice",
                 "text",
@@ -4597,7 +4639,7 @@ def create_orchestrator_app(
                     logger.debug("Skipping non-image vision snapshot persistence: %s", exc)
             repo.record_turn(
                 turn_id=record["turn_id"],
-                session_id=session_id,
+                session_id=str(session_state["db_session_id"]),
                 seq_num=record["seq_num"],
                 character_version_id=session_state.get("character_version_id"),
                 trigger_kind=record["trigger_kind"],
@@ -4823,67 +4865,155 @@ def create_orchestrator_app(
         async def _emit_config_updated() -> None:
             await emit({"type": "config_updated", **_session_config_fields()})
 
+        async def _show_portrait(
+            persona_id: str, portrait_b64: str | None, portrait_sha: str | None
+        ) -> None:
+            await renderer.configure(persona_id=persona_id, portrait_b64=portrait_b64)
+            manager.set_avatar_portrait(portrait_b64)
+            session_state["portrait_sha256"] = portrait_sha
+
+        def _set_character_state(
+            load: LoadedCharacter,
+            *,
+            keep_overrides: bool = False,
+            explicit_keys: Iterable[str] = (),
+            temporary: bool = False,
+        ) -> None:
+            """Synchronous half of `_apply_character`: everything except the portrait."""
+            persona, tts_model, voice = load.persona, load.tts_model, load.voice
+            if keep_overrides:
+                persona, tts_model, voice = _apply_session_overrides_to_persona(
+                    persona, synced_tts=tts_model, synced_voice=voice
+                )
+            if tts_model:
+                manager.tts_model = tts_model
+            manager.tts_voice = voice
+            manager.set_persona(persona)
+            keys = set(explicit_keys)
+            if "dumb_mode" not in keys:
+                manager.dumb_mode = bool(persona.dumb_mode or session_dumb_override)
+            _apply_persona_live_controls(persona, explicit_keys=keys, reset_dynamic_default=True)
+            session_state["character_id"] = load.char_id
+            session_state["character_version_id"] = load.version_id
+            if not temporary:
+                repo.update_session(
+                    str(session_state["db_session_id"]),
+                    character_id=load.char_id,
+                    character_version_id=load.version_id,
+                    active_tts_model=manager.tts_model or "",
+                )
+
+        async def _apply_character(
+            load: LoadedCharacter,
+            *,
+            keep_overrides: bool = False,
+            explicit_keys: Iterable[str] = (),
+            portrait: Literal["always", "if_changed"] = "always",
+            temporary: bool = False,
+        ) -> None:
+            """Put a loaded character on this call: voice, persona, live controls and portrait.
+
+            `keep_overrides` re-applies the caller's session tweaks (a Workshop save of the
+            character already on the call). `explicit_keys` are settings the same message set
+            explicitly, which the character's saved values must not overwrite. `temporary`
+            (banter) leaves the database row and the prompt prewarm alone.
+            """
+            _set_character_state(
+                load,
+                keep_overrides=keep_overrides,
+                explicit_keys=explicit_keys,
+                temporary=temporary,
+            )
+            if portrait == "always" or (
+                not session_state.get("custom_portrait_b64")
+                and load.portrait_sha256 != session_state.get("portrait_sha256")
+            ):
+                await _show_portrait(manager.persona.id, load.portrait_b64, load.portrait_sha256)
+            if not temporary and not manager.history:
+                manager.schedule_system_prewarm()
+
+        def _dream_on_conversation_end() -> None:
+            """Extract memories for the character of the conversation that just ended."""
+            if (
+                runtime_state.get("shutting_down")
+                or not config.orchestrator.auto_dream_on_close
+                or session_completed_turns <= 0
+                or not session_state.get("character_id")
+                or config.heylook.backend == "mock"
+            ):
+                return
+            dream_char_id = str(session_state["character_id"])
+            dream_pid = str(profile["id"])
+
+            async def _bg_dream() -> None:
+                try:
+                    await dreamer.dream(
+                        dream_char_id,
+                        profile_id=dream_pid,
+                        job_type="session_close",
+                        skip_if_busy=True,
+                    )
+                except Exception as exc:
+                    logger.debug("Background session_close dream failed: %s", exc)
+
+            t = asyncio.create_task(_bg_dream())
+            dream_tasks.add(t)
+            t.add_done_callback(dream_tasks.discard)
+
+        def _end_conversation() -> None:
+            repo.end_session(str(session_state["db_session_id"]))
+            _dream_on_conversation_end()
+
+        def _begin_conversation() -> None:
+            nonlocal session_completed_turns, session_recorded_turns
+            new_id = uuid.uuid4().hex[:12]
+            repo.create_session(
+                session_id=new_id,
+                profile_id=str(profile["id"]),
+                character_id=session_state.get("character_id"),
+                character_version_id=session_state.get("character_version_id"),
+                audio_env_preset=str(session_state.get("audio_env") or "speakers"),
+                vision_mode=manager.vision_mode,
+                transport_mode=str(session_state.get("transport_mode") or "ws_pts"),
+                active_llm_model=manager.model or config.heylook.model or "",
+                active_tts_model=manager.tts_model or "",
+                active_renderer=config.renderer.backend,
+            )
+            session_state["db_session_id"] = new_id
+            session_completed_turns = 0
+            session_recorded_turns = 0
+
+        async def _start_new_conversation(
+            reason: str,
+            *,
+            next_character: LoadedCharacter | None = None,
+            explicit_keys: Iterable[str] = (),
+        ) -> None:
+            """End the current conversation and start a fresh one, optionally as another character.
+
+            The old conversation's database row is closed and its character gets its memory
+            pass, as at the end of a call; the LLM history is cleared so nothing carries over.
+            The connection (`session_id`, WebRTC) is untouched.
+            """
+            await manager.abort_active_turn(reason=reason)
+            manager.clear_history()
+            if session_recorded_turns > 0:
+                _end_conversation()
+                _begin_conversation()
+            if next_character is not None:
+                await _apply_character(next_character, explicit_keys=explicit_keys)
+            await emit({"type": "history_cleared", "reason": reason})
+
         async def _apply_character_refresh(char_id: str) -> bool:
+            """Re-apply the character on the call after a Workshop save, keeping the conversation."""
             if disconnected or session_state.get("character_id") != char_id:
                 return False
             if banter_task is not None and not banter_task.done():
                 return False
-            char_row = repo.get_character(char_id)
-            next_persona = repo.to_persona(char_id)
-            if char_row is None or next_persona is None:
+            load = await _load_character(char_id, model_id=manager.model)
+            if load is None:
                 return False
-
-            target_tts, target_voice = await _sync_persona_voice(next_persona)
-            eff_voice = (
-                target_voice
-                if (next_persona.voice_mode == "cloned_voice" or target_voice != "default")
-                else (config.tts.voice or "default")
-            )
-            next_persona, eff_tts, eff_voice = _apply_session_overrides_to_persona(
-                next_persona,
-                synced_tts=target_tts,
-                synced_voice=eff_voice,
-            )
-            if eff_tts:
-                manager.tts_model = eff_tts
-            manager.tts_voice = eff_voice
-            manager.set_persona(next_persona)
-            manager.dumb_mode = bool(next_persona.dumb_mode or session_dumb_override)
-            _apply_persona_live_controls(next_persona, reset_dynamic_default=True)
-            session_state["character_version_id"] = char_row["active_version_id"]
-            repo.update_session(
-                session_id,
-                character_id=char_row["id"],
-                character_version_id=char_row["active_version_id"],
-                active_tts_model=manager.tts_model or "",
-            )
-
-            new_p_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
-            if not next_persona.appearance_summary and new_p_sha:
-                cached_app = _cached_mirror_summary(new_p_sha, model_id=manager.model)
-                if cached_app:
-                    next_persona = next_persona.model_copy(
-                        update={"appearance_summary": cached_app}
-                    )
-                    manager.set_persona(next_persona)
-            if (
-                not session_state.get("custom_portrait_b64")
-                and new_p_sha != session_state.get("portrait_sha256")
-            ):
-                portrait_b64 = None
-                if new_p_sha:
-                    raw_p = blobs.read_bytes(new_p_sha)
-                    if raw_p is not None:
-                        portrait_b64 = base64.b64encode(raw_p).decode("ascii")
-                await renderer.configure(
-                    persona_id=manager.persona.id,
-                    portrait_b64=portrait_b64,
-                )
-                manager.set_avatar_portrait(portrait_b64)
-                session_state["portrait_sha256"] = new_p_sha
-            if not manager.history:
-                manager.schedule_system_prewarm()
-
+            await _apply_character(load, keep_overrides=True, portrait="if_changed")
             await _emit_config_updated()
             return True
 
@@ -5201,64 +5331,44 @@ def create_orchestrator_app(
                         continue
 
                     await _cancel_banter()
-                    host_char = repo.get_character(str(host_id)) if host_id else None
+                    partner_load = await _load_character(partner_char["id"], model_id=manager.model)
+                    if partner_load is None:
+                        await emit({"type": "error", "message": f"Banter partner not found: {partner_id}"})
+                        continue
                     host_ver_id = session_state.get("character_version_id")
                     host_portrait_sha = session_state.get("portrait_sha256")
                     host_custom_portrait_b64 = session_state.get("custom_portrait_b64")
-                    host_persona = manager.persona.model_copy(deep=True)
-                    host_tts_model = manager.tts_model
-                    host_tts_voice = manager.tts_voice
                     host_portrait_b64: str | None = host_custom_portrait_b64
-                    if host_portrait_b64 is None and host_char:
-                        hp_sha = (host_char.get("active_version") or {}).get("primary_portrait_sha256")
-                        if hp_sha:
-                            raw_hp = blobs.read_bytes(hp_sha)
-                            if raw_hp is not None:
-                                host_portrait_b64 = base64.b64encode(raw_hp).decode("ascii")
+                    if host_portrait_b64 is None and host_portrait_sha:
+                        raw_hp = blobs.read_bytes(str(host_portrait_sha))
+                        if raw_hp is not None:
+                            host_portrait_b64 = base64.b64encode(raw_hp).decode("ascii")
+                    # The host exactly as it is on the call now, session tweaks included, so
+                    # its rounds and the restore afterwards bring back the same character.
+                    host_snapshot = LoadedCharacter(
+                        char_id=str(host_id),
+                        version_id=host_ver_id,
+                        persona=manager.persona.model_copy(deep=True),
+                        tts_model=manager.tts_model,
+                        voice=manager.tts_voice or manager.persona.voice or "default",
+                        portrait_sha256=host_portrait_sha,
+                        portrait_b64=host_portrait_b64,
+                    )
+                    host_persona = host_snapshot.persona
+                    partner_persona = partner_load.persona
 
                     async def _activate_banter_speaker(
-                        char_row: dict[str, Any] | None,
-                        persona_obj: Any,
+                        load: LoadedCharacter,
                         role_label: str,
                         round_idx: int,
                     ) -> None:
-                        target_tts, target_voice = await _sync_persona_voice(persona_obj)
-                        eff_voice = (
-                            target_voice
-                            if (persona_obj.voice_mode == "cloned_voice" or target_voice != "default")
-                            else (config.tts.voice or "default")
-                        )
-                        if target_tts:
-                            manager.tts_model = target_tts
-                        manager.tts_voice = eff_voice
-                        eff_persona = persona_obj.model_copy(update={"voice": eff_voice})
-                        manager.set_persona(eff_persona)
-                        manager.dumb_mode = bool(eff_persona.dumb_mode or session_dumb_override)
-                        _apply_persona_live_controls(eff_persona, reset_dynamic_default=True)
-                        session_state["character_id"] = char_row["id"] if char_row else None
-                        session_state["character_version_id"] = (
-                            char_row["active_version_id"] if char_row else None
-                        )
-                        portrait_b64 = None
-                        p_sha: str | None = None
-                        if role_label == "host" and host_custom_portrait_b64:
-                            portrait_b64 = host_custom_portrait_b64
-                            p_sha = host_portrait_sha
-                        elif char_row:
-                            p_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
-                            if p_sha:
-                                raw_p = blobs.read_bytes(p_sha)
-                                if raw_p is not None:
-                                    portrait_b64 = base64.b64encode(raw_p).decode("ascii")
-                        session_state["portrait_sha256"] = p_sha
-                        await renderer.configure(persona_id=eff_persona.id, portrait_b64=portrait_b64)
-                        manager.set_avatar_portrait(portrait_b64)
+                        await _apply_character(load, temporary=True)
                         await emit(
                             {
                                 "type": "banter_speaker",
-                                "character_id": char_row["id"] if char_row else persona_obj.id,
-                                "slug": char_row["slug"] if char_row else persona_obj.id,
-                                "name": persona_obj.name,
+                                "character_id": load.char_id,
+                                "slug": load.persona.id,
+                                "name": load.persona.name,
                                 "role": role_label,
                                 "round": round_idx + 1,
                                 "rounds": rounds,
@@ -5281,7 +5391,7 @@ def create_orchestrator_app(
                         try:
                             for idx in range(rounds):
                                 if idx % 2 == 0:
-                                    await _activate_banter_speaker(partner_char, partner_persona, "partner", idx)
+                                    await _activate_banter_speaker(partner_load, "partner", idx)
                                     prev = manager.last_assistant_reply.strip()
                                     cue = build_banter_cue(
                                         other_name=host_persona.name,
@@ -5293,7 +5403,7 @@ def create_orchestrator_app(
                                         assistant_history_prefix=f"[{partner_persona.name}] ",
                                     )
                                 else:
-                                    await _activate_banter_speaker(host_char, host_persona, "host", idx)
+                                    await _activate_banter_speaker(host_snapshot, "host", idx)
                                     prev = manager.last_assistant_reply.strip()
                                     cue = build_banter_cue(
                                         other_name=partner_persona.name, previous_line=prev
@@ -5314,22 +5424,10 @@ def create_orchestrator_app(
                         finally:
                             # Restore in-memory host state synchronously first so a DB/TTS error
                             # never leaves the session stuck on the banter guest character.
-                            session_state["character_id"] = host_id
-                            session_state["character_version_id"] = host_ver_id
-                            session_state["portrait_sha256"] = host_portrait_sha
                             session_state["custom_portrait_b64"] = host_custom_portrait_b64
-                            manager.tts_model = host_tts_model
-                            manager.tts_voice = host_tts_voice
-                            manager.set_persona(host_persona)
-                            manager.dumb_mode = bool(host_persona.dumb_mode or session_dumb_override)
-                            _apply_persona_live_controls(
-                                host_persona,
-                                explicit_keys=session_overrides.keys(),
-                                reset_dynamic_default=True,
-                            )
-                            restored_persona = host_persona
-                            restored_portrait_b64 = host_portrait_b64
-                            restored_p_sha = host_portrait_sha
+                            _set_character_state(host_snapshot, temporary=True)
+                            manager.tts_model = host_snapshot.tts_model
+                            restored: LoadedCharacter = host_snapshot
 
                             if not disconnected and not banter_cancelled:
                                 try:
@@ -5344,53 +5442,11 @@ def create_orchestrator_app(
                                         refreshed_host is not None
                                         and refreshed_host["active_version_id"] != host_ver_id
                                     ):
-                                        refreshed_persona = repo.to_persona(str(host_id))
-                                        if refreshed_persona is not None:
-                                            r_tts, r_voice = await _sync_persona_voice(refreshed_persona)
-                                            r_eff_voice = (
-                                                r_voice
-                                                if (
-                                                    refreshed_persona.voice_mode == "cloned_voice"
-                                                    or r_voice != "default"
-                                                )
-                                                else (config.tts.voice or "default")
-                                            )
-                                            restored_persona, eff_tts, eff_voice = (
-                                                _apply_session_overrides_to_persona(
-                                                    refreshed_persona,
-                                                    synced_tts=r_tts,
-                                                    synced_voice=r_eff_voice,
-                                                )
-                                            )
-                                            if eff_tts:
-                                                manager.tts_model = eff_tts
-                                            manager.tts_voice = eff_voice
-                                            manager.set_persona(restored_persona)
-                                            manager.dumb_mode = bool(
-                                                restored_persona.dumb_mode or session_dumb_override
-                                            )
-                                            _apply_persona_live_controls(
-                                                restored_persona,
-                                                explicit_keys=session_overrides.keys(),
-                                                reset_dynamic_default=True,
-                                            )
-                                            session_state["character_version_id"] = refreshed_host[
-                                                "active_version_id"
-                                            ]
-                                            if not host_custom_portrait_b64:
-                                                cand_sha = (
-                                                    refreshed_host.get("active_version") or {}
-                                                ).get("primary_portrait_sha256")
-                                                if cand_sha != host_portrait_sha:
-                                                    cand_b64 = None
-                                                    if cand_sha:
-                                                        raw_rp = blobs.read_bytes(cand_sha)
-                                                        if raw_rp is not None:
-                                                            cand_b64 = base64.b64encode(raw_rp).decode(
-                                                                "ascii"
-                                                            )
-                                                    restored_p_sha = cand_sha
-                                                    restored_portrait_b64 = cand_b64
+                                        # The host was saved in the Workshop during the banter.
+                                        fresh = await _load_character(str(host_id), model_id=manager.model)
+                                        if fresh is not None:
+                                            _set_character_state(fresh, keep_overrides=True)
+                                            restored = fresh
                                 except Exception as exc:
                                     logger.warning(
                                         "Failed to refresh edited host after banter char=%s: %s",
@@ -5400,12 +5456,14 @@ def create_orchestrator_app(
 
                             if not disconnected:
                                 try:
-                                    await renderer.configure(
-                                        persona_id=restored_persona.id,
-                                        portrait_b64=restored_portrait_b64,
-                                    )
-                                    manager.set_avatar_portrait(restored_portrait_b64)
-                                    session_state["portrait_sha256"] = restored_p_sha
+                                    if host_custom_portrait_b64:
+                                        await _show_portrait(
+                                            manager.persona.id, host_custom_portrait_b64, host_portrait_sha
+                                        )
+                                    else:
+                                        await _show_portrait(
+                                            manager.persona.id, restored.portrait_b64, restored.portrait_sha256
+                                        )
                                 except Exception as exc:
                                     logger.warning(
                                         "Failed to restore host renderer pose after banter: %s",
@@ -5415,7 +5473,7 @@ def create_orchestrator_app(
                                     {
                                         "type": "banter_complete",
                                         "restored_character_id": host_id,
-                                        "restored_persona": restored_persona.id,
+                                        "restored_persona": manager.persona.id,
                                     }
                                 )
                                 await _emit_config_updated()
@@ -5527,7 +5585,7 @@ def create_orchestrator_app(
                         if manager.vision_mode == "off":
                             manager.vision_mode = "smart_kv"
                     if vision_changed:
-                        repo.update_session(session_id, vision_mode=manager.vision_mode)
+                        repo.update_session(str(session_state["db_session_id"]), vision_mode=manager.vision_mode)
                         await _emit_config_updated()
                     await _cancel_banter()
                     await manager.start_show_and_tell_turn(
@@ -5541,9 +5599,7 @@ def create_orchestrator_app(
 
                 elif mtype == "reset_history":
                     await _cancel_banter()
-                    await manager.abort_active_turn(reason="reset")
-                    manager.clear_history()
-                    await emit({"type": "history_cleared"})
+                    await _start_new_conversation("reset")
 
                 elif mtype == "set_config":
                     try:
@@ -5658,7 +5714,7 @@ def create_orchestrator_app(
                             manager.vision_mode = req_vm
                             if "vision_enabled" not in msg:
                                 manager.vision_enabled = req_vm != "off"
-                            repo.update_session(session_id, vision_mode=req_vm)
+                            repo.update_session(str(session_state["db_session_id"]), vision_mode=req_vm)
                         if "vision_enabled" in msg:
                             manager.vision_enabled = bool(msg["vision_enabled"])
                             if manager.vision_enabled and manager.vision_mode == "off":
@@ -5668,7 +5724,7 @@ def create_orchestrator_app(
                             if not manager.vision_enabled:
                                 vad.set_pause_scale(1.0)
                             repo.update_session(
-                                session_id,
+                                str(session_state["db_session_id"]),
                                 vision_mode=manager.vision_mode,
                             )
                         if "avatar_awareness_mode" in msg:
@@ -5715,7 +5771,7 @@ def create_orchestrator_app(
                                     setattr(vad_cfg, k, getattr(config.vad, k))
                                 else:
                                     setattr(vad_cfg, k, v)
-                            repo.update_session(session_id, audio_env_preset=env_name)
+                            repo.update_session(str(session_state["db_session_id"]), audio_env_preset=env_name)
                             logger.info("Updated audio_env=%s session=%s", env_name, session_id)
                         if "dumb_mode" in msg:
                             session_dumb_override = bool(msg["dumb_mode"])
@@ -5728,93 +5784,22 @@ def create_orchestrator_app(
                             await _cancel_banter()
                             session_overrides.clear()
                             session_state["custom_portrait_b64"] = None
-                            char_row = repo.get_character(str(char_lookup))
                             vision_observer.reset()
-                            next_char_id = (
-                                char_row["id"]
-                                if char_row is not None
-                                else (str(char_lookup) if str(char_lookup) in DEFAULT_PERSONAS else None)
-                            )
-                            if next_char_id is not None and next_char_id != session_state.get("character_id"):
-                                # A different character starts a new conversation. Keeping the
-                                # history let the new character answer the old one's last
-                                # question. Re-sending the current character (Workshop save,
-                                # "Call now") keeps the conversation.
-                                await manager.abort_active_turn(reason="character_switch")
-                                manager.clear_history()
-                                await emit({"type": "history_cleared", "reason": "character_switch"})
-                            if char_row is not None:
-                                next_persona = repo.to_persona(char_row["id"])
-                                if next_persona is not None:
-                                    target_tts, target_voice = await _sync_persona_voice(next_persona)
-                                    eff_voice = (
-                                        target_voice
-                                        if (
-                                            next_persona.voice_mode == "cloned_voice"
-                                            or target_voice != "default"
-                                        )
-                                        else (config.tts.voice or "default")
-                                    )
-                                    if target_tts:
-                                        manager.tts_model = target_tts
-                                    manager.tts_voice = eff_voice
-                                    next_persona = next_persona.model_copy(
-                                        update={"voice": eff_voice}
-                                    )
-                                    manager.set_persona(next_persona)
-                                    if "dumb_mode" not in msg:
-                                        manager.dumb_mode = bool(next_persona.dumb_mode or session_dumb_override)
-                                    _apply_persona_live_controls(
-                                        next_persona,
+                            next_load = await _load_character(str(char_lookup), model_id=manager.model)
+                            if next_load is not None:
+                                if next_load.char_id != session_state.get("character_id"):
+                                    # A different character starts a new conversation. Keeping
+                                    # the history let the new character answer the old one's
+                                    # last question.
+                                    await _start_new_conversation(
+                                        "character_switch",
+                                        next_character=next_load,
                                         explicit_keys=msg.keys(),
-                                        reset_dynamic_default=True,
                                     )
-                                    session_state["character_id"] = char_row["id"]
-                                    session_state["character_version_id"] = char_row["active_version_id"]
-                                    session_state["portrait_sha256"] = None
-                                    repo.update_session(
-                                        session_id,
-                                        character_id=char_row["id"],
-                                        character_version_id=char_row["active_version_id"],
-                                        active_tts_model=manager.tts_model or "",
-                                    )
-                                    p_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
-                                    if not manager.persona.appearance_summary and p_sha:
-                                        cached_app = _cached_mirror_summary(p_sha, model_id=manager.model)
-                                        if cached_app:
-                                            manager.set_persona(
-                                                manager.persona.model_copy(
-                                                    update={"appearance_summary": cached_app}
-                                                )
-                                            )
-                                    portrait_b64 = None
-                                    if p_sha:
-                                        raw_p = blobs.read_bytes(p_sha)
-                                        if raw_p is not None:
-                                            portrait_b64 = base64.b64encode(raw_p).decode("ascii")
-                                    await renderer.configure(
-                                        persona_id=manager.persona.id,
-                                        portrait_b64=portrait_b64,
-                                    )
-                                    manager.set_avatar_portrait(portrait_b64)
-                                    session_state["portrait_sha256"] = p_sha
-                                    manager.schedule_system_prewarm()
-                            elif str(char_lookup) in DEFAULT_PERSONAS:
-                                fallback_p = DEFAULT_PERSONAS[str(char_lookup)]
-                                session_state["character_id"] = fallback_p.id
-                                session_state["character_version_id"] = None
-                                session_state["portrait_sha256"] = None
-                                manager.set_persona(fallback_p)
-                                manager.set_avatar_portrait(None)
-                                if "dumb_mode" not in msg:
-                                    manager.dumb_mode = bool(fallback_p.dumb_mode or session_dumb_override)
-                                _apply_persona_live_controls(
-                                    fallback_p,
-                                    explicit_keys=msg.keys(),
-                                    reset_dynamic_default=True,
-                                )
-                                await renderer.configure(persona_id=manager.persona.id)
-                                manager.schedule_system_prewarm()
+                                else:
+                                    # Re-sending the current character (Workshop save, "Call
+                                    # now") reloads it and keeps the conversation.
+                                    await _apply_character(next_load, explicit_keys=msg.keys())
                         if "system_prompt" in msg and isinstance(msg["system_prompt"], str):
                             session_overrides["system_prompt"] = msg["system_prompt"]
                             updated = manager.persona.model_copy(
@@ -5871,7 +5856,7 @@ def create_orchestrator_app(
                                 new_tts = msg["tts_model"].strip()
                                 manager.tts_model = new_tts
                                 session_overrides["tts_model"] = new_tts
-                                repo.update_session(session_id, active_tts_model=new_tts)
+                                repo.update_session(str(session_state["db_session_id"]), active_tts_model=new_tts)
                                 if (
                                     isinstance(llm, HeylookMessagesClient)
                                     and config.tts.backend == "heylook_audio"
@@ -5936,7 +5921,7 @@ def create_orchestrator_app(
                             else:
                                 new_model = msg["model"].strip()
                                 manager.model = new_model
-                                repo.update_session(session_id, active_llm_model=new_model)
+                                repo.update_session(str(session_state["db_session_id"]), active_llm_model=new_model)
                                 if isinstance(llm, HeylookMessagesClient):
                                     await emit(
                                         {"type": "model_loading", "model": new_model, "kind": "llm"}
@@ -6016,31 +6001,7 @@ def create_orchestrator_app(
             await webrtc.close_session(session_id)
             await manager.abort_active_turn(reason="disconnect", notify=False)
             await renderer.aclose()
-            repo.end_session(session_id)
-            if (
-                not runtime_state.get("shutting_down")
-                and config.orchestrator.auto_dream_on_close
-                and session_completed_turns > 0
-                and session_state.get("character_id")
-                and config.heylook.backend != "mock"
-            ):
-                dream_char_id = str(session_state["character_id"])
-                dream_pid = str(profile["id"])
-
-                async def _bg_dream() -> None:
-                    try:
-                        await dreamer.dream(
-                            dream_char_id,
-                            profile_id=dream_pid,
-                            job_type="session_close",
-                            skip_if_busy=True,
-                        )
-                    except Exception as exc:
-                        logger.debug("Background session_close dream failed: %s", exc)
-
-                t = asyncio.create_task(_bg_dream())
-                dream_tasks.add(t)
-                t.add_done_callback(dream_tasks.discard)
+            _end_conversation()
 
     return app
 

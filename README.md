@@ -1,5 +1,7 @@
 # talking-head
 
+last updated: 2026-12-11
+
 An inspectable, low-latency, two-machine talking-head avatar pipeline that puts the entire **VAD -> STT -> LLM (+ optional Vision) -> Streaming TTS -> GPU Face Renderer** loop behind a live **"Behind the Curtain" X-Ray HUD**.
 
 Built to pair an **Apple Silicon Mac** running [`heylookitsanllm`](https://github.com/fblissjr/heylookitsanllm) (`v2.0.312+`, MLX LLM/VLM + isolated MLX STT/TTS worker) with a **Linux RTX 4090 CUDA box** for real-time face synthesis (**SoulX-FlashHead-1.3B Lite** or **MuseTalk 1.5**).
@@ -209,7 +211,14 @@ Measures what a live turn experiences against the running server: cold load, tim
 .venv/bin/pytest -q
 ```
 
-- [`docs/MASTER_ARCHITECTURE.md`](docs/MASTER_ARCHITECTURE.md) — Current Wave 1+ master architecture, SQLite3 WAL + blob schema, 4 plugin interfaces, `heylook` wire contract, Homelab SSO guidance, and Wave 2 roadmap.
+Current reference:
+
+- [`docs/SYSTEM_MAP.md`](docs/SYSTEM_MAP.md) — How it works today: topology, every feature and where its code lives, one turn end to end, and which docs below are stale.
+- [`docs/FOUNDATION_PLAN.md`](docs/FOUNDATION_PLAN.md) — Open issues, the target core design, latency invariants, and the order of work.
+- [`docs/MASTER_ARCHITECTURE.md`](docs/MASTER_ARCHITECTURE.md) — Partly current (schema, `heylook` wire contract, SSO). Its plugin-interface and roadmap sections are plans; see `SYSTEM_MAP.md`.
+
+Historical plans and design notes (kept for context, not maintained):
+
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Original two-machine latency budget, wire protocol overview, and 4090 renderer setup.
 - [`docs/NEXT_STEPS.md`](docs/NEXT_STEPS.md) — Status matrix and phased bring-up checklist.
 - [`docs/HEYLOOK_AUDIO_SPEC.md`](docs/HEYLOOK_AUDIO_SPEC.md) — Wire contract & subprocess isolation spec for native `/v1/audio/*` in `heylookitsanllm`.

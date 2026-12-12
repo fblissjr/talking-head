@@ -672,7 +672,7 @@ def create_orchestrator_app(
                     except asyncio.CancelledError:
                         return
                     except Exception as exc:
-                        logger.debug("Background live audio probe warm skipped: %s", exc)
+                        logger.warning("Background live audio probe warm failed: %s", exc)
 
             vision_warm_task = spawn(_warm_vision_bg(), name="vision-embedder-warm")
 

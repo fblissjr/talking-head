@@ -17,10 +17,11 @@ from talking_head.ingest import (
 )
 
 
-def test_phase1_and_audio_tower_flags_default_off() -> None:
+def test_phase1_and_audio_tower_flag_defaults() -> None:
     vcfg = VisionConfig()
     ocfg = OrchestratorConfig()
-    assert vcfg.embedding_enable_audio_tower is False
+    assert vcfg.embedding_enable_audio_tower is True
+    assert vcfg.live_audio_probes_enabled is True
     assert vcfg.workshop_semantic_ingest is False
     assert ocfg.memory_dedup_enabled is True
     assert ocfg.memory_dedup_supersede_enabled is False

@@ -222,10 +222,10 @@ class VisionConfig(BaseModel):
     # Cross-modal text probe prefix from config_sentence_transformers.json ("Retrieval-query" or "Classification").
     embedding_prompt_name: str = "Retrieval-query"
     embedding_dimensions: int = Field(default=768, ge=128, le=768)
-    # Load the gemma4_audio tower on local CUDA EmbeddingGemma 2 (off by default to keep 4090
-    # VRAM lean alongside FlashHead; FailoverEmbedder still routes live audio probes to heylook
-    # CoreAI ANE when available).
-    embedding_enable_audio_tower: bool = False
+    # Load the gemma4_audio tower on local CUDA EmbeddingGemma 2 (~582 MiB extra BF16 VRAM;
+    # ~70 ms audio embed vs ~200 ms on Mac ANE, completely hidden behind ANE STT).
+    # FailoverEmbedder still routes audio to heylook CoreAI ANE if disabled or VRAM-constrained.
+    embedding_enable_audio_tower: bool = True
     # Live Tier-1 audio affect probes (laughter, frustration, downcast, excited) overlapped with
     # STT via EmbeddingGemma 2 audio (non-evicting CoreAI ANE or local CUDA audio tower).
     live_audio_probes_enabled: bool = True
@@ -263,8 +263,9 @@ class VisionConfig(BaseModel):
     video_burst_max_frames: int = Field(default=4, ge=2, le=8)
     video_burst_max_tokens: int = Field(default=108, ge=32, le=512)
     video_burst_max_edge: int = Field(default=384, ge=128, le=1024)
-    # Minimum free CUDA VRAM (MiB) required before loading local embeddinggemma-2.
-    classifier_min_free_vram_mb: int = Field(default=1300, ge=256, le=32768)
+    # Minimum free CUDA VRAM (MiB) required before loading local embeddinggemma-2
+    # (~1.98 GiB BF16 with text + vision + audio towers; falls back to Mac ANE if lower).
+    classifier_min_free_vram_mb: int = Field(default=2200, ge=256, le=32768)
     # Bounded multi-turn camera/video history (excluding pinned system/Turn-0 avatar).
     # Retaining 2 media turns preserves KV prefixes across back-to-back camera turns on
     # heylook v2.0.346+ (prefix-scoped APC) and gives short-term visual comparison.
@@ -361,6 +362,7 @@ class AppConfig(BaseModel):
         copy.tts.backend = "mock"
         copy.renderer.backend = "mock"
         copy.vision.classifier_backend = "pixel_diff"
+        copy.vision.embedding_enable_audio_tower = False
         copy.vision.live_audio_probes_enabled = False
         copy.vision.speculative_warm_on_stt = False
         copy.orchestrator.sync_system_presets = False

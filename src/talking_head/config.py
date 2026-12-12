@@ -44,9 +44,12 @@ class OrchestratorConfig(BaseModel):
     # Run watermarked free-form Memory Dreaming when an idle session closes.
     auto_dream_on_close: bool = True
     # Semantic memory deduplication & superseding (EmbeddingGemma 2 cosine similarity).
-    # Ships disabled until thresholds are calibrated against real saved character_memories.
-    memory_dedup_enabled: bool = False
-    memory_dedup_skip_threshold: float = Field(default=0.90, ge=0.5, le=0.995)
+    # Skip-only dedup defaults to 0.95 (calibrated against real saved character_memories).
+    # Superseding stays separately gated off because similarity alone cannot separate
+    # same-category distinct facts ("loves pizza" vs "loves spaghetti") from updates.
+    memory_dedup_enabled: bool = True
+    memory_dedup_supersede_enabled: bool = False
+    memory_dedup_skip_threshold: float = Field(default=0.95, ge=0.5, le=0.995)
     memory_dedup_supersede_threshold: float = Field(default=0.85, ge=0.5, le=0.99)
     # Soft ceiling on characters spoken per reply. Generation stops at the first sentence end
     # past it, so a character cannot monologue however its prompt is written. 0 disables.

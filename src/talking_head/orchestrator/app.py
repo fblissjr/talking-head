@@ -676,6 +676,7 @@ def create_orchestrator_app(
         default_thinking_budget=int(config.heylook.thinking_budget_tokens or 0),
         embedder=shared_vision_embedder,
         semantic_dedup_enabled=config.orchestrator.memory_dedup_enabled,
+        dedup_supersede_enabled=config.orchestrator.memory_dedup_supersede_enabled,
         dedup_skip_threshold=config.orchestrator.memory_dedup_skip_threshold,
         dedup_supersede_threshold=config.orchestrator.memory_dedup_supersede_threshold,
     )

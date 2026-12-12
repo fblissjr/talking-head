@@ -22,7 +22,9 @@ def test_phase1_and_audio_tower_flags_default_off() -> None:
     ocfg = OrchestratorConfig()
     assert vcfg.embedding_enable_audio_tower is False
     assert vcfg.workshop_semantic_ingest is False
-    assert ocfg.memory_dedup_enabled is False
+    assert ocfg.memory_dedup_enabled is True
+    assert ocfg.memory_dedup_supersede_enabled is False
+    assert ocfg.memory_dedup_skip_threshold == 0.95
 
 
 class _DeterministicPortraitEmbedder:

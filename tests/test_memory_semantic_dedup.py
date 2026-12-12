@@ -221,6 +221,7 @@ def test_dreamer_semantic_dedup_skip_supersede_pin_guard_and_category_guard(tmp_
             is_busy_fn=lambda: False,
             embedder=embedder,
             semantic_dedup_enabled=True,
+            dedup_supersede_enabled=True,
             dedup_skip_threshold=0.90,
             dedup_supersede_threshold=0.85,
         )
@@ -281,5 +282,119 @@ def test_dreamer_semantic_dedup_falls_back_gracefully_on_embedder_error(tmp_path
         assert len(res["added"]) == 1
         assert res["added"][0]["fact_text"] == "Plays acoustic guitar"
         assert res["superseded"] == []
+    finally:
+        db.close()
+
+
+def test_dreamer_dedup_supersede_defaults_off(tmp_path: Path) -> None:
+    db = Database(tmp_path / "th.db")
+    try:
+        db.migrate()
+        repo = Repository(db, BlobStore(tmp_path / "blobs", db))
+        profile = repo.ensure_default_profile()
+        char = repo.create_character(name="SkipOnly", system_prompt="Be concise.")
+
+        m_pizza = repo.add_memory(
+            char["id"],
+            fact_text="The caller loves pizza.",
+            profile_id=profile["id"],
+            category="preference",
+        )
+        _seed_conversation(repo, char["id"], profile["id"])
+
+        # Stripped texts receive controlled cosines:
+        # pizza vs spaghetti = 0.88 (below 0.95 skip, above 0.85 supersede -> must NOT supersede!)
+        # pizza vs pizza_dup = 0.97 (above 0.95 skip -> MUST skip!)
+        vectors = {
+            "loves pizza.": [1.0, 0.0, 0.0, 0.0],
+            "loves spaghetti.": [0.88, 0.47497, 0.0, 0.0],
+            "really loves pizza.": [0.97, 0.24310, 0.0, 0.0],
+        }
+        embedder = _TableEmbedder(vectors)
+        reply = "\n".join(
+            [
+                '<memory category="preference">The caller loves spaghetti.</memory>',
+                '<memory category="preference">The caller really loves pizza.</memory>',
+            ]
+        )
+        dreamer = MemoryDreamer(
+            repo=repo,
+            llm=_ScriptedLLM(reply),  # type: ignore[arg-type]
+            model_getter=lambda: "mock-llm",
+            is_busy_fn=lambda: False,
+            embedder=embedder,
+            semantic_dedup_enabled=True,
+            # dedup_supersede_enabled defaults to False; skip defaults to 0.95
+        )
+        res = asyncio.run(dreamer.dream(char["id"], profile_id=profile["id"]))
+        assert [row["fact_text"] for row in res["added"]] == ["The caller loves spaghetti."]
+        assert res["skipped_duplicates"] == 1
+        assert res["superseded"] == []
+
+        active = repo.list_memories(char["id"], profile_id=profile["id"], active_only=True)
+        active_ids = {row["id"] for row in active}
+        assert m_pizza["id"] in active_ids
+        assert len(active_ids) == 2
+    finally:
+        db.close()
+
+
+def test_dreamer_strips_caller_prefix_for_embedding_only(tmp_path: Path) -> None:
+    db = Database(tmp_path / "th.db")
+    try:
+        db.migrate()
+        repo = Repository(db, BlobStore(tmp_path / "blobs", db))
+        profile = repo.ensure_default_profile()
+        char = repo.create_character(name="PrefixStrip", system_prompt="Be concise.")
+
+        repo.add_memory(
+            char["id"],
+            fact_text="The caller builds robots.",
+            profile_id=profile["id"],
+            category="fact",
+        )
+        _seed_conversation(repo, char["id"], profile["id"])
+
+        vectors = {
+            "builds robots.": [1.0, 0.0, 0.0, 0.0],
+            "enjoys hiking.": [0.0, 1.0, 0.0, 0.0],
+            "plays chess.": [0.0, 0.0, 1.0, 0.0],
+        }
+        embedder = _TableEmbedder(vectors)
+        reply = "\n".join(
+            [
+                '<memory category="preference">The caller enjoys hiking.</memory>',
+                '<memory category="fact">Caller plays chess.</memory>',
+            ]
+        )
+        dreamer = MemoryDreamer(
+            repo=repo,
+            llm=_ScriptedLLM(reply),  # type: ignore[arg-type]
+            model_getter=lambda: "mock-llm",
+            is_busy_fn=lambda: False,
+            embedder=embedder,
+            semantic_dedup_enabled=True,
+        )
+        res = asyncio.run(dreamer.dream(char["id"], profile_id=profile["id"]))
+
+        # Embedder only ever saw boilerplate-stripped strings
+        embedded_all = [t for batch, _ in embedder.calls for t in batch]
+        assert set(embedded_all) == {"builds robots.", "enjoys hiking.", "plays chess."}
+        assert all(not t.lower().startswith(("the caller ", "caller ")) for t in embedded_all)
+
+        # Stored facts in SQLite preserve original unstripped text verbatim
+        stored_facts = {
+            row["fact_text"]
+            for row in repo.list_memories(char["id"], profile_id=profile["id"], active_only=True)
+        }
+        assert stored_facts == {
+            "The caller builds robots.",
+            "The caller enjoys hiking.",
+            "Caller plays chess.",
+        }
+        assert [row["fact_text"] for row in res["added"]] == [
+            "The caller enjoys hiking.",
+            "Caller plays chess.",
+        ]
     finally:
         db.close()

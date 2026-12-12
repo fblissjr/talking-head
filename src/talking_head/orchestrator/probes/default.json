@@ -106,7 +106,7 @@
         "at_camera": {
           "label": "",
           "phrase": "looking at camera",
-          "min_confidence": 0.6
+          "min_confidence": 0.75
         }
       }
     }
@@ -140,8 +140,8 @@
         "a hand holding up a thumb in approval"
       ],
       "negative_prompts": [
-        "a person sitting normally without giving a thumbs up",
-        "a portrait with hands relaxed and no thumbs up gesture"
+        "a person sitting normally at a desk with hands down or resting out of frame",
+        "a portrait of a person talking casually with relaxed hands"
       ],
       "scale": 16.0,
       "bias": 0.0,
@@ -182,8 +182,8 @@
         "a cute pet animal next to a person"
       ],
       "negative_prompts": [
-        "a photo with no dog, cat, or animal visible",
-        "an indoor portrait with only a person and no pets"
+        "an indoor room or home office with only a person and furniture",
+        "a plain portrait of a person sitting alone at a desk"
       ],
       "scale": 16.0,
       "bias": 0.0,

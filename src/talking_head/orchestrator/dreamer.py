@@ -42,6 +42,14 @@ _BULLET_CAT_RE = re.compile(
     r"^\s*[-*]\s*\[([a-zA-Z_]+)\]\s*(.+?)\s*$"
 )
 _NORM_RE = re.compile(r"[^0-9a-zA-Z]+")
+_CALLER_PREFIX_RE = re.compile(r"^\s*(?:the\s+)?caller\s+", re.IGNORECASE)
+
+
+def _prepare_fact_for_embedding(text: str) -> str:
+    """Strip leading 'The caller '/'Caller ' boilerplate for embedding only (never stored text)."""
+    clean = str(text or "").strip()
+    stripped = _CALLER_PREFIX_RE.sub("", clean, count=1).strip()
+    return stripped or clean
 
 
 class DreamBusyError(RuntimeError):
@@ -112,7 +120,8 @@ class MemoryDreamer:
         max_unparseable_retries: int = MAX_UNPARSEABLE_DREAM_RETRIES,
         embedder: Any | None = None,
         semantic_dedup_enabled: bool = False,
-        dedup_skip_threshold: float = 0.90,
+        dedup_supersede_enabled: bool = False,
+        dedup_skip_threshold: float = 0.95,
         dedup_supersede_threshold: float = 0.85,
     ) -> None:
         self._repo = repo
@@ -125,6 +134,7 @@ class MemoryDreamer:
         self._max_unparseable_retries = max(1, int(max_unparseable_retries or 1))
         self._embedder = embedder
         self._semantic_dedup_enabled = bool(semantic_dedup_enabled)
+        self._dedup_supersede_enabled = bool(dedup_supersede_enabled)
         self._dedup_skip_threshold = float(dedup_skip_threshold)
         self._dedup_supersede_threshold = min(
             float(dedup_supersede_threshold), float(dedup_skip_threshold)
@@ -136,10 +146,11 @@ class MemoryDreamer:
     async def _embed_facts(self, texts: list[str]) -> tuple[EmbeddingSpace, np.ndarray]:
         """Embed short memory facts in one batch using the `similarity` task prompt."""
         assert self._embedder is not None
+        prepared = [_prepare_fact_for_embedding(t) for t in texts]
         try:
-            mat = await self._embedder.embed_texts(texts, task="similarity")
+            mat = await self._embedder.embed_texts(prepared, task="similarity")
         except TypeError:
-            mat = await self._embedder.embed_texts(texts)
+            mat = await self._embedder.embed_texts(prepared)
         mat = l2_normalize_rows(np.asarray(mat, dtype=np.float32))
         actual_dim = int(mat.shape[-1]) if mat.ndim == 2 and mat.shape[-1] else 768
         space_fn = getattr(self._embedder, "space_key", None)
@@ -505,7 +516,8 @@ class MemoryDreamer:
                         skipped_dups += 1
                         continue
                     if (
-                        best_mem is not None
+                        self._dedup_supersede_enabled
+                        and best_mem is not None
                         and best_sim >= self._dedup_supersede_threshold
                         and str(best_mem.get("category") or "fact") == category
                         and not bool(best_mem.get("pinned"))

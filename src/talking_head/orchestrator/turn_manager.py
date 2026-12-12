@@ -29,8 +29,7 @@ from talking_head.clients.tts import HTTPTTSClient, TTSClient, sanitize_prosody_
 from talking_head.interfaces import VisionDecision, VisionObserver
 from talking_head.orchestrator.decisions_vision import (
     DecisionsVisionObserver,
-    _DETAIL_DEIXIS_RE,
-    _MOTION_DEIXIS_RE,
+    DeixisDecision,
 )
 from talking_head.orchestrator.paralinguistic_voice import (
     ParalinguisticVoiceObserver,
@@ -635,6 +634,7 @@ class TurnManager:
         *,
         user_text: str = "",
         force_detail: bool = False,
+        deixis: DeixisDecision | None = None,
     ) -> VisionDecision:
         if isinstance(self.vision_observer, DecisionsVisionObserver):
             return await self.vision_observer.inspect_turn(
@@ -649,6 +649,7 @@ class TurnManager:
                 ambient_max_tokens=self.ambient_vision_max_tokens,
                 detail_max_tokens=self.detail_vision_max_tokens,
                 video_burst_fps=self.video_burst_fps,
+                deixis=deixis,
             )
         return await self.vision_observer.inspect_turn(
             latest_jpeg_b64=self._last_webcam_b64,
@@ -1528,23 +1529,46 @@ class TurnManager:
                     metrics.notes["merged_interrupted_utterance"] = True
                 if self._abort_reason is not None:
                     raise asyncio.CancelledError()
-                # If the caller used visual deixis ("look at this", "watch this") during speech,
-                # upgrade cues-only / ambient attachment to a detail still or motion video burst.
+                # If the caller used visual or motion deixis ("does my hair look messy?",
+                # "am I nodding?", "look at this") during speech, upgrade cues-only / ambient
+                # attachment to a detail still or motion video burst via EmbeddingGemma 2.
                 if (
                     user_text
                     and self.vision_enabled
                     and self.vision_mode != "off"
                     and self._last_webcam_b64
                     and isinstance(self.vision_observer, DecisionsVisionObserver)
-                    and vision_decision.media_tier in ("none", "cues_only", "still_ambient")
-                    and (_DETAIL_DEIXIS_RE.search(user_text) or _MOTION_DEIXIS_RE.search(user_text))
+                    and (
+                        vision_decision.media_tier in ("none", "cues_only", "still_ambient")
+                        or (
+                            vision_decision.media_tier == "still_detail"
+                            and self.allow_video_bursts
+                            and self.vision_geometry.supports_video
+                        )
+                    )
                 ):
-                    vision_decision = await self._inspect_vision_turn(user_text=user_text)
-                    image_b64 = vision_decision.attach_image_b64
-                    video_frames_b64 = list(vision_decision.attach_video_frames_b64 or [])
-                    video_fps = float(vision_decision.attach_video_fps or self.video_burst_fps)
-                    metrics.vision_attached = bool(image_b64 or video_frames_b64)
-                    metrics.vision_media_tier = vision_decision.media_tier
+                    deixis = await self.vision_observer.classify_deixis(user_text)
+                    if deixis.source == "semantic" or deixis.kind != "none":
+                        metrics.notes["deixis_probe"] = {
+                            "kind": deixis.kind,
+                            "source": deixis.source,
+                            "detail_margin": deixis.detail_margin,
+                            "motion_margin": deixis.motion_margin,
+                            "embed_ms": deixis.embed_ms,
+                        }
+                    should_upgrade = deixis.kind != "none" and (
+                        vision_decision.media_tier != "still_detail" or deixis.kind == "motion"
+                    )
+                    if should_upgrade:
+                        vision_decision = await self._inspect_vision_turn(
+                            user_text=user_text,
+                            deixis=deixis,
+                        )
+                        image_b64 = vision_decision.attach_image_b64
+                        video_frames_b64 = list(vision_decision.attach_video_frames_b64 or [])
+                        video_fps = float(vision_decision.attach_video_fps or self.video_burst_fps)
+                        metrics.vision_attached = bool(image_b64 or video_frames_b64)
+                        metrics.vision_media_tier = vision_decision.media_tier
                 stt_ev: dict[str, Any] = {
                     "type": "stt_result",
                     "turn_id": turn_id,

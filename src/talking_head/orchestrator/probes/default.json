@@ -10,7 +10,8 @@
     "choice cues. `label` is the short text for the camera pill ('' = no pill); `phrase`",
     "is what the LLM reads.",
     "binary: sigmoid(scale * (cos(positive) - cos(negative)) + bias), on/off hysteresis.",
-    "score: expected level over ordered anchors; shown in X-Ray only."
+    "score: expected level over ordered anchors; shown in X-Ray only.",
+    "deixis: contrastive text-to-text probes on user turns (calibrated on EmbeddingGemma 2) to escalate spoken/typed visual or motion requests to a detail still or video burst."
   ],
   "choices": [
     {
@@ -240,5 +241,31 @@
         ]
       ]
     }
-  ]
+  ],
+  "deixis": {
+    "detail_positive_prompts": [
+      "asking someone on this video call to look at me, my face, my clothes, my room, or an object I am showing on camera right now",
+      "holding something up to the webcam and asking what it is, what it says, what color it is, or how it looks",
+      "asking you to visually inspect my appearance, expression, outfit, lighting, background, or an item in my hand right now"
+    ],
+    "detail_negative_prompts": [
+      "ordinary voice conversation about general knowledge, coding, movies, food, plans, or news without asking to look at the webcam",
+      "figurative phrases like I see what you mean, look on the bright side, watch out for traffic, or talking about past events",
+      "asking a factual question, asking for a story or poem, or chatting about abstract topics with nothing shown on camera"
+    ],
+    "motion_positive_prompts": [
+      "asking you to watch me move live on camera right now: a physical trick, juggling, spinning, waving, nodding, pointing, posture, stretch, or dance move",
+      "performing a live physical action or hand motion in front of the webcam and asking if you see how I am moving or if my form is right",
+      "asking you to track my live movement, gesture, blinking, or physical motion as I do it right now"
+    ],
+    "motion_negative_prompts": [
+      "ordinary voice conversation, explaining science, coding, trivia, movies, news, or traffic warnings without live movement on camera",
+      "showing a still object or asking about static appearance like hair, outfit, glasses, lighting, color, or reading text on a label",
+      "talking about ideas, memories, stories, or general questions without asking anyone to watch physical motion right now"
+    ],
+    "detail_threshold": 0.031,
+    "motion_threshold": 0.015,
+    "motion_tie_margin": 0.03,
+    "min_words": 2
+  }
 }

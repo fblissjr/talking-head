@@ -120,12 +120,38 @@ class ScoreProbe:
 
 
 @dataclass(frozen=True)
+class DeixisProbe:
+    """Semantic visual/motion deixis probe over spoken or typed user turns."""
+
+    detail_positive_prompts: tuple[str, ...]
+    detail_negative_prompts: tuple[str, ...]
+    motion_positive_prompts: tuple[str, ...]
+    motion_negative_prompts: tuple[str, ...]
+    detail_threshold: float = 0.031
+    motion_threshold: float = 0.015
+    motion_tie_margin: float = 0.03
+    min_words: int = 2
+
+
+@dataclass(frozen=True)
+class DeixisDecision:
+    """Result of deciding whether a user turn asks for a detail still or motion video burst."""
+
+    kind: Literal["none", "detail", "motion"] = "none"
+    source: Literal["none", "semantic", "regex"] = "none"
+    detail_margin: float = 0.0
+    motion_margin: float = 0.0
+    embed_ms: float = 0.0
+
+
+@dataclass(frozen=True)
 class ProbeCatalog:
     """Complete set of Decisions probes embedded once at startup."""
 
     choices: tuple[ChoiceProbe, ...]
     binaries: tuple[BinaryProbe, ...]
     scores: tuple[ScoreProbe, ...]
+    deixis: DeixisProbe | None = None
 
 
 DEFAULT_PROBE_CATALOG_PATH = Path(__file__).with_name("probes") / "default.json"
@@ -190,7 +216,20 @@ def load_probe_catalog(path: str | Path | None = None) -> ProbeCatalog:
         unknown = set(cp.cues) - set(cp.options)
         if unknown:
             raise ValueError(f"probe {cp.name!r}: cues for unknown options {sorted(unknown)}")
-    return ProbeCatalog(choices=choices, binaries=binaries, scores=scores)
+    deixis: DeixisProbe | None = None
+    raw_deixis = raw.get("deixis")
+    if raw_deixis is not None:
+        deixis = DeixisProbe(
+            detail_positive_prompts=tuple(raw_deixis["detail_positive_prompts"]),
+            detail_negative_prompts=tuple(raw_deixis["detail_negative_prompts"]),
+            motion_positive_prompts=tuple(raw_deixis["motion_positive_prompts"]),
+            motion_negative_prompts=tuple(raw_deixis["motion_negative_prompts"]),
+            detail_threshold=float(raw_deixis.get("detail_threshold", 0.031)),
+            motion_threshold=float(raw_deixis.get("motion_threshold", 0.015)),
+            motion_tie_margin=float(raw_deixis.get("motion_tie_margin", 0.03)),
+            min_words=max(1, int(raw_deixis.get("min_words", 2))),
+        )
+    return ProbeCatalog(choices=choices, binaries=binaries, scores=scores, deixis=deixis)
 
 
 DEFAULT_TALKING_HEAD_PROBES = load_probe_catalog()
@@ -263,12 +302,14 @@ class VisualDecisionEngine:
                 dict[str, tuple[list[str], np.ndarray, float]],
                 dict[str, tuple[BinaryProbe, np.ndarray, np.ndarray]],
                 dict[str, tuple[np.ndarray, float]],
+                tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool] | None,
             ],
         ] = {}
         # Active normalized prototype vectors (for `_active_proto_backend`):
         self._choice_vecs: dict[str, tuple[list[str], np.ndarray, float]] = {}
         self._binary_vecs: dict[str, tuple[BinaryProbe, np.ndarray, np.ndarray]] = {}
         self._score_vecs: dict[str, tuple[np.ndarray, float]] = {}
+        self._deixis_vecs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool] | None = None
 
         # Temporal smoothing & hysteresis state (reset per session/persona):
         self._ema_choices: dict[str, dict[str, float]] = {}
@@ -287,6 +328,15 @@ class VisualDecisionEngine:
     @property
     def ready(self) -> bool:
         return self._ready and self._active_proto_backend == self.embedder.backend_name
+
+    @property
+    def deixis_ready(self) -> bool:
+        return (
+            self.ready
+            and self.catalog.deixis is not None
+            and self._deixis_vecs is not None
+            and not self._deixis_vecs[4]
+        )
 
     def reset_temporal_state(self) -> None:
         self._ema_choices.clear()
@@ -332,7 +382,7 @@ class VisualDecisionEngine:
         bundle = self._prototypes_by_backend.get(backend)
         if bundle is None:
             return False
-        self._choice_vecs, self._binary_vecs, self._score_vecs = bundle
+        self._choice_vecs, self._binary_vecs, self._score_vecs, self._deixis_vecs = bundle
         self._active_proto_backend = backend
         self._ready = True
         return True
@@ -377,6 +427,26 @@ class VisualDecisionEngine:
                     lvl_slices.append((s, len(all_texts)))
                 score_slices.append((sp, lvl_slices))
 
+            deixis_slices: tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]] | None = None
+            dp = self.catalog.deixis
+            if (
+                dp is not None
+                and dp.detail_positive_prompts
+                and dp.detail_negative_prompts
+                and dp.motion_positive_prompts
+                and dp.motion_negative_prompts
+            ):
+                s0 = len(all_texts)
+                all_texts.extend(dp.detail_positive_prompts)
+                s1 = len(all_texts)
+                all_texts.extend(dp.detail_negative_prompts)
+                s2 = len(all_texts)
+                all_texts.extend(dp.motion_positive_prompts)
+                s3 = len(all_texts)
+                all_texts.extend(dp.motion_negative_prompts)
+                s4 = len(all_texts)
+                deixis_slices = ((s0, s1), (s1, s2), (s2, s3), (s3, s4))
+
             matrix = await self.embedder.embed_texts(all_texts)
             matrix = _l2_normalize_rows(matrix)
             # Re-read backend_name AFTER embed_texts in case FailoverVisionEmbedder switched.
@@ -402,16 +472,68 @@ class VisualDecisionEngine:
                 vecs = [_l2_normalize_rows(np.mean(matrix[s:e], axis=0)) for s, e in lvl_slices]
                 score_vecs[sp.name] = (np.stack(vecs, axis=0), sp.temperature)
 
-            self._prototypes_by_backend[actual_backend] = (choice_vecs, binary_vecs, score_vecs)
+            deixis_vecs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool] | None = None
+            if deixis_slices is not None:
+                (dp_s, dp_e), (dn_s, dn_e), (mp_s, mp_e), (mn_s, mn_e) = deixis_slices
+                dp_mat = matrix[dp_s:dp_e]
+                dn_mat = matrix[dn_s:dn_e]
+                mp_mat = matrix[mp_s:mp_e]
+                mn_mat = matrix[mn_s:mn_e]
+                # Real models separate positive and negative deixis descriptions cleanly
+                # (~0.65-0.70 mean cosine); synthetic vision-only mocks collapse them to ~1.0.
+                detail_overlap = float(np.mean(dp_mat @ dn_mat.T))
+                motion_overlap = float(np.mean(mp_mat @ mn_mat.T))
+                degenerate = detail_overlap >= 0.985 or motion_overlap >= 0.985
+                deixis_vecs = (dp_mat, dn_mat, mp_mat, mn_mat, degenerate)
+
+            self._prototypes_by_backend[actual_backend] = (
+                choice_vecs,
+                binary_vecs,
+                score_vecs,
+                deixis_vecs,
+            )
             self._activate_prototype_bundle(actual_backend)
             logger.info(
-                "VisualDecisionEngine ready (%s, %d prompts across %d choices / %d binaries / %d scores)",
+                "VisualDecisionEngine ready (%s, %d prompts across %d choices / %d binaries / %d scores, deixis=%s)",
                 actual_backend,
                 len(all_texts),
                 len(self._choice_vecs),
                 len(self._binary_vecs),
                 len(self._score_vecs),
+                "semantic" if self.deixis_ready else "regex_fallback",
             )
+
+    def score_deixis_vector(
+        self,
+        text_vec: np.ndarray,
+        *,
+        embed_ms: float = 0.0,
+    ) -> DeixisDecision:
+        """Classify one L2-normalized utterance vector into detail / motion / none deixis."""
+        probe = self.catalog.deixis
+        if probe is None or self._deixis_vecs is None:
+            return DeixisDecision()
+        dp_mat, dn_mat, mp_mat, mn_mat, degenerate = self._deixis_vecs
+        if degenerate:
+            return DeixisDecision()
+        u = _l2_normalize_rows(text_vec)
+        detail_margin = float(np.mean(dp_mat @ u) - np.mean(dn_mat @ u))
+        motion_margin = float(np.mean(mp_mat @ u) - np.mean(mn_mat @ u))
+        if motion_margin >= probe.motion_threshold and motion_margin >= (
+            detail_margin - probe.motion_tie_margin
+        ):
+            kind: Literal["none", "detail", "motion"] = "motion"
+        elif detail_margin >= probe.detail_threshold or motion_margin >= probe.motion_threshold:
+            kind = "detail"
+        else:
+            kind = "none"
+        return DeixisDecision(
+            kind=kind,
+            source="semantic",
+            detail_margin=round(detail_margin, 4),
+            motion_margin=round(motion_margin, 4),
+            embed_ms=round(embed_ms, 1),
+        )
 
     def score_vector(
         self,
@@ -935,6 +1057,59 @@ class DecisionsVisionObserver:
             _align_failed(exc)
             return strip_data_url_prefix(jpeg_b64)
 
+    @staticmethod
+    def _regex_deixis(user_text: str) -> DeixisDecision:
+        text = (user_text or "").strip()
+        if not text:
+            return DeixisDecision()
+        if _MOTION_DEIXIS_RE.search(text):
+            return DeixisDecision(kind="motion", source="regex")
+        if _DETAIL_DEIXIS_RE.search(text):
+            return DeixisDecision(kind="detail", source="regex")
+        return DeixisDecision(kind="none", source="regex")
+
+    async def classify_deixis(
+        self,
+        user_text: str,
+        *,
+        now: float | None = None,
+    ) -> DeixisDecision:
+        """Classify whether spoken/typed `user_text` asks for a detail still or motion video burst.
+
+        Uses EmbeddingGemma 2 contrastive text probes when the Tier-1 embedder is active and
+        non-degenerate; falls back transparently to `_MOTION_DEIXIS_RE` / `_DETAIL_DEIXIS_RE`
+        when running in pixel-diff / mock mode or on a transient embedder error.
+        """
+        text = (user_text or "").strip()
+        if not text:
+            return DeixisDecision()
+        ts = time.monotonic() if now is None else now
+        if (
+            self._engine is None
+            or self._engine.catalog.deixis is None
+            or self._embedder_in_backoff(ts)
+        ):
+            return self._regex_deixis(text)
+        min_words = max(1, int(self._engine.catalog.deixis.min_words))
+        if len(text.split()) < min_words:
+            return self._regex_deixis(text)
+        try:
+            t0 = time.monotonic()
+            await self._engine.ensure_ready()
+            if not self._engine.deixis_ready:
+                return self._regex_deixis(text)
+            mat = await self._engine.embedder.embed_texts([text])
+            # Re-sync prototypes if FailoverEmbedder switched backend during embed_texts.
+            if not self._engine.ready:
+                await self._engine.ensure_ready()
+            if not self._engine.deixis_ready:
+                return self._regex_deixis(text)
+            embed_ms = (time.monotonic() - t0) * 1000.0
+            return self._engine.score_deixis_vector(mat[0], embed_ms=embed_ms)
+        except Exception as exc:
+            logger.debug("Semantic deixis probe failed; falling back to regex: %s", exc)
+            return self._regex_deixis(text)
+
     async def inspect_turn(
         self,
         *,
@@ -950,6 +1125,7 @@ class DecisionsVisionObserver:
         ambient_max_tokens: int = 128,
         detail_max_tokens: int = 260,
         video_burst_fps: float = 2.0,
+        deixis: DeixisDecision | None = None,
     ) -> VisionDecision:
         """Select Tier-1 cues-only, patch-aligned still, or zero-MP4 video burst for a turn."""
         norm_mode = "smart_kv" if mode == "smart" else mode
@@ -958,13 +1134,14 @@ class DecisionsVisionObserver:
 
         geom = geometry or VisionGeometry()
         ts = time.monotonic() if now is None else now
-        has_motion_deixis = bool(user_text and _MOTION_DEIXIS_RE.search(user_text))
-        has_detail_deixis = bool(user_text and _DETAIL_DEIXIS_RE.search(user_text))
         detail_src = detail_jpeg_b64 or latest_jpeg_b64 or ""
         ambient_src = latest_jpeg_b64 or detail_src
 
         # Fallback path when no Tier-1 embedding engine is active.
         if self._engine is None or self._embedder_in_backoff(ts):
+            resolved_deixis = deixis if deixis is not None else self._regex_deixis(user_text)
+            has_motion_deixis = resolved_deixis.kind == "motion"
+            has_detail_deixis = resolved_deixis.kind == "detail"
             if force_detail or has_detail_deixis or has_motion_deixis:
                 if allow_video and has_motion_deixis:
                     burst = self.get_ring_frames(max_frames=self.video_burst_max_frames, now=ts)
@@ -1044,7 +1221,17 @@ class DecisionsVisionObserver:
                 ambient_max_tokens=ambient_max_tokens,
                 detail_max_tokens=detail_max_tokens,
                 video_burst_fps=video_burst_fps,
+                deixis=deixis,
             )
+
+        if deixis is not None:
+            resolved_deixis = deixis
+        elif user_text and not (force_detail and not allow_video):
+            resolved_deixis = await self.classify_deixis(user_text, now=ts)
+        else:
+            resolved_deixis = DeixisDecision()
+        has_motion_deixis = resolved_deixis.kind == "motion"
+        has_detail_deixis = resolved_deixis.kind == "detail"
 
         snap = obs.snapshot
         cues = list(snap.get("active_cues") or [])
@@ -1067,10 +1254,15 @@ class DecisionsVisionObserver:
                     for f in burst
                 ]
                 self.mark_vlm_sent(now=ts, jpeg_b64=burst[-1])
+                motion_reason = (
+                    "semantic_motion_deixis_video"
+                    if (has_motion_deixis and resolved_deixis.source == "semantic")
+                    else ("motion_deixis_video" if has_motion_deixis else "tier1_motion_video")
+                )
                 return VisionDecision(
                     attach_image_b64=None,
                     visual_summary="",  # the VLM sees the pixels; cue text would only bias it
-                    reason="motion_deixis_video" if has_motion_deixis else "tier1_motion_video",
+                    reason=motion_reason,
                     attach_video_frames_b64=aligned_burst,
                     attach_video_fps=video_burst_fps,
                     media_tier="video_burst",
@@ -1089,15 +1281,18 @@ class DecisionsVisionObserver:
                 detail_src, max_tokens=detail_max_tokens, geometry=geom
             )
             self.mark_vlm_sent(now=ts, jpeg_b64=detail_src)
-            why = (
-                "show_and_tell_forced"
-                if force_detail
-                else (
-                    "show_and_tell"
-                    if norm_mode == "show_and_tell"
-                    else ("visual_deixis" if (has_detail_deixis or has_motion_deixis) else f"tier1_escalate:{obs.escalate_media}")
+            if force_detail:
+                why = "show_and_tell_forced"
+            elif norm_mode == "show_and_tell":
+                why = "show_and_tell"
+            elif has_detail_deixis or has_motion_deixis:
+                why = (
+                    "semantic_visual_deixis"
+                    if resolved_deixis.source == "semantic"
+                    else "visual_deixis"
                 )
-            )
+            else:
+                why = f"tier1_escalate:{obs.escalate_media}"
             return VisionDecision(
                 attach_image_b64=aligned,
                 visual_summary="",  # the VLM sees the pixels; cue text would only bias it

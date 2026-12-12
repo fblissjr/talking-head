@@ -614,7 +614,8 @@ class FlashHeadLiteBackend(AvatarBackend):
                 else prev_raw
             )
             prev_last_live = self._last_live_frame
-            hit_size_cap = False
+            raw_arr: np.ndarray | None = None
+            preencoded_jpegs: list[str] | None = None
             try:
                 if prev_person != pose_key and isinstance(latents, dict) and pose_key in latents:
                     self._pipeline.reset_person_name(pose_key)
@@ -628,9 +629,10 @@ class FlashHeadLiteBackend(AvatarBackend):
 
                 dummy_len = max(1, int(round(self._cached_audio_duration * _W2V_SR)))
                 zeros_audio = np.zeros(dummy_len, dtype=np.float32)
-                jpegs = self._infer_chunk_sync(zeros_audio, self._slice_len)
-                prog.frames_b64.extend(jpegs)
-                prog.chunks_done += 1
+                if "_infer_chunk_sync" in self.__dict__:
+                    preencoded_jpegs = self._infer_chunk_sync(zeros_audio, self._slice_len)
+                else:
+                    raw_arr = self._infer_chunk_array_locked(zeros_audio, self._slice_len)
 
                 cur_motion = getattr(self._pipeline, "latent_motion_frames", None)
                 prog.bake_motion_frames = (
@@ -668,7 +670,28 @@ class FlashHeadLiteBackend(AvatarBackend):
                 if prev_motion is not None:
                     self._pipeline.latent_motion_frames = prev_motion
                 self._last_live_frame = prev_last_live
+        finally:
+            self._gpu_lock.release()
 
+        # P4: JPEG+base64 encoding runs outside `_gpu_lock` so an incoming live speech turn
+        # can grab the GPU immediately instead of waiting on 24x 512x512 CPU encodes.
+        jpegs = (
+            preencoded_jpegs
+            if preencoded_jpegs is not None
+            else self._encode_uint8_frames(raw_arr)
+        )
+
+        with self._gpu_lock:
+            existing = self._idle_clip_bank.get(pose_key)
+            if existing is not None:
+                return existing
+            prog_now = self._idle_bake_state.get(pose_key)
+            if prog_now is not prog:
+                return None
+            prog.frames_b64.extend(jpegs)
+            prog.chunks_done += 1
+
+            hit_size_cap = False
             while (
                 len(prog.frames_b64) > 1
                 and sum(len(f) for f in prog.frames_b64) > _MAX_IDLE_CLIP_B64_BYTES
@@ -705,8 +728,6 @@ class FlashHeadLiteBackend(AvatarBackend):
                 approx_kb,
             )
             return clip
-        finally:
-            self._gpu_lock.release()
 
     async def step_idle_bake(
         self, *, pose_key: str | None = None
@@ -786,13 +807,14 @@ class FlashHeadLiteBackend(AvatarBackend):
         persona_id: str | None = None,
     ) -> tuple[str, bool, float]:
         """Encode or hot-swap a 512x512 portrait in FlashHead's VRAM latent bank."""
+        # Pure CPU resize + hash outside `_gpu_lock`.
+        t0 = time.perf_counter()
+        resized = self._square_portrait_crop(img, size=512)
+        key = pose_key or hashlib.sha256(resized.tobytes()).hexdigest()[:16]
+
         with self._gpu_lock:
             assert self._pipeline is not None and self._fn_get_base_data is not None
             assert self._repo_dir is not None
-
-            t0 = time.perf_counter()
-            resized = self._square_portrait_crop(img, size=512)
-            key = pose_key or hashlib.sha256(resized.tobytes()).hexdigest()[:16]
 
             if self._switch_pose_key_sync(key, persona_id=persona_id):
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -1094,18 +1116,27 @@ class FlashHeadLiteBackend(AvatarBackend):
         img.save(buf, format="JPEG", quality=self._cfg.jpeg_quality)
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
+    def _encode_uint8_frames(
+        self, arr: np.ndarray | None, *, update_last_live: bool = False
+    ) -> list[str]:
+        """Convert CPU `(T, H, W, 3)` uint8 RGB array to base64 JPEGs (lock-free)."""
+        if arr is None or arr.shape[0] == 0:
+            return []
+        pil_frames = [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
+        if update_last_live and pil_frames:
+            self._last_live_frame = pil_frames[-1]
+        return [self._encode_rgb(im) for im in pil_frames]
+
     @staticmethod
-    def _tensor_to_pil_frames(
+    def _tensor_to_uint8_array(
         video_out: Any,
         *,
         start_frame: int = 0,
         max_frames: int | None = None,
-    ) -> list[Image.Image]:
-        """Convert FlashHead output tensor/array into RGB PIL Images.
+    ) -> np.ndarray:
+        """Convert FlashHead output tensor/array into a CPU `(T, H, W, 3)` uint8 numpy array.
 
-        When `video_out` is a CUDA tensor already in `(T, H, W, 3)` `[0, 255]` layout
-        (from `run_pipeline`), slices and converts to `uint8` on GPU before D2H transfer
-        to cut PCIe traffic by ~5.5x.
+        Slices and converts to `uint8` on GPU before D2H transfer to cut PCIe traffic by ~5.5x.
         """
         if hasattr(video_out, "detach"):
             import torch
@@ -1119,15 +1150,18 @@ class FlashHeadLiteBackend(AvatarBackend):
                 end = None if max_frames is None else start_frame + max_frames
                 t = t[start_frame:end]
             if t.dtype != torch.uint8:
-                tmin = float(t.min().item()) if t.numel() else 0.0
-                tmax = float(t.max().item()) if t.numel() else 0.0
+                if t.numel():
+                    # Single fused GPU->CPU sync for min/max instead of two separate .item() barriers.
+                    bounds = torch.stack((t.amin(), t.amax())).cpu()
+                    tmin, tmax = float(bounds[0]), float(bounds[1])
+                else:
+                    tmin, tmax = 0.0, 0.0
                 if tmin < -0.1:
                     t = (t + 1.0) * 127.5
                 elif tmax <= 1.05:
                     t = t * 255.0
                 t = t.clamp(0, 255).to(torch.uint8)
-            arr = t[..., :3].contiguous().cpu().numpy()
-            return [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
+            return t[..., :3].contiguous().cpu().numpy()
 
         arr = np.asarray(video_out)
         if arr.ndim == 5:
@@ -1143,8 +1177,21 @@ class FlashHeadLiteBackend(AvatarBackend):
             elif arr.size and float(arr.max()) <= 1.05:
                 arr = arr * 255.0
             arr = np.clip(arr, 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(arr[..., :3])
 
-        return [Image.fromarray(arr[i, :, :, :3], mode="RGB") for i in range(arr.shape[0])]
+    @classmethod
+    def _tensor_to_pil_frames(
+        cls,
+        video_out: Any,
+        *,
+        start_frame: int = 0,
+        max_frames: int | None = None,
+    ) -> list[Image.Image]:
+        """Convert FlashHead output tensor/array into RGB PIL Images."""
+        arr = cls._tensor_to_uint8_array(
+            video_out, start_frame=start_frame, max_frames=max_frames
+        )
+        return [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]
 
     async def render_idle_frame(
         self, frame_index: int, *, pose_key: str | None = None
@@ -1183,26 +1230,30 @@ class FlashHeadLiteBackend(AvatarBackend):
             is_chunk_final=True,
         )
 
+    def _infer_chunk_array_locked(
+        self, rolling_audio_16k: np.ndarray, emit_frames: int
+    ) -> np.ndarray:
+        """Run FlashHead inference under `_gpu_lock` and transfer uint8 RGB frames to CPU."""
+        assert self._pipeline is not None and self._repo_dir is not None
+        with _pushd(self._repo_dir):
+            audio_emb = self._fn_get_audio_embedding(
+                self._pipeline,
+                rolling_audio_16k,
+                self._audio_start_idx,
+                self._audio_end_idx,
+            )
+            video_out = self._fn_run_pipeline(self._pipeline, audio_emb)
+        # Drop the leading `motion_frames_num` overlap conditioning frames on GPU before D2H
+        return self._tensor_to_uint8_array(
+            video_out,
+            start_frame=self._motion_frames_num,
+            max_frames=emit_frames,
+        )
+
     def _infer_chunk_sync(self, rolling_audio_16k: np.ndarray, emit_frames: int) -> list[str]:
         with self._gpu_lock:
-            assert self._pipeline is not None and self._repo_dir is not None
-            with _pushd(self._repo_dir):
-                audio_emb = self._fn_get_audio_embedding(
-                    self._pipeline,
-                    rolling_audio_16k,
-                    self._audio_start_idx,
-                    self._audio_end_idx,
-                )
-                video_out = self._fn_run_pipeline(self._pipeline, audio_emb)
-            # Drop the leading `motion_frames_num` overlap conditioning frames on GPU before D2H
-            pil_frames = self._tensor_to_pil_frames(
-                video_out,
-                start_frame=self._motion_frames_num,
-                max_frames=emit_frames,
-            )
-            if pil_frames:
-                self._last_live_frame = pil_frames[-1]
-            return [self._encode_rgb(im) for im in pil_frames]
+            arr = self._infer_chunk_array_locked(rolling_audio_16k, emit_frames)
+        return self._encode_uint8_frames(arr, update_last_live=True)
 
     def _infer_pose_chunk_sync(
         self,
@@ -1212,6 +1263,8 @@ class FlashHeadLiteBackend(AvatarBackend):
         pose_key: str | None,
         acc: FlashHeadAudioAccumulator,
     ) -> list[str]:
+        raw_arr: np.ndarray | None = None
+        preencoded_jpegs: list[str] | None = None
         with self._gpu_lock:
             if pose_key and self._pipeline is not None:
                 latents = getattr(self._pipeline, "ref_img_latent_dict", None)
@@ -1251,7 +1304,10 @@ class FlashHeadLiteBackend(AvatarBackend):
                     else acc.motion_frames
                 )
 
-            jpegs = self._infer_chunk_sync(rolling_audio_16k, emit_frames)
+            if "_infer_chunk_sync" in self.__dict__:
+                preencoded_jpegs = self._infer_chunk_sync(rolling_audio_16k, emit_frames)
+            else:
+                raw_arr = self._infer_chunk_array_locked(rolling_audio_16k, emit_frames)
 
             if self._pipeline is not None:
                 cur_motion = getattr(self._pipeline, "latent_motion_frames", None)
@@ -1266,7 +1322,10 @@ class FlashHeadLiteBackend(AvatarBackend):
                         if cur_motion is not None and hasattr(cur_motion, "clone")
                         else cur_motion
                     )
-            return jpegs
+        # P4: release `_gpu_lock` before CPU PIL wrapping + JPEG+base64 encoding.
+        if preencoded_jpegs is not None:
+            return preencoded_jpegs
+        return self._encode_uint8_frames(raw_arr, update_last_live=True)
 
     async def render_audio_chunk(
         self,

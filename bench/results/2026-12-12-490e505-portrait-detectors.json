@@ -1787,6 +1787,6 @@
    }
   ],
   "reading": "'face' boxes every face; its one false find is a sliver at the edge of the sand crop. The 'head' failures are the puppet's hood taken as part of the head, judged against a face-sized box. The shipped detector returns a box on clouds, fuji and rainbow, with scores that overlap its scores on real faces, so a higher threshold would not remove them.",
-  "decision": "Not adopted: its gain is on pictures with no face, and it needs GPU room that a ComfyUI job can take, extra packages and a second license."
+  "decision": "Recommendation, not yet answered by the owner: keep the shipped detector. SAM 3.1 with 'face' made fewer mistakes on these cases, all the difference being on pictures with no face. Against that: it needs GPU room that a ComfyUI job can take, extra packages, a stand-in for a removed torch call and a second license, for one box per upload."
  }
 }

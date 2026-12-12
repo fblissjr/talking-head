@@ -71,6 +71,9 @@ talking-head-bench = "talking_head.bench:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"talking_head.orchestrator" = ["probes/*.json"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

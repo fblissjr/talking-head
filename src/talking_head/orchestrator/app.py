@@ -86,6 +86,7 @@ from talking_head.orchestrator.decisions_vision import (
     HeylookAneEmbeddingAdapter,
     LocalCudaEmbeddingGemma2,
     VisionEmbedder,
+    load_probe_catalog,
 )
 from talking_head.orchestrator.dreamer import DreamBusyError, MemoryDreamer
 from talking_head.orchestrator.guided_creator import (
@@ -616,6 +617,8 @@ def create_orchestrator_app(
     }
     dream_tasks: set[asyncio.Task[Any]] = set()
     shared_vad: dict[str, Any] = {"silero_session": None, "smart_turn": None}
+    # Read once at startup: a bad catalog file stops the server here, not mid-call.
+    probe_catalog = load_probe_catalog(config.vision.probe_catalog or None)
     shared_vision_embedder: VisionEmbedder | None = vision_embedder
     if shared_vision_embedder is None:
         if config.vision.classifier_backend == "local_cuda":
@@ -4721,6 +4724,7 @@ def create_orchestrator_app(
 
         vision_observer = DecisionsVisionObserver(
             shared_vision_embedder,
+            catalog=probe_catalog,
             video_burst_max_frames=config.vision.video_burst_max_frames,
             video_burst_max_tokens=config.vision.video_burst_max_tokens,
             video_burst_max_edge=config.vision.video_burst_max_edge,

@@ -189,10 +189,12 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
         label: `${name}: ${info.top}`,
         prob: Number(info.confidence) || 0,
         valText: `${Math.round((Number(info.confidence) || 0) * 100)}%`,
-        title: Object.entries(info.probs || {})
-          .map(([k, v]) => `${k}=${Math.round(Number(v) * 100)}%`)
-          .join(" · "),
-        active: name !== "presence" ? info.top !== "neutral" && info.top !== "at_camera" && Number(info.confidence) >= 0.6 : info.top !== "present",
+        title:
+          Object.entries(info.probs || {})
+            .map(([k, v]) => `${k}=${Math.round(Number(v) * 100)}%`)
+            .join(" · ") + (info.cutoff != null ? ` · cue at ${Math.round(Number(info.cutoff) * 100)}%` : ""),
+        // Server-decided: on when this choice put a cue in front of the LLM.
+        active: !!info.active,
       });
     });
     const binaries = msg.binaries || {};
@@ -206,7 +208,7 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
         label: name.replaceAll("_", " "),
         prob,
         valText: `${Math.round(prob * 100)}%${mStr}`,
-        title: `prob=${prob.toFixed(3)}${hasMargin ? ` · margin=${mVal.toFixed(4)}` : ""} · active=${!!info.active}`,
+        title: `prob=${prob.toFixed(3)}${hasMargin ? ` · margin=${mVal.toFixed(4)}` : ""}${info.on != null ? ` · on ${Number(info.on).toFixed(2)} / off ${Number(info.off).toFixed(2)}` : ""} · active=${!!info.active}`,
         active: !!info.active,
       });
     });
@@ -217,8 +219,8 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
         label: `engagement (${eng.toFixed(1)}/5)`,
         prob: Math.max(0, Math.min(1, (eng - 1) / 4)),
         valText: `${eng.toFixed(1)}/5`,
-        title: `engagement score ${eng.toFixed(2)} / 5.0`,
-        active: eng >= 4.0,
+        title: `engagement score ${eng.toFixed(2)} / 5.0 (shown here only; not sent to the LLM)`,
+        active: false,
       });
     }
 

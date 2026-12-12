@@ -19,6 +19,7 @@ presence, gaze, and broad affect — never physical appearance judgments.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -26,6 +27,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -68,12 +70,24 @@ _MOTION_DEIXIS_RE = re.compile(
 
 
 @dataclass(frozen=True)
+class ChoiceCue:
+    """What one choice option says when it wins: a pill label ('' = none) and the LLM phrase."""
+
+    label: str
+    phrase: str
+    min_confidence: float
+    # An exclusive cue (caller away, several people) replaces the other choice cues.
+    exclusive: bool = False
+
+
+@dataclass(frozen=True)
 class ChoiceProbe:
     """Single-select (`choice`) Decisions probe scored via temperature-scaled softmax."""
 
     name: str
     options: dict[str, tuple[str, ...]]
     temperature: float = 0.07
+    cues: dict[str, ChoiceCue] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -91,6 +105,8 @@ class BinaryProbe:
     proactive: bool = False
     escalates_media: Literal["none", "still_detail", "video_burst"] = "none"
     cue_phrase: str = ""
+    # Short text for the camera pill while active ('' = no pill).
+    cue_label: str = ""
     reflex_pose: str | None = None
 
 
@@ -112,166 +128,72 @@ class ProbeCatalog:
     scores: tuple[ScoreProbe, ...]
 
 
-DEFAULT_TALKING_HEAD_PROBES = ProbeCatalog(
-    choices=(
+DEFAULT_PROBE_CATALOG_PATH = Path(__file__).with_name("probes") / "default.json"
+
+# Behaviour around the probes that is not a probe (reasoned starting points, not calibrated):
+# looking away this surely stretches the end-of-turn pause by GAZE_PAUSE_SCALE, and coming
+# back this surely after being away can start a proactive turn.
+GAZE_PAUSE_MIN_CONFIDENCE = 0.72
+GAZE_PAUSE_SCALE = 1.25
+RETURNED_MIN_CONFIDENCE = 0.65
+# Camera pills shown at once.
+MAX_CUE_PILLS = 2
+
+
+def load_probe_catalog(path: str | Path | None = None) -> ProbeCatalog:
+    """Read a probe catalog (see probes/default.json for the format)."""
+    raw = json.loads(Path(path or DEFAULT_PROBE_CATALOG_PATH).read_text(encoding="utf-8"))
+    choices = tuple(
         ChoiceProbe(
-            name="presence",
-            options={
-                "present": (
-                    "a photo of one person facing the camera",
-                    "a close-up portrait of a single person",
-                ),
-                "away": (
-                    "an empty room or plain background with no person visible",
-                    "an empty chair or wall with nobody in frame",
-                ),
-                "multiple": (
-                    "a photo of two or more people together in frame",
-                    "multiple people standing or sitting side by side",
-                ),
+            name=str(c["name"]),
+            options={str(k): tuple(v) for k, v in c["options"].items()},
+            temperature=float(c.get("temperature", 0.07)),
+            cues={
+                str(k): ChoiceCue(
+                    label=str(v.get("label", "")),
+                    phrase=str(v["phrase"]),
+                    min_confidence=float(v["min_confidence"]),
+                    exclusive=bool(v.get("exclusive", False)),
+                )
+                for k, v in (c.get("cues") or {}).items()
             },
-            temperature=0.035,
-        ),
-        ChoiceProbe(
-            name="gaze",
-            options={
-                "at_camera": (
-                    "a portrait of a person looking straight at the camera",
-                    "a person making direct eye contact with the lens",
-                ),
-                "looking_away": (
-                    "a person looking away to the side, not at the camera",
-                    "a person turned sideways or looking down away from the lens",
-                ),
-            },
-            temperature=0.035,
-        ),
-        ChoiceProbe(
-            name="affect",
-            options={
-                "smiling": (
-                    "a smiling happy face laughing warmly",
-                    "a cheerful grinning expression",
-                ),
-                "neutral": (
-                    "a calm, serious, or neutral face",
-                    "a relaxed neutral expression",
-                ),
-                "surprised": (
-                    "a genuinely surprised or amazed face with wide eyes",
-                    "an astonished open-mouthed expression",
-                ),
-                "puzzled": (
-                    "a puzzled, confused, or deeply thinking face",
-                    "a furrowed-brow questioning expression",
-                ),
-            },
-            temperature=0.035,
-        ),
-    ),
-    binaries=(
+        )
+        for c in raw.get("choices", [])
+    )
+    binaries = tuple(
         BinaryProbe(
-            name="waving",
-            positive_prompts=(
-                "a person waving hello with an open raised hand toward the camera",
-                "a raised hand waving directly at the camera",
-            ),
-            negative_prompts=(
-                "a person sitting normally with hands down, not waving",
-                "a portrait with no raised hand waving",
-            ),
-            on_threshold=0.68,
-            off_threshold=0.45,
-            cooldown_s=20.0,
-            proactive=True,
-            escalates_media="video_burst",
-            cue_phrase="waving at the camera",
-            reflex_pose="wave",
-        ),
-        BinaryProbe(
-            name="thumbs_up",
-            positive_prompts=(
-                "a person giving a clear thumbs up hand gesture",
-                "a hand holding up a thumb in approval",
-            ),
-            negative_prompts=(
-                "a person sitting normally without giving a thumbs up",
-                "a portrait with hands relaxed and no thumbs up gesture",
-            ),
-            on_threshold=0.68,
-            off_threshold=0.45,
-            cooldown_s=20.0,
-            proactive=True,
-            escalates_media="still_detail",
-            cue_phrase="giving a thumbs up",
-            reflex_pose="happy",
-        ),
-        BinaryProbe(
-            name="holding_up_object",
-            positive_prompts=(
-                "a person holding an object, drawing, book, toy, or mug close up to the camera",
-                "hands presenting an item forward right in front of the lens",
-            ),
-            negative_prompts=(
-                "a portrait with nothing held up to the camera",
-                "a person talking without holding any object up",
-            ),
-            on_threshold=0.66,
-            off_threshold=0.45,
-            cooldown_s=18.0,
-            proactive=True,
-            escalates_media="still_detail",
-            cue_phrase="holding something up to show the camera",
-        ),
-        BinaryProbe(
-            name="pet_visible",
-            positive_prompts=(
-                "a dog, cat, or furry pet animal visible in the photo",
-                "a cute pet animal next to a person",
-            ),
-            negative_prompts=(
-                "a photo with no dog, cat, or animal visible",
-                "an indoor portrait with only a person and no pets",
-            ),
-            on_threshold=0.70,
-            off_threshold=0.48,
-            cooldown_s=30.0,
-            proactive=True,
-            escalates_media="still_detail",
-            cue_phrase="a pet appeared on camera",
-        ),
-        BinaryProbe(
-            name="active_motion",
-            positive_prompts=(
-                "a person making big animated hand gestures or lively physical movement",
-                "dynamic gesturing or moving energetically in frame",
-            ),
-            negative_prompts=(
-                "a person sitting still and calm with minimal movement",
-                "a steady still portrait pose",
-            ),
-            on_threshold=0.68,
-            off_threshold=0.46,
-            cooldown_s=15.0,
-            proactive=False,
-            escalates_media="video_burst",
-            cue_phrase="gesturing animatedly",
-        ),
-    ),
-    scores=(
+            name=str(b["name"]),
+            positive_prompts=tuple(b["positive_prompts"]),
+            negative_prompts=tuple(b["negative_prompts"]),
+            scale=float(b.get("scale", 16.0)),
+            bias=float(b.get("bias", 0.0)),
+            on_threshold=float(b.get("on_threshold", 0.68)),
+            off_threshold=float(b.get("off_threshold", 0.45)),
+            cooldown_s=float(b.get("cooldown_s", 20.0)),
+            proactive=bool(b.get("proactive", False)),
+            escalates_media=b.get("escalates_media", "none"),
+            cue_phrase=str(b.get("cue_phrase", "")),
+            cue_label=str(b.get("cue_label", "")),
+            reflex_pose=b.get("reflex_pose"),
+        )
+        for b in raw.get("binaries", [])
+    )
+    scores = tuple(
         ScoreProbe(
-            name="engagement",
-            anchor_prompts=(
-                ("an empty background with nobody present",),
-                ("a distracted person looking away from the camera",),
-                ("a calm attentive person facing forward neutrally",),
-                ("a warm smiling person engaging directly with the camera",),
-                ("an excited animated person laughing, waving, or enthusiastically showing something",),
-            ),
-            temperature=0.04,
-        ),
-    ),
-)
+            name=str(sc["name"]),
+            anchor_prompts=tuple(tuple(a) for a in sc["anchor_prompts"]),
+            temperature=float(sc.get("temperature", 0.08)),
+        )
+        for sc in raw.get("scores", [])
+    )
+    for cp in choices:
+        unknown = set(cp.cues) - set(cp.options)
+        if unknown:
+            raise ValueError(f"probe {cp.name!r}: cues for unknown options {sorted(unknown)}")
+    return ProbeCatalog(choices=choices, binaries=binaries, scores=scores)
+
+
+DEFAULT_TALKING_HEAD_PROBES = load_probe_catalog()
 
 
 @dataclass
@@ -537,6 +459,8 @@ class VisualDecisionEngine:
                 "top": top_k,
                 "confidence": smoothed[top_k],
                 "probs": smoothed,
+                "active": False,
+                "cutoff": None,
             }
 
         # 2) Contrastive binary probes (margin sigmoid + EMA + dual-threshold hysteresis).
@@ -569,6 +493,8 @@ class VisualDecisionEngine:
                 "prob": round(p, 4),
                 "margin": round(margin, 4),
                 "active": is_active,
+                "on": bp.on_threshold,
+                "off": bp.off_threshold,
             }
 
         # 3) Ordinal score probes (expected value 1..K + EMA).
@@ -583,30 +509,41 @@ class VisualDecisionEngine:
             self._ema_scores[name] = val
             scores_out[name] = round(val, 2)
 
-        # Build compact natural-language cues for the user turn (strictly actions/broad affect).
-        cue_phrases: list[str] = []
-        pres = choices_out.get("presence", {})
-        gaze = choices_out.get("gaze", {})
-        affect = choices_out.get("affect", {})
-        if pres.get("top") == "away" and float(pres.get("confidence", 0.0)) >= 0.65:
-            cue_phrases.append("caller stepped away from camera")
-        elif pres.get("top") == "multiple" and float(pres.get("confidence", 0.0)) >= 0.65:
-            cue_phrases.append("multiple people on camera")
-        else:
-            aff_top = str(affect.get("top") or "")
-            aff_conf = float(affect.get("confidence", 0.0))
-            if aff_top and aff_top != "neutral" and aff_conf >= 0.55:
-                cue_phrases.append(f"{aff_top} ({aff_conf:.2f})")
-            gaze_top = str(gaze.get("top") or "")
-            gaze_conf = float(gaze.get("confidence", 0.0))
-            if gaze_top == "looking_away" and gaze_conf >= 0.68:
-                cue_phrases.append("looking away from camera")
-            elif gaze_top == "at_camera" and gaze_conf >= 0.60:
-                cue_phrases.append("looking at camera")
-
-        for bp in active_probes:
-            if bp.cue_phrase:
-                cue_phrases.append(bp.cue_phrase)
+        # Cues for the user turn (strictly actions/broad affect), decided here once: the LLM
+        # reads their phrases and the browser shows their labels, nothing else.
+        choice_cues: list[dict[str, Any]] = []
+        for cp in self.catalog.choices:
+            info = choices_out.get(cp.name)
+            if not info:
+                continue
+            cue = cp.cues.get(str(info["top"]))
+            info["cutoff"] = cue.min_confidence if cue else None
+            if cue is None or float(info["confidence"]) < cue.min_confidence:
+                continue
+            choice_cues.append(
+                {
+                    "key": f"{cp.name}:{info['top']}",
+                    "label": cue.label,
+                    "phrase": cue.phrase.format(confidence=float(info["confidence"])),
+                    "probe": cp.name,
+                    "exclusive": cue.exclusive,
+                }
+            )
+        exclusive = [c for c in choice_cues if c["exclusive"]]
+        if exclusive:
+            choice_cues = exclusive[:1]
+        for c in choice_cues:
+            choices_out[c["probe"]]["active"] = True
+        binary_cues = [
+            {"key": bp.name, "label": bp.cue_label, "phrase": bp.cue_phrase, "probe": bp.name}
+            for bp in active_probes
+            if bp.cue_phrase
+        ]
+        cues = [
+            {k: c[k] for k in ("key", "label", "phrase")} for c in (*choice_cues, *binary_cues)
+        ]
+        cue_phrases = [c["phrase"] for c in cues]
+        pills = [c["label"] for c in (*binary_cues, *choice_cues) if c["label"]][:MAX_CUE_PILLS]
 
         visual_summary = (
             f"[Live camera cues: {', '.join(cue_phrases)}]"
@@ -615,9 +552,14 @@ class VisualDecisionEngine:
         )
 
         # Gentle gaze-aware VAD pause scaling when caller looks away to think.
+        gaze = choices_out.get("gaze", {})
+        pres = choices_out.get("presence", {})
         vad_pause_scale = (
-            1.25
-            if (gaze.get("top") == "looking_away" and float(gaze.get("confidence", 0.0)) >= 0.72)
+            GAZE_PAUSE_SCALE
+            if (
+                gaze.get("top") == "looking_away"
+                and float(gaze.get("confidence", 0.0)) >= GAZE_PAUSE_MIN_CONFIDENCE
+            )
             else 1.0
         )
 
@@ -647,7 +589,7 @@ class VisualDecisionEngine:
         returned_to_camera = (
             self._last_presence == "away"
             and cur_presence in ("present", "multiple")
-            and float(pres.get("confidence", 0.0)) >= 0.65
+            and float(pres.get("confidence", 0.0)) >= RETURNED_MIN_CONFIDENCE
         )
         self._last_presence = cur_presence
 
@@ -696,6 +638,8 @@ class VisualDecisionEngine:
             "binaries": binaries_out,
             "scores": scores_out,
             "active_cues": cue_phrases,
+            "cues": cues,
+            "pills": pills,
             "visual_summary": visual_summary,
             "escalate_media": escalate_media,
             "vad_pause_scale": vad_pause_scale,
@@ -1125,7 +1069,7 @@ class DecisionsVisionObserver:
                 self.mark_vlm_sent(now=ts, jpeg_b64=burst[-1])
                 return VisionDecision(
                     attach_image_b64=None,
-                    visual_summary=summary,
+                    visual_summary="",  # the VLM sees the pixels; cue text would only bias it
                     reason="motion_deixis_video" if has_motion_deixis else "tier1_motion_video",
                     attach_video_frames_b64=aligned_burst,
                     attach_video_fps=video_burst_fps,
@@ -1156,7 +1100,7 @@ class DecisionsVisionObserver:
             )
             return VisionDecision(
                 attach_image_b64=aligned,
-                visual_summary=summary,
+                visual_summary="",  # the VLM sees the pixels; cue text would only bias it
                 reason=why,
                 media_tier="still_detail",
                 cues=cues,
@@ -1181,7 +1125,7 @@ class DecisionsVisionObserver:
                 why = f"heartbeat:{elapsed_vlm:.1f}s"
             return VisionDecision(
                 attach_image_b64=aligned,
-                visual_summary=summary,
+                visual_summary="",  # the VLM sees the pixels; cue text would only bias it
                 reason=why,
                 media_tier="still_ambient",
                 cues=cues,
@@ -1190,7 +1134,9 @@ class DecisionsVisionObserver:
         # 4) Routine static scene -> cues-only text on user turn (0 image tokens, full KV cache hit).
         return VisionDecision(
             attach_image_b64=None,
-            visual_summary=summary or "[Live camera cues: scene steady, looking at camera]",
+            # Image-free turn: the probes are the only camera signal, so their cues go in. With
+            # none firing, say only what the scene-change check measured.
+            visual_summary=summary or "[Live camera cues: scene unchanged]",
             reason=f"tier1_cues_kv_reuse:{scene_delta:.3f}",
             media_tier="cues_only",
             cues=cues,

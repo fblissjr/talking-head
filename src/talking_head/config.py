@@ -215,6 +215,10 @@ class VisionConfig(BaseModel):
     # Semantic Workshop media ingest scoring (portrait anchor/reflex-pose rerank + audio_windows
     # clean-speech clip selection). Ships off until calibrated on real uploads.
     workshop_semantic_ingest: bool = False
+    # Camera probe catalog: what each webcam frame is compared against and which results reach
+    # the LLM as cues. Empty = the shipped probes/default.json; set a path to swap in your own
+    # (for example the output of `python -m talking_head.orchestrator.probe_calibration`).
+    probe_catalog: str = ""
     # Browser low-res classifier poll cadence (ms) and edge cap when webcam vision is active.
     classifier_poll_ms: int = Field(default=400, ge=150, le=5000)
     classifier_max_edge: int = Field(default=384, ge=128, le=1024)

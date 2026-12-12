@@ -200,7 +200,8 @@ async def test_decisions_observer_cues_only_deixis_and_video_burst_escalation() 
     )
     assert d1.media_tier == "still_ambient"
     assert d1.attach_image_b64 is not None
-    assert "[Live camera cues:" in d1.visual_summary
+    # The frame goes along, so no cue text: the VLM reads the pixels, not our guesses.
+    assert d1.visual_summary == ""
 
     # Second identical static turn stays cues_only (0 image tokens, KV cache reused!)
     d2 = await obs.inspect_turn(
@@ -226,6 +227,7 @@ async def test_decisions_observer_cues_only_deixis_and_video_burst_escalation() 
     )
     assert d3.media_tier == "still_detail"
     assert d3.attach_image_b64 is not None
+    assert d3.visual_summary == ""
 
     # Push second frame into ring buffer -> motion deixis ("watch this") escalates to video_burst
     obs.push_frame(smiling, now=13.5)

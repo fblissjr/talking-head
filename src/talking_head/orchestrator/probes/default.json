@@ -1,0 +1,244 @@
+{
+  "_comment": [
+    "Tier-1 camera probes: what every webcam frame is compared against, and which results",
+    "reach the LLM as [Live camera cues: ...]. Cue text goes only on turns that carry no",
+    "camera image (the VLM sees the pixels otherwise), and a wrong cue is worse than a",
+    "missed one, so cut-offs aim at high precision. Prompts and numbers are uncalibrated",
+    "starting points; `python -m talking_head.orchestrator.probe_calibration` fits them to labeled photos.",
+    "choice: softmax over the options' prompts at `temperature`; an option's cue fires when",
+    "its smoothed probability reaches min_confidence. `exclusive` cues replace the other",
+    "choice cues. `label` is the short text for the camera pill ('' = no pill); `phrase`",
+    "is what the LLM reads.",
+    "binary: sigmoid(scale * (cos(positive) - cos(negative)) + bias), on/off hysteresis.",
+    "score: expected level over ordered anchors; shown in X-Ray only."
+  ],
+  "choices": [
+    {
+      "name": "presence",
+      "temperature": 0.035,
+      "options": {
+        "present": [
+          "a photo of one person facing the camera",
+          "a close-up portrait of a single person"
+        ],
+        "away": [
+          "an empty room or plain background with no person visible",
+          "an empty chair or wall with nobody in frame"
+        ],
+        "multiple": [
+          "a photo of two or more people together in frame",
+          "multiple people standing or sitting side by side"
+        ]
+      },
+      "cues": {
+        "away": {
+          "label": "away",
+          "phrase": "caller stepped away from camera",
+          "min_confidence": 0.65,
+          "exclusive": true
+        },
+        "multiple": {
+          "label": "multiple people",
+          "phrase": "multiple people on camera",
+          "min_confidence": 0.65,
+          "exclusive": true
+        }
+      }
+    },
+    {
+      "name": "affect",
+      "temperature": 0.035,
+      "options": {
+        "smiling": [
+          "a smiling happy face laughing warmly",
+          "a cheerful grinning expression"
+        ],
+        "neutral": [
+          "a calm, serious, or neutral face",
+          "a relaxed neutral expression"
+        ],
+        "surprised": [
+          "a genuinely surprised or amazed face with wide eyes",
+          "an astonished open-mouthed expression"
+        ],
+        "puzzled": [
+          "a puzzled, confused, or deeply thinking face",
+          "a furrowed-brow questioning expression"
+        ]
+      },
+      "cues": {
+        "smiling": {
+          "label": "smiling",
+          "phrase": "smiling",
+          "min_confidence": 0.55
+        },
+        "surprised": {
+          "label": "surprised",
+          "phrase": "surprised",
+          "min_confidence": 0.55
+        },
+        "puzzled": {
+          "label": "puzzled",
+          "phrase": "puzzled",
+          "min_confidence": 0.55
+        }
+      }
+    },
+    {
+      "name": "gaze",
+      "temperature": 0.035,
+      "options": {
+        "at_camera": [
+          "a portrait of a person looking straight at the camera",
+          "a person making direct eye contact with the lens"
+        ],
+        "looking_away": [
+          "a person looking away to the side, not at the camera",
+          "a person turned sideways or looking down away from the lens"
+        ]
+      },
+      "cues": {
+        "looking_away": {
+          "label": "",
+          "phrase": "looking away from camera",
+          "min_confidence": 0.68
+        },
+        "at_camera": {
+          "label": "",
+          "phrase": "looking at camera",
+          "min_confidence": 0.6
+        }
+      }
+    }
+  ],
+  "binaries": [
+    {
+      "name": "waving",
+      "positive_prompts": [
+        "a person waving hello with an open raised hand toward the camera",
+        "a raised hand waving directly at the camera"
+      ],
+      "negative_prompts": [
+        "a person sitting normally with hands down, not waving",
+        "a portrait with no raised hand waving"
+      ],
+      "scale": 16.0,
+      "bias": 0.0,
+      "on_threshold": 0.68,
+      "off_threshold": 0.45,
+      "cooldown_s": 20.0,
+      "proactive": true,
+      "escalates_media": "video_burst",
+      "cue_phrase": "waving at the camera",
+      "reflex_pose": "wave",
+      "cue_label": "waving"
+    },
+    {
+      "name": "thumbs_up",
+      "positive_prompts": [
+        "a person giving a clear thumbs up hand gesture",
+        "a hand holding up a thumb in approval"
+      ],
+      "negative_prompts": [
+        "a person sitting normally without giving a thumbs up",
+        "a portrait with hands relaxed and no thumbs up gesture"
+      ],
+      "scale": 16.0,
+      "bias": 0.0,
+      "on_threshold": 0.68,
+      "off_threshold": 0.45,
+      "cooldown_s": 20.0,
+      "proactive": true,
+      "escalates_media": "still_detail",
+      "cue_phrase": "giving a thumbs up",
+      "reflex_pose": "happy",
+      "cue_label": "thumbs up"
+    },
+    {
+      "name": "holding_up_object",
+      "positive_prompts": [
+        "a person holding an object, drawing, book, toy, or mug close up to the camera",
+        "hands presenting an item forward right in front of the lens"
+      ],
+      "negative_prompts": [
+        "a portrait with nothing held up to the camera",
+        "a person talking without holding any object up"
+      ],
+      "scale": 16.0,
+      "bias": 0.0,
+      "on_threshold": 0.66,
+      "off_threshold": 0.45,
+      "cooldown_s": 18.0,
+      "proactive": true,
+      "escalates_media": "still_detail",
+      "cue_phrase": "holding something up to show the camera",
+      "reflex_pose": null,
+      "cue_label": "showing item"
+    },
+    {
+      "name": "pet_visible",
+      "positive_prompts": [
+        "a dog, cat, or furry pet animal visible in the photo",
+        "a cute pet animal next to a person"
+      ],
+      "negative_prompts": [
+        "a photo with no dog, cat, or animal visible",
+        "an indoor portrait with only a person and no pets"
+      ],
+      "scale": 16.0,
+      "bias": 0.0,
+      "on_threshold": 0.7,
+      "off_threshold": 0.48,
+      "cooldown_s": 30.0,
+      "proactive": true,
+      "escalates_media": "still_detail",
+      "cue_phrase": "a pet appeared on camera",
+      "reflex_pose": null,
+      "cue_label": "pet"
+    },
+    {
+      "name": "active_motion",
+      "positive_prompts": [
+        "a person making big animated hand gestures or lively physical movement",
+        "dynamic gesturing or moving energetically in frame"
+      ],
+      "negative_prompts": [
+        "a person sitting still and calm with minimal movement",
+        "a steady still portrait pose"
+      ],
+      "scale": 16.0,
+      "bias": 0.0,
+      "on_threshold": 0.68,
+      "off_threshold": 0.46,
+      "cooldown_s": 15.0,
+      "proactive": false,
+      "escalates_media": "video_burst",
+      "cue_phrase": "gesturing animatedly",
+      "reflex_pose": null,
+      "cue_label": ""
+    }
+  ],
+  "scores": [
+    {
+      "name": "engagement",
+      "temperature": 0.04,
+      "anchor_prompts": [
+        [
+          "an empty background with nobody present"
+        ],
+        [
+          "a distracted person looking away from the camera"
+        ],
+        [
+          "a calm attentive person facing forward neutrally"
+        ],
+        [
+          "a warm smiling person engaging directly with the camera"
+        ],
+        [
+          "an excited animated person laughing, waving, or enthusiastically showing something"
+        ]
+      ]
+    }
+  ]
+}

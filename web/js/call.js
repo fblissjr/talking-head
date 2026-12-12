@@ -250,26 +250,14 @@ export function createCallController({
       els.webcamCues.classList.add("hidden");
       return;
     }
-    const pills = [];
-    const binaries = msg.binaries || {};
-    if (binaries.waving && binaries.waving.active) pills.push("waving");
-    if (binaries.thumbs_up && binaries.thumbs_up.active) pills.push("thumbs up");
-    if (binaries.holding_up_object && binaries.holding_up_object.active) pills.push("showing item");
-    if (binaries.pet_visible && binaries.pet_visible.active) pills.push("pet");
-    const affect = msg.choices && msg.choices.affect;
-    if (pills.length < 2 && affect && affect.top && affect.top !== "neutral" && Number(affect.confidence) >= 0.6) {
-      pills.push(affect.top);
-    }
-    const pres = msg.choices && msg.choices.presence;
-    if (pills.length === 0 && pres && pres.top === "away" && Number(pres.confidence) >= 0.65) {
-      pills.push("away");
-    }
+    // The server decides which cues are on (the same ones the LLM read); this only shows them.
+    const pills = Array.isArray(msg.pills) ? msg.pills : [];
     if (pills.length === 0) {
       els.webcamCues.classList.add("hidden");
       return;
     }
     els.webcamCues.innerHTML = "";
-    pills.slice(0, 2).forEach((label) => {
+    pills.forEach((label) => {
       const span = document.createElement("span");
       span.className = "webcam-cue-pill";
       span.textContent = label;

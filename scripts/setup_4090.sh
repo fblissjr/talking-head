@@ -164,13 +164,14 @@ if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "flashhead" ] || [ "${TARGET}" = "
   YUNET_DIR="${REPO_ROOT}/models/yunet"
   echo "==> Setting up OpenCV YuNet face detector in ${YUNET_DIR}"
   model_dir "${YUNET_DIR}" "opencv_yunet"
-  if [ ! -f "${YUNET_DIR}/face_detection_yunet_2023mar.onnx" ]; then
+  YUNET_FILE="face_detection_yunet_2026may.onnx"
+  if [ ! -f "${YUNET_DIR}/${YUNET_FILE}" ]; then
     echo "    Downloading OpenCV YuNet face detector (~230 KB, MIT)..."
     curl -fsSL \
-      "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx" \
-      -o "${YUNET_DIR}/face_detection_yunet_2023mar.onnx"
+      "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/${YUNET_FILE}" \
+      -o "${YUNET_DIR}/${YUNET_FILE}"
   else
-    echo "    (face_detection_yunet_2023mar.onnx already present; skipping)"
+    echo "    (${YUNET_FILE} already present; skipping)"
   fi
 fi
 

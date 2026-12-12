@@ -24,7 +24,10 @@ MAX_DECODE_SECONDS = 120.0
 FRAMING_MODES: tuple[str, ...] = ("head_shoulders", "upper_body", "full_frame")
 
 _TAG_RE_CACHE: dict[str, re.Pattern[str]] = {}
-YUNET_FILENAME = "face_detection_yunet_2023mar.onnx"
+# Newest first: 2026may is OpenCV Zoo's model for OpenCV 5 (dynamic input size); 2023mar is the
+# earlier file, still used when it is the one on disk.
+YUNET_FILENAMES = ("face_detection_yunet_2026may.onnx", "face_detection_yunet_2023mar.onnx")
+YUNET_FILENAME = YUNET_FILENAMES[0]
 # Faces are looked for in a copy no larger than this on its long edge; YuNet needs no more.
 _DETECT_MAX_EDGE = 640
 
@@ -43,7 +46,7 @@ def find_yunet_model() -> Path | None:
     env = os.environ.get("TALKING_HEAD_YUNET_MODEL", "").strip()
     candidates = [Path(env)] if env else []
     for root in (Path.cwd(), Path(__file__).resolve().parents[2]):
-        candidates.append(root / "models" / "yunet" / YUNET_FILENAME)
+        candidates.extend(root / "models" / "yunet" / name for name in YUNET_FILENAMES)
     return next((c for c in candidates if c.is_file()), None)
 
 

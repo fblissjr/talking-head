@@ -109,6 +109,30 @@ def _referenced(conn: sqlite3.Connection, skip_jobs: set[str], skip_sessions: se
     return refs
 
 
+def _only_archived_characters_use(conn: sqlite3.Connection, sha: str) -> bool:
+    """True when characters use this file and every one of them is archived.
+
+    An archived character keeps its files (it can be restored), but a file missing from one is
+    not worth a warning at every start.
+    """
+    rows = conn.execute(
+        """
+        SELECT c.archived_at FROM character_versions v JOIN characters c ON c.id = v.character_id
+         WHERE v.primary_portrait_sha256 = :s OR v.voice_ref_sha256 = :s
+        UNION ALL
+        SELECT c.archived_at FROM character_poses p
+          JOIN character_versions v ON v.id = p.version_id
+          JOIN characters c ON c.id = v.character_id
+         WHERE p.blob_sha256 = :s
+        UNION ALL
+        SELECT c.archived_at FROM character_inputs i JOIN characters c ON c.id = i.character_id
+         WHERE i.source_blob_sha256 = :s OR i.voice_blob_sha256 = :s
+        """,
+        {"s": sha},
+    ).fetchall()
+    return bool(rows) and all(r[0] is not None for r in rows)
+
+
 def plan_cleanup(
     conn: sqlite3.Connection,
     blobs_dir: Path,
@@ -148,8 +172,13 @@ def plan_cleanup(
     known = {r[0] for r in conn.execute("SELECT rel_path FROM media_blobs")}
     data_dir = blobs_dir.parent
     going = {b[3] for b in plan.blobs}
+    rel_to_sha = {r[1]: r[0] for r in conn.execute("SELECT sha256, rel_path FROM media_blobs")}
     plan.missing_files = sorted(
-        rel for rel in known if rel not in going and not (data_dir / rel).is_file()
+        rel
+        for rel in known
+        if rel not in going
+        and not (data_dir / rel).is_file()
+        and not _only_archived_characters_use(conn, rel_to_sha[rel])
     )
     oldest = (now - timedelta(hours=upload_cache_hours)).timestamp()
     if blobs_dir.is_dir():

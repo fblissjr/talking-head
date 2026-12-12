@@ -152,3 +152,19 @@ def test_startup_cleanup_deletes_unused_media_and_keeps_used(tmp_path: Path) -> 
     assert {b[0] for b in plan.blobs} == {unused}
     assert blobs.read_bytes(used) is not None
     assert blobs.get_metadata(unused) is None
+
+
+def test_a_missing_file_of_an_archived_character_is_not_reported(tmp_path: Path) -> None:
+    db, blobs, repo = _setup(tmp_path)
+    portrait = _put(blobs, "archived-portrait")
+    char = repo.create_character(name="Bo", system_prompt="You are Bo.", primary_portrait_sha256=portrait)
+    path = blobs.get_path(portrait)
+    assert path is not None
+    path.unlink()
+    repo.archive_character(char["id"], row_version=char["row_version"])
+
+    with db.read_conn() as conn:
+        plan = plan_cleanup(conn, tmp_path / "blobs")
+
+    assert plan.missing_files == []
+    assert plan.blobs == []  # archived characters keep their records

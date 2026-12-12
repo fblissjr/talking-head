@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from talking_head.config import AppConfig, AuthConfig
@@ -257,3 +258,93 @@ def test_voice_ownership_scoping_base64_validation_csp_and_put_file(tmp_path: Pa
     assert sha_file == sha_mem
     assert blobs.read_bytes(sha_file) == payload
     db.close()
+
+
+def test_trusted_proxy_fail_closed_http_401_ws_4401_and_ipv4_mapped_ipv6(tmp_path: Path) -> None:
+    """Missing/bad proxy secret, missing identity header, or untrusted IP must fail closed."""
+    from types import SimpleNamespace
+    from starlette.websockets import WebSocketDisconnect
+
+    from talking_head.auth import AuthError, RequestAuthResolver
+    from talking_head.db import Database, BlobStore, Repository
+
+    app = _trusted_app(tmp_path)
+    with TestClient(app) as client:
+        # 1. Missing X-Proxy-Secret -> HTTP 401
+        r_no_sec = client.get("/api/characters", headers={"Remote-User": "alice"})
+        assert r_no_sec.status_code == 401
+
+        # 2. Wrong X-Proxy-Secret -> HTTP 401
+        r_bad_sec = client.get(
+            "/api/characters",
+            headers={"Remote-User": "alice", "X-Proxy-Secret": "wrong-secret"},
+        )
+        assert r_bad_sec.status_code == 401
+
+        # 3. Missing Remote-User -> HTTP 401
+        r_no_user = client.get("/api/characters", headers={"X-Proxy-Secret": "caddy-secret-sec"})
+        assert r_no_user.status_code == 401
+
+        # 4. WebSocket without secret or without Remote-User -> closed with 4401
+        with pytest.raises(WebSocketDisconnect) as exc_sec:
+            with client.websocket_connect("/ws/session", headers={"Remote-User": "alice"}):
+                pass
+        assert exc_sec.value.code == 4401
+
+        with pytest.raises(WebSocketDisconnect) as exc_user:
+            with client.websocket_connect("/ws/session", headers={"X-Proxy-Secret": "caddy-secret-sec"}):
+                pass
+        assert exc_user.value.code == 4401
+
+    # 5. Untrusted client IP rejected; IPv4-mapped IPv6 (::ffff:127.0.0.1) matches 127.0.0.1/32
+    db = Database(tmp_path / "auth_ip.db")
+    db.migrate()
+    try:
+        repo = Repository(db, BlobStore(tmp_path / "auth_blobs", db))
+        resolver = RequestAuthResolver(
+            AuthConfig(
+                mode="trusted_proxy",
+                trusted_proxy_ips=["127.0.0.1/32"],
+                proxy_secret="sec-ip",
+            ),
+            repo,
+        )
+        mapped_conn = SimpleNamespace(
+            client=SimpleNamespace(host="::ffff:127.0.0.1"),
+            headers={"X-Proxy-Secret": "sec-ip", "Remote-User": "alice"},
+        )
+        prof = resolver.resolve_profile(mapped_conn)  # type: ignore[arg-type]
+        assert prof["external_sub"] == "alice"
+
+        untrusted_conn = SimpleNamespace(
+            client=SimpleNamespace(host="10.99.0.42"),
+            headers={"X-Proxy-Secret": "sec-ip", "Remote-User": "alice"},
+        )
+        with pytest.raises(AuthError, match="Untrusted proxy source IP"):
+            resolver.resolve_profile(untrusted_conn)  # type: ignore[arg-type]
+    finally:
+        db.close()
+
+
+def test_guided_creator_session_cross_profile_isolation_returns_403(tmp_path: Path) -> None:
+    """Member B must receive 403 on Member A's guided creator session across answer/back/synthesize."""
+    app = _trusted_app(tmp_path)
+    alice_h = _headers("alice")
+    bob_h = _headers("bob")
+
+    with TestClient(app) as client:
+        start = client.post(
+            "/api/workshop/guided/start",
+            headers=alice_h,
+            json={"idea": "An enthusiastic submarine botanist"},
+        )
+        assert start.status_code == 200
+        sid = start.json()["session_id"]
+
+        for endpoint, payload in (
+            (f"/api/workshop/guided/{sid}/answer", {"answer": "Co-Conspirator", "option_index": 0}),
+            (f"/api/workshop/guided/{sid}/back", {}),
+            ("/api/workshop/guided/synthesize", {"session_id": sid}),
+        ):
+            r_bob = client.post(endpoint, headers=bob_h, json=payload)
+            assert r_bob.status_code == 403, f"expected 403 on {endpoint}, got {r_bob.status_code}"

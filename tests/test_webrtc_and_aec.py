@@ -1,7 +1,9 @@
+import asyncio
 import base64
 import io
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -197,3 +199,153 @@ def test_media_sync_bridge_stateful_resampler_avoids_40ms_boundary_clicks() -> N
     # Expected max adjacent sample step for 440 Hz @ 48 kHz with amp=16000 is ~921;
     # boundary clicks/resets would spike well above 2500.
     assert float(interior_diffs.max()) < 1600.0
+
+
+@pytest.mark.asyncio
+async def test_webrtc_manager_handle_offer_tracks_and_connection_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise WebRTCManager.handle_offer, AvatarAudioTrack/AvatarVideoTrack, _consume_mic, callbacks, and close."""
+    aiortc = pytest.importorskip("aiortc")
+    av = pytest.importorskip("av")
+    from talking_head.transport import webrtc as webrtc_mod
+
+    # Avoid mutating global H264Encoder or binding real UDP sockets in unit tests.
+    monkeypatch.setattr(webrtc_mod, "install_nvenc_h264_encoder", lambda: "libx264")
+
+    class _FakePeerConnection:
+        def __init__(self, configuration=None) -> None:
+            self.configuration = configuration
+            self.connectionState = "new"
+            self.iceGatheringState = "complete"
+            self.localDescription = None
+            self.remoteDescription = None
+            self.tracks: list[Any] = []
+            self.closed = False
+            self._handlers: dict[str, list[Any]] = {}
+
+        def on(self, event: str):
+            def _dec(fn: Any) -> Any:
+                self._handlers.setdefault(event, []).append(fn)
+                return fn
+
+            return _dec
+
+        async def emit_event(self, event: str, *args: Any) -> None:
+            for fn in list(self._handlers.get(event, [])):
+                res = fn(*args)
+                if asyncio.iscoroutine(res):
+                    await res
+
+        async def setRemoteDescription(self, desc: Any) -> None:
+            self.remoteDescription = desc
+
+        def addTrack(self, track: Any) -> None:
+            self.tracks.append(track)
+
+        def getTransceivers(self) -> list[Any]:
+            return []
+
+        async def createAnswer(self) -> Any:
+            return aiortc.RTCSessionDescription(
+                sdp="v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n",
+                type="answer",
+            )
+
+        async def setLocalDescription(self, desc: Any) -> None:
+            self.localDescription = desc
+
+        async def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(aiortc, "RTCPeerConnection", _FakePeerConnection)
+
+    mgr = webrtc_mod.WebRTCManager()
+    bridge = MediaSyncBridge(target_fps=25)
+    bridge.push_frame(
+        RenderedFrameEvent(
+            turn_id="rtc-1",
+            chunk_index=0,
+            frame_index=0,
+            pts_ms=0.0,
+            duration_ms=40.0,
+            jpeg_b64=_make_jpeg_b64((40, 120, 200)),
+            pcm16_b64=base64.b64encode((np.ones(960, dtype="<i2") * 1200).tobytes()).decode("ascii"),
+            sample_rate=24000,
+            render_ms=5.0,
+            fps=25.0,
+            is_idle=False,
+            is_turn_final=True,
+        )
+    )
+
+    events: list[str] = []
+    mic_chunks: list[bytes] = []
+    mic_got = asyncio.Event()
+
+    async def _on_mic(pcm: bytes) -> None:
+        mic_chunks.append(pcm)
+        mic_got.set()
+
+    try:
+        answer = await mgr.handle_offer(
+            session_id="sess-rtc-1",
+            sdp="v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+            offer_type="offer",
+            bridge=bridge,
+            on_mic_pcm16=_on_mic,
+            ice_servers=[],
+            on_connected=lambda: events.append("connected"),
+            on_disconnected=lambda: events.append("disconnected"),
+        )
+        assert answer["type"] == "answer"
+        assert "m=audio" in answer["sdp"] and "m=video" in answer["sdp"]
+
+        server_pc = mgr._pcs["sess-rtc-1"]
+        tracks = {t.kind: t for t in server_pc.tracks}
+        assert set(tracks.keys()) == {"audio", "video"}
+
+        # 1. Pull real frames from AvatarAudioTrack & AvatarVideoTrack.
+        aframe = await tracks["audio"].recv()
+        assert aframe.sample_rate == 48000
+        assert aframe.samples == 960
+        assert aframe.format.name == "s16"
+
+        vframe = await tracks["video"].recv()
+        assert vframe.format.name == "yuv420p"
+        assert vframe.pts == 0
+
+        # 2. Simulate inbound 48 kHz browser mic track -> resampled to 16 kHz mono PCM16.
+        class _FakeMicTrack:
+            kind = "audio"
+
+            def __init__(self) -> None:
+                self._sent = False
+
+            async def recv(self) -> Any:
+                if self._sent:
+                    raise EOFError("track ended")
+                self._sent = True
+                f = av.AudioFrame.from_ndarray(
+                    np.full((1, 960), 2000, dtype=np.int16), format="s16", layout="mono"
+                )
+                f.sample_rate = 48000
+                return f
+
+        await server_pc.emit_event("track", _FakeMicTrack())
+        await asyncio.wait_for(mic_got.wait(), timeout=2.0)
+        assert len(b"".join(mic_chunks)) > 0
+
+        # 3. Drive connectionstatechange callbacks and auto-close on failed.
+        server_pc.connectionState = "connected"
+        await server_pc.emit_event("connectionstatechange")
+        assert events == ["connected"]
+
+        server_pc.connectionState = "failed"
+        await server_pc.emit_event("connectionstatechange")
+        assert events == ["connected", "disconnected"]
+        assert server_pc.closed is True
+        assert "sess-rtc-1" not in mgr._pcs
+    finally:
+        await mgr.aclose()
+    assert mgr._pcs == {}

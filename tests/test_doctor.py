@@ -163,3 +163,290 @@ async def test_heylook_list_models_filters_out_embedding_models() -> None:
         assert meta.supports_thinking_budget is False
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_check_heylook_non_mock_ok_401_and_missing_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from talking_head import doctor as doc_mod
+
+    state: dict[str, Any] = {
+        "caps_status": 200,
+        "models": [
+            {
+                "id": "Qwen4-35B",
+                "provider": "mlx",
+                "capabilities": ["chat", "vision"],
+                "engine": {
+                    "speculative": {"drafter": "Qwen4-35B-mtp"},
+                    "settings": {"metal_keep_alive": 120},
+                },
+            }
+        ],
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/v1/capabilities":
+            if state["caps_status"] == 401:
+                return httpx.Response(401, json={"error": {"code": "auth_required"}})
+            return httpx.Response(200, json={"server_version": "2.0.417"})
+        if request.url.path == "/v1/system/metrics":
+            return httpx.Response(200, json={"models": {"Qwen4-35B": {}}})
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": state["models"]})
+        return httpx.Response(404)
+
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        doc_mod.httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(
+            base_url=kw.get("base_url", "http://heylook.test"),
+            headers=kw.get("headers"),
+            transport=httpx.MockTransport(_handler),
+        ),
+    )
+
+    class _PatchedHeylook(HeylookMessagesClient):
+        def __init__(self, cfg: HeylookConfig) -> None:
+            super().__init__(cfg)
+            self._client = orig_async_client(
+                base_url=cfg.base_url,
+                transport=httpx.MockTransport(_handler),
+            )
+
+    monkeypatch.setattr(doc_mod, "HeylookMessagesClient", _PatchedHeylook)
+
+    cfg = AppConfig()
+    cfg.heylook.base_url = "http://heylook.test"
+    cfg.heylook.model = "Qwen4-35B"
+
+    # 1. Healthy OK with version, drafter, keep_alive, and resident models
+    ok = await doc_mod.check_heylook(cfg)
+    assert ok.status == "OK"
+    assert "v2.0.417" in ok.detail
+    assert "spec=Qwen4-35B-mtp" in ok.detail
+    assert "keep_alive=120s" in ok.detail
+
+    # 2. Missing configured model -> FAIL listing available models
+    cfg_missing = AppConfig()
+    cfg_missing.heylook.base_url = "http://heylook.test"
+    cfg_missing.heylook.model = "nonexistent-model"
+    miss = await doc_mod.check_heylook(cfg_missing)
+    assert miss.status == "FAIL"
+    assert "not in chat models" in miss.detail
+
+    # 3. 401 auth_required -> FAIL with actionable hint
+    state["caps_status"] = 401
+    unauth = await doc_mod.check_heylook(cfg)
+    assert unauth.status == "FAIL"
+    assert "401 auth_required" in unauth.detail
+
+
+@pytest.mark.asyncio
+async def test_check_audio_endpoint_fallback_401_and_probe_tts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from talking_head import doctor as doc_mod
+
+    state: dict[str, Any] = {"health": 404, "models": 200}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(state["health"])
+        if request.url.path == "/v1/models":
+            return httpx.Response(state["models"], json={"data": []})
+        return httpx.Response(404)
+
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        doc_mod.httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(
+            base_url=kw.get("base_url", "http://audio.test"),
+            headers=kw.get("headers"),
+            transport=httpx.MockTransport(_handler),
+        ),
+    )
+
+    # /health 404 falls back to /v1/models 200 -> OK
+    res = await doc_mod.check_audio_endpoint(
+        "STT",
+        backend="heylook_audio",
+        base_url="http://audio.test",
+        model="cohere-ane",
+        api_key="",
+    )
+    assert res.status == "OK"
+
+    # 401 on /health -> FAIL immediately
+    state["health"] = 401
+    res_401 = await doc_mod.check_audio_endpoint(
+        "STT",
+        backend="heylook_audio",
+        base_url="http://audio.test",
+        model="cohere-ane",
+        api_key="",
+    )
+    assert res_401.status == "FAIL"
+    assert "401 auth_required" in res_401.detail
+
+    # probe_tts=True: raw PCM16 -> OK, RIFF WAV header -> WARN, error -> FAIL
+    state["health"] = 200
+    probe_reply: dict[str, Any] = {
+        "ok": True,
+        "ttfa_ms": 142.0,
+        "total_bytes": 19200,
+        "sample_rate_header": "24000",
+        "is_wav": False,
+        "voice_cache": "prefix_hit",
+    }
+
+    async def _fake_probe(**_kw: Any) -> dict[str, Any]:
+        return dict(probe_reply)
+
+    monkeypatch.setattr(doc_mod, "probe_tts_stream", _fake_probe)
+    ok_pcm = await doc_mod.check_audio_endpoint(
+        "TTS",
+        backend="heylook_audio",
+        base_url="http://audio.test",
+        model="qwen3-tts",
+        api_key="",
+        probe_tts=True,
+    )
+    assert ok_pcm.status == "OK"
+    assert "raw PCM16" in ok_pcm.detail
+    assert "voice_cache=prefix_hit" in ok_pcm.detail
+
+    probe_reply["is_wav"] = True
+    warn_wav = await doc_mod.check_audio_endpoint(
+        "TTS",
+        backend="heylook_audio",
+        base_url="http://audio.test",
+        model="qwen3-tts",
+        api_key="",
+        probe_tts=True,
+    )
+    assert warn_wav.status == "WARN"
+    assert "RIFF/WAV" in warn_wav.detail
+
+    probe_reply = {"ok": False, "status_code": 503, "error": "overloaded"}
+    fail_tts = await doc_mod.check_audio_endpoint(
+        "TTS",
+        backend="heylook_audio",
+        base_url="http://audio.test",
+        model="qwen3-tts",
+        api_key="",
+        probe_tts=True,
+    )
+    assert fail_tts.status == "FAIL"
+    assert "503" in fail_tts.detail
+
+
+@pytest.mark.asyncio
+async def test_check_renderer_ok_vram_pose_bank_and_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from talking_head import doctor as doc_mod
+
+    mode = {"status": 200}
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        if mode["status"] == 500:
+            return httpx.Response(500)
+        return httpx.Response(
+            200,
+            json={
+                "backend": "flashhead_lite",
+                "target_fps": 25,
+                "vram_mb": 4074.0,
+                "pose_bank": {"size": 2, "capacity": 24},
+            },
+        )
+
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        doc_mod.httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(transport=httpx.MockTransport(_handler)),
+    )
+
+    cfg = AppConfig()
+    ok = await doc_mod.check_renderer(cfg)
+    assert ok.status == "OK"
+    assert "flashhead_lite" in ok.detail
+    assert "4074 MiB VRAM" in ok.detail
+    assert "poses=2/24" in ok.detail
+
+    mode["status"] = 500
+    fail = await doc_mod.check_renderer(cfg)
+    assert fail.status == "FAIL"
+    assert "HTTP 500" in fail.detail
+
+
+@pytest.mark.asyncio
+async def test_run_checks_discards_stale_overlay_on_working_copy_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_checks must probe using a fresh working copy while leaving cfg intact for check_tune_profile."""
+    from talking_head import doctor as doc_mod
+    from talking_head.tuner import RuntimeProfile
+
+    cfg = AppConfig()
+    cfg.heylook.backend = "heylook_messages"
+    cfg.orchestrator.auto_tune_runtime = True
+    cfg.tune_meta = {"schema": 1, "selected_model": "old-model", "tuned_at": "2026-01-01"}
+    cfg.tts.model = "old-tts"
+    cfg.set_tuned_fields({"tts": {"model"}})
+
+    seen_tts_models: list[str] = []
+    seen_tune_meta_in_profile_check: list[dict[str, Any]] = []
+
+    async def _fake_resolve(_c: AppConfig) -> RuntimeProfile:
+        return RuntimeProfile(
+            selected_model="new-llm",
+            recommended_stt_model="new-stt",
+            recommended_tts_model="new-tts",
+            audio_stt_models=["new-stt"],
+            audio_tts_models=["new-tts"],
+            audio_on_heylook=True,
+        )
+
+    monkeypatch.setattr(doc_mod, "resolve_runtime_profile", _fake_resolve)
+    monkeypatch.setattr(doc_mod, "overlay_stale_reasons", lambda c, _p: ["schema 1 < 2"] if c.tune_meta else [])
+
+    async def _fake_check_heylook(_c: AppConfig) -> doc_mod.CheckResult:
+        return doc_mod.CheckResult("LLM (heylook)", "OK", "ok")
+
+    async def _fake_check_audio(name: str, **kw: Any) -> doc_mod.CheckResult:
+        if name == "TTS":
+            seen_tts_models.append(kw["model"])
+        return doc_mod.CheckResult(name, "OK", kw["model"])
+
+    async def _fake_check_vision(_c: AppConfig) -> doc_mod.CheckResult:
+        return doc_mod.CheckResult("Vision / Tier-1", "OK", "ok")
+
+    async def _fake_check_renderer(_c: AppConfig) -> doc_mod.CheckResult:
+        return doc_mod.CheckResult("Renderer (4090)", "OK", "ok")
+
+    async def _fake_check_tune(orig_cfg: AppConfig) -> doc_mod.CheckResult:
+        seen_tune_meta_in_profile_check.append(dict(orig_cfg.tune_meta))
+        return doc_mod.CheckResult("Tune profile", "WARN", "overlay stale")
+
+    monkeypatch.setattr(doc_mod, "check_heylook", _fake_check_heylook)
+    monkeypatch.setattr(doc_mod, "check_audio_endpoint", _fake_check_audio)
+    monkeypatch.setattr(doc_mod, "check_vision", _fake_check_vision)
+    monkeypatch.setattr(doc_mod, "check_renderer", _fake_check_renderer)
+    monkeypatch.setattr(doc_mod, "check_tune_profile", _fake_check_tune)
+
+    results = await doc_mod.run_checks(cfg, probe_tts=True)
+    assert len(results) == 6
+    assert seen_tts_models == ["new-tts"]
+    # Original cfg must still hold stale tune_meta so check_tune_profile reports drift accurately.
+    assert seen_tune_meta_in_profile_check == [
+        {"schema": 1, "selected_model": "old-model", "tuned_at": "2026-01-01"}
+    ]
+    assert cfg.tts.model == "old-tts"

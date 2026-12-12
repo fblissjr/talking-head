@@ -1139,3 +1139,43 @@ def test_bundle_roundtrip_preserves_extended_studio_and_illusion_fields(tmp_path
         assert ver["engine_overrides"]["tts_prosody"] == {"warm": 0.4, "energetic": 0.5}
         assert ver["engine_overrides"]["llm"]["temperature"] == pytest.approx(0.92)
         assert loaded["tags"] == ["skyship", "navigator"]
+
+
+def test_safe_extract_zip_enforces_max_files_max_bytes_backslash_and_finder_wrapper(
+    tmp_path: Path,
+) -> None:
+    """safe_extract_zip must reject zip bombs, file floods, Windows paths, and unwrap Finder folders."""
+    from talking_head.db.bundles import BundleError, safe_extract_zip
+
+    # 1. File count limit (max_files)
+    buf_files = io.BytesIO()
+    with zipfile.ZipFile(buf_files, "w") as zf:
+        for i in range(4):
+            zf.writestr(f"f{i}.txt", "ok")
+    with pytest.raises(BundleError, match="maximum file count"):
+        safe_extract_zip(buf_files.getvalue(), tmp_path / "out_files", max_files=3)
+
+    # 2. Decompressed byte limit (zip bomb guard)
+    buf_bomb = io.BytesIO()
+    with zipfile.ZipFile(buf_bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("big.txt", b"A" * 2048)
+    with pytest.raises(BundleError, match="maximum extracted size"):
+        safe_extract_zip(buf_bomb.getvalue(), tmp_path / "out_bomb", max_bytes=1024)
+
+    # 3. Backslash and Windows drive-letter entries rejected
+    for bad_name in ("sub\\evil.txt", "C:evil.txt"):
+        buf_bad = io.BytesIO()
+        with zipfile.ZipFile(buf_bad, "w") as zf:
+            zf.writestr(bad_name, "nope")
+        with pytest.raises(BundleError):
+            safe_extract_zip(buf_bad.getvalue(), tmp_path / f"out_{abs(hash(bad_name))}")
+
+    # 4. __MACOSX metadata ignored and single top-level Finder wrapper directory unwrapped
+    buf_finder = io.BytesIO()
+    with zipfile.ZipFile(buf_finder, "w") as zf:
+        zf.writestr("__MACOSX/._character.toml", "junk")
+        zf.writestr("MyCharBundle/character.toml", 'name = "Finder"\n')
+    extracted_root = safe_extract_zip(buf_finder.getvalue(), tmp_path / "out_finder")
+    assert extracted_root.name == "MyCharBundle"
+    assert (extracted_root / "character.toml").is_file()
+    assert not (tmp_path / "out_finder" / "__MACOSX").exists()

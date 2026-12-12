@@ -47,7 +47,7 @@ def build(s: AppServices) -> SimpleNamespace:
         synced_sha = str(char.get("heylook_preset_synced_sha256") or "").strip()
         if not pid and not pname:
             return char, {"status": "unlinked", "synced": False, "changed": False}
-        if not isinstance(llm, HeylookMessagesClient):
+        if not llm.supports_presets:
             return char, {
                 "status": "unavailable",
                 "synced": False,
@@ -219,7 +219,7 @@ def build(s: AppServices) -> SimpleNamespace:
             }
 
         if eff_dir == "push":
-            if not isinstance(llm, HeylookMessagesClient):
+            if not llm.supports_presets:
                 return char, _public_preset_sync(info)
             local_prompt = str(info["local_prompt"])
             try:

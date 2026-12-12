@@ -49,7 +49,7 @@ def build(s: AppServices) -> SimpleNamespace:
         tts_model_id: str | None, name: str, fallback_sha: str
     ) -> str:
         """Suffix clone name if it collides with a built-in speaker (CustomVoice v2.0.351 rejects 422)."""
-        if not isinstance(llm, HeylookMessagesClient) or not tts_model_id:
+        if not llm.supports_model_catalog or not tts_model_id:
             return name
         info = llm.get_cached_model_info(tts_model_id)
         if info is None:
@@ -67,7 +67,7 @@ def build(s: AppServices) -> SimpleNamespace:
         if (
             voice_mode == "custom_voice"
             and voice_name != "default"
-            and isinstance(llm, HeylookMessagesClient)
+            and llm.supports_model_catalog
             and target_tts
         ):
             tts_info = llm.get_cached_model_info(target_tts)
@@ -90,7 +90,7 @@ def build(s: AppServices) -> SimpleNamespace:
         if (
             voice_mode == "cloned_voice"
             and getattr(persona, "voice_ref_sha256", None)
-            and isinstance(llm, HeylookMessagesClient)
+            and llm.supports_voice_registry
             and target_tts
         ):
             tts_info = await _ensure_model_info(target_tts)
@@ -146,7 +146,7 @@ def build(s: AppServices) -> SimpleNamespace:
         `verified` is True only when the names come from the speech server's own model
         listing. An empty list means "cannot check", never "this model has no voices".
         """
-        if not isinstance(llm, HeylookMessagesClient):
+        if not llm.supports_model_catalog:
             return (config.tts.model or None), [], False
         try:
             model_id = await asyncio.wait_for(

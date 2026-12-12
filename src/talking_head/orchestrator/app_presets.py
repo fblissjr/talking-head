@@ -307,7 +307,7 @@ class AppPresetRegistry:
         timeout_seconds: float = 3.0,
     ) -> None:
         """Retry initial system-preset sync on first Draft/Dream if startup was offline."""
-        if self.has_synced or not isinstance(llm, HeylookMessagesClient):
+        if self.has_synced or not getattr(llm, "supports_presets", False):
             return
         async with self._sync_lock:
             if self.has_synced:
@@ -352,7 +352,7 @@ class AppPresetRegistry:
         timeout_seconds: float = 5.0,
     ) -> list[dict[str, Any]]:
         """Synchronize system presets with heylook once (non-fatal when heylook is down)."""
-        if not isinstance(llm, HeylookMessagesClient):
+        if not getattr(llm, "supports_presets", False):
             self.available = False
             self.last_error = "heylook backend is not active."
             return self.status_list()

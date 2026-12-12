@@ -275,7 +275,7 @@ def register(app: FastAPI, s: AppServices) -> None:
 
     @app.get("/api/heylook/presets")
     async def list_heylook_presets() -> dict[str, Any]:
-        if not isinstance(llm, HeylookMessagesClient):
+        if not llm.supports_presets:
             return {"available": False, "presets": [], "reason": "heylook backend is not active."}
         try:
             presets = await llm.list_presets(timeout_seconds=5.0)
@@ -373,7 +373,7 @@ def register(app: FastAPI, s: AppServices) -> None:
             await _sync_live_sessions_for_character(updated["id"])
             return out
 
-        if not isinstance(llm, HeylookMessagesClient):
+        if not llm.supports_presets:
             raise HTTPException(status_code=503, detail="heylook backend is not active.")
         try:
             presets = await llm.list_presets(timeout_seconds=5.0)
@@ -434,7 +434,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                     f"(expected row_version={req.row_version})"
                 ),
             )
-        if not isinstance(llm, HeylookMessagesClient):
+        if not llm.supports_presets:
             raise HTTPException(status_code=503, detail="heylook backend is not active.")
         caller = _request_profile(request)
         cur_prompt = str((existing.get("active_version") or {}).get("system_prompt") or "")
@@ -640,7 +640,7 @@ def register(app: FastAPI, s: AppServices) -> None:
             should_push = bool(
                 (linked_preset_id or linked_preset_name)
                 and req.system_prompt is not None
-                and isinstance(llm, HeylookMessagesClient)
+                and llm.supports_presets
                 and (
                     _normalize_prompt_for_sync(new_prompt) != _normalize_prompt_for_sync(prev_prompt)
                     or (prev_synced_sha and new_hash != prev_synced_sha)
@@ -827,7 +827,7 @@ def register(app: FastAPI, s: AppServices) -> None:
             prompt_changed = _normalize_prompt_for_sync(restored_prompt) != _normalize_prompt_for_sync(prev_prompt)
             if (
                 activated.get("heylook_preset_id") or activated.get("heylook_preset_name")
-            ) and isinstance(llm, HeylookMessagesClient):
+            ) and llm.supports_presets:
                 inspected_char, sync_info = await _inspect_linked_preset_for_character(
                     activated["id"], timeout_seconds=5.0
                 )

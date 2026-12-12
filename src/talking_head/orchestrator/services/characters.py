@@ -119,7 +119,7 @@ def build(s: AppServices) -> SimpleNamespace:
                 "Your outfit and expression stay warm, composed, and ready for conversation."
             )
         else:
-            if isinstance(llm, HeylookMessagesClient):
+            if llm.supports_model_catalog:
                 await _ensure_model_info(mid)
                 if not _supports_vision_model(mid):
                     raise HTTPException(

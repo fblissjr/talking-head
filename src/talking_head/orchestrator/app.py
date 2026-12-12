@@ -144,8 +144,6 @@ def create_orchestrator_app(
     def _shared_http_client(
         base_url: str, api_key: str, api_key_file: str, backend: str
     ) -> httpx.AsyncClient | None:
-        if not isinstance(llm, HeylookMessagesClient):
-            return None
         headers = build_heylook_headers(
             api_key,
             explicit_key_file=api_key_file,
@@ -210,7 +208,7 @@ def create_orchestrator_app(
                 min_free_vram_mb=config.vision.classifier_min_free_vram_mb,
                 enable_audio_tower=config.vision.embedding_enable_audio_tower,
             )
-            if isinstance(llm, HeylookMessagesClient):
+            if llm.supports_remote_embeddings:
                 ane_emb = HeylookAneEmbeddingAdapter(
                     llm,
                     prompt_name=config.vision.embedding_prompt_name,
@@ -220,9 +218,7 @@ def create_orchestrator_app(
                 shared_vision_embedder = FailoverVisionEmbedder(local_emb, ane_emb)
             else:
                 shared_vision_embedder = local_emb
-        elif config.vision.classifier_backend == "heylook_ane" and isinstance(
-            llm, HeylookMessagesClient
-        ):
+        elif config.vision.classifier_backend == "heylook_ane" and llm.supports_remote_embeddings:
             shared_vision_embedder = HeylookAneEmbeddingAdapter(
                 llm,
                 prompt_name=config.vision.embedding_prompt_name,
@@ -253,7 +249,7 @@ def create_orchestrator_app(
         if (
             config.heylook.backend != "mock"
             and _want_system_presets_sync()
-            and isinstance(llm, HeylookMessagesClient)
+            and llm.supports_presets
         ):
             await app_presets.ensure_synced(llm, seed_missing=True, timeout_seconds=3.0)
 
@@ -303,7 +299,7 @@ def create_orchestrator_app(
     _active_vision_geometry = services.model_info._active_vision_geometry
 
     async def _preload_model_bg(model_id: str) -> None:
-        if not isinstance(llm, HeylookMessagesClient):
+        if not llm.supports_model_preload:
             return
         runtime_state["loading_model"] = model_id
         await calls.broadcast({"type": "model_loading", "model": model_id})
@@ -342,7 +338,7 @@ def create_orchestrator_app(
 
     async def _preload_audio_models_bg(model_ids: list[str]) -> None:
         """Warm-load heylook STT/TTS models into the isolated non-evicting audio worker."""
-        if not isinstance(llm, HeylookMessagesClient):
+        if not llm.supports_model_preload:
             return
         for mid in model_ids:
             try:
@@ -368,7 +364,7 @@ def create_orchestrator_app(
         audio_preload_task: asyncio.Task[None] | None = None
         if config.heylook.backend != "mock" and config.orchestrator.auto_tune_runtime:
             try:
-                hl_client = llm if isinstance(llm, HeylookMessagesClient) else None
+                hl_client = llm if llm.supports_model_catalog else None
                 profile = await resolve_runtime_profile(config, llm=hl_client)
 
                 # A tuned overlay describes one server build and one set of models. Once the
@@ -424,7 +420,7 @@ def create_orchestrator_app(
                         ),
                     )
 
-                if config.heylook.preload_on_start and isinstance(llm, HeylookMessagesClient):
+                if config.heylook.preload_on_start and llm.supports_model_preload:
                     if (
                         profile.selected_model
                         and profile.selected_model not in profile.resident_models
@@ -460,7 +456,7 @@ def create_orchestrator_app(
         if (
             config.heylook.backend != "mock"
             and _want_system_presets_sync()
-            and isinstance(llm, HeylookMessagesClient)
+            and llm.supports_presets
         ):
             try:
                 await app_presets.sync_all(llm, seed_missing=True, timeout_seconds=5.0)

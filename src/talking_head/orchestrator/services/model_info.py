@@ -22,7 +22,7 @@ def build(s: AppServices) -> SimpleNamespace:
 
     async def _ensure_model_info(model_id: str | None) -> Any | None:
         """Return cached `HeylookModelInfo` for `model_id`, refreshing `/v1/models` once on miss."""
-        if not model_id or not isinstance(llm, HeylookMessagesClient):
+        if not model_id or not llm.supports_model_catalog:
             return None
         info = llm.get_cached_model_info(model_id)
         if info is not None:
@@ -37,7 +37,7 @@ def build(s: AppServices) -> SimpleNamespace:
     def _supports_vision_model(model_id: str) -> bool:
         if config.heylook.backend == "mock":
             return True
-        if not isinstance(llm, HeylookMessagesClient):
+        if not llm.supports_model_catalog:
             return False
         info = llm.get_cached_model_info(model_id)
         return bool(info is not None and info.supports_vision)
@@ -54,7 +54,7 @@ def build(s: AppServices) -> SimpleNamespace:
 
     def _active_vision_geometry(model_id: str | None = None) -> VisionGeometry:
         mid = _active_llm_model_id(model_id)
-        if isinstance(llm, HeylookMessagesClient) and mid:
+        if llm.supports_model_catalog and mid:
             info = llm.get_cached_model_info(mid)
             if info is not None:
                 return info.vision_geometry()
@@ -79,9 +79,9 @@ def build(s: AppServices) -> SimpleNamespace:
         return []
 
     def _match_tts_model_from_cache(voice_mode: str) -> str | None:
-        if not isinstance(llm, HeylookMessagesClient):
+        if not llm.supports_model_catalog:
             return config.tts.model or None
-        infos = [info for info in llm._model_meta.values() if info.supports_tts]
+        infos = [info for info in llm.cached_model_infos() if info.supports_tts]
         configured_id = (config.tts.model or "").strip()
         configured = next((i for i in infos if i.id == configured_id), None) if configured_id else None
 
@@ -133,7 +133,7 @@ def build(s: AppServices) -> SimpleNamespace:
         return None
 
     async def _resolve_tts_model_for_mode(voice_mode: str) -> str | None:
-        if not isinstance(llm, HeylookMessagesClient):
+        if not llm.supports_model_catalog:
             return config.tts.model or None
         matched = _match_tts_model_from_cache(voice_mode)
         if matched:
@@ -147,7 +147,7 @@ def build(s: AppServices) -> SimpleNamespace:
             return matched
         if voice_mode in ("cloned_voice", "voice_design"):
             return None
-        infos = [info for info in llm._model_meta.values() if info.supports_tts]
+        infos = [info for info in llm.cached_model_infos() if info.supports_tts]
         return config.tts.model or (infos[0].id if infos else None)
 
     def _tts_instruct_policy(tts_model_id: str | None) -> tuple[bool, int]:
@@ -155,7 +155,7 @@ def build(s: AppServices) -> SimpleNamespace:
             return True, 512
         if config.tts.backend != "heylook_audio":
             return False, 512
-        if isinstance(llm, HeylookMessagesClient):
+        if llm.supports_model_catalog:
             mid = tts_model_id or config.tts.model
             info = llm.get_cached_model_info(mid)
             if info is None:
@@ -166,7 +166,7 @@ def build(s: AppServices) -> SimpleNamespace:
     def _tts_prosody_policy(tts_model_id: str | None) -> tuple[bool, list[str], float, float, int]:
         if config.tts.backend != "heylook_audio":
             return False, [], -2.0, 2.0, 16
-        if isinstance(llm, HeylookMessagesClient):
+        if llm.supports_model_catalog:
             mid = tts_model_id or config.tts.model
             info = llm.get_cached_model_info(mid)
             if info is None or not info.supports_tts_prosody or not info.tts_prosody_axes:

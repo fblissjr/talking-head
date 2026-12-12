@@ -643,9 +643,17 @@ class LLMStreamEvent:
 class LLMClient(Protocol):
     """Contract shared by `HeylookMessagesClient` and `MockHeylookClient` (S6)."""
 
+    supports_model_catalog: bool
+    supports_presets: bool
+    supports_voice_registry: bool
+    supports_remote_embeddings: bool
+    supports_model_preload: bool
+
     def shared_client_for(self, base_url: str, headers: dict[str, str]) -> httpx.AsyncClient | None: ...
 
     def get_cached_model_info(self, model_id: str | None) -> HeylookModelInfo | None: ...
+
+    def cached_model_infos(self) -> list[HeylookModelInfo]: ...
 
     async def get_capabilities(self) -> dict[str, Any]: ...
 
@@ -1096,6 +1104,12 @@ def parse_sse_data(raw_data: str) -> list[LLMStreamEvent]:
 class HeylookMessagesClient:
     """Real HTTP/SSE client for heylookitsanllm (v2.0.304+ lifecycle & capabilities)."""
 
+    supports_model_catalog: bool = True
+    supports_presets: bool = True
+    supports_voice_registry: bool = True
+    supports_remote_embeddings: bool = True
+    supports_model_preload: bool = True
+
     def __init__(self, config: HeylookConfig) -> None:
         self._cfg = config
         self._api_key = resolve_heylook_api_key(config.api_key, config.api_key_file)
@@ -1127,6 +1141,9 @@ class HeylookMessagesClient:
 
     def get_cached_model_info(self, model_id: str | None) -> HeylookModelInfo | None:
         return self._model_meta.get(model_id) if model_id else None
+
+    def cached_model_infos(self) -> list[HeylookModelInfo]:
+        return list(self._model_meta.values())
 
     async def get_capabilities(self) -> dict[str, Any]:
         resp = await self._client.get("/v1/capabilities", timeout=10.0)
@@ -1851,6 +1868,12 @@ class HeylookMessagesClient:
 class MockHeylookClient:
     """Zero-dependency streaming mock that exercises thinking, vision, and abort paths."""
 
+    supports_model_catalog: bool = False
+    supports_presets: bool = False
+    supports_voice_registry: bool = False
+    supports_remote_embeddings: bool = False
+    supports_model_preload: bool = False
+
     def __init__(self, token_delay_s: float = 0.028) -> None:
         self._delay = token_delay_s
         self.aborted_ids: list[str] = []
@@ -1879,6 +1902,9 @@ class MockHeylookClient:
 
     def get_cached_model_info(self, model_id: str | None) -> HeylookModelInfo | None:
         return self._model_meta.get(model_id) if model_id else None
+
+    def cached_model_infos(self) -> list[HeylookModelInfo]:
+        return list(self._model_meta.values())
 
     async def get_capabilities(self) -> dict[str, Any]:
         return {"server_version": "mock", "endpoints": {"messages": {"endpoint": "/v1/messages"}}}

@@ -45,7 +45,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
     async def voice_catalog() -> dict[str, Any]:
         """Which voice sources the Workshop can offer right now, and the built-in speakers."""
         default_voice = (config.tts.voice or "default").strip() or "default"
-        heylook_backed = isinstance(llm, HeylookMessagesClient)
+        heylook_backed = llm.supports_model_catalog
         builtin_model, speakers, verified = await _tts_voices_for_mode("custom_voice")
         supports_style, max_style_chars = _tts_instruct_policy(builtin_model)
 
@@ -58,7 +58,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             clone_model = design_model = config.tts.model or None
             clone_ok = design_ok = True
         else:
-            reachable = any(info.supports_tts for info in llm._model_meta.values())
+            reachable = any(info.supports_tts for info in llm.cached_model_infos())
             if reachable:
                 clone_model, _, _ = await _tts_voices_for_mode("cloned_voice")
                 design_model, _, _ = await _tts_voices_for_mode("voice_design")
@@ -132,7 +132,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
         safe_name = _scope_voice_name(char, raw_name, voice_sha, caller)
 
         reg_model: str | None = None
-        if req.register_on_heylook and isinstance(llm, HeylookMessagesClient):
+        if req.register_on_heylook and llm.supports_voice_registry:
             reg_model = await _resolve_tts_model_for_mode("cloned_voice")
             if not reg_model:
                 raise HTTPException(
@@ -207,7 +207,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             _require_admin(request, "Built-in character voices require admin role")
 
         design_model = await _resolve_tts_model_for_mode("voice_design")
-        if isinstance(llm, HeylookMessagesClient) and not design_model:
+        if llm.supports_model_catalog and not design_model:
             raise HTTPException(
                 status_code=503,
                 detail="No VoiceDesign TTS model available on heylook",
@@ -270,7 +270,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
         safe_name = _scope_voice_name(char, raw_name, voice_sha, caller)
 
         reg_model = await _resolve_tts_model_for_mode("cloned_voice")
-        if isinstance(llm, HeylookMessagesClient):
+        if llm.supports_voice_registry:
             if not reg_model:
                 raise HTTPException(
                     status_code=503,

@@ -330,7 +330,7 @@ class CallSession:
             overrides=self._call_overrides if with_overrides else None,
             modes=self._call_modes,
             prosody_policy=self._s.model_info._tts_prosody_policy,
-            strict_caps=isinstance(self._s.llm, HeylookMessagesClient),
+            strict_caps=self._s.llm.supports_model_catalog,
             default_tts_model=cfg.tts.model or None,
             default_temperature=cfg.heylook.temperature,
             default_dynamic_emotion=bool(cfg.tts.dynamic_emotion_instruct),
@@ -1556,7 +1556,7 @@ class CallSession:
         mgr.tts_model = new_tts
         self._call_overrides.set("tts_model", new_tts)
         self.conversation.update_db_session(active_tts_model=new_tts)
-        if isinstance(s.llm, HeylookMessagesClient) and s.config.tts.backend == "heylook_audio":
+        if s.llm.supports_model_preload and s.config.tts.backend == "heylook_audio":
             await self.emit({"type": "model_loading", "model": new_tts, "kind": "tts"})
             try:
                 _, loaded_now, elapsed_ms = await s.llm.ensure_model_loaded(new_tts, warm=True)
@@ -1598,7 +1598,7 @@ class CallSession:
         new_model = msg["model"].strip()
         mgr.model = new_model
         self.conversation.update_db_session(active_llm_model=new_model)
-        if isinstance(s.llm, HeylookMessagesClient):
+        if s.llm.supports_model_preload:
             await self.emit({"type": "model_loading", "model": new_model, "kind": "llm"})
             try:
                 _, loaded_now, elapsed_ms = await s.llm.ensure_model_loaded(

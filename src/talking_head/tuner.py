@@ -48,6 +48,7 @@ from pydantic import BaseModel
 from talking_head.clients.heylook import (
     HeylookMessagesClient,
     HeylookModelInfo,
+    LLMClient,
     build_heylook_headers,
     build_http_async_client,
     select_best_ane_embedding_model,
@@ -666,7 +667,7 @@ def discard_tuned_overlay(cfg: AppConfig) -> list[str]:
 
 async def resolve_runtime_profile(
     cfg: AppConfig,
-    llm: HeylookMessagesClient | None = None,
+    llm: LLMClient | None = None,
     *,
     model_override: str | None = None,
 ) -> RuntimeProfile:

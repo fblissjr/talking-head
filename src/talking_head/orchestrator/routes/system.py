@@ -95,95 +95,91 @@ def register(app: FastAPI, s: AppServices) -> None:
     @app.get("/api/models")
     async def models() -> dict[str, Any]:
         resident: list[str] = []
-        if hasattr(llm, "get_resident_models"):
-            try:
-                resident = await llm.get_resident_models()
-            except Exception:
-                resident = []
+        try:
+            resident = await llm.get_resident_models()
+        except Exception:
+            resident = []
         chat_rows: list[dict[str, Any]] = []
         tts_rows: list[dict[str, Any]] = []
         stt_rows: list[dict[str, Any]] = []
         embedding_rows: list[dict[str, Any]] = []
-        if hasattr(llm, "list_model_info"):
-            infos = await llm.list_model_info()
-            for m in infos:
-                if m.supports_chat:
-                    chat_rows.append(
-                        {
-                            "id": m.id,
-                            "provider": m.provider,
-                            "capabilities": sorted(m.capabilities),
-                            "supports_vision": m.supports_vision,
-                            "supports_system_media": m.supports_system_media,
-                            "supports_video": m.supports_video,
-                            "vision_patch_align_px": m.vision_patch_align_px,
-                            "vision_min_pixels": m.vision_min_pixels,
-                            "vision_native_grid_px": m.vision_native_grid_px,
-                            "vision_temporal_patch_size": m.vision_temporal_patch_size,
-                            "supports_thinking": m.supports_thinking,
-                            "supports_thinking_budget": m.supports_thinking_budget,
-                            "supports_reasoning_effort": m.supports_reasoning_effort,
-                            "supports_layer_contrast": m.supports_layer_contrast,
-                            "thinking_depth_values": m.thinking_depth_values,
-                            "thinking_depth_default": m.thinking_depth_default,
-                            "thinking_depth_off": m.thinking_depth_off,
-                            "off_rejects_depth": m.thinking_depth_off_rejects_depth,
-                            "sampler_defaults": m.sampler_defaults,
-                            "decoding_mode": m.decoding_mode,
-                            "speculative_drafter": m.speculative_drafter,
-                            "resident": m.id in resident,
-                        }
-                    )
-                if m.supports_tts:
-                    p_lo, p_hi, p_max = m.tts_prosody_bounds
-                    tts_rows.append(
-                        {
-                            "id": m.id,
-                            "provider": m.provider,
-                            "voices": m.audio_voices,
-                            "builtin_voices": m.audio_builtin_voices,
-                            "registered_voices": m.audio_registered_voices,
-                            "sample_rate": m.audio_sample_rate,
-                            "tts_model_type": m.tts_model_type,
-                            "supports_streaming": m.supports_tts_streaming,
-                            "supports_voice_cloning": m.supports_voice_cloning,
-                            "supports_ref_audio": bool(
-                                (m.audio_engine or {}).get("supports_ref_audio")
-                            ),
-                            "supports_instruct": m.supports_tts_instruct,
-                            "max_instruct_chars": m.tts_max_instruct_chars,
-                            "supports_prosody": m.supports_tts_prosody,
-                            "prosody_axes": m.tts_prosody_axes,
-                            "prosody_weight_min": p_lo,
-                            "prosody_weight_max": p_hi,
-                            "max_prosody_axes": p_max,
-                            "resident": m.id in resident,
-                        }
-                    )
-                if m.supports_stt:
-                    stt_rows.append(
-                        {
-                            "id": m.id,
-                            "provider": m.provider,
-                            "sample_rate": m.audio_sample_rate,
-                            "resident": m.id in resident,
-                        }
-                    )
-                if m.supports_embedding:
-                    embedding_rows.append(
-                        {
-                            "id": m.id,
-                            "provider": m.provider,
-                            "runtime": m.engine_runtime,
-                            "compute": m.embedding_compute,
-                            "is_ane_embedding": m.is_ane_embedding,
-                            "modalities": sorted(m.embedding_modalities),
-                            "prompts": sorted(m.embedding_prompts),
-                            "resident": m.id in resident,
-                        }
-                    )
-        else:
-            chat_rows = [{"id": mid, "resident": mid in resident} for mid in await llm.list_models()]
+        infos = await llm.list_model_info()
+        for m in infos:
+            if m.supports_chat:
+                chat_rows.append(
+                    {
+                        "id": m.id,
+                        "provider": m.provider,
+                        "capabilities": sorted(m.capabilities),
+                        "supports_vision": m.supports_vision,
+                        "supports_system_media": m.supports_system_media,
+                        "supports_video": m.supports_video,
+                        "vision_patch_align_px": m.vision_patch_align_px,
+                        "vision_min_pixels": m.vision_min_pixels,
+                        "vision_native_grid_px": m.vision_native_grid_px,
+                        "vision_temporal_patch_size": m.vision_temporal_patch_size,
+                        "supports_thinking": m.supports_thinking,
+                        "supports_thinking_budget": m.supports_thinking_budget,
+                        "supports_reasoning_effort": m.supports_reasoning_effort,
+                        "supports_layer_contrast": m.supports_layer_contrast,
+                        "thinking_depth_values": m.thinking_depth_values,
+                        "thinking_depth_default": m.thinking_depth_default,
+                        "thinking_depth_off": m.thinking_depth_off,
+                        "off_rejects_depth": m.thinking_depth_off_rejects_depth,
+                        "sampler_defaults": m.sampler_defaults,
+                        "decoding_mode": m.decoding_mode,
+                        "speculative_drafter": m.speculative_drafter,
+                        "resident": m.id in resident,
+                    }
+                )
+            if m.supports_tts:
+                p_lo, p_hi, p_max = m.tts_prosody_bounds
+                tts_rows.append(
+                    {
+                        "id": m.id,
+                        "provider": m.provider,
+                        "voices": m.audio_voices,
+                        "builtin_voices": m.audio_builtin_voices,
+                        "registered_voices": m.audio_registered_voices,
+                        "sample_rate": m.audio_sample_rate,
+                        "tts_model_type": m.tts_model_type,
+                        "supports_streaming": m.supports_tts_streaming,
+                        "supports_voice_cloning": m.supports_voice_cloning,
+                        "supports_ref_audio": bool(
+                            (m.audio_engine or {}).get("supports_ref_audio")
+                        ),
+                        "supports_instruct": m.supports_tts_instruct,
+                        "max_instruct_chars": m.tts_max_instruct_chars,
+                        "supports_prosody": m.supports_tts_prosody,
+                        "prosody_axes": m.tts_prosody_axes,
+                        "prosody_weight_min": p_lo,
+                        "prosody_weight_max": p_hi,
+                        "max_prosody_axes": p_max,
+                        "resident": m.id in resident,
+                    }
+                )
+            if m.supports_stt:
+                stt_rows.append(
+                    {
+                        "id": m.id,
+                        "provider": m.provider,
+                        "sample_rate": m.audio_sample_rate,
+                        "resident": m.id in resident,
+                    }
+                )
+            if m.supports_embedding:
+                embedding_rows.append(
+                    {
+                        "id": m.id,
+                        "provider": m.provider,
+                        "runtime": m.engine_runtime,
+                        "compute": m.embedding_compute,
+                        "is_ane_embedding": m.is_ane_embedding,
+                        "modalities": sorted(m.embedding_modalities),
+                        "prompts": sorted(m.embedding_prompts),
+                        "resident": m.id in resident,
+                    }
+                )
         return {
             "active_model": config.heylook.model,
             "active_tts_model": config.tts.model,
@@ -200,7 +196,7 @@ def register(app: FastAPI, s: AppServices) -> None:
     async def get_profile(refresh: bool = False) -> dict[str, Any]:
         prof: RuntimeProfile | None = runtime_state.get("profile")
         if prof is None or refresh:
-            hl_client = llm if isinstance(llm, HeylookMessagesClient) else None
+            hl_client = llm if llm.supports_model_catalog else None
             prof = await resolve_runtime_profile(config, llm=hl_client)
             runtime_state["profile"] = prof
             runtime_state["profile_error"] = None

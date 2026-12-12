@@ -160,9 +160,7 @@ Each was checked with `grep -rw` over `src/` and `web/`.
 - **Stale docstrings:**
   - The `dreamer.py` docstring promises dreams "on idle"; only manual and session-close triggers exist.
   - The `prompts.py` module docstring lists fewer layers than `build_system_prompt` builds.
-- **Vestigial backend:**
-  - MuseTalk is still wired but has no avatar kit, implements none of the newer backend hooks (idle clips, pose pinning, default face), and `flashhead_backend.py` imports `_pushd` from it.
-  - Either bring it up to the `AvatarBackend` contract, or move the shared helper out and retire it.
+- **Vestigial backend:** *(Retired 2026-12-11: MuseTalk 1.5 backend, `prep_avatar.py`, config keys, and setup target were removed; `_pushd` moved into `flashhead_backend.py` and YuNet moved to `models/yunet` -> `$MODEL_STORE/opencv_yunet`.)*
 - **Not configurable:** the `DecisionsVisionObserver` heartbeat, cooldown and smoothing, and all `ParalinguisticVoiceObserver` thresholds are hard-coded.
 
 ### P. Latency and performance
@@ -294,8 +292,7 @@ New module `orchestrator/call_session.py`.
   shows the JPEG round trip on the WebRTC path matters (P5), add a second loopback format:
   binary WebSocket messages in the encoder's planar YUV format, with JPEG kept for WS-PTS.
   Raw frames inside the current JSON text messages would cost more than JPEG does.
-- **Backend contract:** MuseTalk either implements the full `AvatarBackend` contract or is
-  retired. Shared helpers such as `_pushd` move to a common module.
+- **Backend contract:** *(Done 2026-12-11: MuseTalk was retired and `_pushd` moved into `flashhead_backend.py`.)*
 
 ### 4. One LLM client contract, and one character identifier
 
@@ -411,7 +408,7 @@ renderer and `CallSession` moves do.
    this moves.
 5. **Contracts:** the `LLMClient` protocol and one character identifier (S6, S7). Then speed
    item 8.
-6. **Cleanup:** the D list, the docs-drift fixes, and a decision on MuseTalk.
+6. **Cleanup:** the D list and the docs-drift fixes (MuseTalk retired).
 
 Left out on purpose: a rewrite of `TurnManager` (large, but its boundary is clear and it only
 needs to take `ResolvedSettings`) and a rewrite of the browser code (worth doing, separately;
@@ -430,7 +427,7 @@ B6 and T4 can be fixed in place).
    CustomVoice checkpoints with a speaker encoder. The model's capability flags are the only
    gate.)*
 3. **The unused routes and `ptt_audio`:** keep for scripts, or delete.
-4. **MuseTalk:** bring it up to the backend contract, or retire it.
+4. *(Settled 2026-12-11: MuseTalk 1.5 retired; FlashHead Lite and `mock` are the only renderer backends, and OpenCV YuNet lives under `models/yunet/` -> `$MODEL_STORE/opencv_yunet`.)*
 5. **Which turns feed memories (B4):** the recommendation is to keep banter and proactive
    turns excluded, as today.
 6. **Coordination for step 4:** when the other agents pause work in `ws_session`.

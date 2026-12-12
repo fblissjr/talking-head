@@ -148,7 +148,6 @@ _LIVE_APPLY: dict[str, dict[str, str]] = {
         "base_url": "restart",
     },
     "renderer": {
-        "musetalk_batch_size": "restart",
         "flashhead_compile_mode": "restart",
         "flashhead_fp8": "restart",
     },
@@ -263,14 +262,7 @@ def recommend_renderer_settings(gpu: GPUInfo) -> dict[str, Any]:
     """Derive safe CUDA renderer defaults from GPU compute capability and VRAM headroom."""
     if not gpu.available:
         return {}
-    if gpu.free_vram_mb >= 14000:
-        mt_batch = 16
-    elif gpu.free_vram_mb >= 8000:
-        mt_batch = 8
-    else:
-        mt_batch = 4
     return {
-        "musetalk_batch_size": mt_batch,
         "flashhead_compile_mode": "default",
         "flashhead_fp8": False,
     }
@@ -1459,13 +1451,7 @@ async def run_empirical_tune(
                         tts_sec["sample_rate"] = rate
                     tuned_sections["tts"] = tts_sec
 
-    # Renderer: only the MuseTalk batch size is derived from a measurement (free VRAM), and
-    # only that backend reads it.
-    if cfg.renderer.backend == "musetalk":
-        batch = profile.recommended_renderer.get("musetalk_batch_size")
-        if batch is not None and batch != _field_default("renderer", "musetalk_batch_size"):
-            tuned_sections["renderer"] = {"musetalk_batch_size": batch}
-    elif cfg.renderer.backend == "flashhead_lite":
+    if cfg.renderer.backend == "flashhead_lite":
         r_sec: dict[str, Any] = {}
         c_mode = profile.recommended_renderer.get("flashhead_compile_mode")
         if c_mode is not None and c_mode != _field_default("renderer", "flashhead_compile_mode"):

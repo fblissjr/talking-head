@@ -286,7 +286,7 @@ class MockAvatarBackend(AvatarBackend):
         sway_x = int(round(math.cos(breath_phase * 0.6) * 2.0))
         cx = _WIDTH // 2 + sway_x
         cy = 305 + sway_y
-        # Lower-face inpaint region (demonstrates MuseTalk-style face-crop patching)
+        # Lower-face inpaint region (X-Ray debug overlay box)
         inpaint_bbox = [cx - 74, cy + 18, cx + 74, cy + 104]
 
         if img_portrait is not None:

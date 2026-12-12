@@ -36,9 +36,10 @@ import threading
 import time
 import types
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterator
 
 import numpy as np
 from PIL import Image
@@ -47,7 +48,6 @@ from talking_head.audio_utils import resample_pcm16_to_16k_float32
 from talking_head.config import RendererConfig
 from talking_head.protocol import BoundedIdSet, RenderedFrameEvent, RenderedIdleClipEvent
 from talking_head.renderer.base import AvatarBackend, query_cuda_vram_mb
-from talking_head.renderer.musetalk_backend import _pushd
 
 logger = logging.getLogger(__name__)
 _W2V_SR = 16000
@@ -55,6 +55,17 @@ _W2V_SR = 16000
 _MAX_IDLE_CLIP_B64_BYTES = 12 * 1024 * 1024
 _IDLE_BAKE_MAX_RETRIES = 3
 _IDLE_BAKE_BACKOFF_S: tuple[float, ...] = (5.0, 20.0, 60.0)
+
+
+@contextmanager
+def _pushd(target: Path) -> Iterator[None]:
+    """Temporarily chdir into `target` because upstream FlashHead loads relative paths from CWD."""
+    prev = Path.cwd()
+    os.chdir(target)
+    try:
+        yield
+    finally:
+        os.chdir(prev)
 
 
 def _install_single_gpu_flashhead_shims() -> None:

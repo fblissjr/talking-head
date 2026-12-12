@@ -24,7 +24,7 @@ does not repeat it.
   `[vision] workshop_semantic_ingest`.
 - [ ] **Listen to the dumb voice** on a character whose style text carries an accent, and
   decide whether losing the accent is worth the stronger dumb voice.
-- [ ] **Owner decisions** listed at the end of `docs/FOUNDATION_PLAN.md` (MuseTalk, unused routes).
+- [ ] **Owner decisions** listed at the end of `docs/FOUNDATION_PLAN.md` (unused routes).
 
 ## Where things live
 

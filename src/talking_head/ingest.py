@@ -36,17 +36,14 @@ _FACE_DETECTOR_LOCK = threading.Lock()
 def find_yunet_model() -> Path | None:
     """The YuNet face-detection model, if one is on this machine.
 
-    Looked for in `TALKING_HEAD_YUNET_MODEL`, then in `models/yunet/` and the MuseTalk
-    checkout, under the working directory and the project root. `talking-head-prep-avatar`
-    downloads the file on first use.
+    Looked for in `TALKING_HEAD_YUNET_MODEL`, then in `models/yunet/` under the working
+    directory and the project root (`scripts/setup_4090.sh` downloads it there, symlinked
+    to `$MODEL_STORE/opencv_yunet` when `MODEL_STORE` is set).
     """
     env = os.environ.get("TALKING_HEAD_YUNET_MODEL", "").strip()
     candidates = [Path(env)] if env else []
     for root in (Path.cwd(), Path(__file__).resolve().parents[2]):
         candidates.append(root / "models" / "yunet" / YUNET_FILENAME)
-        candidates.append(
-            root / "vendor" / "musetalk-stack" / "MuseTalk" / "models" / "yunet" / YUNET_FILENAME
-        )
     return next((c for c in candidates if c.is_file()), None)
 
 

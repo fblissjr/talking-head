@@ -1,4 +1,4 @@
-"""Abstract avatar renderer interface shared by mock, MuseTalk 1.5, and SoulX-FlashHead."""
+"""Abstract avatar renderer interface shared by mock and SoulX-FlashHead."""
 
 from __future__ import annotations
 
@@ -107,12 +107,13 @@ def create_renderer_backend(config: RendererConfig) -> AvatarBackend:
             jpeg_quality=config.jpeg_quality,
             show_inpaint_box=config.show_inpaint_box,
         )
-    if config.backend == "musetalk":
-        from talking_head.renderer.musetalk_backend import MuseTalkBackend
-
-        return MuseTalkBackend(config)
     if config.backend == "flashhead_lite":
         from talking_head.renderer.flashhead_backend import FlashHeadLiteBackend
 
         return FlashHeadLiteBackend(config)
+    if config.backend == "musetalk":
+        raise ValueError(
+            'Renderer backend "musetalk" has been retired. '
+            'Set [renderer] backend = "flashhead_lite" (or "mock") in your config.'
+        )
     raise ValueError(f"Unknown renderer backend: {config.backend!r}")

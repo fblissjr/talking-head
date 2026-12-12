@@ -109,7 +109,7 @@ def create_renderer_app(config: RendererConfig) -> FastAPI:
 def main() -> None:
     parser = argparse.ArgumentParser(description="talking-head RTX 4090 renderer worker")
     parser.add_argument("--config", type=str, default=None, help="Path to talking-head.toml")
-    parser.add_argument("--backend", type=str, default=None, choices=["mock", "musetalk", "flashhead_lite"])
+    parser.add_argument("--backend", type=str, default=None, choices=["mock", "flashhead_lite"])
     parser.add_argument("--host", type=str, default=None)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--log-level", type=str, default=None, help="DEBUG, INFO, WARNING, ERROR")

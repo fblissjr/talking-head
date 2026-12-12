@@ -552,7 +552,7 @@ def test_live_apply_matches_a_restart_and_says_what_needs_one(tmp_path: Path) ->
         "orchestrator": {"first_chunk_min_chars": 32},
         "heylook": {"model": "newer-llm", "timeout_seconds": 45.0, "reasoning_effort": "high"},
         "tts": {"model": TTS_ID},
-        "renderer": {"musetalk_batch_size": 16},
+        "renderer": {"flashhead_fp8": True},
     }
     outcome = apply_tuned_sections_live(cfg, new_sections)
 
@@ -573,12 +573,12 @@ def test_live_apply_matches_a_restart_and_says_what_needs_one(tmp_path: Path) ->
     # legacy overlay pinned audio to another host; only a restart moves the bound HTTP clients.
     assert set(outcome["restart"]) == {
         "heylook.timeout_seconds",
-        "renderer.musetalk_batch_size",
+        "renderer.flashhead_fp8",
         "stt.base_url",
         "tts.base_url",
     }
     assert cfg.heylook.timeout_seconds == 20.0
-    assert cfg.renderer.musetalk_batch_size == 8
+    assert cfg.renderer.flashhead_fp8 is False
     assert cfg.stt.base_url == cfg.tts.base_url == "https://old-host.example.test"
     # The user's explicit key wins and is named.
     assert outcome["kept_explicit"] == ["heylook.reasoning_effort"]
@@ -588,7 +588,7 @@ def test_live_apply_matches_a_restart_and_says_what_needs_one(tmp_path: Path) ->
         "orchestrator": {"first_chunk_min_chars"},
         "heylook": {"model", "timeout_seconds"},
         "tts": {"model"},
-        "renderer": {"musetalk_batch_size"},
+        "renderer": {"flashhead_fp8"},
     }
     assert cfg.tune_meta["schema"] == TUNE_SCHEMA
 

@@ -12,16 +12,24 @@ Layered precedence when loading configuration:
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Any, Literal
 
 try:
     import tomllib
-except ModuleNotFoundError:  # Python 3.10 (MuseTalk 1.5 RTX 4090 worker venv)
+except ModuleNotFoundError:  # Python < 3.11 fallback
     import tomli as tomllib  # type: ignore[import-not-found,no-redef]
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
+
+logger = logging.getLogger(__name__)
+
+_RETIRED_MUSETALK_MSG = (
+    'Renderer backend "musetalk" has been retired. '
+    'Set [renderer] backend = "flashhead_lite" (or "mock") in your config.'
+)
 
 
 class OrchestratorConfig(BaseModel):
@@ -164,20 +172,10 @@ class RendererConfig(BaseModel):
     # /ws/render is unauthenticated; keep bound to loopback unless running on a dedicated GPU host.
     host: str = "127.0.0.1"
     port: int = 8766
-    backend: Literal["mock", "musetalk", "flashhead_lite"] = "mock"
+    backend: Literal["mock", "flashhead_lite"] = "mock"
     target_fps: int = 25
     jpeg_quality: int = 82
     show_inpaint_box: bool = False
-    musetalk_repo_dir: str = ""
-    # Directory created by `talking-head-prep-avatar` (or a parent dir containing `<persona_id>/` kits).
-    musetalk_avatar_dir: str = ""
-    musetalk_idle_video: str = ""
-    musetalk_version: Literal["v15", "v1"] = "v15"
-    musetalk_batch_size: int = 8
-    musetalk_whisper_dir: str = ""
-    musetalk_vae_dir: str = ""
-    musetalk_unet_model_path: str = ""
-    musetalk_unet_config: str = ""
     flashhead_repo_dir: str = ""
     flashhead_ckpt_dir: str = ""
     flashhead_wav2vec_dir: str = ""
@@ -193,6 +191,22 @@ class RendererConfig(BaseModel):
     flashhead_compile_mode: Literal[
         "default", "reduce-overhead", "max-autotune-no-cudagraphs", "none"
     ] = "default"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _handle_retired_musetalk_config(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        if str(data.get("backend") or "").strip().lower() == "musetalk":
+            raise ValueError(_RETIRED_MUSETALK_MSG)
+        retired_keys = sorted(k for k in data if str(k).startswith("musetalk_"))
+        if retired_keys:
+            logger.warning(
+                "Ignoring retired MuseTalk [renderer] config keys (%s); MuseTalk has been retired.",
+                ", ".join(retired_keys),
+            )
+            return {k: v for k, v in data.items() if not str(k).startswith("musetalk_")}
+        return data
 
 
 class VisionConfig(BaseModel):
@@ -428,6 +442,10 @@ def load_config(
             merged.setdefault("heylook", {})
             if isinstance(merged["heylook"], dict):
                 merged["heylook"]["base_url"] = env_url
+
+    renderer_sec = merged.get("renderer")
+    if isinstance(renderer_sec, dict) and str(renderer_sec.get("backend") or "").strip().lower() == "musetalk":
+        raise ValueError(_RETIRED_MUSETALK_MSG)
 
     cfg = AppConfig.model_validate(merged)
     cfg._explicit_fields = explicit

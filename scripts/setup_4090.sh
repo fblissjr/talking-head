@@ -3,25 +3,25 @@
 #
 # Installs ONE clean Python 3.14 venv at ./.venv with latest CUDA PyTorch
 # matching your local CUDA toolkit (auto-detected from nvcc, e.g. cu135 / cu134)
-# and shared runtime dependencies for BOTH SoulX-FlashHead-1.3B Lite and
-# MuseTalk 1.5.
+# and runtime dependencies for SoulX-FlashHead-1.3B Lite plus OpenCV YuNet face
+# detection (used by Workshop media ingest).
 #
 # Zero legacy pins and zero source builds:
 #   - Uses PyTorch built-in FlashAttention-2 / cuDNN SDPA (no flash-attn or xformers)
 #   - Uses single-GPU shims in flashhead_backend.py (no xfuser / yunchang / gradio / mediapipe)
-#   - Uses OpenCV built-in YuNet for MuseTalk avatar prep (no mmcv / mmpose)
+#   - Uses OpenCV built-in YuNet for Workshop face cropping (no mmcv / mmpose)
 #
 # Usage (from the talking-head repo root on your RTX 4090 box):
-#   bash scripts/setup_4090.sh              # env + both FlashHead Lite & MuseTalk 1.5
-#   bash scripts/setup_4090.sh flashhead    # env + SoulX-FlashHead-1.3B Lite only
-#   bash scripts/setup_4090.sh musetalk     # env + MuseTalk 1.5 only
+#   bash scripts/setup_4090.sh              # env + FlashHead Lite + YuNet
+#   bash scripts/setup_4090.sh flashhead    # env + SoulX-FlashHead-1.3B Lite + YuNet
+#   bash scripts/setup_4090.sh yunet        # env + OpenCV YuNet face detector only
 #   CUDA_TAG=cu134 bash scripts/setup_4090.sh flashhead
 #   MODEL_STORE=/path/to/models bash scripts/setup_4090.sh
 #
 # MODEL_STORE (optional): keep model weights outside the repo. Each model goes to
-# ${MODEL_STORE}/<org>_<repo> (Hugging Face naming) and its vendor/ path becomes a symlink
-# to it, so talking-head.toml and the code keep using the vendor/ paths. Weights already
-# under vendor/ are moved there on the first run with it set.
+# ${MODEL_STORE}/<name> (Hugging Face <org>_<repo> or opencv_yunet) and its repo path
+# becomes a symlink to it, so talking-head.toml and the code keep using the local paths.
+# Weights already in place are moved there on the first run with it set.
 
 set -euo pipefail
 
@@ -31,9 +31,13 @@ PYTHON_VERSION="${PYTHON_VERSION:-3.14}"
 VENV_DIR="${VENV_DIR:-${REPO_ROOT}/.venv}"
 
 case "${TARGET}" in
-  all|flashhead|musetalk) ;;
+  all|flashhead|yunet) ;;
+  musetalk)
+    echo "ERROR: MuseTalk 1.5 has been retired. Use: $0 [all|flashhead|yunet]" >&2
+    exit 1
+    ;;
   *)
-    echo "Usage: $0 [all|flashhead|musetalk]" >&2
+    echo "Usage: $0 [all|flashhead|yunet]" >&2
     exit 1
     ;;
 esac
@@ -156,45 +160,17 @@ if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "flashhead" ]; then
     --local-dir "${FH_CKPT}/wav2vec2-base-960h"
 fi
 
-if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "musetalk" ]; then
-  MT_STACK="${REPO_ROOT}/vendor/musetalk-stack"
-  MT_REPO="${MT_STACK}/MuseTalk"
-  MT_MODELS="${MT_REPO}/models"
-  mkdir -p "${MT_STACK}"
-
-  echo "==> Setting up MuseTalk 1.5 in ${MT_STACK}"
-  if [ ! -d "${MT_REPO}/.git" ]; then
-    git clone --depth 1 https://github.com/TMElyralab/MuseTalk.git "${MT_REPO}"
-  else
-    echo "    (MuseTalk already cloned; skipping)"
-  fi
-  # MuseTalk expects sd-vae, whisper, yunet and face-parse inside its models/ folder, so they
-  # stay together under one store entry.
-  model_dir "${MT_MODELS}" "TMElyralab_MuseTalk"
-  mkdir -p "${MT_MODELS}/musetalkV15" "${MT_MODELS}/sd-vae" "${MT_MODELS}/whisper" \
-           "${MT_MODELS}/yunet" "${MT_MODELS}/face-parse-bisent"
-
-  "${HF_CLI}" download TMElyralab/MuseTalk \
-    --include "musetalkV15/*" \
-    --local-dir "${MT_MODELS}"
-  "${HF_CLI}" download stabilityai/sd-vae-ft-mse \
-    config.json diffusion_pytorch_model.bin \
-    --local-dir "${MT_MODELS}/sd-vae"
-  "${HF_CLI}" download openai/whisper-tiny \
-    config.json pytorch_model.bin preprocessor_config.json \
-    --local-dir "${MT_MODELS}/whisper"
-
-  if [ ! -f "${MT_MODELS}/yunet/face_detection_yunet_2023mar.onnx" ]; then
+if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "flashhead" ] || [ "${TARGET}" = "yunet" ]; then
+  YUNET_DIR="${REPO_ROOT}/models/yunet"
+  echo "==> Setting up OpenCV YuNet face detector in ${YUNET_DIR}"
+  model_dir "${YUNET_DIR}" "opencv_yunet"
+  if [ ! -f "${YUNET_DIR}/face_detection_yunet_2023mar.onnx" ]; then
     echo "    Downloading OpenCV YuNet face detector (~230 KB, MIT)..."
     curl -fsSL \
       "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx" \
-      -o "${MT_MODELS}/yunet/face_detection_yunet_2023mar.onnx"
-  fi
-  if [ ! -f "${MT_MODELS}/face-parse-bisent/79999_iter.pth" ]; then
-    "${HF_CLI}" download ManyOtherFunctions/face-parse-bisent \
-      79999_iter.pth resnet18-5c106cde.pth \
-      --local-dir "${MT_MODELS}/face-parse-bisent" || \
-      echo "    NOTE: face-parse-bisent skipped; talking-head-prep-avatar falls back to feathered elliptical masks."
+      -o "${YUNET_DIR}/face_detection_yunet_2023mar.onnx"
+  else
+    echo "    (face_detection_yunet_2023mar.onnx already present; skipping)"
   fi
 fi
 
@@ -212,14 +188,5 @@ FlashHead Lite [renderer] keys:
   flashhead_ckpt_dir = "vendor/flashhead-stack/checkpoints/SoulX-FlashHead-1_3B"
   flashhead_wav2vec_dir = "vendor/flashhead-stack/checkpoints/wav2vec2-base-960h"
   flashhead_portrait = "assets/uploads/portrait.jpg"
-
-MuseTalk 1.5 prep + [renderer] keys:
-  ${VENV_DIR}/bin/talking-head-prep-avatar \\
-    --video /path/to/idle_loop.mp4 \\
-    --out-dir vendor/musetalk-stack/avatars/teacher \\
-    --musetalk-repo vendor/musetalk-stack/MuseTalk
-  backend = "musetalk"
-  musetalk_repo_dir = "vendor/musetalk-stack/MuseTalk"
-  musetalk_avatar_dir = "vendor/musetalk-stack/avatars"
 ===========================================================================
 EOF

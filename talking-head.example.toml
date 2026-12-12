@@ -179,19 +179,13 @@ ws_url = "ws://127.0.0.1:8766/ws/render"
 # /ws/render is unauthenticated; keep bound to loopback when co-located with the orchestrator.
 host = "127.0.0.1"
 port = 8766
-# Backend on the renderer host: "mock", "musetalk", "flashhead_lite"
+# Backend on the renderer host: "mock" or "flashhead_lite"
 backend = "mock"
 target_fps = 25
 jpeg_quality = 82
-# Draw the lower-face inpainting bounding box (educational X-Ray toggle for MuseTalk/mock)
+# Draw the lower-face debug bounding box (X-Ray toggle for mock backend)
 show_inpaint_box = false
-# Paths used by CUDA backends on the 4090 box:
-musetalk_repo_dir = ""
-# Prepared avatar kit dir from `talking-head-prep-avatar` (or parent folder of `<persona_id>/` kits)
-musetalk_avatar_dir = ""
-musetalk_version = "v15"
-musetalk_batch_size = 8
-musetalk_idle_video = ""
+# Paths used by FlashHead Lite on the 4090 box:
 flashhead_repo_dir = ""
 flashhead_ckpt_dir = ""
 flashhead_wav2vec_dir = ""

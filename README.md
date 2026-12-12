@@ -4,7 +4,7 @@ last updated: 2026-12-11
 
 An inspectable, low-latency, two-machine talking-head avatar pipeline that puts the entire **VAD -> STT -> LLM (+ optional Vision) -> Streaming TTS -> GPU Face Renderer** loop behind a live **"Behind the Curtain" X-Ray HUD**.
 
-Built to pair an **Apple Silicon Mac** running [`heylookitsanllm`](https://github.com/fblissjr/heylookitsanllm) (`v2.0.312+`, MLX LLM/VLM + isolated MLX STT/TTS worker) with a **Linux RTX 4090 CUDA box** for real-time face synthesis (**SoulX-FlashHead-1.3B Lite** or **MuseTalk 1.5**).
+Built to pair an **Apple Silicon Mac** running [`heylookitsanllm`](https://github.com/fblissjr/heylookitsanllm) (`v2.0.312+`, MLX LLM/VLM + isolated MLX STT/TTS worker) with a **Linux RTX 4090 CUDA box** for real-time face synthesis (**SoulX-FlashHead-1.3B Lite**).
 
 ---
 
@@ -36,7 +36,7 @@ TORCHINDUCTOR_FX_GRAPH_CACHE=1 .venv/bin/talking-head-renderer --config talking-
 Open the UI (`http://127.0.0.1:8765` locally, or `https://<your-subdomain>` over LAN):
 - Use the **Call** view to switch characters via the Cast Strip. The call bar under the portrait has **Mic**, **Camera**, **Sound**, **Stop talking** and **Settings**. Mic and Camera need `localhost` or HTTPS; switching the mic off keeps the call open. **Settings** holds the microphone, speaker and camera pickers (speaker choice only where the browser allows it; Safari and iOS use the system output), a volume slider, the listening setup (speakers, headphones, noisy room, hold-to-talk) and **Measure room noise**. **New conversation** makes the character forget the current chat; memories saved in the Workshop are kept
 - Open **Workshop** to create/edit SQLite-persisted versioned characters, upload portraits, roll back snapshots, and export `character.toml` bundles
-- Importing a photo or video in the Workshop crops the portrait around the face with OpenCV's YuNet detector. It needs `face_detection_yunet_2023mar.onnx` in `models/yunet/`, in the MuseTalk checkout, or at the path in `TALKING_HEAD_YUNET_MODEL` (`talking-head-prep-avatar` downloads the file). Without it the server logs a warning, a photo is used whole and a video frame is cropped around its middle.
+- Importing a photo or video in the Workshop crops the portrait around the face with OpenCV's YuNet detector. It needs `face_detection_yunet_2023mar.onnx` in `models/yunet/` (`scripts/setup_4090.sh` downloads it there, symlinked to `$MODEL_STORE/opencv_yunet` when `MODEL_STORE` is set) or at the path in `TALKING_HEAD_YUNET_MODEL`. Without it the server logs a warning, a photo is used whole and a video frame is cropped around its middle.
 - Toggle **X-Ray Lab** to inspect live latency waterfalls, correlated `th-<turn_id>-*` traces, KV cache telemetry, and SQLite Turn History
 - Click **Stop talking** (or speak over the avatar) to cut the character off mid-sentence
 
@@ -83,15 +83,14 @@ Run `heylookitsanllm` with the optional `[audio]` extra (`uv sync --extra audio`
 
 ### 2. CUDA Box (One Unified `.venv`)
 
-[`scripts/setup_4090.sh`](scripts/setup_4090.sh) installs one Python 3.14 `.venv` with the latest CUDA PyTorch matching your `nvcc` toolkit (`cu135` / `cu134`) and shared runtime deps for both renderers — zero `flash-attn`, `xformers`, `xfuser`, `mediapipe`, or `mmcv` builds:
+[`scripts/setup_4090.sh`](scripts/setup_4090.sh) installs one Python 3.14 `.venv` with the latest CUDA PyTorch matching your `nvcc` toolkit (`cu135` / `cu134`), SoulX-FlashHead-1.3B Lite weights, and OpenCV YuNet — zero `flash-attn`, `xformers`, `xfuser`, `mediapipe`, or `mmcv` builds:
 
 ```bash
-# Env + SoulX-FlashHead-1.3B Lite weights (~4.9 GiB VRAM, ~102 FPS on 4090)
-bash scripts/setup_4090.sh flashhead
-
-# Or MuseTalk 1.5 only, or both
-bash scripts/setup_4090.sh musetalk
+# Env + SoulX-FlashHead-1.3B Lite weights (~4.9 GiB VRAM, ~102 FPS on 4090) + OpenCV YuNet
 bash scripts/setup_4090.sh all
+
+# Or OpenCV YuNet face detector only
+bash scripts/setup_4090.sh yunet
 ```
 
 To keep model weights outside the repo, set `MODEL_STORE`. Each model then lives at
@@ -141,8 +140,8 @@ Then start the two processes in [Daily Start](#daily-start-on-the-cuda-box-once-
   │            │ loopback WS (127.0.0.1:8766) — keeps video off LAN     │
   │            ▼                                                        │
   │  2. talking-head-renderer (GPU worker, :8766)                       │
-  │     • Holds compiled FlashHead Lite (~4.9 GiB) or MuseTalk 1.5 hot  │
-  │       in VRAM across browser refreshes                              │
+  │     • Holds compiled FlashHead Lite (~4.9 GiB) hot in VRAM across   │
+  │       browser refreshes                                             │
   │     • Strict FIFO turn queue + instant turn_id abort                │
   └──────────────────────────┬──────────────────────────────────────────┘
                              │ HTTPS / LAN (lightweight text & audio only)
@@ -201,7 +200,6 @@ Measures what a live turn experiences against the running server: cold load, tim
 | Backend | VRAM | Speed (4090) | Input Required | Notes |
 |---|---:|---|---|---|
 | **`flashhead_lite`** | ~4.9 GiB | ~102–104 FPS E2E (`28–29 ms`/step) | Any single portrait image | PyTorch Flash/cuDNN SDPA, real-fp32 CUDA RoPE (zero Inductor complex warnings, zero step-1 recompile), opt-in native SM89 `torch._scaled_mm` FP8 (`flashhead_fp8 = true`) |
-| **`musetalk`** | ~3–5 GiB | Real-time (25+ FPS) | Prepared avatar kit (`talking-head-prep-avatar`) | OpenCV YuNet face detection (no `mmcv`/`mmpose`), `channels_last` UNet/VAE, pure-NumPy ROI alpha blending |
 | **`mock`** | 0 MiB | Instant | Built-in / uploaded portrait | Offline pipeline & UI testing |
 
 ---
@@ -214,7 +212,6 @@ Measures what a live turn experiences against the running server: cold load, tim
 | `talking-head-renderer` | Run standalone CUDA/mock renderer microservice (`--config`, `--backend`, `--host`, `--port`, `--log-level`, `--log-file`) |
 | `talking-head-tune` | Empirical auto-tuner writing `talking-head.tuned.toml` (`--config`, `--model`, `--no-probe-vision`, `--dry-run`, `--json`) |
 | `talking-head-check` | Live stack doctor verifying LLM, STT, TTS (`--probe-tts`), renderer, and tune-profile drift |
-| `talking-head-prep-avatar` | Build reusable MuseTalk 1.5 avatar kits from an idle portrait video using OpenCV YuNet |
 
 **Orchestrator routes (`:8765`):** `GET /`, `WS /ws/session`, `GET /api/status`, `GET /api/models`, `GET /api/profile`, `POST /api/tune`, `GET /api/me`, `GET/POST /api/profiles`, `GET/POST /api/characters`, `GET/PATCH/DELETE /api/characters/{id}`, `GET /api/characters/{id}/versions`, `POST /api/characters/{id}/versions/{vid}/activate`, `POST /api/characters/{id}/export`, `GET/POST /api/characters/{id}/memories`, `PATCH /api/memories/{id}`, `GET /api/telemetry/turns`, `GET /api/blobs/{sha256}`, `GET /api/personas`, `POST /api/webrtc/offer`, `DELETE /api/webrtc/{session_id}`.
 **Renderer routes (`:8766`):** `GET /health`, `WS /ws/render`.

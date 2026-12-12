@@ -1,6 +1,6 @@
 """Pre-renderer PyAV audio DSP (speed, pitch, voice FX) applied before avatar rendering.
 
-Processing happens on raw TTS PCM16 chunks *before* FlashHead / MuseTalk so lip-sync
+Processing happens on raw TTS PCM16 chunks *before* FlashHead so lip-sync
 remains sample-accurate even when speed or pitch are shifted.
 """
 

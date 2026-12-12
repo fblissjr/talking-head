@@ -51,6 +51,8 @@ class CleanupPlan:
     studio_sessions: list[str] = field(default_factory=list)
     blobs: list[tuple[str, str, int, str]] = field(default_factory=list)  # sha, kind, bytes, rel_path
     stray_files: list[Path] = field(default_factory=list)
+    # Records still in use whose file is gone: nothing to delete, but the owner should know.
+    missing_files: list[str] = field(default_factory=list)
 
     @property
     def blob_bytes(self) -> int:
@@ -138,6 +140,10 @@ def plan_cleanup(
     ]
     known = {r[0] for r in conn.execute("SELECT rel_path FROM media_blobs")}
     data_dir = blobs_dir.parent
+    going = {b[3] for b in plan.blobs}
+    plan.missing_files = sorted(
+        rel for rel in known if rel not in going and not (data_dir / rel).is_file()
+    )
     oldest = (now - timedelta(hours=upload_cache_hours)).timestamp()
     if blobs_dir.is_dir():
         plan.stray_files = sorted(
@@ -182,6 +188,8 @@ def report(plan: CleanupPlan) -> list[str]:
         lines.append(f"unused {kind}: {len(sizes)} files, {sum(sizes) / 1048576:.1f} MiB")
     if plan.stray_files:
         lines.append(f"files on disk with no record: {len(plan.stray_files)}")
+    for rel in plan.missing_files:
+        lines.append(f"in use but missing from disk: {rel}")
     if not plan.blobs and not plan.stray_files:
         lines.append("no unused files")
     return lines

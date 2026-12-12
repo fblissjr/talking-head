@@ -121,3 +121,19 @@ def test_in_progress_studio_session_keeps_its_portrait(tmp_path: Path) -> None:
 
     assert plan.studio_sessions == ["g2"]
     assert {b[0] for b in plan.blobs} == {finished}
+
+
+def test_a_used_file_missing_from_disk_is_reported_not_deleted(tmp_path: Path) -> None:
+    db, blobs, repo = _setup(tmp_path)
+    portrait = _put(blobs, "lost-portrait")
+    repo.create_character(name="Ana", system_prompt="You are Ana.", primary_portrait_sha256=portrait)
+    path = blobs.get_path(portrait)
+    assert path is not None
+    path.unlink()
+    _age_everything(db, tmp_path)
+
+    with db.read_conn() as conn:
+        plan = plan_cleanup(conn, tmp_path / "blobs")
+
+    assert plan.blobs == []
+    assert plan.missing_files == [path.relative_to(tmp_path).as_posix()]

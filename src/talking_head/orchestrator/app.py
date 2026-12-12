@@ -58,6 +58,7 @@ from talking_head.clients.tts import HTTPTTSClient, create_tts_client, sanitize_
 from talking_head.config import AppConfig, StorageConfig, load_config
 from talking_head.db import BlobStore, ConflictError, Database, NotFoundError, Repository
 from talking_head.db.cleanup import cleanup_stored_media
+from talking_head.version import code_version
 from talking_head.db.bundles import (
     BundleError,
     MAX_IMPORT_ZIP_BYTES,
@@ -1639,6 +1640,7 @@ def create_orchestrator_app(
         prof: RuntimeProfile | None = runtime_state.get("profile")
         return {
             "status": "ok",
+            "code_version": code_version(),
             "webrtc_available": bool(config.orchestrator.prefer_webrtc and webrtc.available),
             "webrtc_video_encoder": webrtc.video_encoder_name,
             "backends": {

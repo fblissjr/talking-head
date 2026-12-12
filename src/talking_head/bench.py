@@ -617,13 +617,17 @@ async def run_bench(args: argparse.Namespace, cfg: AppConfig | None = None) -> P
             for rep in range(args.repeat)
         }
 
-    commit = _git("rev-parse", "--short", "HEAD") or "nocommit"
+    # The server's code, as the server reports it: the bench's own checkout can differ (a server
+    # started from another copy). Unknown is recorded as unknown, never guessed.
+    server_code = status.get("code_version") or {}
+    commit = str(server_code.get("commit") or "unknown")
     now = datetime.now(UTC)
     out = {
         "kind": "bench",
         "created_at": now.isoformat(timespec="seconds"),
         "commit": commit,
-        "dirty": bool(_git("status", "--porcelain", "--untracked-files=no")),
+        "dirty": server_code.get("dirty"),
+        "bench_commit": _git("rev-parse", "--short", "HEAD") or None,
         "label": args.label,
         "transport": "ws_pts",
         "url": base,

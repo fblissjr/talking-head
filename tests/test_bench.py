@@ -115,6 +115,10 @@ def test_bench_replays_utterances_times_barge_in_and_writes_results(
     assert summary["speech_end_to_first_frame_ms"]["n"] == 2
     assert out["utterance_set"]["set_sha256"]
     assert out["session_config"]["persona_id"] == "dirk"
+    # The commit is the one the server reported for its own code.
+    from talking_head.version import code_version
+
+    assert out["commit"] == (code_version()["commit"] or "unknown")
     assert "system_prompt" not in json.dumps(out["session_config"]).replace(
         "system_prompt_sha256", ""
     )
@@ -254,3 +258,17 @@ def test_a_turn_that_heard_nothing_is_not_taken_as_the_answer() -> None:
     assert row["status"] == "completed"
     assert row["heard_nothing"] == 1
     assert row["extra_turns"] == 0
+
+
+def test_code_version_names_the_server_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Results name the code the server ran, not the bench's checkout."""
+    from talking_head import version
+
+    version.code_version.cache_clear()
+    monkeypatch.setenv(version.CODE_VERSION_ENV, "abc1234")
+    assert version.code_version() == {"commit": "abc1234", "dirty": None, "source": "env"}
+    version.code_version.cache_clear()
+    monkeypatch.delenv(version.CODE_VERSION_ENV)
+    got = version.code_version()
+    assert got["source"] in ("git", "unknown")
+    version.code_version.cache_clear()

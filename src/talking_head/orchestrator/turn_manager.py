@@ -382,6 +382,8 @@ class TurnManager:
         self._prewarm_req_id: str | None = None
         self._prewarm_task: asyncio.Task[Any] | None = None
         self._prewarmed_signature: tuple[Any, ...] | None = None
+        self._prewarm_inflight_sig: tuple[Any, ...] | None = None
+        self._last_cached_prefix_sig: tuple[Any, ...] | None = None
         self._active_metrics: TurnMetrics | None = None
         self._turn_seq: int = 0
         self._turn_t0: float = 0.0
@@ -669,16 +671,15 @@ class TurnManager:
         )
 
     def schedule_system_prewarm(self) -> None:
-        """Fire-and-forget [system + native avatar portrait] cache warm ahead of Turn 1.
+        """Fire-and-forget cache warm ahead of the next turn (Turn 1 or mid-call prompt change).
 
-        Runs `POST /v1/cache/warm` (`messages=[]`, `open_final_user_turn=False`) in the
-        background when a session connects or switches character so Turn 1 lands hot
-        (~150 ms TTFT instead of ~1 s) with zero impact on older servers (auto-disables on 404).
+        Runs `POST /v1/cache/warm` (`open_final_user_turn=False`) in the background with
+        `[system + native avatar portrait]` (and current `history` when mid-call) so the next
+        turn hits a hot KV prefix instead of paying a full prefill stall.
         """
         if (
             not self.speculative_warm_on_stt
             or self.is_busy
-            or self.history
             or not hasattr(self._llm, "warm_cache")
         ):
             return
@@ -694,6 +695,7 @@ class TurnManager:
         task = self._prewarm_task
         self._prewarm_task = None
         self._prewarmed_signature = None
+        self._prewarm_inflight_sig = None
         if task is not None and not task.done():
             task.cancel()
 
@@ -708,7 +710,13 @@ class TurnManager:
             self._memory_read_failed(exc)
             return []
 
-    async def _run_system_prewarm(self) -> Any:
+    def _build_prompt_bundle(
+        self,
+        *,
+        use_mood_steering: bool | None = None,
+        is_proactive: bool = False,
+    ) -> tuple[str, str | None, str, str, bool, str | None, tuple[Any, ...]]:
+        """Assemble the effective system prompt, avatar awareness, thinking flags, and prefix key."""
         raw_facts = self._read_memories()
         avatar_sys_text, avatar_portrait_b64, avatar_portrait_mode = (
             self._effective_avatar_awareness()
@@ -716,22 +724,65 @@ class TurnManager:
         avatar_portrait_label = (
             build_avatar_portrait_label(self.persona.name) if avatar_portrait_b64 else ""
         )
+        mood_on = (
+            self.supports_dynamic_emotion()
+            if use_mood_steering is None
+            else bool(use_mood_steering)
+        )
         effective_system = build_system_prompt(
             self.persona.system_prompt,
             memories=raw_facts,
             camera_on=self.vision_enabled and self.vision_mode != "off",
             dumb_mode=self.dumb_mode,
-            expressive_voice=self.supports_dynamic_emotion(),
+            expressive_voice=mood_on,
             avatar_appearance=avatar_sys_text,
         )
-        sig = (self.model, effective_system, avatar_portrait_b64, avatar_portrait_mode)
+        eff_thinking = False if (is_proactive or self.dumb_mode) else self.thinking_enabled
+        eff_reasoning = None if (is_proactive or self.dumb_mode) else self.reasoning_effort
+        prefix_sig = (
+            self.model,
+            effective_system,
+            avatar_portrait_b64,
+            avatar_portrait_mode,
+            eff_thinking,
+            self.thinking_budget_tokens,
+            eff_reasoning,
+        )
+        return (
+            effective_system,
+            avatar_portrait_b64,
+            avatar_portrait_label,
+            avatar_portrait_mode,
+            eff_thinking,
+            eff_reasoning,
+            prefix_sig,
+        )
+
+    async def _run_system_prewarm(self) -> Any:
+        (
+            effective_system,
+            avatar_portrait_b64,
+            avatar_portrait_label,
+            avatar_portrait_mode,
+            eff_thinking,
+            eff_reasoning,
+            prefix_sig,
+        ) = self._build_prompt_bundle()
+        warm_messages = (
+            self._history_with_media_limit(self._prior_media_budget()) if self.history else []
+        )
+        sig = (*prefix_sig, len(self.history))
         req_id = f"th-prewarm-{uuid.uuid4().hex[:8]}"
         self._prewarm_req_id = req_id
+        self._prewarm_inflight_sig = sig
         try:
             res = await self._llm.warm_cache(
                 system_prompt=effective_system,
-                messages=[],
+                messages=warm_messages,
                 model=self.model,
+                thinking_enabled=eff_thinking,
+                thinking_budget_tokens=self.thinking_budget_tokens,
+                reasoning_effort=eff_reasoning,
                 avatar_portrait_b64=avatar_portrait_b64,
                 avatar_portrait_label=avatar_portrait_label,
                 avatar_portrait_mode=avatar_portrait_mode,
@@ -741,6 +792,7 @@ class TurnManager:
             )
             if res:
                 self._prewarmed_signature = sig
+                self._last_cached_prefix_sig = prefix_sig
             return res
         except asyncio.CancelledError:
             try:
@@ -754,6 +806,8 @@ class TurnManager:
         finally:
             if self._prewarm_req_id == req_id:
                 self._prewarm_req_id = None
+            if self._prewarm_inflight_sig == sig:
+                self._prewarm_inflight_sig = None
 
     def set_persona(self, persona: Persona) -> None:
         # A voice-only change keeps the prewarm: its signature has no voice in it, and
@@ -883,6 +937,7 @@ class TurnManager:
 
     def clear_history(self) -> None:
         self.cancel_system_prewarm()
+        self._last_cached_prefix_sig = None
         self.history.clear()
         self._carry_text, self._carry_pcm = "", b""
         self._last_reply_entry = None
@@ -1407,22 +1462,19 @@ class TurnManager:
         tts_worker_task: asyncio.Task[None] | None = None
         spoken_clauses: list[str] = []
 
-        # Assemble system prompt & avatar awareness once per turn (used by both speculative
-        # warm during STT and the main LLM call so prefixes are byte-identical).
-        raw_facts = self._read_memories()
-        avatar_sys_text, avatar_portrait_b64, avatar_portrait_mode = (
-            self._effective_avatar_awareness()
-        )
-        avatar_portrait_label = (
-            build_avatar_portrait_label(self.persona.name) if avatar_portrait_b64 else ""
-        )
-        effective_system = build_system_prompt(
-            self.persona.system_prompt,
-            memories=raw_facts,
-            camera_on=self.vision_enabled and self.vision_mode != "off",
-            dumb_mode=self.dumb_mode,
-            expressive_voice=use_mood_steering,
-            avatar_appearance=avatar_sys_text,
+        # Assemble system prompt, avatar awareness, and effective thinking flags once per turn
+        # (shared by speculative warm during STT and the main LLM call so prefixes are identical).
+        (
+            effective_system,
+            avatar_portrait_b64,
+            avatar_portrait_label,
+            avatar_portrait_mode,
+            eff_thinking,
+            eff_reasoning,
+            cur_prefix_sig,
+        ) = self._build_prompt_bundle(
+            use_mood_steering=use_mood_steering,
+            is_proactive=is_proactive,
         )
 
         try:
@@ -1447,20 +1499,22 @@ class TurnManager:
                 # Launch speculative prefix/visual warm on Mac Metal in parallel with ANE STT
                 # (capability-gated; silently auto-disables on 404/405 against current heylook).
                 # - Pending webcam image/burst -> warm open user turn ending right after vision_end.
-                # - Cold Turn 1 with no media  -> warm [system + system_media] only (messages=[]).
-                # - Warm Turn 2+ with no media -> prefix is already cached; skip redundant call.
+                # - Cold Turn 1 or mid-call prefix change -> warm [system + history] once.
+                # - Warm Turn 2+ with unchanged prefix & no media -> already cached; skip.
                 warm_task: asyncio.Task[Any] | None = None
                 has_pending_media = bool(image_b64 or video_frames_b64)
-                prewarm_inflight = self._prewarm_task is not None and not self._prewarm_task.done()
-                cur_sys_sig = (
-                    self.model,
-                    effective_system,
-                    avatar_portrait_b64,
-                    avatar_portrait_mode,
+                cur_sys_sig = (*cur_prefix_sig, len(self.history))
+                prewarm_inflight = (
+                    self._prewarm_task is not None
+                    and not self._prewarm_task.done()
+                    and self._prewarm_inflight_sig == cur_sys_sig
                 )
-                prewarm_already_done = self._prewarmed_signature == cur_sys_sig
+                prefix_already_warm = (
+                    self._prewarmed_signature == cur_sys_sig
+                    or (len(self.history) > 0 and self._last_cached_prefix_sig == cur_prefix_sig)
+                )
                 should_warm = has_pending_media or (
-                    len(self.history) == 0 and not prewarm_inflight and not prewarm_already_done
+                    not prewarm_inflight and not prefix_already_warm
                 )
                 if (
                     self.speculative_warm_on_stt
@@ -1482,15 +1536,22 @@ class TurnManager:
                         warm_messages.append({"role": "user", "content": ""})
                         warm_open_user = True
                     else:
-                        warm_messages = []
+                        warm_messages = (
+                            self._history_with_media_limit(self._prior_media_budget())
+                            if self.history
+                            else []
+                        )
                         warm_open_user = False
 
                     async def _do_warm() -> Any:
                         try:
-                            return await self._llm.warm_cache(
+                            res = await self._llm.warm_cache(
                                 system_prompt=effective_system,
                                 messages=warm_messages,
                                 model=self.model,
+                                thinking_enabled=eff_thinking,
+                                thinking_budget_tokens=self.thinking_budget_tokens,
+                                reasoning_effort=eff_reasoning,
                                 image_b64=image_b64,
                                 avatar_portrait_b64=avatar_portrait_b64,
                                 avatar_portrait_label=avatar_portrait_label,
@@ -1500,6 +1561,11 @@ class TurnManager:
                                 open_final_user_turn=warm_open_user,
                                 request_id=warm_req_id,
                             )
+                            if res:
+                                self._last_cached_prefix_sig = cur_prefix_sig
+                                if not has_pending_media:
+                                    self._prewarmed_signature = cur_sys_sig
+                            return res
                         except Exception as exc:
                             logger.debug("Speculative warm skipped turn=%s: %s", turn_id, exc)
                             return None
@@ -2001,8 +2067,6 @@ class TurnManager:
                         return True
                 return False
 
-            eff_thinking = False if (is_proactive or self.dumb_mode) else self.thinking_enabled
-            eff_reasoning = None if (is_proactive or self.dumb_mode) else self.reasoning_effort
             eff_layer_contrast = None if self.dumb_mode else self.layer_contrast
             eff_temperature = self.temperature
             if self.dumb_mode:
@@ -2281,6 +2345,7 @@ class TurnManager:
                 raise asyncio.CancelledError()
 
             if full_reply:
+                self._last_cached_prefix_sig = cur_prefix_sig
                 self.last_assistant_reply = full_reply
                 hist_prefix = _history_prefix()
                 history_text = (

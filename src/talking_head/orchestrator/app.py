@@ -1029,21 +1029,14 @@ def create_orchestrator_app(
                 manager.persona.model_dump(exclude=set(VOICE_ONLY_PERSONA_FIELDS)),
                 manager.dumb_mode,
                 manager.supports_dynamic_emotion(),
+                bool(manager.vision_enabled and manager.vision_mode != "off"),
+                manager.avatar_awareness_mode,
+                session_state.get("portrait_sha256"),
+                manager.thinking_enabled,
+                manager.thinking_budget_tokens,
+                manager.reasoning_effort,
+                manager.model,
             )
-
-        def _refresh_settings(prompt_before: tuple[Any, ...]) -> None:
-            """Re-resolve the character on the call after the caller changed a setting.
-
-            `prompt_before` is `_prompt_inputs()` from before the change. Before the first
-            turn, a change to anything that shapes the system prompt restarts the prewarm, so
-            the first turn hits a cache warmed with the prompt it will send.
-            """
-            _apply_resolved(
-                _resolve_settings(session_state["base_load"], with_overrides=True),
-                persona="if_changed",
-            )
-            if not manager.history and _prompt_inputs() != prompt_before:
-                manager.schedule_system_prewarm()
 
         _apply_resolved(_resolve_settings(start_load, with_overrides=True), persona="if_changed")
 
@@ -1151,6 +1144,7 @@ def create_orchestrator_app(
             explicitly, which the character's saved values must not overwrite. `temporary`
             (banter) leaves the database row and the prompt prewarm alone.
             """
+            prompt_before = _prompt_inputs()
             _set_character_state(
                 load,
                 keep_overrides=keep_overrides,
@@ -1162,7 +1156,7 @@ def create_orchestrator_app(
                 and load.portrait_sha256 != session_state.get("portrait_sha256")
             ):
                 await _show_portrait(manager.persona.id, load.portrait_b64, load.portrait_sha256)
-            if not temporary and not manager.history:
+            if not temporary and (not manager.history or _prompt_inputs() != prompt_before):
                 manager.schedule_system_prewarm()
 
         def _peek_ephemeral_turns(char_id: str) -> list[dict[str, Any]]:
@@ -1931,7 +1925,7 @@ def create_orchestrator_app(
 
                 elif mtype == "set_config":
                     config_error = False
-                    prompt_before = _prompt_inputs()
+                    prompt_baseline = _prompt_inputs()
                     try:
                         if "reset_samplers" in msg:
                             mode = msg["reset_samplers"]
@@ -2121,6 +2115,7 @@ def create_orchestrator_app(
                                         explicit_keys=msg.keys(),
                                         portrait="if_changed",
                                     )
+                                prompt_baseline = _prompt_inputs()
                         if "system_prompt" in msg and isinstance(msg["system_prompt"], str):
                             call_overrides.set("system_prompt", msg["system_prompt"])
                             updated = manager.persona.model_copy(
@@ -2268,7 +2263,6 @@ def create_orchestrator_app(
                                             )
                                         sw_geom = _active_vision_geometry(new_model)
                                         manager.set_vision_geometry(sw_geom)
-                                        manager.schedule_system_prewarm()
                                         await emit(
                                             {
                                                 "type": "model_ready",
@@ -2312,8 +2306,17 @@ def create_orchestrator_app(
                     # fallback, prosody re-checked against the TTS model that will speak) holds
                     # after any change, a switch in the same message included. During banter
                     # the guest is speaking, and the host restore picks the changes up.
-                    if settings_keys(msg.keys()) and (banter_task is None or banter_task.done()):
-                        _refresh_settings(prompt_before)
+                    banter_active = banter_task is not None and not banter_task.done()
+                    if not banter_active:
+                        if settings_keys(msg.keys()):
+                            _apply_resolved(
+                                _resolve_settings(session_state["base_load"], with_overrides=True),
+                                persona="if_changed",
+                            )
+                        # Re-warm the prefix if anything shaping the system prompt or prefix
+                        # changed since the start of set_config (or after any character switch).
+                        if not config_error and _prompt_inputs() != prompt_baseline:
+                            manager.schedule_system_prewarm()
                     await _emit_config_updated()
         except WebSocketDisconnect:
             pass

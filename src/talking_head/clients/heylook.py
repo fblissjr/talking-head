@@ -1628,6 +1628,7 @@ class HeylookMessagesClient:
                 logger.debug("heylook /v1/cache/warm status=%d req=%s", resp.status_code, req_id)
                 return None
             self._cache_warm_supported = True
+            self._warmed_model = resolved_model
             out = resp.json() if resp.content else {}
             return out if isinstance(out, dict) else {}
         except Exception as exc:

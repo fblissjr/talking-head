@@ -34,7 +34,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from talking_head.audio_dsp import AudioDSPConfig, VALID_VOICE_FX, apply_audio_dsp
 from talking_head.audio_utils import pcm16_to_wav_bytes, resample_pcm16_bytes
@@ -143,6 +143,33 @@ from talking_head.tuner import (
     resolve_runtime_profile,
     run_empirical_tune,
 )
+from talking_head.orchestrator.uploads import (
+    _decode_data_url,
+    _decode_wav_b64,
+    _ext_for_mime,
+)
+from talking_head.orchestrator.routes.schemas import (
+    ProfileCreateRequest,
+    CharacterCreateRequest,
+    CharacterPresetLinkRequest,
+    CharacterPresetCreateRequest,
+    CharacterPresetSyncRequest,
+    CharacterPatchRequest,
+    CharacterVoiceRequest,
+    VoiceDesignRequest,
+    WorkshopDraftRequest,
+    GuidedStartRequest,
+    GuidedAnswerRequest,
+    GuidedSynthesizeRequest,
+    CharacterMirrorRequest,
+    AuditionRequest,
+    ActivateVersionRequest,
+    MemoryCreateRequest,
+    MemoryPatchRequest,
+    DreamRequest,
+    WebRTCOfferRequest,
+    TuneRequest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -182,211 +209,42 @@ _AUDIO_ENV_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
-class ProfileCreateRequest(BaseModel):
-    display_name: str
-    role: str = "member"
 
 
-class CharacterCreateRequest(BaseModel):
-    name: str
-    system_prompt: str
-    tagline: str = ""
-    badge: str = "CUSTOM · LIVE"
-    greeting: str = ""
-    slug: str | None = None
-    tags: list[str] = Field(default_factory=list)
-    memory_enabled: bool = True
-    voice_mode: str = "custom_voice"
-    voice_id: str = "default"
-    tts_instruct: str = ""
-    voice_design_description: str = ""
-    portrait_b64: str | None = None
-    primary_portrait_sha256: str | None = None
-    full_frame_sha256: str | None = None
-    portrait_crop: dict[str, Any] | None = None
-    voice_ref_sha256: str | None = None
-    voice_ref_text: str = ""
-    speech_speed: float = 1.0
-    speech_pitch_semitones: float = 0.0
-    voice_fx_preset: str = "none"
-    tts_prosody: dict[str, float] | None = None
-    llm_temperature: float | None = None
-    dynamic_emotion_instruct: bool | None = None
-    starter_hooks: list[str] = Field(default_factory=list)
-    raw_idea_text: str = ""
-    input_kind: str = "manual"
-    input_extras: dict[str, Any] | None = None
-    guided_session_id: str | None = None
-    change_note: str = "Created in Workshop"
-    dumb_mode: bool = False
-    appearance_summary: str = ""
-    show_own_portrait: bool = True
-    heylook_preset_id: str | None = None
-    heylook_preset_name: str | None = None
 
 
-class CharacterPresetLinkRequest(BaseModel):
-    row_version: int
-    preset_id: str | None = None
-    pull: bool = True
 
 
-class CharacterPresetCreateRequest(BaseModel):
-    row_version: int
-    name: str = ""
-    system_prompt: str | None = None
 
 
-class CharacterPresetSyncRequest(BaseModel):
-    direction: str = "auto"
-    row_version: int | None = None
 
 
-class CharacterPatchRequest(BaseModel):
-    row_version: int
-    name: str | None = None
-    tagline: str | None = None
-    badge: str | None = None
-    greeting: str | None = None
-    system_prompt: str | None = None
-    voice_mode: str | None = None
-    voice_id: str | None = None
-    tts_instruct: str | None = None
-    voice_design_description: str | None = None
-    portrait_b64: str | None = None
-    primary_portrait_sha256: str | None = None
-    full_frame_sha256: str | None = None
-    portrait_crop: dict[str, Any] | None = None
-    voice_ref_sha256: str | None = None
-    voice_ref_text: str | None = None
-    speech_speed: float | None = None
-    speech_pitch_semitones: float | None = None
-    voice_fx_preset: str | None = None
-    tts_prosody: dict[str, float] | None = None
-    llm_temperature: float | None = None
-    dynamic_emotion_instruct: bool | None = None
-    tags: list[str] | None = None
-    starter_hooks: list[str] | None = None
-    memory_enabled: bool | None = None
-    dumb_mode: bool | None = None
-    appearance_summary: str | None = None
-    show_own_portrait: bool | None = None
-    change_note: str = "Updated in Workshop"
 
 
-class CharacterVoiceRequest(BaseModel):
-    row_version: int
-    voice_name: str = ""
-    voice_ref_sha256: str | None = None
-    wav_b64: str | None = None
-    ref_text: str = ""
-    register_on_heylook: bool = True
 
 
-class VoiceDesignRequest(BaseModel):
-    instruct: str
-    sample_text: str = ""
-    lock_to_base: bool = False
-    row_version: int = 1
-    voice_name: str = ""
-    # Id of a preview this server just generated (X-Voice-Sample-Id header). When it is
-    # still held, locking registers that exact audio instead of synthesizing a new take.
-    sample_id: str = ""
-    # When True (Studio UI previews), short greetings are extended into an ~8-10 s lively
-    # conversational sample so Base voice cloning inherits rich prosody instead of stiff pacing.
-    expand_short_sample: bool = False
 
 
-class WorkshopDraftRequest(BaseModel):
-    idea: str
-    transcript: str = ""
-    current_name: str = ""
-    mode: Literal["draft", "edit"] = "draft"
-    current_character: dict[str, Any] | None = None
-    portrait_b64: str | None = None
-    portrait_sha256: str | None = None
 
 
-class GuidedStartRequest(BaseModel):
-    idea: str = ""
-    name_hint: str = ""
-    portrait_b64: str | None = None
-    portrait_sha256: str | None = None
-    full_frame_sha256: str | None = None
-    portrait_crop: dict[str, Any] | None = None
-    voice_ref_sha256: str | None = None
-    voice_transcript: str = ""
-    use_voice_clip: bool = False
-    target_character_id: str | None = None
-    max_questions: int = 4
 
 
-class GuidedAnswerRequest(BaseModel):
-    answer: str
-    option_index: int | None = None
 
 
-class GuidedSynthesizeRequest(BaseModel):
-    session_id: str | None = None
-    skipped_early: bool = False
-    idea: str = ""
-    name_hint: str = ""
-    portrait_b64: str | None = None
-    portrait_sha256: str | None = None
-    full_frame_sha256: str | None = None
-    portrait_crop: dict[str, Any] | None = None
-    voice_ref_sha256: str | None = None
-    voice_transcript: str = ""
-    use_voice_clip: bool = False
-    target_character_id: str | None = None
 
 
-class CharacterMirrorRequest(BaseModel):
-    portrait_b64: str | None = None
-    portrait_sha256: str | None = None
-    character_name: str = ""
-    force: bool = False
-    save: bool = False
-    row_version: int | None = None
 
 
-class AuditionRequest(BaseModel):
-    text: str = ""
-    voice_mode: str | None = None
-    voice_id: str | None = None
-    tts_instruct: str | None = None
-    tts_prosody: dict[str, float] | None = None
-    speech_speed: float | None = None
-    speech_pitch_semitones: float | None = None
-    voice_fx_preset: str | None = None
 
 
-class ActivateVersionRequest(BaseModel):
-    row_version: int
 
 
-class MemoryCreateRequest(BaseModel):
-    fact_text: str
-    profile_id: str = "family"
-    category: str = "fact"
-    pinned: bool = False
 
 
-class MemoryPatchRequest(BaseModel):
-    row_version: int
-    fact_text: str | None = None
-    pinned: bool | None = None
-    active: bool | None = None
 
 
-class DreamRequest(BaseModel):
-    profile_id: str = "family"
 
 
-class WebRTCOfferRequest(BaseModel):
-    session_id: str
-    sdp: str
-    type: str = "offer"
 
 
 # Live controls a caller can tweak mid-call; kept as session overrides like prompt and voice.
@@ -406,12 +264,6 @@ class LoadedCharacter(BaseModel):
     portrait_b64: str | None = None
 
 
-class TuneRequest(BaseModel):
-    model: str | None = None
-    # None probes vision whenever the model supports it; False skips the webcam-frame turns.
-    probe_vision: bool | None = None
-    probe_tts: bool = True
-    dry_run: bool = False
 
 
 def _parse_opt_float(
@@ -454,64 +306,12 @@ def _find_web_dir() -> Path:
     raise FileNotFoundError("Could not locate web/ directory")
 
 
-MAX_PORTRAIT_BYTES = 12 * 1024 * 1024
-MAX_WAV_B64_BYTES = 25 * 1024 * 1024
 
 
-def _decode_data_url(raw_b64: str, *, max_bytes: int = MAX_PORTRAIT_BYTES) -> tuple[bytes, str]:
-    payload = raw_b64.strip()
-    if "," in payload and payload.startswith("data:"):
-        _, payload = payload.split(",", 1)
-    compact = "".join(payload.split())
-    if not compact:
-        raise ValueError("Empty image payload")
-    max_b64_chars = ((max_bytes + 2) // 3) * 4 + 16
-    if len(compact) > max_b64_chars:
-        raise ValueError(f"Image payload exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)")
-    try:
-        raw = base64.b64decode(compact, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise ValueError(f"Invalid base64 image payload: {exc}") from exc
-    if not raw:
-        raise ValueError("Empty decoded image payload")
-    if len(raw) > max_bytes:
-        raise ValueError(f"Image payload exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)")
-    if raw.startswith(b"\xff\xd8\xff"):
-        return raw, "image/jpeg"
-    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        return raw, "image/png"
-    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        return raw, "image/webp"
-    raise ValueError("Unsupported image format (expected JPEG, PNG, or WebP)")
 
 
-def _decode_wav_b64(raw_b64: str, *, max_bytes: int = MAX_WAV_B64_BYTES) -> bytes:
-    payload = raw_b64.strip()
-    if "," in payload and payload.startswith("data:"):
-        _, payload = payload.split(",", 1)
-    compact = "".join(payload.split())
-    if not compact:
-        raise ValueError("Empty audio payload")
-    max_b64_chars = ((max_bytes + 2) // 3) * 4 + 16
-    if len(compact) > max_b64_chars:
-        raise ValueError(f"Audio payload exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)")
-    try:
-        raw = base64.b64decode(compact, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise ValueError(f"Invalid base64 WAV payload: {exc}") from exc
-    if len(raw) > max_bytes:
-        raise ValueError(f"Audio payload exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)")
-    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
-        raise ValueError("Unsupported audio format (expected RIFF WAVE)")
-    return raw
 
 
-def _ext_for_mime(mime: str) -> str:
-    if "png" in mime:
-        return "png"
-    if "webp" in mime:
-        return "webp"
-    return "jpg"
 
 
 def create_orchestrator_app(

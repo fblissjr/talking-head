@@ -45,6 +45,7 @@ def build(s: AppServices) -> SimpleNamespace:
     llm = s.llm
     _active_llm_model_id = s.model_info._active_llm_model_id
     _active_vision_geometry = s.model_info._active_vision_geometry
+    _ensure_model_info = s.model_info._ensure_model_info
     _supports_vision_model = s.model_info._supports_vision_model
     _sync_persona_voice = s.voices._sync_persona_voice
 
@@ -119,11 +120,7 @@ def build(s: AppServices) -> SimpleNamespace:
             )
         else:
             if isinstance(llm, HeylookMessagesClient):
-                if llm.get_cached_model_info(mid) is None:
-                    try:
-                        await llm.list_model_info()
-                    except Exception:
-                        pass
+                await _ensure_model_info(mid)
                 if not _supports_vision_model(mid):
                     raise HTTPException(
                         status_code=400,
@@ -227,11 +224,7 @@ def build(s: AppServices) -> SimpleNamespace:
         if resolved is None:
             return None, None, None
         raw_bytes, sha = resolved
-        if isinstance(llm, HeylookMessagesClient) and active_mid and llm.get_cached_model_info(active_mid) is None:
-            try:
-                await llm.list_model_info()
-            except Exception:
-                pass
+        await _ensure_model_info(active_mid)
         if not _supports_vision_model(active_mid):
             return None, sha, raw_bytes
         try:

@@ -4,7 +4,7 @@ Separates continuous, low-latency visual perception (Tier 1) from heavyweight VL
 prefills (Tier 2):
 
 - **Local CUDA (`LocalCudaEmbeddingGemma2`)**: Runs `google/embeddinggemma-2` directly on
-  the RTX 4090 (`audio_config=None`, `torch.bfloat16`, ~1.5-2.5 GiB VRAM), executing the
+  the RTX 4090 (`torch.bfloat16`, vision + text + audio tower by default, ~1.98 GiB VRAM), executing the
   checkpoint's `modules.json` pooling + dense projection stack in pure PyTorch with zero
   `sentence_transformers` dependency and zero Mac LAN/GPU contention.
 - **Remote CoreAI ANE (`HeylookAneEmbeddingAdapter`)**: Optional alternative that calls
@@ -898,16 +898,33 @@ class DecisionsVisionObserver:
         indices = np.linspace(0, len(recent) - 1, cap).round().astype(int).tolist()
         return [recent[i] for i in indices]
 
-    def observe_frame(
+    def collect_aligned_video_burst(
         self,
-        jpeg_b64: str,
+        geometry: VisionGeometry,
         *,
-        mode: str,
         now: float | None = None,
-    ) -> tuple[bool, float, str]:
-        """Synchronous VisionObserver compatibility hook (records ring frame + CPU diff fallback)."""
-        self.push_frame(jpeg_b64, now=now)
-        return self._fallback.observe_frame(jpeg_b64, mode=mode, now=now)
+        max_frames: int | None = None,
+        max_tokens: int | None = None,
+        max_edge: int | None = None,
+    ) -> tuple[list[str], str | None]:
+        """Collect recent ring frames and align them for VLM video-burst attachment.
+
+        Returns `(aligned_frames, last_raw_jpeg_b64)`; returns `([], None)` when fewer than
+        2 frames are available in the ring buffer.
+        """
+        burst = self.get_ring_frames(
+            max_frames=self.video_burst_max_frames if max_frames is None else max_frames,
+            now=now,
+        )
+        if len(burst) < 2:
+            return [], None
+        tok_cap = self.video_burst_max_tokens if max_tokens is None else max_tokens
+        edge_cap = self.video_burst_max_edge if max_edge is None else max_edge
+        aligned = [
+            self._safe_align_jpeg(f, max_tokens=tok_cap, geometry=geometry, max_edge=edge_cap)
+            for f in burst
+        ]
+        return aligned, burst[-1]
 
     async def process_frame(
         self,
@@ -1144,18 +1161,9 @@ class DecisionsVisionObserver:
             has_detail_deixis = resolved_deixis.kind == "detail"
             if force_detail or has_detail_deixis or has_motion_deixis:
                 if allow_video and has_motion_deixis:
-                    burst = self.get_ring_frames(max_frames=self.video_burst_max_frames, now=ts)
-                    if len(burst) >= 2:
-                        aligned_burst = [
-                            self._safe_align_jpeg(
-                                f,
-                                max_tokens=self.video_burst_max_tokens,
-                                geometry=geom,
-                                max_edge=self.video_burst_max_edge,
-                            )
-                            for f in burst
-                        ]
-                        self.mark_vlm_sent(now=ts, jpeg_b64=burst[-1])
+                    aligned_burst, last_raw = self.collect_aligned_video_burst(geom, now=ts)
+                    if aligned_burst:
+                        self.mark_vlm_sent(now=ts, jpeg_b64=last_raw)
                         return VisionDecision(
                             attach_image_b64=None,
                             attach_video_frames_b64=aligned_burst,
@@ -1242,18 +1250,9 @@ class DecisionsVisionObserver:
         # 1) Motion burst escalation (zero-MP4 2-4 frames when supported by heylook + Qwen4).
         want_video = allow_video and (has_motion_deixis or obs.escalate_media == "video_burst")
         if want_video:
-            burst = self.get_ring_frames(max_frames=self.video_burst_max_frames, now=ts)
-            if len(burst) >= 2:
-                aligned_burst = [
-                    self._safe_align_jpeg(
-                        f,
-                        max_tokens=self.video_burst_max_tokens,
-                        geometry=geom,
-                        max_edge=self.video_burst_max_edge,
-                    )
-                    for f in burst
-                ]
-                self.mark_vlm_sent(now=ts, jpeg_b64=burst[-1])
+            aligned_burst, last_raw = self.collect_aligned_video_burst(geom, now=ts)
+            if aligned_burst:
+                self.mark_vlm_sent(now=ts, jpeg_b64=last_raw)
                 motion_reason = (
                     "semantic_motion_deixis_video"
                     if (has_motion_deixis and resolved_deixis.source == "semantic")

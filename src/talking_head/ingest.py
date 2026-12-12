@@ -16,6 +16,7 @@ import numpy as np
 
 from talking_head.audio_utils import pcm16_to_wav_bytes, resample_pcm16_mono
 from talking_head.clients.embeddings import MIN_AUDIO_PROBE_SECONDS, l2_normalize_rows
+from talking_head.prompts import find_xml_tag
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,6 @@ FRAMING_MODES: tuple[str, ...] = ("head_shoulders", "upper_body", "full_frame")
 # so it keeps a 1080p frame whole.
 FULL_FRAME_MAX_EDGE = 1920
 
-_TAG_RE_CACHE: dict[str, re.Pattern[str]] = {}
 # Newest first: 2026may is OpenCV Zoo's model for OpenCV 5 (dynamic input size); 2023mar is the
 # earlier file, still used when it is the one on disk.
 YUNET_FILENAMES = ("face_detection_yunet_2026may.onnx", "face_detection_yunet_2023mar.onnx")
@@ -1085,13 +1085,9 @@ def parse_cocreator_tags(raw_text: str, *, partial: bool = False) -> dict[str, s
     )
     parsed: dict[str, str] = {}
     for tag in tags:
-        pat = _TAG_RE_CACHE.get(tag)
-        if pat is None:
-            pat = re.compile(rf"<{tag}>\s*(.*?)\s*</{tag}>", re.IGNORECASE | re.DOTALL)
-            _TAG_RE_CACHE[tag] = pat
-        m = pat.search(raw_text)
-        if m:
-            parsed[tag] = m.group(1).strip()
+        val = find_xml_tag(raw_text, tag)
+        if val is not None:
+            parsed[tag] = val
 
     if not partial and "system_prompt" not in parsed:
         clean = raw_text.strip()

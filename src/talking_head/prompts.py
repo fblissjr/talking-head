@@ -3,9 +3,11 @@
 A live turn's system prompt is assembled in layers by `build_system_prompt`:
 
 1. the character sheet (who the character is; stored per character version),
-2. `VOICE_CALL_RULES` (how to talk on a spoken call; shared by every character),
-3. `CAMERA_RULES` (only while the caller's camera is on),
-4. what the character remembers about this caller.
+2. `AVATAR_APPEARANCE_HEADER` + portrait summary (when avatar self-awareness is active),
+3. `DUMB_AI_MODE_RULES` (when dumb mode is active),
+4. `build_voice_call_rules(expressive_voice=...)` (how to talk on a spoken call; shared by every character),
+5. `CAMERA_RULES` (only while the caller's camera is on),
+6. `MEMORY_HEADER` + what the character remembers about this caller.
 
 Character sheets describe identity and voice only. Reply length and spoken formatting live in
 the shared layer so that one edit changes every character, including ones written in the
@@ -70,20 +72,28 @@ MOOD_INSTRUCT_MAP: dict[str, str] = {
 MOOD_TAGS: tuple[str, ...] = tuple(MOOD_INSTRUCT_MAP.keys())
 _MOOD_TAG_CANDIDATE_RE = re.compile(r"[a-z_-]{1,20}")
 
+_XML_TAG_RE_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def find_xml_tag(text: str, tag: str) -> str | None:
+    """Return stripped inner text of `<tag>...</tag>` (case-insensitive, DOTALL), or None."""
+    pat = _XML_TAG_RE_CACHE.get(tag)
+    if pat is None:
+        pat = re.compile(rf"<{tag}>\s*(.*?)\s*</{tag}>", re.IGNORECASE | re.DOTALL)
+        _XML_TAG_RE_CACHE[tag] = pat
+    m = pat.search(text or "")
+    return m.group(1).strip() if m is not None else None
+
+
+def extract_xml_tag(text: str, tag: str) -> str:
+    """Leniently extract the inner text of `<tag>...</tag>`, returning `""` if absent."""
+    return find_xml_tag(text, tag) or ""
+
+
 # Zero-prefix-miss L8..L20 prosody axis blends (heylook v2.0.353+ CustomVoice `prosody` field).
 # Maps the 11 `[mood]` tags onto the 8 trained axes so `TalkerPrefixCache` stays hot.
 # Correlated slow/chuckle pairs (`amused↔warm`, `warm↔tender`, `whisper↔tender`) are capped
 # around <=0.70 combined weight so built-in speakers (`ryan`) do not enter chuckle/breath tails.
-DEFAULT_PROSODY_AXES: tuple[str, ...] = (
-    "warm",
-    "whisper",
-    "energetic",
-    "urgent",
-    "amused",
-    "tender",
-    "sigh",
-    "stern",
-)
 MOOD_PROSODY_MAP: dict[str, dict[str, float]] = {
     "neutral": {},
     "warm": {"warm": 0.55},

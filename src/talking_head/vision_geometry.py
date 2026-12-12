@@ -40,14 +40,6 @@ class VisionGeometry:
         }
 
 
-def estimate_vision_tokens(width: int, height: int, *, patch_align_px: int = 32) -> int:
-    """Estimate spatial vision tokens for one image snapped to `patch_align_px`."""
-    align = max(1, int(patch_align_px))
-    gw = max(1, round(max(1, int(width)) / align))
-    gh = max(1, round(max(1, int(height)) / align))
-    return gw * gh
-
-
 def snap_dimensions_for_vision(
     width: int,
     height: int,

@@ -8,6 +8,14 @@ import wave
 import numpy as np
 
 
+def _linear_resample(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Linearly resample a 1-D float64/float32 array from `src_rate` to `dst_rate`."""
+    out_len = max(1, int(round(len(samples) * (dst_rate / float(src_rate)))))
+    src_x = np.linspace(0.0, 1.0, num=len(samples), endpoint=False, dtype=np.float64)
+    dst_x = np.linspace(0.0, 1.0, num=out_len, endpoint=False, dtype=np.float64)
+    return np.interp(dst_x, src_x, samples)
+
+
 def resample_pcm16_mono(pcm16: bytes, src_rate: int, dst_rate: int) -> np.ndarray:
     """Resample raw little-endian mono PCM16 bytes from `src_rate` to `dst_rate` int16."""
     if not pcm16:
@@ -15,10 +23,7 @@ def resample_pcm16_mono(pcm16: bytes, src_rate: int, dst_rate: int) -> np.ndarra
     samples = np.frombuffer(pcm16, dtype="<i2")
     if len(samples) == 0 or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
         return samples.astype(np.int16, copy=True)
-    out_len = max(1, int(round(len(samples) * (dst_rate / float(src_rate)))))
-    src_x = np.linspace(0.0, 1.0, num=len(samples), endpoint=False, dtype=np.float64)
-    dst_x = np.linspace(0.0, 1.0, num=out_len, endpoint=False, dtype=np.float64)
-    interp = np.interp(dst_x, src_x, samples.astype(np.float64))
+    interp = _linear_resample(samples.astype(np.float64), src_rate, dst_rate)
     return np.clip(np.round(interp), -32768, 32767).astype(np.int16)
 
 
@@ -36,10 +41,7 @@ def resample_pcm16_to_16k_float32(pcm16: bytes, sample_rate: int) -> np.ndarray:
     samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
     if len(samples) == 0 or sample_rate <= 0 or sample_rate == 16000:
         return samples
-    out_len = max(1, int(round(len(samples) * (16000.0 / float(sample_rate)))))
-    src_x = np.linspace(0.0, 1.0, num=len(samples), endpoint=False, dtype=np.float64)
-    dst_x = np.linspace(0.0, 1.0, num=out_len, endpoint=False, dtype=np.float64)
-    return np.interp(dst_x, src_x, samples).astype(np.float32)
+    return _linear_resample(samples, sample_rate, 16000).astype(np.float32)
 
 
 def pcm16_to_wav_bytes(pcm16: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:

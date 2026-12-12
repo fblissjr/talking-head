@@ -29,6 +29,7 @@ from talking_head.clients.renderer_client import (
     WebSocketRendererClient,
 )
 from talking_head.clients.tts import sanitize_prosody_weights
+from talking_head.config import VADConfig
 from talking_head.orchestrator.call_settings import (
     LIVE_OVERRIDE_FIELDS,
     CallModes,
@@ -56,6 +57,7 @@ from talking_head.tuner import RuntimeProfile, resolve_runtime_profile
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_VAD = VADConfig()
 _AUDIO_ENV_PRESETS: dict[str, dict[str, Any]] = {
     "headphones": {
         "barge_in_rms_multiplier": 1.0,
@@ -66,12 +68,12 @@ _AUDIO_ENV_PRESETS: dict[str, dict[str, Any]] = {
         "barge_in_adaptive": True,
     },
     "speakers": {
-        "barge_in_rms_multiplier": 2.4,
-        "barge_in_min_speech_ms": 280,
-        "barge_in_grace_ms": 750,
-        "silero_barge_in_threshold": 0.85,
-        "silence_ms": 650,
-        "barge_in_adaptive": True,
+        "barge_in_rms_multiplier": _DEFAULT_VAD.barge_in_rms_multiplier,
+        "barge_in_min_speech_ms": _DEFAULT_VAD.barge_in_min_speech_ms,
+        "barge_in_grace_ms": _DEFAULT_VAD.barge_in_grace_ms,
+        "silero_barge_in_threshold": _DEFAULT_VAD.silero_barge_in_threshold,
+        "silence_ms": _DEFAULT_VAD.silence_ms,
+        "barge_in_adaptive": _DEFAULT_VAD.barge_in_adaptive,
     },
     "noisy": {
         "barge_in_rms_multiplier": 3.2,
@@ -774,15 +776,8 @@ class CallSession:
         """Warm heylook model cache if needed, load starting character, and construct TurnManager."""
         s = self._s
         cfg = s.config
-        if (
-            isinstance(s.llm, HeylookMessagesClient)
-            and cfg.tts.backend == "heylook_audio"
-            and s.llm.get_cached_model_info(cfg.tts.model) is None
-        ):
-            try:
-                await s.llm.list_model_info()
-            except Exception:
-                pass
+        if cfg.tts.backend == "heylook_audio":
+            await s.model_info._ensure_model_info(cfg.tts.model)
 
         start_load: LoadedCharacter | None = None
         for start_key in (
@@ -973,8 +968,6 @@ class CallSession:
             await self._handle_soundboard_sfx(msg)
         elif mtype == "audio_pcm":
             await self._handle_audio_pcm(msg)
-        elif mtype == "ptt_audio":
-            await self._handle_ptt_audio(msg)
         elif mtype == "ptt_start":
             await self._handle_ptt_start()
         elif mtype == "ptt_end":
@@ -1023,19 +1016,6 @@ class CallSession:
             await self.emit({"type": "error", "message": "Invalid or oversized audio_pcm frame"})
             return
         await self.process_mic_pcm16(pcm)
-
-    async def _handle_ptt_audio(self, msg: dict[str, Any]) -> None:
-        assert self.manager is not None
-        pcm = _decode_ws_pcm(msg.get("pcm16_b64"), max_bytes=_MAX_PTT_BYTES)
-        if pcm is None:
-            await self.emit({"type": "error", "message": "Invalid or oversized ptt_audio payload"})
-            return
-        sr = int(msg.get("sample_rate") or 16000)
-        if pcm:
-            if sr != 16000:
-                pcm = resample_pcm16_bytes(pcm, sr, 16000)
-                sr = 16000
-            await self.manager.start_audio_turn(pcm, sample_rate=sr, trigger_kind="ptt")
 
     async def _handle_ptt_start(self) -> None:
         assert self.manager is not None
@@ -1593,13 +1573,7 @@ class CallSession:
                 await self.emit(
                     {"type": "error", "message": f"Failed to load TTS model {new_tts}: {exc}"}
                 )
-            tts_info = s.llm.get_cached_model_info(new_tts)
-            if tts_info is None:
-                try:
-                    await s.llm.list_model_info()
-                    tts_info = s.llm.get_cached_model_info(new_tts)
-                except Exception:
-                    tts_info = None
+            tts_info = await s.model_info._ensure_model_info(new_tts)
             if (
                 tts_info is not None
                 and mgr.tts_voice

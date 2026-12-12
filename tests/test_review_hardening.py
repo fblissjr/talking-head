@@ -151,8 +151,8 @@ def test_blob_hash_validation_content_disposition_and_ws_pcm_guard(tmp_path: Pat
             ready = ws.receive_json()
             assert ready["type"] == "session_ready"
 
-            # Malformed base64 on all 3 WS PCM handlers should emit error without dropping WS
-            for mtype in ("audio_pcm", "ptt_audio", "calibrate_room"):
+            # Malformed base64 on WS PCM handlers should emit error without dropping WS
+            for mtype in ("audio_pcm", "calibrate_room"):
                 ws.send_json({"type": mtype, "pcm16_b64": "!!!not-valid-b64!!!"})
                 err = None
                 for _ in range(40):
@@ -1191,7 +1191,9 @@ def test_ptt_trigger_kind_and_cancel_calibrate_room(tmp_path: Path) -> None:
             ws.send_json({"type": "cancel_calibrate_room"})
 
             pcm_b64 = base64.b64encode(b"\x01\x00" * 3200).decode("ascii")
-            ws.send_json({"type": "ptt_audio", "pcm16_b64": pcm_b64, "sample_rate": 16000})
+            ws.send_json({"type": "ptt_start"})
+            ws.send_json({"type": "audio_pcm", "pcm16_b64": pcm_b64})
+            ws.send_json({"type": "ptt_end"})
             seen_types: list[str] = []
             turn_start = None
             for _ in range(400):

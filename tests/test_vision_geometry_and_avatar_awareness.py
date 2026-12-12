@@ -29,7 +29,6 @@ from talking_head.protocol import DEFAULT_PERSONAS
 from talking_head.renderer.mock_backend import MockAvatarBackend
 from talking_head.vision_geometry import (
     VisionGeometry,
-    estimate_vision_tokens,
     prepare_aligned_jpeg_b64,
     snap_dimensions_for_vision,
 )
@@ -59,7 +58,7 @@ def test_snap_dimensions_qwen4_and_gemma4_alignment() -> None:
     # Gemma 4 48px alignment
     gw, gh, gtok = snap_dimensions_for_vision(640, 480, max_tokens=160, patch_align_px=48, min_pixels=65536)
     assert gw % 48 == 0 and gh % 48 == 0
-    assert gtok == estimate_vision_tokens(gw, gh, patch_align_px=48)
+    assert gtok == (gw // 48) * (gh // 48)
 
     # Tiny input respects min_pixels floor so server never upscales & blurs
     tw, th, ttok = snap_dimensions_for_vision(100, 80, max_tokens=128, patch_align_px=32, min_pixels=65536)
@@ -364,14 +363,6 @@ def test_mirror_pass_endpoint_caching_and_portrait_aware_draft(tmp_path) -> None
         )
         assert p.status_code == 200
         assert p.json()["active_version"]["show_own_portrait"] is False
-
-        # Workshop unsaved mirror endpoint works directly from portrait_b64
-        wm = client.post(
-            "/api/workshop/mirror",
-            json={"portrait_b64": portrait_b64, "character_name": "Unsaved Hero"},
-        )
-        assert wm.status_code == 200
-        assert wm.json()["appearance_summary"]
 
         # Portrait-aware Workshop draft reports used_portrait=True
         draft = client.post(

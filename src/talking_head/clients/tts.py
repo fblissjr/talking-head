@@ -3,7 +3,7 @@
 Supports:
 - `heylook_audio` / `openai_compat`: POST /v1/audio/speech with streaming raw
   PCM16 output (works with `mlx-audio`, `vLLM-Omni`, `Qwen3-TTS`, or the
-  isolated heylookitsanllm audio worker in docs/HEYLOOK_AUDIO_SPEC.md).
+  isolated `heylookitsanllm` `/v1/audio/*` worker).
 - `mock`: generates clean, speech-cadence modulated PCM16 audio locally so
   the full pipeline (chunking -> audio playback -> avatar lip-sync) can be
   verified with zero external models.

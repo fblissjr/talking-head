@@ -313,7 +313,7 @@ async def check_vision(cfg: AppConfig) -> CheckResult:
     local_ready = model_path.is_dir()
     gpu = probe_local_gpu()
 
-    if v.classifier_backend in ("auto", "local_cuda"):
+    if v.classifier_backend == "local_cuda":
         if local_ready:
             if gpu.available:
                 vram_ok = gpu.free_vram_mb >= v.classifier_min_free_vram_mb

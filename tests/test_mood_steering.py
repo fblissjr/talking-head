@@ -19,7 +19,6 @@ from talking_head.db import BlobStore, Database, Repository
 from talking_head.orchestrator.app import create_orchestrator_app
 from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.prompts import (
-    DEFAULT_PROSODY_AXES,
     MOOD_INSTRUCT_MAP,
     MOOD_PROSODY_MAP,
     MOOD_TAGS,
@@ -32,6 +31,17 @@ from talking_head.prompts import (
 )
 from talking_head.protocol import DEFAULT_PERSONAS
 from talking_head.renderer.mock_backend import MockAvatarBackend
+
+DEFAULT_PROSODY_AXES: tuple[str, ...] = (
+    "warm",
+    "whisper",
+    "energetic",
+    "urgent",
+    "amused",
+    "tender",
+    "sigh",
+    "stern",
+)
 
 
 class _DeltaLLM:

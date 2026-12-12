@@ -24,6 +24,7 @@ def build(s: AppServices) -> SimpleNamespace:
     llm = s.llm
     _is_admin_profile = s.access._is_admin_profile
     _resolve_tts_model_for_mode = s.model_info._resolve_tts_model_for_mode
+    _ensure_model_info = s.model_info._ensure_model_info
     _match_tts_model_from_cache = s.model_info._match_tts_model_from_cache
 
     def _scope_voice_name(
@@ -92,13 +93,7 @@ def build(s: AppServices) -> SimpleNamespace:
             and isinstance(llm, HeylookMessagesClient)
             and target_tts
         ):
-            tts_info = llm.get_cached_model_info(target_tts)
-            if tts_info is None:
-                try:
-                    await llm.list_model_info()
-                    tts_info = llm.get_cached_model_info(target_tts)
-                except Exception:
-                    tts_info = None
+            tts_info = await _ensure_model_info(target_tts)
             audio_eng = (tts_info.audio_engine or {}) if tts_info is not None else {}
             if tts_info is not None and isinstance(audio_eng.get("registered_voices"), list):
                 known_voices = set(tts_info.audio_registered_voices)

@@ -917,20 +917,3 @@ def register(app: FastAPI, s: AppServices) -> None:
             media_type="application/zip",
             headers={"Content-Disposition": f'attachment; filename="{safe_slug}.talking-head.zip"'},
         )
-
-    @app.post("/api/characters/{character_id}/export")
-    async def export_character(character_id: str, request: Request) -> dict[str, Any]:
-        _require_admin(request, "Exporting character bundles requires admin role")
-        try:
-            char = repo.get_character(character_id)
-            if char is None:
-                raise NotFoundError(character_id)
-            caller_pid = str(_request_profile(request)["id"])
-            dest = resolved_data_dir / "exports" / char["slug"]
-            out_dir = repo.export_character_bundle(character_id, dest, profile_id=caller_pid)
-            exported_ref = (
-                f"exports/{char['slug']}" if config.auth.mode == "trusted_proxy" else str(out_dir)
-            )
-            return {"exported_dir": exported_ref, "slug": char["slug"]}
-        except NotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc

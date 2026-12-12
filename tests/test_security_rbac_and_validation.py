@@ -70,12 +70,12 @@ def test_trusted_proxy_profile_isolation_memories_turns_webrtc_and_models(tmp_pa
 
         # Non-admin cannot create profiles or export bundles
         assert client.post("/api/profiles", headers=alice_h, json={"display_name": "Evil", "role": "admin"}).status_code == 403
-        assert client.post("/api/characters/teacher/export", headers=alice_h).status_code == 403
+        assert client.get("/api/characters/teacher/export.zip", headers=alice_h).status_code == 403
 
-        # Admin export returns relative path in trusted_proxy mode
-        exp = client.post("/api/characters/teacher/export", headers=admin_h)
+        # Admin zip export succeeds cleanly in trusted_proxy mode without exposing server paths
+        exp = client.get("/api/characters/teacher/export.zip", headers=admin_h)
         assert exp.status_code == 200
-        assert exp.json()["exported_dir"] == "exports/teacher"
+        assert exp.content[:2] == b"PK"
 
         # Alice creates a memory even while trying to spoof bob's profile_id -> scoped to alice
         m_resp = client.post(

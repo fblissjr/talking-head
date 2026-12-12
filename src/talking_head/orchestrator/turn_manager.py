@@ -1419,17 +1419,14 @@ class TurnManager:
                 and self.vision_geometry.supports_video
                 and isinstance(self.vision_observer, DecisionsVisionObserver)
             ):
-                burst = self.vision_observer.get_ring_frames(max_frames=self.video_burst_max_frames)
-                if len(burst) >= 2:
-                    pro_video_frames = [
-                        DecisionsVisionObserver._safe_align_jpeg(
-                            f,
-                            max_tokens=self.video_burst_max_tokens,
-                            geometry=self.vision_geometry,
-                            max_edge=self.video_burst_max_edge,
-                        )
-                        for f in burst
-                    ]
+                aligned_burst, _ = self.vision_observer.collect_aligned_video_burst(
+                    self.vision_geometry,
+                    max_frames=self.video_burst_max_frames,
+                    max_tokens=self.video_burst_max_tokens,
+                    max_edge=self.video_burst_max_edge,
+                )
+                if aligned_burst:
+                    pro_video_frames = aligned_burst
                     pro_img = None
                     pro_tier = "video_burst"
             elif pro_img and isinstance(self.vision_observer, DecisionsVisionObserver):

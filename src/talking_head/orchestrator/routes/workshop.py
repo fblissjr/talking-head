@@ -319,30 +319,6 @@ def register(app: FastAPI, s: AppServices) -> None:
             "character": updated_char,
         }
 
-    @app.post("/api/workshop/mirror")
-    async def mirror_workshop_portrait(req: CharacterMirrorRequest) -> dict[str, Any]:
-        try:
-            resolved = _resolve_portrait_bytes(req.portrait_b64, req.portrait_sha256)
-        except ValueError as exc:
-            status = 413 if "exceeds maximum" in str(exc) else 400
-            raise HTTPException(status_code=status, detail=str(exc)) from exc
-        if resolved is None:
-            raise HTTPException(status_code=400, detail="Provide portrait_b64 or portrait_sha256 to describe")
-        raw_bytes, portrait_sha = resolved
-        summary, was_cached, model_used = await _get_or_compute_mirror_description(
-            raw_bytes,
-            portrait_sha,
-            character_name=req.character_name,
-            force=req.force,
-        )
-        return {
-            "appearance_summary": summary,
-            "cached": was_cached,
-            "portrait_sha256": portrait_sha,
-            "model": model_used,
-            "saved": False,
-        }
-
     @app.post("/api/workshop/draft")
     async def draft_character(req: WorkshopDraftRequest) -> dict[str, Any]:
         idea = req.idea.strip()
@@ -1054,11 +1030,3 @@ def register(app: FastAPI, s: AppServices) -> None:
             "skipped_early": bool(req.skipped_early),
             "model": active_mid or config.heylook.backend,
         }
-
-    @app.get("/api/workshop/guided/{session_id}")
-    async def get_guided_character(request: Request, session_id: str) -> dict[str, Any]:
-        session = repo.get_guided_session(session_id)
-        if session is None:
-            raise HTTPException(status_code=404, detail=f"Guided session not found: {session_id}")
-        _require_guided_session_access(request, session)
-        return session

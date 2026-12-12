@@ -380,7 +380,8 @@ def test_guided_skip_zero_nulls_and_full_character_roundtrip(
         assert av["starter_hooks"] == draft["starter_hooks"]
         assert "guided" in created["tags"]
 
-        sess = client.get(f"/api/workshop/guided/{sid}").json()
+        sess = app.state.services.repo.get_guided_session(sid)
+        assert sess is not None
         assert sess["status"] == "completed"
         assert sess["target_character_id"] == created["id"]
 
@@ -686,6 +687,7 @@ def test_guided_mock_model_seed_overrides_and_fk(tmp_path: Path) -> None:
         assert created.status_code == 200
         char = created.json()
 
-        sess = client.get(f"/api/workshop/guided/{sid}").json()
+        sess = app.state.services.repo.get_guided_session(sid)
+        assert sess is not None
         assert sess["model_id"] == "mock-mlx-qwen3-vl-8b"
         assert sess["target_character_id"] == char["id"]

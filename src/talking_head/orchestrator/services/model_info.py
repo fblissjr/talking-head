@@ -20,6 +20,20 @@ def build(s: AppServices) -> SimpleNamespace:
     llm = s.llm
     runtime_state = s.runtime_state
 
+    async def _ensure_model_info(model_id: str | None) -> Any | None:
+        """Return cached `HeylookModelInfo` for `model_id`, refreshing `/v1/models` once on miss."""
+        if not model_id or not isinstance(llm, HeylookMessagesClient):
+            return None
+        info = llm.get_cached_model_info(model_id)
+        if info is not None:
+            return info
+        try:
+            await llm.list_model_info()
+            return llm.get_cached_model_info(model_id)
+        except Exception as exc:
+            logger.debug("Model metadata refresh failed for model=%s: %s", model_id, exc)
+            return None
+
     def _supports_vision_model(model_id: str) -> bool:
         if config.heylook.backend == "mock":
             return True
@@ -162,6 +176,7 @@ def build(s: AppServices) -> SimpleNamespace:
         return False, [], -2.0, 2.0, 16
 
     return SimpleNamespace(
+        _ensure_model_info=_ensure_model_info,
         _supports_vision_model=_supports_vision_model,
         _active_llm_model_id=_active_llm_model_id,
         _active_vision_geometry=_active_vision_geometry,

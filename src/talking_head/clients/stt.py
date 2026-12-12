@@ -2,8 +2,8 @@
 
 Supports:
 - `heylook_audio` / `openai_compat`: POST /v1/audio/transcriptions (multipart WAV)
-  which works directly against `mlx-audio` servers, `whisper.cpp`, or the
-  proposed heylookitsanllm audio endpoint (docs/HEYLOOK_AUDIO_SPEC.md).
+  which works directly against `heylookitsanllm`'s isolated `/v1/audio/*` worker,
+  `mlx-audio` servers, or `whisper.cpp`.
 - `mock`: instant deterministic transcript for zero-dep pipeline testing.
 """
 

@@ -1,4 +1,4 @@
-"""Free-form Memory Dreaming (watermarked durable memory extraction on idle/close).
+"""Free-form Memory Dreaming (watermarked durable memory extraction on conversation end or manual trigger).
 
 Calls heylook /v1/messages WITHOUT `response_format` and with `thinking_enabled=False`
 so extraction completes quickly (<1 s) and never degrades creative prose or bypasses MTP,

@@ -406,9 +406,9 @@ def test_orchestrator_rest_and_ws_persistence_end_to_end(tmp_path: Path) -> None
         assert rb.status_code == 200
         assert rb.json()["active_version"]["id"] == old_v
 
-        exp = client.post(f"/api/characters/{ada['id']}/export")
+        exp = client.get(f"/api/characters/{ada['id']}/export.zip")
         assert exp.status_code == 200
-        assert Path(exp.json()["exported_dir"], "character.toml").is_file()
+        assert exp.content[:2] == b"PK"
 
         # WebSocket session -> audio_env switch + text turn -> SQLite telemetry persistence
         with client.websocket_connect("/ws/session") as ws:

@@ -11,10 +11,10 @@ from talking_head.clients.tts import sanitize_prosody_weights
 from talking_head.prompts import (
     KNOWN_TTS_SPEAKER_HINTS,
     build_guided_followup_message,
+    extract_xml_tag,
 )
 
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:xml|html|markdown|text)?\s*\n?(.*?)\n?```\s*$", re.DOTALL | re.IGNORECASE)
-_TAG_RE_CACHE: dict[str, re.Pattern[str]] = {}
 _NUMBERED_LINE_RE = re.compile(r"^\s*(?:[-*]|\d+[.)\]])\s*(.+)$")
 _QUOTED_LINE_RE = re.compile(r'"([^"\n]{4,140})"')
 
@@ -73,12 +73,7 @@ def strip_code_fences(raw_text: str) -> str:
 
 
 def _extract_tag(text: str, tag: str) -> str:
-    pat = _TAG_RE_CACHE.get(tag)
-    if pat is None:
-        pat = re.compile(rf"<{tag}>\s*(.*?)\s*</{tag}>", re.IGNORECASE | re.DOTALL)
-        _TAG_RE_CACHE[tag] = pat
-    m = pat.search(text)
-    return m.group(1).strip() if m else ""
+    return extract_xml_tag(text, tag)
 
 
 def _split_option_pair(raw: str, fallback_idx: int) -> tuple[str, str]:

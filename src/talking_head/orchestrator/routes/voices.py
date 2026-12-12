@@ -39,6 +39,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
     _sync_live_sessions_for_character = s.live_sessions._sync_live_sessions_for_character
     _sync_persona_voice = s.voices._sync_persona_voice
     _tts_prosody_policy = s.model_info._tts_prosody_policy
+    _ensure_model_info = s.model_info._ensure_model_info
 
     @app.get("/api/voices")
     async def voice_catalog() -> dict[str, Any]:
@@ -211,15 +212,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                 status_code=503,
                 detail="No VoiceDesign TTS model available on heylook",
             )
-        if (
-            isinstance(llm, HeylookMessagesClient)
-            and design_model
-            and llm.get_cached_model_info(design_model) is None
-        ):
-            try:
-                await llm.list_model_info()
-            except Exception:
-                pass
+        await _ensure_model_info(design_model)
         _, max_instruct_chars = _tts_instruct_policy(design_model)
         clean_instruct = clean_instruct[: max(1, max_instruct_chars)]
 
@@ -366,15 +359,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
         else:
             target_tts, eff_voice = await _sync_persona_voice(persona)
         eff_tts_model = target_tts or config.tts.model or None
-        if (
-            isinstance(llm, HeylookMessagesClient)
-            and eff_tts_model
-            and llm.get_cached_model_info(eff_tts_model) is None
-        ):
-            try:
-                await llm.list_model_info()
-            except Exception:
-                pass
+        await _ensure_model_info(eff_tts_model)
         supported_instruct, max_instruct_chars = _tts_instruct_policy(eff_tts_model)
         p_ok, p_axes, p_lo, p_hi, p_cap = _tts_prosody_policy(eff_tts_model)
         raw_prosody = req.tts_prosody if req.tts_prosody is not None else getattr(persona, "tts_prosody", {})

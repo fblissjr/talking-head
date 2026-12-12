@@ -287,11 +287,8 @@ def calibrate_noise_floor(pcm16: bytes, sample_rate: int = _SR) -> dict[str, flo
     }
 
 
-def load_shared_vad_sessions(config: VADConfig) -> tuple[Any | None, SmartTurnV3Onnx | None]:
-    """Pre-load shared CPU ONNX sessions once at startup so WS connects don't block."""
-    if config.backend != "silero_smart_turn":
-        return None, None
-    if not config.smart_turn_onnx_path:
+def _load_smart_turn(onnx_path: str) -> SmartTurnV3Onnx:
+    if not onnx_path:
         raise RuntimeError(
             "vad.backend='silero_smart_turn' requires [vad].smart_turn_onnx_path "
             "(e.g. smart-turn-v3.2-cpu.onnx from huggingface.co/pipecat-ai/smart-turn-v3)."
@@ -302,7 +299,14 @@ def load_shared_vad_sessions(config: VADConfig) -> tuple[Any | None, SmartTurnV3
         raise RuntimeError(
             "vad.backend='silero_smart_turn' requires onnxruntime (`uv sync --extra vad`)."
         ) from exc
-    smart_turn = SmartTurnV3Onnx.from_path(config.smart_turn_onnx_path)
+    return SmartTurnV3Onnx.from_path(onnx_path)
+
+
+def load_shared_vad_sessions(config: VADConfig) -> tuple[Any | None, SmartTurnV3Onnx | None]:
+    """Pre-load shared CPU ONNX sessions once at startup so WS connects don't block."""
+    if config.backend != "silero_smart_turn":
+        return None, None
+    smart_turn = _load_smart_turn(config.smart_turn_onnx_path)
     silero_session = (
         SileroVADOnnx.from_path(config.silero_onnx_path)._session
         if config.silero_onnx_path
@@ -370,18 +374,7 @@ class TurnEndpointDetector:
                 )
 
     def _init_smart_turn(self, onnx_path: str) -> None:
-        if not onnx_path:
-            raise RuntimeError(
-                "vad.backend='silero_smart_turn' requires [vad].smart_turn_onnx_path "
-                "(e.g. smart-turn-v3.2-cpu.onnx from huggingface.co/pipecat-ai/smart-turn-v3)."
-            )
-        try:
-            import onnxruntime as _ort  # noqa: F401
-        except ImportError as exc:
-            raise RuntimeError(
-                "vad.backend='silero_smart_turn' requires onnxruntime (`uv sync --extra vad`)."
-            ) from exc
-        self._smart_turn = SmartTurnV3Onnx.from_path(onnx_path)
+        self._smart_turn = _load_smart_turn(onnx_path)
 
     @property
     def is_speaking(self) -> bool:

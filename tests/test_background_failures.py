@@ -115,7 +115,7 @@ def test_renderer_client_reports_a_lost_connection(caplog: pytest.LogCaptureFixt
         return None
 
     async def _run() -> None:
-        client = WebSocketRendererClient("ws://renderer")
+        client = WebSocketRendererClient("ws://renderer", reconnect=False)
         client._on_frame = _on_frame
         client._ws = _FakeRendererWs([websockets.ConnectionClosedError(None, None)])  # type: ignore[assignment]
         await client._recv_loop()
@@ -123,6 +123,124 @@ def test_renderer_client_reports_a_lost_connection(caplog: pytest.LogCaptureFixt
     with caplog.at_level(logging.ERROR, logger="talking_head.clients.renderer_client"):
         asyncio.run(_run())
     assert any("no more frames" in r.getMessage() for r in caplog.records)
+
+
+def test_renderer_client_reconnects_replays_face_configure_and_resumes_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from talking_head.clients import renderer_client as rc_mod
+
+    sent_after_reconnect: list[dict[str, Any]] = []
+    got: list[str] = []
+
+    class _ReconnectedWs(_FakeRendererWs):
+        async def send(self, payload: str) -> None:
+            sent_after_reconnect.append(json.loads(payload))
+
+        async def close(self) -> None:
+            return None
+
+    async def _on_frame(frame: RenderedFrameEvent) -> None:
+        got.append(frame.turn_id)
+
+    attempts = 0
+
+    async def _fake_connect(_url: str, **_kw: Any) -> _ReconnectedWs:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("renderer still restarting")
+        return _ReconnectedWs([_frame_json("after-reconnect")])
+
+    monkeypatch.setattr(rc_mod.websockets, "connect", _fake_connect)
+
+    async def _run() -> None:
+        client = WebSocketRendererClient(
+            "ws://renderer",
+            reconnect=True,
+            reconnect_delays=(0.0,),
+            max_reconnect_attempts=3,
+        )
+        client._on_frame = _on_frame
+        # Remember active face + debug box before drop.
+        await client.configure(persona_id="char-abc", portrait_b64="BASE64FACE", show_inpaint_box=True)
+        client._ws = _FakeRendererWs([_frame_json("before-drop"), websockets.ConnectionClosedError(None, None)])  # type: ignore[assignment]
+        await client._recv_loop()
+
+    asyncio.run(_run())
+    assert attempts == 2
+    assert got == ["before-drop", "after-reconnect"]
+    assert len(sent_after_reconnect) == 1
+    assert sent_after_reconnect[0]["persona_id"] == "char-abc"
+    assert sent_after_reconnect[0]["portrait_b64"] == "BASE64FACE"
+    assert sent_after_reconnect[0]["show_inpaint_box"] is True
+
+
+def test_renderer_client_reconnects_on_graceful_server_close_and_unblocks_audio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Graceful renderer restarts send close code 1001; websockets.__aiter__ exits normally."""
+    import json
+    from talking_head.clients import renderer_client as rc_mod
+
+    sent_after_reconnect: list[dict[str, Any]] = []
+    got: list[str] = []
+
+    class _GracefullyClosedWs(_FakeRendererWs):
+        close_code = 1001
+
+    class _ReconnectedWs(_FakeRendererWs):
+        def __init__(self) -> None:
+            super().__init__([])
+            self._done = asyncio.Event()
+
+        async def send(self, payload: str) -> None:
+            msg = json.loads(payload)
+            sent_after_reconnect.append(msg)
+            if msg.get("type") == "audio_chunk":
+                self._done.set()
+
+        async def _gen(self) -> Any:
+            yield _frame_json("after-graceful-restart")
+            await self._done.wait()
+
+        async def close(self) -> None:
+            self._done.set()
+
+    async def _on_frame(frame: RenderedFrameEvent) -> None:
+        got.append(frame.turn_id)
+
+    async def _fake_connect(_url: str, **_kw: Any) -> _ReconnectedWs:
+        await asyncio.sleep(0.02)
+        return _ReconnectedWs()
+
+    monkeypatch.setattr(rc_mod.websockets, "connect", _fake_connect)
+
+    async def _run() -> None:
+        client = WebSocketRendererClient(
+            "ws://renderer",
+            reconnect=True,
+            reconnect_delays=(0.01,),
+            max_reconnect_attempts=2,
+        )
+        client._on_frame = _on_frame
+        await client.configure(persona_id="dirk", portrait_b64="FACE2")
+        client._ws = _GracefullyClosedWs([_frame_json("before-restart")])  # type: ignore[assignment]
+        recv_task = asyncio.create_task(client._recv_loop())
+        await asyncio.sleep(0.005)
+        # Send audio while disconnected during reconnect; it waits for reconnect and delivers.
+        await client.send_audio_chunk(
+            turn_id="t1", chunk_index=0, pcm16=b"\x00\x00" * 160, sample_rate=16000
+        )
+        await recv_task
+
+    asyncio.run(_run())
+    assert got == ["before-restart", "after-graceful-restart"]
+    types = [m["type"] for m in sent_after_reconnect]
+    assert types == ["configure", "audio_chunk"]
+    assert sent_after_reconnect[0]["persona_id"] == "dirk"
+    assert sent_after_reconnect[1]["turn_id"] == "t1"
 
 
 def test_a_failed_memory_read_is_logged_and_the_turn_goes_on(

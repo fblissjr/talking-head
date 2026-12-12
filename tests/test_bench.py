@@ -99,6 +99,12 @@ def test_bench_replays_utterances_times_barge_in_and_writes_results(
     path = asyncio.run(bench.run_bench(args, cfg))
     out = json.loads(path.read_text())
 
+    assert "url" not in out
+    backends = (out.get("server_status") or {}).get("backends") or {}
+    for bcfg in backends.values():
+        if isinstance(bcfg, dict):
+            assert not any(k == "url" or k.endswith("_url") for k in bcfg)
+
     assert path.name.endswith("-bench-test.json")
     turns = [t for t in out["trials"] if t["kind"] == "turn"]
     assert [t["status"] for t in turns] == ["completed", "completed"]
@@ -273,3 +279,21 @@ def test_code_version_names_the_server_code(monkeypatch: pytest.MonkeyPatch) -> 
     got = version.code_version()
     assert got["source"] in ("git", "unknown")
     version.code_version.cache_clear()
+
+
+def test_sanitize_backends_strips_all_endpoint_urls() -> None:
+    raw = {
+        "llm": {"backend": "heylook_messages", "base_url": "https://private.example", "model": "q4"},
+        "stt": {"backend": "heylook_audio", "base_url": "https://private.example", "model": "stt1"},
+        "tts": {"backend": "heylook_audio", "base_url": "https://private.example", "voice": "ryan"},
+        "renderer": {"mode": "remote_ws", "backend": "flashhead_lite", "ws_url": "ws://127.0.0.1:8766/ws/render"},
+        "vad": {"backend": "silero_smart_turn", "silence_ms": 650},
+    }
+    cleaned = bench._sanitize_backends(raw)
+    assert cleaned == {
+        "llm": {"backend": "heylook_messages", "model": "q4"},
+        "stt": {"backend": "heylook_audio", "model": "stt1"},
+        "tts": {"backend": "heylook_audio", "voice": "ryan"},
+        "renderer": {"mode": "remote_ws", "backend": "flashhead_lite"},
+        "vad": {"backend": "silero_smart_turn", "silence_ms": 650},
+    }

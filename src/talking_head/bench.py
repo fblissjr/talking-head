@@ -622,6 +622,11 @@ async def run_bench(args: argparse.Namespace, cfg: AppConfig | None = None) -> P
     server_code = status.get("code_version") or {}
     commit = str(server_code.get("commit") or "unknown")
     now = datetime.now(UTC)
+    server_status = {
+        k: status.get(k) for k in ("backends", "thinking_enabled", "vision", "webrtc_video_encoder")
+    }
+    server_status["backends"] = _sanitize_backends(server_status.get("backends"))
+
     out = {
         "kind": "bench",
         "created_at": now.isoformat(timespec="seconds"),
@@ -630,7 +635,6 @@ async def run_bench(args: argparse.Namespace, cfg: AppConfig | None = None) -> P
         "bench_commit": _git("rev-parse", "--short", "HEAD") or None,
         "label": args.label,
         "transport": "ws_pts",
-        "url": base,
         "profile_name": args.profile_name,
         "memories_deactivated": deactivated,
         "repeat": args.repeat,
@@ -646,7 +650,7 @@ async def run_bench(args: argparse.Namespace, cfg: AppConfig | None = None) -> P
             "set_sha256": hashlib.sha256("".join(u.sha256 for u in utterances).encode()).hexdigest(),
         },
         "versions": versions,
-        "server_status": {k: status.get(k) for k in ("backends", "thinking_enabled", "vision", "webrtc_video_encoder")},
+        "server_status": server_status,
         "session_config": _session_config(ready),
         "summary": summary,
         "trials": rows,
@@ -656,6 +660,21 @@ async def run_bench(args: argparse.Namespace, cfg: AppConfig | None = None) -> P
     path = out_dir / f"{now:%Y-%m-%d}-{commit}-bench-{args.label}.json"
     path.write_text(json.dumps(out, indent=2) + "\n")
     return path
+
+
+def _sanitize_backends(backends: Any) -> Any:
+    """Strip host/endpoint URLs before writing bench results (URLs stay in local config only)."""
+    if not isinstance(backends, dict):
+        return backends
+    cleaned: dict[str, Any] = {}
+    for name, cfg in backends.items():
+        if isinstance(cfg, dict):
+            cleaned[name] = {
+                k: v for k, v in cfg.items() if k != "url" and not str(k).endswith("_url")
+            }
+        else:
+            cleaned[name] = cfg
+    return cleaned
 
 
 def _count(values: Any) -> dict[str, int]:

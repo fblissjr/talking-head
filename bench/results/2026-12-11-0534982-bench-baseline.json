@@ -95,8 +95,7 @@
       },
       "renderer": {
         "mode": "remote_ws",
-        "backend": "flashhead_lite",
-        "ws_url": "ws://127.0.0.1:8766/ws/render"
+        "backend": "flashhead_lite"
       }
     },
     "thinking_enabled": false,

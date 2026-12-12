@@ -980,7 +980,7 @@ class Repository:
         raw_dyn = extras.get("dynamic_emotion_instruct")
         dynamic_emotion_instruct = raw_dyn if isinstance(raw_dyn, bool) else None
         return Persona(
-            id=char["slug"],
+            id=char["id"],
             name=v["name"],
             tagline=v["tagline"],
             system_prompt=v["system_prompt"],

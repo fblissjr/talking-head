@@ -569,7 +569,7 @@ def test_character_studio_edits_refresh_active_calls_without_crosstalk(
                 ),
             )
             assert len(configure_calls) == 1
-            assert configure_calls[0]["persona_id"] == char_a["slug"]
+            assert configure_calls[0]["persona_id"] == char_a["id"]
             assert configure_calls[0]["has_portrait"] is True
 
             # 3. Version rollback on A restores v1 prompt & portrait on ws1
@@ -589,7 +589,7 @@ def test_character_studio_edits_refresh_active_calls_without_crosstalk(
             )
             assert upd_rb["tts_instruct"] == "Calm"
             assert len(configure_calls) == 1
-            assert configure_calls[0]["persona_id"] == char_a["slug"]
+            assert configure_calls[0]["persona_id"] == char_a["id"]
             assert configure_calls[0]["has_portrait"] is True
 
             # 4. ws2 (on Beta) received zero stale config updates for Alpha; its config stays Beta

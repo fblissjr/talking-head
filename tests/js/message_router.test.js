@@ -38,7 +38,7 @@ function makeHarness() {
     proactivePendingText: false,
     clauseCount: 0,
     latestCharacters: [],
-    activeCharacterSlug: "",
+    activeCharacterId: "",
     activePersona: null,
     conversationHasTurns: false,
     banterActive: false,
@@ -214,7 +214,7 @@ describe("web/js/message_router.js", () => {
     });
 
     expect(h.state.sessionId).toBe("sess-1");
-    expect(h.state.activeCharacterSlug).toBe("dirk");
+    expect(h.state.activeCharacterId).toBe("dirk");
     expect(h.stored.get("active_character")).toBe("dirk");
     expect(h.webrtcCtrl.started).toEqual([
       { sid: "sess-1", opts: { userInteracted: false, micNodeActive: false } },
@@ -266,7 +266,7 @@ describe("web/js/message_router.js", () => {
 
     h.route({ type: "banter_complete", restored_persona: "dirk" });
     expect(h.state.banterActive).toBe(false);
-    expect(h.state.activeCharacterSlug).toBe("dirk");
+    expect(h.state.activeCharacterId).toBe("dirk");
   });
 
   test("captions only accept cues for activeTurnId and turn_aborted resets playback", () => {

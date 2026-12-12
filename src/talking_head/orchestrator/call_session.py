@@ -1136,7 +1136,7 @@ class CallSession:
         if partner_char is None or partner_persona is None:
             await self.emit({"type": "error", "message": f"Banter partner not found: {partner_id}"})
             return
-        if partner_char["id"] == host_id or partner_char["slug"] == mgr.persona.id:
+        if partner_char["id"] == host_id:
             await self.emit({"type": "error", "message": "Pick a different co-host character for banter"})
             return
 

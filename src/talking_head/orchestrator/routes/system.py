@@ -340,7 +340,8 @@ def register(app: FastAPI, s: AppServices) -> None:
             v = c.get("active_version") or {}
             out.append(
                 {
-                    "id": c["slug"],
+                    "id": c["id"],
+                    "slug": c["slug"],
                     "character_id": c["id"],
                     "name": v.get("name", c["display_name"]),
                     "tagline": v.get("tagline", ""),

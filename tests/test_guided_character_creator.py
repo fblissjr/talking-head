@@ -606,7 +606,7 @@ def test_guided_creator_works_end_to_end_in_mock_mode_and_enforces_builtin_rbac(
 
             ws.send_json({"type": "set_config", "character_id": created["id"]})
             upd = _recv_until(ws, "config_updated")
-            assert upd["persona"]["id"] == created["slug"]
+            assert upd["persona"]["id"] == created["id"]
             assert upd["persona"]["name"] == "Captain Ember"
             assert upd["tts_instruct"] == draft["tts_instruct"]
             assert upd["tts_prosody"] == {"warm": 0.3, "energetic": 0.3}

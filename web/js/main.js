@@ -189,7 +189,7 @@ const state = {
   proactivePendingText: false,
   clauseCount: 0,
   latestCharacters: [],
-  activeCharacterSlug: "",
+  activeCharacterId: "",
   activePersona: null,
   conversationHasTurns: false,
   // While a banter runs, the call's persona is the guest's on alternate rounds. Saving it as the
@@ -283,9 +283,7 @@ function showCallNotice(text, holdMs = 7000) {
 // A character without a portrait is drawn with the renderer's default face, which looks like
 // the wrong character. Say so once per character, on the call screen.
 function noteMissingPortrait() {
-  const c = state.latestCharacters.find(
-    (x) => x.slug === state.activeCharacterSlug || x.id === state.activeCharacterSlug
-  );
+  const c = state.latestCharacters.find((x) => x.id === state.activeCharacterId);
   // Only while the call screen is showing: a notice spent behind the Workshop is never seen.
   if (!c || c.portrait_url || portraitNoticeShown.has(c.id) || activeView !== "call") return;
   portraitNoticeShown.add(c.id);
@@ -387,7 +385,7 @@ callCtrl = createCallController({
   onUserInteracted: handleUserInteraction,
   onOpenWorkshop: () => setView("workshop"),
   getProfileId: () => getStored("profile_id", "family"),
-  getActiveCharacterId: () => state.activeCharacterId || state.activeCharacterSlug,
+  getActiveCharacterId: () => state.activeCharacterId,
   onMemoriesUpdated: () => workshopCtrl?.reloadMemories?.().catch(() => {}),
 });
 
@@ -401,12 +399,12 @@ const workshopCtrl = createWorkshopController({
     state.latestCharacters = chars;
     if (
       chars.length > 0 &&
-      state.activeCharacterSlug &&
-      !chars.some((c) => c.slug === state.activeCharacterSlug || c.id === state.activeCharacterSlug)
+      state.activeCharacterId &&
+      !chars.some((c) => c.id === state.activeCharacterId)
     ) {
       wsClient.sendJson({ type: "set_config", character_id: chars[0].id });
     }
-    callCtrl.renderCastStrip(state.latestCharacters, state.activeCharacterSlug);
+    callCtrl.renderCastStrip(state.latestCharacters, state.activeCharacterId);
     noteMissingPortrait();
     loadPersonasDropdown();
   },
@@ -425,7 +423,7 @@ async function loadPersonasDropdown() {
     opt.textContent = `${p.name} — ${p.tagline}`;
     els.personaSelect.appendChild(opt);
   });
-  if (state.activeCharacterSlug) els.personaSelect.value = state.activeCharacterSlug;
+  if (state.activeCharacterId) els.personaSelect.value = state.activeCharacterId;
 }
 
 async function loadProfilesPicker() {

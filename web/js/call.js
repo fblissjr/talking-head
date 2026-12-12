@@ -776,13 +776,13 @@ export function createCallController({
     logEvent(`Vision mode switched -> ${mode}`);
   }
 
-  function renderCastStrip(characters, activeSlug) {
+  function renderCastStrip(characters, activeId) {
     if (els.castStrip) {
       els.castStrip.innerHTML = "";
       characters.forEach((c) => {
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "cast-pill" + (c.slug === activeSlug || c.id === activeSlug ? " active" : "");
+        btn.className = "cast-pill" + (c.id === activeId ? " active" : "");
         const v = c.active_version || {};
         btn.textContent = v.name || c.display_name;
         btn.title = v.tagline || "";
@@ -803,7 +803,7 @@ export function createCallController({
     if (els.banterPartnerSelect) {
       const prev = els.banterPartnerSelect.value;
       els.banterPartnerSelect.innerHTML = "";
-      const partners = characters.filter((c) => c.slug !== activeSlug && c.id !== activeSlug);
+      const partners = characters.filter((c) => c.id !== activeId);
       partners.forEach((c) => {
         const v = c.active_version || {};
         const opt = document.createElement("option");

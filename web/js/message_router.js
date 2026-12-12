@@ -27,15 +27,15 @@ export function createMessageRouter({
     switch (msg.type) {
       case "session_ready":
         state.sessionId = msg.session_id || null;
-        state.activeCharacterSlug = msg.persona?.id || "";
+        state.activeCharacterId = msg.character_id || msg.persona?.id || "";
         state.banterActive = false;
-        if (state.activeCharacterSlug) setStored("active_character", state.activeCharacterSlug);
+        if (state.activeCharacterId) setStored("active_character", state.activeCharacterId);
         state.activePersona = msg.persona || null;
         state.conversationHasTurns = false;
         state.webrtcVideoEncoder = msg.webrtc_video_encoder || "";
         renderBackendPills(msg.backends);
         xrayCtrl.applyConfigToControls(msg, { forceInputs: true });
-        callCtrl.renderCastStrip(state.latestCharacters, state.activeCharacterSlug);
+        callCtrl.renderCastStrip(state.latestCharacters, state.activeCharacterId);
         callCtrl.renderPersonaWelcome(state.activePersona, { hasHistory: false });
         noteMissingPortrait();
         els.controlsStatus.textContent = msg.loading_model
@@ -85,11 +85,12 @@ export function createMessageRouter({
         break;
 
       case "config_updated": {
-        const nextSlug = msg.persona?.id || state.activeCharacterSlug;
-        const personaChanged = !!(msg.persona?.id && msg.persona.id !== state.activeCharacterSlug);
-        state.activeCharacterSlug = nextSlug;
-        if (state.activeCharacterSlug && !state.banterActive) {
-          setStored("active_character", state.activeCharacterSlug);
+        const incomingId = msg.character_id || msg.persona?.id || "";
+        const nextId = incomingId || state.activeCharacterId;
+        const personaChanged = !!(incomingId && incomingId !== state.activeCharacterId);
+        state.activeCharacterId = nextId;
+        if (state.activeCharacterId && !state.banterActive) {
+          setStored("active_character", state.activeCharacterId);
         }
         if (msg.persona) state.activePersona = msg.persona;
         if (personaChanged) state.conversationHasTurns = false;
@@ -102,7 +103,7 @@ export function createMessageRouter({
           xrayCtrl.refreshModelsCatalog();
         }
         if (msg.audio_env) callCtrl.applyAudioEnvUi(msg.audio_env);
-        callCtrl.renderCastStrip(state.latestCharacters, state.activeCharacterSlug);
+        callCtrl.renderCastStrip(state.latestCharacters, state.activeCharacterId);
         callCtrl.renderPersonaWelcome(state.activePersona, {
           hasHistory: state.conversationHasTurns,
         });
@@ -347,16 +348,16 @@ export function createMessageRouter({
 
       case "banter_speaker":
         state.banterActive = true;
-        state.activeCharacterSlug = msg.slug || msg.character_id || state.activeCharacterSlug;
-        callCtrl.renderCastStrip(state.latestCharacters, state.activeCharacterSlug);
+        state.activeCharacterId = msg.character_id || msg.slug || state.activeCharacterId;
+        callCtrl.renderCastStrip(state.latestCharacters, state.activeCharacterId);
         els.frameBadge.textContent = `${msg.name} · BANTER ${msg.round}/${msg.rounds}`;
         xrayCtrl.logEvent(`Banter speaker ${msg.round}/${msg.rounds}: ${msg.name} (${msg.role})`);
         break;
 
       case "banter_complete":
         state.banterActive = false;
-        state.activeCharacterSlug = msg.restored_persona || state.activeCharacterSlug;
-        callCtrl.renderCastStrip(state.latestCharacters, state.activeCharacterSlug);
+        state.activeCharacterId = msg.restored_character_id || msg.restored_persona || state.activeCharacterId;
+        callCtrl.renderCastStrip(state.latestCharacters, state.activeCharacterId);
         xrayCtrl.logEvent("2-character banter complete; host restored");
         break;
 

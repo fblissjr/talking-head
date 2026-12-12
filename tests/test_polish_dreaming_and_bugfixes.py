@@ -635,7 +635,7 @@ def test_persona_switch_preserves_configured_default_tts_voice(tmp_path: Path) -
             while True:
                 msg = ws.receive_json()
                 if msg["type"] == "config_updated":
-                    assert msg["persona"]["id"] == default_char_slug
+                    assert msg["persona"]["id"] == default_char_id
                     assert msg["tts_voice"] == "ryan"
                     break
 

@@ -511,7 +511,7 @@ def test_short_voice_design_padding_initial_session_sync_and_banter_cancel(tmp_p
         with client2.websocket_connect("/ws/session") as ws:
             ready = ws.receive_json()
             assert ready["type"] == "session_ready"
-            assert ready["persona"]["id"] == created["slug"]
+            assert ready["persona"]["id"] == created["id"]
             assert ready["tts_voice"] == "brief_custom_v"
 
             # Trigger banter then switch character mid-banter; final config must remain 'teacher'

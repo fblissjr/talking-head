@@ -28,7 +28,7 @@ import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Protocol
+from typing import Any, AsyncIterator, Protocol, runtime_checkable
 from urllib.parse import quote
 
 import httpx
@@ -686,8 +686,100 @@ class LLMStreamEvent:
     stop_reason: str | None = None
 
 
+@runtime_checkable
 class LLMClient(Protocol):
+    """Contract shared by `HeylookMessagesClient` and `MockHeylookClient` (S6)."""
+
+    def shared_client_for(self, base_url: str, headers: dict[str, str]) -> httpx.AsyncClient | None: ...
+
+    def get_cached_model_info(self, model_id: str | None) -> HeylookModelInfo | None: ...
+
+    async def get_capabilities(self) -> dict[str, Any]: ...
+
+    async def get_system_metrics(self) -> dict[str, Any]: ...
+
+    async def get_resident_models(self) -> list[str]: ...
+
+    async def get_performance_profile(self, time_range: str = "1h") -> dict[str, Any] | None: ...
+
+    async def list_model_info(self) -> list[HeylookModelInfo]: ...
+
     async def list_models(self) -> list[str]: ...
+
+    async def load_model(
+        self,
+        model_id: str,
+        *,
+        warm: bool = True,
+        warm_vision: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def ensure_model_loaded(
+        self,
+        model_id: str | None = None,
+        *,
+        warm: bool = True,
+        warm_vision: bool = False,
+    ) -> tuple[str, bool, float]: ...
+
+    async def register_voice(
+        self,
+        model_id: str,
+        name: str,
+        wav_bytes: bytes,
+        *,
+        ref_text: str = "",
+        overwrite: bool = True,
+    ) -> dict[str, Any]: ...
+
+    async def delete_voice(self, model_id: str, name: str) -> dict[str, Any]: ...
+
+    async def list_presets(self, *, timeout_seconds: float = 10.0) -> list[dict[str, Any]]: ...
+
+    async def create_preset(
+        self,
+        *,
+        name: str,
+        system_prompt: str | None = None,
+        params: dict[str, Any] | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]: ...
+
+    async def update_preset(
+        self,
+        preset_id: str,
+        *,
+        name: str | None = None,
+        system_prompt: str | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]: ...
+
+    async def delete_preset(
+        self, preset_id: str, *, timeout_seconds: float = 10.0
+    ) -> dict[str, Any]: ...
+
+    async def plan_image_sizes(
+        self,
+        model_id: str,
+        sizes: list[tuple[int, int]],
+        *,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    async def embed(
+        self,
+        *,
+        model: str,
+        inputs: list[dict[str, Any]],
+        dimensions: int | None = None,
+        vision_tokens: int | None = None,
+        request_id: str | None = None,
+        timeout_seconds: float = 15.0,
+        max_attempts: int = 2,
+    ) -> dict[str, Any]: ...
+
+    async def warm_cache(self, **kwargs: Any) -> dict[str, Any] | None: ...
 
     def stream_turn(
         self,
@@ -1865,8 +1957,13 @@ class MockHeylookClient:
         self.aborted_ids: list[str] = []
         self.reasoning_ended_ids: list[str] = []
         self.registered_voices: dict[str, dict[str, Any]] = {}
+        self.presets: dict[str, dict[str, Any]] = {}
         self.last_call: dict[str, Any] = {}
         self._model_meta: dict[str, HeylookModelInfo] = {}
+
+    def shared_client_for(self, base_url: str, headers: dict[str, str]) -> httpx.AsyncClient | None:
+        _ = (base_url, headers)
+        return None
 
     async def list_models(self) -> list[str]:
         return ["mock-mlx-qwen3-vl-8b"]
@@ -1893,8 +1990,15 @@ class MockHeylookClient:
     async def get_capabilities(self) -> dict[str, Any]:
         return {"server_version": "mock", "endpoints": {"messages": {"endpoint": "/v1/messages"}}}
 
+    async def get_system_metrics(self) -> dict[str, Any]:
+        return {"models": {"mock-mlx-qwen3-vl-8b": {"status": "loaded"}}}
+
     async def get_resident_models(self) -> list[str]:
         return ["mock-mlx-qwen3-vl-8b"]
+
+    async def get_performance_profile(self, time_range: str = "1h") -> dict[str, Any] | None:
+        _ = time_range
+        return None
 
     async def load_model(
         self,
@@ -1939,6 +2043,79 @@ class MockHeylookClient:
     async def delete_voice(self, model_id: str, name: str) -> dict[str, Any]:
         self.registered_voices.pop(name.strip(), None)
         return {"deleted": True, "model": model_id, "name": name.strip()}
+
+    async def list_presets(self, *, timeout_seconds: float = 10.0) -> list[dict[str, Any]]:
+        _ = timeout_seconds
+        return [dict(p) for p in self.presets.values()]
+
+    async def create_preset(
+        self,
+        *,
+        name: str,
+        system_prompt: str | None = None,
+        params: dict[str, Any] | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        _ = timeout_seconds
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Preset name must not be empty")
+        preset_id = f"mock-preset-{len(self.presets) + 1}"
+        rec: dict[str, Any] = {
+            "id": preset_id,
+            "name": clean_name,
+            "system_prompt": system_prompt,
+            "params": dict(params) if params is not None else {},
+        }
+        self.presets[preset_id] = rec
+        return dict(rec)
+
+    async def update_preset(
+        self,
+        preset_id: str,
+        *,
+        name: str | None = None,
+        system_prompt: str | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        _ = timeout_seconds
+        clean_id = preset_id.strip()
+        if not clean_id:
+            raise ValueError("Preset ID must not be empty")
+        rec = self.presets.setdefault(clean_id, {"id": clean_id, "name": clean_id, "params": {}})
+        if name is not None:
+            rec["name"] = name.strip()
+        if system_prompt is not None:
+            rec["system_prompt"] = system_prompt
+        return dict(rec)
+
+    async def delete_preset(
+        self, preset_id: str, *, timeout_seconds: float = 10.0
+    ) -> dict[str, Any]:
+        _ = timeout_seconds
+        clean_id = preset_id.strip()
+        if not clean_id:
+            raise ValueError("Preset ID must not be empty")
+        self.presets.pop(clean_id, None)
+        return {"status": "deleted", "id": clean_id}
+
+    async def embed(
+        self,
+        *,
+        model: str,
+        inputs: list[dict[str, Any]],
+        dimensions: int | None = None,
+        vision_tokens: int | None = None,
+        request_id: str | None = None,
+        timeout_seconds: float = 15.0,
+        max_attempts: int = 2,
+    ) -> dict[str, Any]:
+        _ = (model, vision_tokens, request_id, timeout_seconds, max_attempts)
+        dim = max(1, int(dimensions or 8))
+        vec = [1.0] + [0.0] * (dim - 1)
+        return {
+            "data": [{"index": idx, "embedding": list(vec)} for idx in range(len(inputs))]
+        }
 
     async def plan_image_sizes(
         self,

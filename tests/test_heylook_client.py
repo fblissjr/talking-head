@@ -217,3 +217,45 @@ def test_build_messages_payload_sampler_passthrough_and_layer_contrast_gating() 
         include_layer_contrast=True,
     )
     assert "layer_contrast" not in zero_lc
+
+
+def test_llm_client_protocol_conformance_and_mock_lifecycle() -> None:
+    import asyncio
+
+    from talking_head.clients.heylook import (
+        HeylookMessagesClient,
+        LLMClient,
+        MockHeylookClient,
+    )
+    from talking_head.config import HeylookConfig
+
+    mock = MockHeylookClient(token_delay_s=0.0)
+    assert isinstance(mock, LLMClient)
+
+    async def _run() -> None:
+        real = HeylookMessagesClient(HeylookConfig(base_url="http://127.0.0.1:8000"))
+        try:
+            assert isinstance(real, LLMClient)
+        finally:
+            await real.aclose()
+
+        # Verify S6 methods on MockHeylookClient
+        assert mock.shared_client_for("http://127.0.0.1:8000", {}) is None
+        infos = await mock.list_model_info()
+        assert infos and mock.get_cached_model_info(infos[0].id) is not None
+        assert await mock.get_resident_models() == ["mock-mlx-qwen3-vl-8b"]
+        metrics = await mock.get_system_metrics()
+        assert "mock-mlx-qwen3-vl-8b" in metrics["models"]
+        assert await mock.get_performance_profile() is None
+
+        created = await mock.create_preset(name="Test Preset", system_prompt="Be crisp.", params={"temperature": 0.7})
+        assert len(await mock.list_presets()) == 1
+        updated = await mock.update_preset(created["id"], system_prompt="Be even crisper.")
+        assert updated["system_prompt"] == "Be even crisper."
+        assert (await mock.delete_preset(created["id"]))["status"] == "deleted"
+        assert await mock.list_presets() == []
+
+        emb = await mock.embed(model="mock-emb", inputs=[{"content": [{"type": "text", "text": "hi"}]}], dimensions=4)
+        assert emb["data"] == [{"index": 0, "embedding": [1.0, 0.0, 0.0, 0.0]}]
+
+    asyncio.run(_run())

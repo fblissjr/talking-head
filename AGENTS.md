@@ -19,10 +19,7 @@ does not repeat it.
   2. With the stack stopped (the tool loads the embedder onto the GPU), run
      `.venv/bin/python -m talking_head.orchestrator.probe_calibration PHOTOS --out probes.json`.
   3. Read the per-cue report, then set `[vision] probe_catalog` to the output file.
-- [ ] **Calibrate memory dedup on real memory pairs** before turning on
-  `memory_dedup_enabled` (thresholds `memory_dedup_skip_threshold`,
-  `memory_dedup_supersede_threshold` in `src/talking_head/config.py`). Read the database
-  read-only (`mode=ro`).
+- [x] **Calibrate memory dedup on real memory pairs** — calibrated on real saved memories (`8085216`); skip-only dedup is on by default at `memory_dedup_skip_threshold = 0.95` with `memory_dedup_supersede_enabled = False`.
 - [ ] **Calibrate Workshop semantic ingest on real uploads** before turning on
   `[vision] workshop_semantic_ingest`.
 - [ ] **Listen to the dumb voice** on a character whose style text carries an accent, and

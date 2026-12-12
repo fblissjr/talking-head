@@ -1,6 +1,6 @@
 # How talking-head works today
 
-last updated: 2026-12-11
+last updated: 2026-12-12
 
 This is the current-state reference: where each process runs, what each feature does and where
 its code is, and how one conversational turn travels through the system. The open issues and
@@ -36,36 +36,49 @@ use that mode.
 | Turn endpointing and barge-in | The app hears when you have finished, lets you pause mid-thought, and lets you interrupt | `orchestrator/vad.py::TurnEndpointDetector` (Silero plus Smart Turn), `TurnManager.abort_active_turn` | `web/js/pcm-worklet.js` (WS mic only) |
 | Room calibration and audio environments | Tune speech detection to the room, or pick headphones, speakers, noisy or hold-to-talk | `vad.py::calibrate_noise_floor`, `app.py::_AUDIO_ENV_PRESETS` | `call.js` |
 | Media transport | WebRTC (H.264 over NVENC, Opus, browser echo cancellation), with a WebSocket fallback that schedules JPEG frames against an audio clock ("WS-PTS") | `transport/webrtc.py::MediaSyncBridge`, `WebRTCManager` | `web/js/webrtc.js`, `web/js/audio.js`, `web/pcm-player-worklet.js` |
-| Characters (Workshop) | Create, edit, version, roll back, archive, import and export characters, with a portrait and a voice | `app.py` `/api/characters*` routes, `db/repository.py` | `web/js/workshop.js` |
-| Guided creator | Answer multiple-choice questions written by the LLM and get a finished character | `orchestrator/guided_creator.py`, `/api/workshop/guided/*` | `web/js/guided_creator.js` |
-| Co-Creator draft | Describe a character idea and get a draft | `/api/workshop/draft`, `ingest.py::parse_cocreator_tags` | `workshop.js` |
-| Media ingest | Upload a video, image or audio file and get portrait candidates and a clean clip for voice cloning | `ingest.py`, `/api/ingest/media` | `workshop.js`, `guided_creator.js` |
-| Voice | Clone, design, audition, and per-character speed, pitch and effects | `/voice`, `/voice-design`, `/audition`, `audio_dsp.py::AudioDSPProcessor` | `workshop.js` |
+| Characters (Workshop) | Create, edit, version, roll back, archive, import and export characters, with a portrait and a voice | `orchestrator/routes/characters.py`, `db/repository.py` | `web/js/workshop.js` |
+| Guided creator | Answer multiple-choice questions written by the LLM and get a finished character | `orchestrator/guided_creator.py`, `/api/workshop/guided/*` in `orchestrator/routes/workshop.py` | `web/js/guided_creator.js` |
+| Co-Creator draft | Describe a character idea and get a draft | `/api/workshop/draft` in `orchestrator/routes/workshop.py`, `ingest.py::parse_cocreator_tags` | `workshop.js` |
+| Media ingest | Upload a video, image or audio file and get portrait candidates and a clean clip for voice cloning | `ingest.py`, `/api/ingest/media` in `orchestrator/routes/workshop.py` | `workshop.js`, `guided_creator.js` |
+| Voice | Clone, design, audition, and per-character speed, pitch and effects | `orchestrator/routes/voices.py` (`/voice`, `/voice-design`, `/audition`), `audio_dsp.py::AudioDSPProcessor` | `workshop.js` |
 | Expressive voice | Each reply opens with a mood tag, which changes the voice's prosody or style text | `prompts.py::MoodPrefixParser`, `compose_tts_prosody`, `TurnManager.effective_tts_instruct` | `xray.js` (the `dynamic_emotion_instruct` toggle) |
 | Paralinguistic cues | The character notices whispering, speed or animation in the caller's voice | `orchestrator/paralinguistic_voice.py::ParalinguisticVoiceObserver` | `main.js` (`voice_cues`) |
 | Webcam vision | The character sees the caller cheaply, mentions what changes, and gets sharper stills or short clips on "look at this" | `orchestrator/decisions_vision.py::DecisionsVisionObserver`, `vision_observer.py::SmartVisionObserver` (fallback), `vision_geometry.py` | `call.js` (`webcam_frame`, vision modes), `xray.js` |
 | Show & Tell | Send one high-detail still on demand | `show_and_tell` handler in `app.py::ws_session` | `call.js` |
 | Proactive turns | The character speaks unprompted when the scene changes; the model may answer with a pass token to stay silent | `TurnManager.start_proactive_vision_turn`, `prompts.py::build_proactive_cue` | none |
-| Avatar awareness | The character knows what its own portrait looks like ("mirror") | `/mirror`, `prompts.py::AVATAR_APPEARANCE_HEADER` | `workshop.js` |
-| Memories ("dreams") | After a conversation (even unsaved), or on request, the character keeps durable facts about this caller; clicking Forget permanently deletes them | `orchestrator/dreamer.py::MemoryDreamer`, `/api/characters/{id}/dream`, `DELETE /api/memories/{id}` | `workshop.js` |
-| Conversation privacy | Conversations stay ephemeral in RAM by default (opt in via **Save chat** or `[storage] save_conversations`); saved conversations can be deleted per-session or in bulk with `PRAGMA secure_delete = ON`; webcam images, audio, and video are never saved | `app.py::ws_session`, `GET/DELETE /api/sessions`, `DELETE /api/sessions/{id}`, `db/database.py` | `call.js`, `workshop.js`, `xray.js` |
+| Avatar awareness | The character knows what its own portrait looks like ("mirror") | `/mirror` in `orchestrator/routes/workshop.py`, `prompts.py::AVATAR_APPEARANCE_HEADER` | `workshop.js` |
+| Memories ("dreams") | After a conversation (even unsaved), or on request, the character keeps durable facts about this caller; clicking Forget permanently deletes them | `orchestrator/dreamer.py::MemoryDreamer`; `/api/characters/{id}/dream` and `DELETE /api/memories/{id}` in `orchestrator/routes/history.py` | `workshop.js` |
+| Conversation privacy | Conversations stay ephemeral in RAM by default (opt in via **Save chat** or `[storage] save_conversations`); saved conversations can be deleted per-session or in bulk with `PRAGMA secure_delete = ON`; webcam images, audio, and video are never saved | `app.py::ws_session`; `GET/DELETE /api/sessions` and `DELETE /api/sessions/{id}` in `orchestrator/routes/history.py`; `db/database.py` | `call.js`, `workshop.js`, `xray.js` |
 | Dumb AI mode | A call-wide comedy preset that makes any character clueless and gullible, in what it says and how it sounds | `prompts.py::DUMB_AI_MODE_RULES` and `DUMB_VOICE_PROSODY` / `DUMB_VOICE_INSTRUCT`; sampler changes in `TurnManager._run_turn`; voice layer in `TurnManager.effective_tts_prosody` and `effective_tts_instruct` | `call.js`, `xray.js`, `workshop.js` |
 | Banter | Two characters talk to each other for a few rounds while the caller watches | `banter_turn` handler and `_run_banter_relay` in `app.py::ws_session` | `call.js` |
 | Soundboard | Play a sound effect; the character can react to it | `soundboard_sfx` handler, `prompts.py::build_sfx_cue` | `web/js/soundboard.js` |
 | Clip recorder | Save a highlight clip of the call, entirely in the browser | none | `web/js/recorder.js` |
 | X-Ray lab | Latency waterfall, live model, sampler and prosody controls, telemetry history | `set_config` handler, `/api/telemetry/turns`, `/api/tune` | `web/js/xray.js` |
-| Runtime tuning | Measure the live stack and write a tuned config overlay | `tuner.py` (`talking-head-tune`, `POST /api/tune`) | `xray.js` |
+| Runtime tuning | Measure the live stack and write a tuned config overlay | `tuner.py` (`talking-head-tune`), `POST /api/tune` in `orchestrator/routes/system.py` | `xray.js` |
 | heylook preset sync | The app's internal prompts can be edited in heylook's preset UI | `orchestrator/app_presets.py::AppPresetRegistry` | `xray.js` |
 | Profiles and SSO | Family profiles with no login, or identity from a trusted SSO proxy | `auth.py::RequestAuthResolver` | `main.js`, `api.js` |
 | Diagnostics | `talking-head-check` checks every dependency; `talking-head-characters` exports and imports | `doctor.py`, `characters_cli.py` | none |
 
 The database schema is in `db/migrations/*.sql`, applied in order by `db/database.py`.
 
+## Where the orchestrator's HTTP side lives
+
+`orchestrator/app.py::create_orchestrator_app` builds every shared object, puts them on
+`orchestrator/services/__init__.py::AppServices`, and keeps the lifespan, the auth middleware,
+the index routes and `ws_session`.
+
+- `orchestrator/routes/`: the HTTP routes, one module per area, each with
+  `register(app, services)`. Request bodies are in `routes/schemas.py`.
+- `orchestrator/services/`: helpers shared by routes and the live call (access, live
+  sessions, model support, voices, character loading, preset links). Each module's
+  `build(services)` returns its functions.
+- `orchestrator/uploads.py`: decoding and size limits for media a browser sends.
+
 ## Anatomy of one call
 
 `app.py::ws_session` is one closure per browser connection. Inside it:
 
-- **Character:** `_load_character` (app-level) resolves a database character or a built-in
+- **Character:** `_load_character` (`orchestrator/services/characters.py`) resolves a database character or a built-in
   into a `LoadedCharacter`. `_apply_character` puts it on the call: persona, voice, portrait
   and settings.
 - **Conversation:** `_start_new_conversation`, `_begin_conversation` and `_end_conversation`

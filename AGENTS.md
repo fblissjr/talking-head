@@ -1,6 +1,6 @@
 # AGENTS.md
 
-last updated: 2026-12-11
+last updated: 2026-12-12
 
 Open todos, then where things live. The engineering backlog (bugs, latency items, refactor
 steps, owner decisions) is in [`docs/FOUNDATION_PLAN.md`](docs/FOUNDATION_PLAN.md); this file
@@ -51,7 +51,9 @@ does not repeat it.
 - `scripts/export_turn_telemetry.py`: per-turn timing out of the database.
 
 **Code** (under `src/talking_head/` unless noted)
-- `orchestrator/app.py`: HTTP and WebSocket server; one call is `ws_session`.
+- `orchestrator/app.py`: builds the app; one live call is `ws_session`.
+- `orchestrator/routes/`: HTTP routes, one module per area.
+- `orchestrator/services/`: the shared objects and the helpers routes and calls both use.
 - `orchestrator/turn_manager.py`: one turn, from speech to reply audio.
 - `orchestrator/call_settings.py`: how saved, session and live settings combine.
 - `orchestrator/vad.py`: speech detection, end of turn, barge-in.

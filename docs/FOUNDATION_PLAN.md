@@ -1,6 +1,6 @@
 # Open issues and the plan for a durable core
 
-last updated: 2026-12-11
+last updated: 2026-12-12
 
 This doc lists every open issue found while fixing character switching, live tweaks and the
 renderer face leak, plus a survey of the rest of the code. It then lays out how to rebuild the
@@ -93,7 +93,7 @@ These are background tasks whose errors leave no trace at the default log level.
 | F3 | `TurnManager._run_turn` and `_run_system_prewarm` (memories provider) | A failed memory read runs the turn without memories. It is logged at DEBUG in one place and not at all in the other. | read |
 | F4 | `clients/renderer_client.py::WebSocketRendererClient._recv_loop` | Any error logs one warning and ends the loop. After that the call gets no frames. | read |
 | F5 | `turn_manager.py` (`on_before_turn_start`), `dreamer.py::MemoryDreamer.abort_active` | A failed dream abort, logged at DEBUG, can leave a dream holding heylook's generation slot during a live turn. | inferred |
-| F6 | `app.py` (`_bg_dream`, reflex-pose revert, `_warm_vision_bg`, `_broadcast`), `decisions_vision.py` (`_safe_align_jpeg`, motion embed) | DEBUG only. | read |
+| F6 | `app.py` (`_bg_dream`, reflex-pose revert, `_warm_vision_bg`), `services/live_sessions.py` (`_broadcast`), `decisions_vision.py` (`_safe_align_jpeg`, motion embed) | DEBUG only. | read |
 
 Fixed ahead of step 4: `background.py` holds `spawn` (a fire-and-forget task with a kept
 reference and its failure logged with a traceback) and `ThrottledWarning` (per-frame paths:
@@ -153,7 +153,8 @@ Each was checked with `grep -rw` over `src/` and `web/`.
   - XML tag extraction (`guided_creator.py::_extract_tag` and `ingest.py::parse_cocreator_tags`, which isn't ingest code)
   - the Smart Turn loader checks in `vad.py` (twice)
   - the linear resampler in `audio_utils.py` (twice)
-  - the "refresh model info, swallow errors" block, repeated across `app.py`
+  - the "refresh model info, swallow errors" block, repeated across `app.py`, `routes/` and
+    `services/`
   - `_AUDIO_ENV_PRESETS["speakers"]` restates the `VADConfig` defaults by hand
   - the memory assembly copied between `_run_system_prewarm` and `_run_turn`. The two must stay byte-identical, so a copy is a latency hazard.
   - the banter restore sets `manager.tts_model` again right after `_set_character_state` has set it from the same snapshot (`app.py::ws_session`, banter `finally`). Harmless; it goes away with the settings layers.
@@ -403,8 +404,15 @@ renderer and `CallSession` moves do.
 3. **Renderer:** `RenderConnection` and required face keys (S4, S5).
    Then speed items 3 and 4. This step stays out of `app.py`, so it can run alongside other
    work.
-4. **`CallSession`:** moved out of `app.py` in stages: services and registry, then
-   conversation and character handling, then message handlers (S1, S8, B8, the F issues). Then speed items 2, 6 and 7. Other agents should stay out of `ws_session` while
+4. **`CallSession`:** moved out of `app.py` in stages.
+   *(Done 2026-12-12, no behaviour change: the HTTP routes are in `orchestrator/routes/`, the
+   shared helpers in `orchestrator/services/`, and request bodies and upload decoding are out
+   of `app.py`. None of this is on the turn path, so it did not wait for the bench. Helpers are
+   still closures bound by each module's `build`, and `services/__init__.py::AppServices`
+   types the helper namespaces as `Any`.)*
+   Remaining, gated on a bench replay: a typed registry in place of the `active_sessions`
+   dicts, then conversation and character handling, then message handlers (S1, S8, B8, the F
+   issues). Then speed items 2, 6 and 7. Other agents should stay out of `ws_session` while
    this moves.
 5. **Contracts:** the `LLMClient` protocol and one character identifier (S6, S7). Then speed
    item 8.

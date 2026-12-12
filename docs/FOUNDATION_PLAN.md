@@ -79,8 +79,9 @@ on more than level alone (for example the level relative to what the avatar is p
 the server knows). Measure with the bench's barge-in trials before and after.
 
 Fixed: B1 to B3 and B5 by step 2 (settings layers); B6 to B8 directly, tests in
-`tests/test_background_failures.py` (B8). B6 is browser-only and has no automated test (T4).
-B4 is a decision, not a bug.
+`tests/test_background_failures.py` (B8) and `tests/js/` (B6/T4); B11 in `f6ba9df`
+(`TurnManager.record_client_timing("client_playback_end_ms")` snaps `_ws_playback_end_s`,
+tests in `tests/test_barge_in_and_playback_gate.py`). B4 is a decision, not a bug.
 
 ### F. Silent failures
 
@@ -404,19 +405,22 @@ renderer and `CallSession` moves do.
 3. **Renderer:** `RenderConnection` and required face keys (S4, S5).
    Then speed items 3 and 4. This step stays out of `app.py`, so it can run alongside other
    work.
-4. **`CallSession`:** moved out of `app.py` in stages.
-   *(Done 2026-12-12: the HTTP routes are in `orchestrator/routes/`, the shared helpers in
-   `orchestrator/services/`, and request bodies and upload decoding are out of `app.py`.
-   Function bodies are unchanged, including the helpers a live call uses; moved code logs under
-   its new module's logger name. It did not wait for the bench, and the live stack has not been
-   run on it. Helpers are still closures bound by each module's `build`, and
-   `services/__init__.py::AppServices` types the helper namespaces as `Any`.)*
-   Remaining, gated on a bench replay: a typed registry in place of the `active_sessions`
-   dicts, then conversation and character handling, then message handlers (S1, S8, B8, the F
-   issues). Then speed items 2, 6 and 7. Other agents should stay out of `ws_session` while
-   this moves.
-5. **Contracts:** the `LLMClient` protocol and one character identifier (S6, S7). Then speed
-   item 8.
+4. **`CallSession`:** *(Done 2026-12-12)*: HTTP routes in `orchestrator/routes/`, shared
+   helpers in `orchestrator/services/`, typed `CallRegistry` (`orchestrator/call_registry.py`),
+   `Conversation` (`orchestrator/conversation.py`), and `CallSession`
+   (`orchestrator/call_session.py`, reducing `app.py` to 637 lines; S1, S8, T2) landed in
+   `77e0acf`. Alongside it: Phase 2B semantic deixis (`ffd1f96`), Phase 2A live audio Decisions
+   probes on the RTX 4090 CUDA audio tower with Mac ANE failover (`0f48aa1`, `79e273e`), speed
+   items P1/P2/P9 (`f2f6786`), P7/B11/P12 DSP (`f6ba9df`), P4 FlashHead lock-free JPEG/crop
+   (`25112f9`), P12 memory-revision caching (`77e0acf`), and tuner/config overlay audit fixes
+   (`1671e61`). Benchmarked on `heylook 2.0.417` (`bench/results/2026-12-12-cb093cf-bench-before-app-split.json`
+   against `bench/results/2026-12-12-77e0acf-bench-after-split-2ab-perf.json`): zero turn-latency
+   regression (`speech_end_to_first_frame_ms` p50 `2227.4 -> 2219.7 ms`, p90 `3420.6 -> 3343.5 ms`),
+   and WS-PTS `barge_in_to_last_old_frame_ms` dropped from `866.0` to `485.6 ms` mean
+   (`p90 1929.2 -> 1151.1 ms`).
+   Remaining speed items if future traces show need: P5/P6 (WebRTC binary YUV / VAD off loop),
+   P8 (WS emit coalescing), P10 (keepalive), P11 (content-addressed media refs).
+5. **Contracts:** the `LLMClient` protocol and one character identifier (S6, S7).
 6. **Cleanup:** the D list and the docs-drift fixes (MuseTalk retired).
 
 Left out on purpose: a rewrite of `TurnManager` (large, but its boundary is clear and it only

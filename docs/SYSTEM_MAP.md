@@ -32,9 +32,9 @@ use that mode.
 
 | Feature | What the user gets | Backend | Browser |
 |---|---|---|---|
-| Live call | Talk to a character that answers with a lip-synced face and voice | `orchestrator/app.py::ws_session`, `orchestrator/turn_manager.py::TurnManager` | `web/js/call.js`, `web/js/main.js` |
+| Live call | Talk to a character that answers with a lip-synced face and voice | `orchestrator/call_session.py::CallSession`, `orchestrator/conversation.py::Conversation`, `orchestrator/call_registry.py::CallRegistry`, `orchestrator/turn_manager.py::TurnManager` | `web/js/call.js`, `web/js/main.js` |
 | Turn endpointing and barge-in | The app hears when you have finished, lets you pause mid-thought, and lets you interrupt | `orchestrator/vad.py::TurnEndpointDetector` (Silero plus Smart Turn), `TurnManager.abort_active_turn` | `web/js/pcm-worklet.js` (WS mic only) |
-| Room calibration and audio environments | Tune speech detection to the room, or pick headphones, speakers, noisy or hold-to-talk | `vad.py::calibrate_noise_floor`, `app.py::_AUDIO_ENV_PRESETS` | `call.js` |
+| Room calibration and audio environments | Tune speech detection to the room, or pick headphones, speakers, noisy or hold-to-talk | `vad.py::calibrate_noise_floor`, `orchestrator/call_session.py::_AUDIO_ENV_PRESETS` | `call.js` |
 | Media transport | WebRTC (H.264 over NVENC, Opus, browser echo cancellation), with a WebSocket fallback that schedules JPEG frames against an audio clock ("WS-PTS") | `transport/webrtc.py::MediaSyncBridge`, `WebRTCManager` | `web/js/webrtc.js`, `web/js/audio.js`, `web/pcm-player-worklet.js` |
 | Characters (Workshop) | Create, edit, version, roll back, archive, import and export characters, with a portrait and a voice | `orchestrator/routes/characters.py`, `db/repository.py` | `web/js/workshop.js` |
 | Guided creator | Answer multiple-choice questions written by the LLM and get a finished character | `orchestrator/guided_creator.py`, `/api/workshop/guided/*` in `orchestrator/routes/workshop.py` | `web/js/guided_creator.js` |
@@ -43,15 +43,15 @@ use that mode.
 | Hand framing | Drag and zoom the portrait square yourself, over the uncut picture | the browser cuts the picture; `orchestrator/routes/characters.py` saves it with its crop record | `crop_dialog.js`, `crop_geometry.js` |
 | Voice | Clone, design, audition, and per-character speed, pitch and effects | `orchestrator/routes/voices.py` (`/voice`, `/voice-design`, `/audition`), `audio_dsp.py::AudioDSPProcessor` | `workshop.js` |
 | Expressive voice | Each reply opens with a mood tag, which changes the voice's prosody or style text | `prompts.py::MoodPrefixParser`, `compose_tts_prosody`, `TurnManager.effective_tts_instruct` | `xray.js` (the `dynamic_emotion_instruct` toggle) |
-| Paralinguistic cues | The character notices whispering, speed or animation in the caller's voice | `orchestrator/paralinguistic_voice.py::ParalinguisticVoiceObserver` | `main.js` (`voice_cues`) |
-| Webcam vision | The character sees the caller cheaply, mentions what changes, and gets sharper stills or short clips on "look at this" | `orchestrator/decisions_vision.py::DecisionsVisionObserver`, `vision_observer.py::SmartVisionObserver` (fallback), `vision_geometry.py` | `call.js` (`webcam_frame`, vision modes), `xray.js` |
-| Show & Tell | Send one high-detail still on demand | `show_and_tell` handler in `app.py::ws_session` | `call.js` |
+| Paralinguistic & audio vocal cues | The character notices whispering, speed, animation, laughter, frustration, sadness or excitement in the caller's voice | `orchestrator/paralinguistic_voice.py::ParalinguisticVoiceObserver`, `orchestrator/decisions_audio.py::DecisionsAudioObserver` (EmbeddingGemma 2 audio tower on local CUDA with Mac CoreAI ANE failover, overlapped with STT) | `main.js` (`voice_cues`) |
+| Webcam vision | The character sees the caller cheaply, mentions what changes, and routes visual/motion deixis semantically for sharper stills or short clips | `orchestrator/decisions_vision.py::DecisionsVisionObserver` (probes + semantic deixis), `vision_observer.py::SmartVisionObserver` (fallback), `vision_geometry.py` | `call.js` (`webcam_frame`, vision modes), `xray.js` |
+| Show & Tell | Send one high-detail still on demand | `show_and_tell` handler in `orchestrator/call_session.py::CallSession` | `call.js` |
 | Proactive turns | The character speaks unprompted when the scene changes; the model may answer with a pass token to stay silent | `TurnManager.start_proactive_vision_turn`, `prompts.py::build_proactive_cue` | none |
 | Avatar awareness | The character knows what its own portrait looks like ("mirror") | `/mirror` in `orchestrator/routes/workshop.py`, `prompts.py::AVATAR_APPEARANCE_HEADER` | `workshop.js` |
 | Memories ("dreams") | After a conversation (even unsaved), or on request, the character keeps durable facts about this caller; clicking Forget permanently deletes them | `orchestrator/dreamer.py::MemoryDreamer`; `/api/characters/{id}/dream` and `DELETE /api/memories/{id}` in `orchestrator/routes/history.py` | `workshop.js` |
-| Conversation privacy | Conversations stay ephemeral in RAM by default (opt in via **Save chat** or `[storage] save_conversations`); saved conversations can be deleted per-session or in bulk with `PRAGMA secure_delete = ON`; webcam images, audio, and video are never saved | `app.py::ws_session`; `GET/DELETE /api/sessions` and `DELETE /api/sessions/{id}` in `orchestrator/routes/history.py`; `db/database.py` | `call.js`, `workshop.js`, `xray.js` |
+| Conversation privacy | Conversations stay ephemeral in RAM by default (opt in via **Save chat** or `[storage] save_conversations`); saved conversations can be deleted per-session or in bulk with `PRAGMA secure_delete = ON`; webcam images, audio, and video are never saved | `orchestrator/conversation.py::Conversation`, `orchestrator/call_session.py::CallSession`; `GET/DELETE /api/sessions` and `DELETE /api/sessions/{id}` in `orchestrator/routes/history.py`; `db/database.py` | `call.js`, `workshop.js`, `xray.js` |
 | Dumb AI mode | A call-wide comedy preset that makes any character clueless and gullible, in what it says and how it sounds | `prompts.py::DUMB_AI_MODE_RULES` and `DUMB_VOICE_PROSODY` / `DUMB_VOICE_INSTRUCT`; sampler changes in `TurnManager._run_turn`; voice layer in `TurnManager.effective_tts_prosody` and `effective_tts_instruct` | `call.js`, `xray.js`, `workshop.js` |
-| Banter | Two characters talk to each other for a few rounds while the caller watches | `banter_turn` handler and `_run_banter_relay` in `app.py::ws_session` | `call.js` |
+| Banter | Two characters talk to each other for a few rounds while the caller watches | `banter_turn` handler and `_run_banter_relay` in `orchestrator/call_session.py::CallSession` | `call.js` |
 | Soundboard | Play a sound effect; the character can react to it | `soundboard_sfx` handler, `prompts.py::build_sfx_cue` | `web/js/soundboard.js` |
 | Clip recorder | Save a highlight clip of the call, entirely in the browser | none | `web/js/recorder.js` |
 | X-Ray lab | Latency waterfall, live model, sampler and prosody controls, telemetry history | `set_config` handler, `/api/telemetry/turns`, `/api/tune` | `web/js/xray.js` |
@@ -77,22 +77,26 @@ the index routes and `ws_session`.
 
 ## Anatomy of one call
 
-`app.py::ws_session` is one closure per browser connection. Inside it:
+`orchestrator/app.py::ws_session` authenticates the WebSocket and delegates to
+`orchestrator/call_session.py::CallSession` (exposed for tests and routes via
+`app.state.calls` and `app.state.services`). Inside it:
 
 - **Character:** `_load_character` (`orchestrator/services/characters.py`) resolves a database character or a built-in
-  into a `LoadedCharacter`. `_apply_character` puts it on the call: persona, voice, portrait
+  into a `LoadedCharacter`. `CallSession._apply_character` puts it on the call: persona, voice, portrait
   and settings.
-- **Conversation:** `_start_new_conversation`, `_begin_conversation` and `_end_conversation`
-  define the boundary. A different character or "New conversation" closes the session row,
-  runs the memory pass for the character being left, and starts a fresh history and row.
+- **Conversation:** `orchestrator/conversation.py::Conversation` owns the SQLite session row,
+  RAM ephemeral buffer, mid-call opt-in flush, turn numbering reset, and end-of-call memory pass.
+  A different character, "New conversation", or disconnect closes the conversation row, runs the
+  memory pass for the character being left, and starts a fresh history and row.
 - **In-call changes:** `orchestrator/call_settings.py::resolve_call_settings` combines the
-  character as loaded (`session_state["base_load"]`), the call-wide modes (`CallModes`, dumb
-  mode) and the caller's tweaks (`CallOverrides`). Every change re-resolves from that base
+  character as loaded (`_base_load`), the call-wide modes (`CallModes`, dumb mode) and the
+  caller's tweaks (`CallOverrides`). Every change re-resolves from that base
   (`_refresh_settings`). A switch clears the tweaks; a reload of the same character and "New
-  conversation" keep them; modes survive all three. The TurnManager still holds its own
-  copies of the resolved values (see the foundation plan, step 4).
-- **Shared registry:** `active_sessions` is a dict of dicts. REST endpoints use it to reach
-  open calls (WebRTC attach, Workshop refresh, tune apply).
+  conversation" keep them; modes survive all three.
+- **Shared registry:** `orchestrator/call_registry.py::CallRegistry` replaces the old untyped
+  `active_sessions` dict with explicit methods (`any_busy`, `broadcast`, `sync_character`,
+  `rotate_deleted`, `apply_tuned_knobs`, `collect_ephemeral_turns`, `active_db_session_ids`,
+  `on_memories_changed`).
 
 ## One turn, end to end
 
@@ -101,22 +105,22 @@ The stages below run from "the caller stops speaking" to "the first frame reache
 
 | Stage | Code | Order | Hop | Measured by (`protocol.py::TurnMetrics`) |
 |---|---|---|---|---|
-| Mic in (WebRTC Opus, or WS `audio_pcm`) | `transport/webrtc.py` (`_consume_mic`), `app.py` (`process_mic_pcm16`) | continuous | LAN | nothing |
+| Mic in (WebRTC Opus, or WS `audio_pcm`) | `transport/webrtc.py` (`_consume_mic`), `call_session.py` (`process_mic_pcm16`) | continuous | LAN | nothing |
 | End-of-turn detection (Silero, then Smart Turn after the silence window) | `vad.py::TurnEndpointDetector.push_pcm16` | sequential gate | in process (on the event loop) | `vad_endpoint_ms` (the trailing silence it waited, in audio time; before `_turn_t0`) |
 | Turn start: abort any dream, abort a busy turn, start `_run_turn` | `TurnManager.start_audio_turn` | sequential | LAN for aborts | nothing (before `_turn_t0`) |
-| Vision choice for this turn (camera on) | `DecisionsVisionObserver.inspect_turn` | sequential, before STT | in process, or LAN with the heylook embedder | `vision_media_tier`, `vision_attached` |
-| System prompt and memories | `prompts.py::build_system_prompt`, `app.py::_memories_for_turn` | sequential | in process (SQLite) | nothing |
-| Cache prewarm at call start | `TurnManager.schedule_system_prewarm`, `HeylookMessagesClient.warm_cache` | background, before the first turn | LAN | nothing |
-| Speculative warm | `TurnManager._run_turn` (warm task) | overlapped with STT | LAN | `notes["speculative_warm"]` |
+| Vision choice for this turn (camera on) | `DecisionsVisionObserver.inspect_turn` + `classify_deixis` | sequential, before STT | in process, or LAN with the heylook embedder | `vision_media_tier`, `vision_attached` |
+| System prompt and memories | `prompts.py::build_system_prompt`, `call_session.py::_memories_for_turn` (cached per `Repository.memories_revision`) | sequential | in process (cached; SQLite only on revision bump) | nothing |
+| Cache prewarm at call start & mid-call prompt changes | `TurnManager.schedule_system_prewarm`, `HeylookMessagesClient.warm_cache` | background | LAN | nothing |
+| Speculative warm & audio vocal probes | `TurnManager._run_turn` (warm task + `DecisionsAudioObserver.observe_utterance` on 4090 CUDA / ANE failover) | overlapped with STT | LAN (warm) + local GPU (audio probes) | `notes["speculative_warm"]`, `vocal_cues` |
 | Speech to text (whole utterance, not streamed) | `clients/stt.py::HTTPSTTClient.transcribe` | sequential | LAN | `stt_ms` |
 | LLM first token | `HeylookMessagesClient.stream_turn`, `build_messages_payload` | sequential until the first token | LAN | `llm_ttft_ms` (from `llm_t0`, not `_turn_t0`) |
 | Mood tag, clause chunking | `prompts.py::MoodPrefixParser`, `chunking.py::SpeechChunker` | overlapped | in process | `chunking_enabled` |
 | Text to speech, one clause at a time | `turn_manager.py` (`tts_and_render_worker`, `_tts_target`), `clients/tts.py::HTTPTTSClient.synthesize_stream` | pipelined with the LLM, serial across clauses | LAN | `tts_first_audio_ms`, `tts_voice_cache` |
-| Speed, pitch and effects | `audio_dsp.py::AudioDSPProcessor` (one graph per clause) | inline | in process | inside `tts_first_audio_ms` |
-| Audio to renderer, frames back | `clients/renderer_client.py`, `renderer/server.py::_handle_request`, `renderer/flashhead_backend.py::FlashHeadLiteBackend.render_audio_chunk` | overlapped; the first frame waits for one full FlashHead audio slice | loopback | `renderer_first_frame_ms`, `renderer_avg_frame_ms` |
+| Speed, pitch and effects | `audio_dsp.py::AudioDSPProcessor` (one graph per turn) | inline | in process | inside `tts_first_audio_ms` |
+| Audio to renderer, frames back | `clients/renderer_client.py`, `renderer/server.py::_handle_request`, `renderer/flashhead_backend.py::FlashHeadLiteBackend.render_audio_chunk` (JPEG encoding outside `_gpu_lock`) | overlapped; the first frame waits for one full FlashHead audio slice | loopback | `renderer_first_frame_ms`, `renderer_avg_frame_ms` |
 | Delivery (WebRTC encode, or WS-PTS) | `MediaSyncBridge.push_frame`, `AvatarVideoTrack.recv` | overlapped | LAN | `delivery_first_frame_ms` (WebRTC: pulled by the video track; WS-PTS: sent), `delivery_playback_end_ms` (WebRTC: last speech audio sent) |
 | Display and playback in the browser | `web/js/audio.js` (`pumpVideoQueue`), `web/js/turn_timing.js` | overlapped | LAN back (`client_turn_timing`) | WS-PTS: `client_first_frame_ms`, `client_playback_end_ms`; WebRTC: `client_rtc_audio_jitter_ms`, `client_rtc_video_jitter_ms` |
-| Barge-in | `TurnManager.abort_active_turn` | sequential chain | all three | `aborted` |
+| Barge-in | `TurnManager.abort_active_turn` (`bridge.abort()` + `turn_aborted` + `renderer.abort()` before heylook HTTP cancels) | sequential chain | all three | `aborted` |
 
 What the metrics do and do not cover:
 
@@ -149,11 +153,10 @@ What the metrics do and do not cover:
   - model metadata;
   - the NVENC probe.
 - **Per call:** the renderer WebSocket, `TurnManager`, the end-of-turn detector,
-  `MediaSyncBridge`, the vision observer and the WebRTC peer connection.
-- **Per turn or per clause** (candidates to hoist, see the foundation plan, section P):
-  - the memory read and system prompt build;
-  - full re-serialisation of history and retained media into every request;
-  - one DSP graph per clause.
+  `MediaSyncBridge`, the vision observer, the cached memory facts (`Repository.memories_revision`),
+  and the WebRTC peer connection.
+- **Per turn** (candidates still open in the foundation plan, section P):
+  - full re-serialisation of history and retained media into every request (P11).
 
 ## Status of the other docs
 

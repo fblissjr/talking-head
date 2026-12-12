@@ -143,6 +143,9 @@ max_incomplete_silence_ms = 2200
 #   "pixel_diff"  -> CPU-only 32x32 luminance frame-diff fallback (used automatically in --mock mode)
 classifier_backend = "local_cuda"
 embedding_model_path = "models/google_embeddinggemma-2"
+# Finds the face in a Workshop photo or video (CPU, loaded on the first upload). "" uses OpenCV
+# YuNet instead, which only finds people.
+portrait_detector_path = "models/IDEA-Research_grounding-dino-tiny"
 embedding_device = "cuda"
 # Prompt preset from config_sentence_transformers.json for text probes ("Retrieval-query" or "Classification").
 embedding_prompt_name = "Retrieval-query"

@@ -48,6 +48,7 @@ from talking_head.orchestrator.routes.schemas import (
     WorkshopDraftRequest,
 )
 from talking_head.orchestrator.services import AppServices
+from talking_head.portrait_detector import face_finder
 from talking_head.prompts import (
     CHARACTER_DRAFT_MIN_TOKENS,
     CHARACTER_EDIT_MIN_TOKENS,
@@ -141,6 +142,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                     tmp_path,
                     framing=clean_framing,
                     max_candidates=8 if use_semantic_ingest else 4,
+                    face_finder=face_finder(config.vision.portrait_detector_path),
                 )
                 pcm_audio = extract_audio_pcm16(tmp_path, target_sr=target_sr)
                 return cands, pcm_audio

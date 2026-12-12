@@ -218,6 +218,9 @@ class VisionConfig(BaseModel):
     #   "pixel_diff": CPU-only 32x32 luminance frame-diff (SmartVisionObserver legacy fallback)
     classifier_backend: Literal["local_cuda", "heylook_ane", "pixel_diff"] = "local_cuda"
     embedding_model_path: str = "models/google_embeddinggemma-2"
+    # Grounding DINO folder used to find the face in a Workshop upload (CPU, loaded on first use).
+    # Empty, or a folder that is not there, means OpenCV YuNet, which only finds people.
+    portrait_detector_path: str = "models/IDEA-Research_grounding-dino-tiny"
     embedding_device: str = "cuda"
     # Cross-modal text probe prefix from config_sentence_transformers.json ("Retrieval-query" or "Classification").
     embedding_prompt_name: str = "Retrieval-query"
@@ -358,6 +361,7 @@ class AppConfig(BaseModel):
         copy.tts.backend = "mock"
         copy.renderer.backend = "mock"
         copy.vision.classifier_backend = "pixel_diff"
+        copy.vision.portrait_detector_path = ""  # mock mode loads no model weights
         copy.vision.speculative_warm_on_stt = False
         copy.orchestrator.sync_system_presets = False
         copy._explicit_fields = {k: set(v) for k, v in self._explicit_fields.items()}

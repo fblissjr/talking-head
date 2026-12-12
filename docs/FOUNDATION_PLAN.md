@@ -57,14 +57,21 @@ how it was established:
 | B8 | Turn `seq_num` keeps counting across rotated session rows instead of restarting per conversation. Cosmetic in the database. | read | `app.py::_begin_conversation` |
 | B9 | With the avatar talking, some interruptions at a typical caller level never register, and others register only after the caller has been speaking for a while. During playback a frame counts toward barge-in only above `rms_threshold * barge_in_rms_multiplier`, and the bench clips sit near that line at the level real callers speak (their `caller_acoustics.rms_db` in this database's turns). The gate exists to keep open-speaker echo from interrupting the avatar, so lowering it is a trade-off, not a fix. | reproduced by the bench, every repeat (`bench/results/2026-12-11-0534982-bench-baseline.json`, `barge_in` trials with status `not_interrupted` or a long `barge_in_to_abort_ms`) | `orchestrator/vad.py` (the `speaking_playback` branch), `config.py::VADConfig` |
 | B10 | An interruption that takes a while to register loses its first words: speech below the barge-in gate only goes to the look-back buffer (`pre_roll_ms`), so whatever came earlier is not in the transcript. In the bench, "Can you explain..." arrives as "Explain..." and "Okay, give me..." as "Give me...". | reproduced (bench turns' `user_text` after the slow barge-ins) | `orchestrator/vad.py` (`_barge_in_chunks`, `_append_pre_roll`) |
+| B11 | After the avatar stops, its own last syllables can start a turn: the strict barge-in gate stays on only until the server's estimate of playback end plus `barge_in_grace_ms`, and that estimate (`turn_manager.py::on_renderer_frame`, `_ws_playback_end_s`) counts frames as playing the moment they are sent, ignoring the client's audio buffer and microphone delay. Seen once, with simulated leak: a 1.2 s clip starting as playback ended, transcribed as nothing. A tail that transcribes as words would get a reply. Fix: the client reports when its playback actually ends, and the gate follows that. | seen once in a `--echo-db -20` run (empty transcript `th-a20b5b09e1`); not seen at `-10` | `orchestrator/turn_manager.py::is_audio_playing`, `web/js/audio.js` |
 
 Changed (B9, B10): `orchestrator/vad.py` holds a look-back from where the plain detector first
 heard speech (`VADConfig.barge_in_lookback_ms`, closed by a pause longer than
 `barge_in_onset_hold_ms`), and learns the speaker leak from playback nobody interrupted, lowering
 the barge-in level toward it (`barge_in_adaptive`, `barge_in_echo_margin`) but never above today's
-level or below `rms_threshold`. Tests: `tests/test_barge_in_lookback.py`. The bench check (before
-and after on one heylook version, plus `talking-head-bench --echo-db` runs for self-interruption)
-is pending.
+level or below `rms_threshold`. Tests: `tests/test_barge_in_lookback.py`.
+Measured on heylook `2.0.416`, old code against new: every barge-in now registers (two never did
+before), the slow ones are faster, and "Can you explain..." / "Okay, give me..." arrive whole;
+turn latency is unchanged (`bench/results/2026-12-12-fe48098-bench-before-b9b10.json` against
+`2026-12-12-72672c2-bench-after-b9b10.json`). With simulated speaker leak
+(`2026-12-12-72672c2-bench-after-b9b10-echo-20.json`, `-echo-10.json`) the avatar never
+interrupted itself; with the louder leak the learned level rises and barge-in falls back to
+about the old behaviour, by design. Still open: "Thanks, that's all..." sometimes loses
+"Thanks", which plain turns also do, so the cause is not shown to be barge-in.
 
 B9 and B10 share a cause and want one fix: while the avatar talks, keep the caller's audio
 from the point the normal (non-barge) detector would have called it speech, and decide barge-in
@@ -139,7 +146,8 @@ Each was checked with `grep -rw` over `src/` and `web/`.
 - **Write-only:**
   - The ingest stage cache: `ingest_jobs` and `ingest_artifacts` are written but never read, so a re-upload re-extracts.
   - The `ingest_jobs.stage` CHECK allows stages that are never written.
-  - `character_memories.superseded_by_id` and `derived_caches.status='stale'` are never used.
+  - `derived_caches.status='stale'` is never used. (`character_memories.superseded_by_id` is now
+    written and read by semantic memory dedup, `repository.py::supersede_memory`.)
 - **Duplicated:**
   - the video-burst alignment code (`decisions_vision.py` twice, `turn_manager.py` once)
   - XML tag extraction (`guided_creator.py::_extract_tag` and `ingest.py::parse_cocreator_tags`, which isn't ingest code)
@@ -393,6 +401,9 @@ renderer and `CallSession` moves do.
    B9, B10 and P14. Its replies cut at the spoken-length cap lack a cache outcome; that gap was
    closed right after the run (the turn now reads heylook's usage after the abort), so later
    runs have it.
+   Next, in this order because the bench and heylook are shared: step 3 (needs no heylook
+   until its final check), then P14 and speed item 3 (P3), each measured on the bench, then
+   step 4. B9 and B10 are done and measured (see B9 above).
 3. **Renderer:** `RenderConnection` and required face keys (S4, S5).
    Then speed items 3 and 4. This step stays out of `app.py`, so it can run alongside other
    work.

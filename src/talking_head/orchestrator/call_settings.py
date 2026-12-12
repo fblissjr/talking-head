@@ -152,7 +152,6 @@ def resolve_call_settings(
     voice: str,
     overrides: CallOverrides | None,
     modes: CallModes,
-    llm_model: str | None,
     prosody_policy: ProsodyPolicy,
     strict_caps: bool,
     default_tts_model: str | None,
@@ -166,7 +165,6 @@ def resolve_call_settings(
     caller's tweaks (a banter guest). `strict_caps` drops prosody the active TTS model
     does not support instead of passing it through unchecked (the real heylook client).
     """
-    _ = llm_model
     ov = overrides if overrides is not None else CallOverrides()
 
     persona_updates: dict[str, Any] = {

@@ -4761,7 +4761,6 @@ def create_orchestrator_app(
                 voice=load.voice,
                 overrides=call_overrides if with_overrides else None,
                 modes=call_modes,
-                llm_model=manager.model,
                 prosody_policy=_tts_prosody_policy,
                 strict_caps=isinstance(llm, HeylookMessagesClient),
                 default_tts_model=config.tts.model or None,

@@ -250,6 +250,7 @@ class MemoryDreamer:
         profile_id: str,
         job_type: str = "manual",
         skip_if_busy: bool = False,
+        turns_override: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         char = self._repo.get_character(character_id)
         if char is None:
@@ -288,10 +289,18 @@ class MemoryDreamer:
                     "Cannot dream memories while a live conversation turn is active"
                 )
 
-            cursor = self._repo.get_last_dream_cursor(char["id"], profile_id)
-            turns = self._repo.list_undreamed_turns(
-                char["id"], profile_id, after_turn_id=cursor, limit=30
-            )
+            ephemeral_mode = turns_override is not None
+            if ephemeral_mode:
+                turns = [
+                    t
+                    for t in (turns_override or [])
+                    if str(t.get("user_text") or "").strip()
+                ][-30:]
+            else:
+                cursor = self._repo.get_last_dream_cursor(char["id"], profile_id)
+                turns = self._repo.list_undreamed_turns(
+                    char["id"], profile_id, after_turn_id=cursor, limit=30
+                )
             if not turns:
                 return {
                     "skipped": True,
@@ -440,7 +449,7 @@ class MemoryDreamer:
                     finished = self._repo.finish_dream_job(
                         job["id"],
                         status="failed",
-                        cursor_turn_id=str(turns[-1]["id"]),
+                        cursor_turn_id=None if ephemeral_mode else str(turns[-1]["id"]),
                         error_text="unparseable_dream_reply_skipped",
                     )
                     logger.warning(
@@ -529,8 +538,8 @@ class MemoryDreamer:
                     fact_text=fact_text,
                     profile_id=profile_id,
                     category=category,
-                    source_session_id=str(last_turn["session_id"]),
-                    source_turn_id=str(last_turn["id"]),
+                    source_session_id=None if ephemeral_mode else str(last_turn["session_id"]),
+                    source_turn_id=None if ephemeral_mode else str(last_turn["id"]),
                 )
                 added.append(mem)
 
@@ -556,7 +565,7 @@ class MemoryDreamer:
             finished = self._repo.finish_dream_job(
                 job["id"],
                 status="succeeded",
-                cursor_turn_id=str(last_turn["id"]),
+                cursor_turn_id=None if ephemeral_mode else str(last_turn["id"]),
             )
             return {
                 "job": finished,

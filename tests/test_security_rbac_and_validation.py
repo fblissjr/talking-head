@@ -29,13 +29,16 @@ def _make_minimal_wav_b64() -> str:
 
 
 def _trusted_app(tmp_path: Path):
+    from talking_head.config import StorageConfig
+
     cfg = AppConfig(
+        storage=StorageConfig(save_conversations=True),
         auth=AuthConfig(
             mode="trusted_proxy",
             trusted_proxy_ips=["testclient"],
             proxy_secret="caddy-secret-sec",
             admin_group="admins",
-        )
+        ),
     ).with_mock_mode()
     return create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
 

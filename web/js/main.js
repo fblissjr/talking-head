@@ -41,6 +41,8 @@ const els = {
   muteBtn: $("mute-btn"),
   dumbModeBtn: $("dumb-mode-btn"),
   clearBtn: $("clear-btn"),
+  saveChatBtn: $("save-chat-btn"),
+  learnChatBtn: $("learn-chat-btn"),
   recordClipBtn: $("record-clip-btn"),
   downloadClipLink: $("download-clip-link"),
   banterPartnerSelect: $("banter-partner-select"),
@@ -115,6 +117,7 @@ const els = {
   pauseVisionSpeechToggle: $("pause-vision-speech-toggle"),
   inpaintBoxToggle: $("inpaint-box-toggle"),
   dumbModeToggle: $("dumb-mode-toggle"),
+  saveConversationsToggle: $("save-conversations-toggle"),
   moodSteeringToggle: $("mood-steering-toggle"),
   moodSteeringField: $("mood-steering-field"),
   systemPrompt: $("system-prompt"),
@@ -129,6 +132,7 @@ const els = {
   telemetrySearch: $("telemetry-search"),
   telemetryTriggerFilter: $("telemetry-trigger-filter"),
   telemetrySummary: $("telemetry-summary"),
+  telemetryDeleteAllBtn: $("telemetry-delete-all-btn"),
   telemetryHistoryBody: $("telemetry-history-body"),
   // Workshop
   wsGrid: $("ws-grid"),
@@ -358,6 +362,8 @@ xrayCtrl = createXrayController({
   sendJson: wsClient.sendJson,
   onToggleWebcam: (en, modeOverride) => callCtrl.toggleWebcam(en, modeOverride),
   onSetVisionMode: (mode) => callCtrl.setVisionMode(mode),
+  getProfileId: () => getStored("profile_id", "family"),
+  onConversationsChanged: () => workshopCtrl?.reloadConversations?.().catch(() => {}),
 });
 
 const clipRecorder = createClipRecorder({
@@ -380,6 +386,9 @@ callCtrl = createCallController({
   clipRecorder,
   onUserInteracted: handleUserInteraction,
   onOpenWorkshop: () => setView("workshop"),
+  getProfileId: () => getStored("profile_id", "family"),
+  getActiveCharacterId: () => state.activeCharacterId || state.activeCharacterSlug,
+  onMemoriesUpdated: () => workshopCtrl?.reloadMemories?.().catch(() => {}),
 });
 
 const workshopCtrl = createWorkshopController({
@@ -387,6 +396,7 @@ const workshopCtrl = createWorkshopController({
   sendJson: wsClient.sendJson,
   logEvent: (m) => xrayCtrl.logEvent(m),
   getProfileId: () => getStored("profile_id", "family"),
+  onConversationsChanged: () => xrayCtrl.refreshTelemetryHistory(),
   onCastUpdated: (chars) => {
     state.latestCharacters = chars;
     if (
@@ -446,6 +456,8 @@ els.profileSelect.addEventListener("change", () => {
   xrayCtrl.logEvent(`Switched profile -> ${els.profileSelect.value}`);
   wsClient.reconnect();
   workshopCtrl.reloadMemories().catch(() => {});
+  workshopCtrl.reloadConversations().catch(() => {});
+  xrayCtrl.refreshTelemetryHistory().catch(() => {});
 });
 
 els.addProfileBtn.addEventListener("click", async () => {
@@ -457,6 +469,8 @@ els.addProfileBtn.addEventListener("click", async () => {
     await loadProfilesPicker();
     wsClient.reconnect();
     workshopCtrl.reloadMemories().catch(() => {});
+    workshopCtrl.reloadConversations().catch(() => {});
+    xrayCtrl.refreshTelemetryHistory().catch(() => {});
   } catch (err) {
     xrayCtrl.logEvent(`Create profile failed: ${err.message}`);
   }

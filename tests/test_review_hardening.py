@@ -735,7 +735,7 @@ def test_workshop_draft_uses_heylook_config_and_voice_design_clamps_by_model_pol
 
 
 def test_ws_session_records_resolved_cloned_voice_tts_model_in_db(tmp_path: Path) -> None:
-    from talking_head.config import HeylookConfig, STTConfig, TTSConfig
+    from talking_head.config import HeylookConfig, STTConfig, StorageConfig, TTSConfig
 
     cfg = AppConfig(
         orchestrator=OrchestratorConfig(
@@ -743,6 +743,7 @@ def test_ws_session_records_resolved_cloned_voice_tts_model_in_db(tmp_path: Path
             auto_tune_runtime=False,
             auto_dream_on_close=False,
         ),
+        storage=StorageConfig(save_conversations=True),
         heylook=HeylookConfig(backend="heylook_messages", model="Qwen4-test", preload_on_start=False),
         stt=STTConfig(backend="mock"),
         tts=TTSConfig(backend="mock", model="Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", voice="ryan"),

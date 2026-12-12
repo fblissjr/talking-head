@@ -342,7 +342,9 @@ def test_trusted_proxy_fail_closed_http_and_ws(tmp_path: Path) -> None:
 
 
 def test_orchestrator_rest_and_ws_persistence_end_to_end(tmp_path: Path) -> None:
-    cfg = AppConfig().with_mock_mode()
+    from talking_head.config import StorageConfig
+
+    cfg = AppConfig(storage=StorageConfig(save_conversations=True)).with_mock_mode()
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
 
     with TestClient(app) as client:

@@ -1,3 +1,4 @@
+import { dreamCharacterMemories } from "./api.js";
 import { getStored, setStored } from "./storage.js";
 import { SOUNDBOARD_ITEMS, playSfx } from "./soundboard.js";
 
@@ -94,6 +95,9 @@ export function createCallController({
   clipRecorder,
   onUserInteracted,
   onOpenWorkshop,
+  getProfileId,
+  getActiveCharacterId,
+  onMemoriesUpdated,
 }) {
   let micWorkletLoaded = false;
   let micActive = false;
@@ -408,6 +412,18 @@ export function createCallController({
     }
   }
   applyDumbModeUi(false);
+
+  function applySaveChatUi(on) {
+    const active = !!on;
+    if (els.saveChatBtn) {
+      els.saveChatBtn.textContent = active ? "Save chat: ON" : "Save chat: OFF";
+      els.saveChatBtn.setAttribute("aria-pressed", active ? "true" : "false");
+      els.saveChatBtn.classList.toggle("btn-primary", active);
+      els.saveChatBtn.classList.toggle("active", active);
+      els.saveChatBtn.classList.toggle("btn-ghost", !active);
+    }
+  }
+  applySaveChatUi(false);
 
   // Close the microphone device entirely. Only needed to switch devices; the Mic button
   // itself just disables the track (see setMicMuted).
@@ -892,6 +908,63 @@ export function createCallController({
       });
     }
     els.clearBtn.addEventListener("click", () => sendJson({ type: "reset_history" }));
+    if (els.saveChatBtn) {
+      els.saveChatBtn.addEventListener("click", () => {
+        const next = !els.saveChatBtn.classList.contains("active");
+        applySaveChatUi(next);
+        sendJson({ type: "set_config", save_conversations: next });
+        logEvent(`Save conversations -> ${next ? "ON" : "OFF"}`);
+        updateHint(
+          next
+            ? "Saving this conversation. Turn off anytime or delete it from Workshop."
+            : "Not saving new turns (memories still extract automatically).",
+          { holdMs: 5000 }
+        );
+      });
+    }
+    if (els.learnChatBtn) {
+      els.learnChatBtn.addEventListener("click", async () => {
+        const charId = typeof getActiveCharacterId === "function" ? getActiveCharacterId() : "";
+        if (!charId) {
+          updateHint("No active character to save memories for yet.", { holdMs: 4000 });
+          return;
+        }
+        const profileId = typeof getProfileId === "function" ? getProfileId() : "family";
+        els.learnChatBtn.disabled = true;
+        const prevLabel = els.learnChatBtn.textContent;
+        els.learnChatBtn.textContent = "Learning...";
+        try {
+          const res = await dreamCharacterMemories(charId, profileId);
+          const added = Array.isArray(res.added) ? res.added.length : 0;
+          if (res.skipped && res.reason === "no_new_turns") {
+            updateHint("Nothing new in this conversation to remember yet.", { holdMs: 5000 });
+          } else if (res.skipped && res.reason === "memory_disabled") {
+            updateHint("Memories are turned off for this character.", { holdMs: 5000 });
+          } else if (added > 0) {
+            updateHint(
+              `Remembered ${added} new ${added === 1 ? "fact" : "facts"} in Workshop (transcript not saved).`,
+              { holdMs: 6000 }
+            );
+            logEvent(`Learned ${added} new memory fact(s) for ${charId}`);
+            onMemoriesUpdated?.();
+          } else {
+            updateHint("Checked this chat — no new lasting facts to add.", { holdMs: 5000 });
+          }
+        } catch (err) {
+          const msg = String(err?.message || err || "failed");
+          updateHint(
+            msg.includes("409") || msg.toLowerCase().includes("active")
+              ? "Wait until the character finishes speaking, then try Learn from chat again."
+              : `Could not learn from this chat: ${msg}`,
+            { holdMs: 6000 }
+          );
+          logEvent(`Learn from chat failed: ${msg}`);
+        } finally {
+          els.learnChatBtn.disabled = false;
+          els.learnChatBtn.textContent = prevLabel || "Learn from chat";
+        }
+      });
+    }
 
     if (els.recordClipBtn && clipRecorder) {
       els.recordClipBtn.addEventListener("click", () => {
@@ -1161,8 +1234,13 @@ export function createCallController({
             : "The room is noisy. ";
       ui.calibrateResult.textContent = `${room}Listening has been adjusted to match. Measure again if you move somewhere else.`;
     },
-    onHistoryCleared: () => {
-      updateHint("New conversation started. Memories saved in the Workshop are kept.", { holdMs: 6000 });
+    onHistoryCleared: (reason = "") => {
+      updateHint(
+        reason === "conversation_deleted"
+          ? "Saved conversation deleted. Starting fresh."
+          : "New conversation started. Memories saved in the Workshop are kept.",
+        { holdMs: 6000 }
+      );
     },
     getAudioEnv: () => audioEnv,
     hasStoredAudioEnv: () => !!storedAudioEnv,

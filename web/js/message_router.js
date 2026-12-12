@@ -333,9 +333,11 @@ export function createMessageRouter({
         xrayCtrl.logEvent(
           msg.reason === "character_switch"
             ? "New character: conversation started fresh (saved memories are kept)"
-            : "Conversation cleared (saved memories are kept)"
+            : msg.reason === "conversation_deleted"
+              ? "Saved conversation deleted: starting fresh"
+              : "Conversation cleared (saved memories are kept)"
         );
-        callCtrl.onHistoryCleared();
+        callCtrl.onHistoryCleared(msg.reason);
         // A character switch is followed by config_updated with the new persona, which draws
         // the welcome; drawing it here would flash the old character first (B6).
         if (msg.reason !== "character_switch") {

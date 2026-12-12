@@ -272,9 +272,24 @@ class VisionConfig(BaseModel):
 
 class StorageConfig(BaseModel):
     data_dir: str = "data"
-    store_vision_snapshots: bool = False
+    # Conversations stay ephemeral in RAM by default (only extracted memories are saved).
+    # Set true here or toggle "Save chat" during a call to persist transcripts to SQLite.
+    # Webcam images, audio, and video are never saved to disk.
+    save_conversations: bool = False
     # At app start, delete stored media nothing uses (`db/cleanup.py`).
     cleanup_on_start: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_retired_storage_keys(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        if "store_vision_snapshots" in data:
+            logger.warning(
+                "Ignoring retired [storage] store_vision_snapshots: webcam images, audio, and video are never saved to disk."
+            )
+            return {k: v for k, v in data.items() if k != "store_vision_snapshots"}
+        return data
 
 
 class AuthConfig(BaseModel):

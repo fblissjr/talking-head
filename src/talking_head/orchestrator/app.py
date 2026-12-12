@@ -1893,13 +1893,15 @@ def create_orchestrator_app(
             if active_sessions.get(req.session_id) is sess:
                 manager.set_media_bridge(bridge)
                 sess["session_state"]["transport_mode"] = "webrtc"
-                repo.update_session(sess["session_state"]["db_session_id"], transport_mode="webrtc")
+                if sess["session_state"].get("db_session_created"):
+                    repo.update_session(sess["session_state"]["db_session_id"], transport_mode="webrtc")
 
         def _on_disconnected() -> None:
             if active_sessions.get(req.session_id) is sess:
                 manager.set_media_bridge(None)
                 sess["session_state"]["transport_mode"] = "ws_pts"
-                repo.update_session(sess["session_state"]["db_session_id"], transport_mode="ws_pts")
+                if sess["session_state"].get("db_session_created"):
+                    repo.update_session(sess["session_state"]["db_session_id"], transport_mode="ws_pts")
 
         answer = await webrtc.handle_offer(
             session_id=req.session_id,
@@ -4497,6 +4499,20 @@ def create_orchestrator_app(
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.delete("/api/memories/{memory_id}")
+    async def delete_memory(memory_id: str, request: Request) -> dict[str, Any]:
+        existing_mem = repo.get_memory(memory_id)
+        if existing_mem is None:
+            raise HTTPException(status_code=404, detail=f"Memory not found: {memory_id}")
+        caller = _request_profile(request)
+        if config.auth.mode == "trusted_proxy" and not _is_admin_profile(caller):
+            if str(existing_mem["profile_id"]) != str(caller["id"]):
+                raise HTTPException(status_code=404, detail=f"Memory not found: {memory_id}")
+        deleted = repo.delete_memory(memory_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Memory not found: {memory_id}")
+        return {"deleted": True, "id": memory_id}
+
     @app.post("/api/characters/{character_id}/dream")
     async def dream_character_memories(
         character_id: str, request: Request, req: DreamRequest | None = None
@@ -4505,7 +4521,35 @@ def create_orchestrator_app(
         if repo.get_profile(target_profile) is None:
             raise HTTPException(status_code=404, detail=f"Profile not found: {target_profile}")
         try:
-            return await dreamer.dream(character_id, profile_id=target_profile, job_type="manual")
+            char = repo.get_character(character_id)
+            if char is None:
+                raise NotFoundError(character_id)
+            res = await dreamer.dream(char["id"], profile_id=target_profile, job_type="manual")
+            if res.get("skipped") and res.get("reason") == "no_new_turns":
+                ephemeral_turns: list[dict[str, Any]] = []
+                mark_callbacks: list[tuple[Any, list[str]]] = []
+                for sess in list(active_sessions.values()):
+                    if str(sess.get("profile_id") or "") != target_profile:
+                        continue
+                    peeker = sess.get("peek_ephemeral_turns")
+                    marker = sess.get("mark_ephemeral_turns_dreamed")
+                    if callable(peeker):
+                        picked = peeker(str(char["id"]))
+                        if picked:
+                            ephemeral_turns.extend(picked)
+                            if callable(marker):
+                                mark_callbacks.append((marker, [str(t["id"]) for t in picked]))
+                if ephemeral_turns:
+                    res = await dreamer.dream(
+                        char["id"],
+                        profile_id=target_profile,
+                        job_type="manual",
+                        turns_override=ephemeral_turns,
+                    )
+                    if not res.get("error") and not res.get("deferred") and not res.get("skipped"):
+                        for marker, ids in mark_callbacks:
+                            marker(ids)
+            return res
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except DreamBusyError as exc:
@@ -4517,6 +4561,86 @@ def create_orchestrator_app(
     ) -> dict[str, Any]:
         target_profile = _scoped_profile_id(request, profile_id)
         return {"jobs": repo.list_dream_jobs(character_id, target_profile)}
+
+    async def _rotate_deleted_live_sessions(target_ids: set[str]) -> None:
+        if not target_ids:
+            return
+        for sess in list(active_sessions.values()):
+            rotator = sess.get("rotate_if_deleted")
+            if callable(rotator):
+                try:
+                    await rotator(target_ids)
+                except Exception as exc:
+                    logger.warning("Failed to rotate live session after delete: %s", exc)
+
+    def _unlink_purged_blobs(rel_paths: list[str]) -> None:
+        for rel in rel_paths:
+            try:
+                (resolved_data_dir / rel).unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to unlink purged snapshot %s: %s", rel, exc)
+
+    @app.get("/api/sessions")
+    async def list_saved_sessions(
+        request: Request,
+        profile_id: str | None = None,
+        character_id: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, profile_id)
+        rows = repo.list_sessions(
+            profile_id=target_profile,
+            character_id=character_id,
+            include_empty=False,
+            limit=limit,
+        )
+        return {"sessions": rows, "profile_id": target_profile}
+
+    @app.delete("/api/sessions/{target_session_id}")
+    async def delete_saved_session(target_session_id: str, request: Request) -> dict[str, Any]:
+        existing_sess = repo.get_session(target_session_id)
+        if existing_sess is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {target_session_id}")
+        caller = _request_profile(request)
+        if config.auth.mode == "trusted_proxy" and not _is_admin_profile(caller):
+            if str(existing_sess["profile_id"]) != str(caller["id"]):
+                raise HTTPException(status_code=404, detail=f"Session not found: {target_session_id}")
+        await _rotate_deleted_live_sessions({target_session_id})
+        res = repo.delete_sessions(session_ids=[target_session_id])
+        _unlink_purged_blobs(res.pop("purged_blob_paths", []))
+        return res
+
+    @app.delete("/api/sessions")
+    async def delete_saved_sessions(
+        request: Request,
+        profile_id: str | None = None,
+        character_id: str | None = None,
+    ) -> dict[str, Any]:
+        target_profile = _scoped_profile_id(request, profile_id)
+        rows = repo.list_sessions(
+            profile_id=target_profile,
+            character_id=character_id,
+            include_empty=True,
+            limit=200,
+        )
+        target_ids = {str(r["id"]) for r in rows}
+        # Also catch active live sessions in case there are >200 historical rows.
+        char_resolved = None
+        if character_id:
+            ch = repo.get_character(character_id)
+            char_resolved = str(ch["id"]) if ch is not None else str(character_id)
+        for sess in list(active_sessions.values()):
+            if str(sess.get("profile_id") or "") != target_profile:
+                continue
+            st = sess.get("session_state") or {}
+            if char_resolved is not None and str(st.get("character_id") or "") != char_resolved:
+                continue
+            if st.get("db_session_created") and st.get("db_session_id"):
+                target_ids.add(str(st["db_session_id"]))
+        await _rotate_deleted_live_sessions(target_ids)
+        res = repo.delete_sessions(profile_id=target_profile, character_id=character_id)
+        _unlink_purged_blobs(res.pop("purged_blob_paths", []))
+        return res
 
     @app.get("/api/telemetry/turns")
     async def list_telemetry_turns(
@@ -4638,6 +4762,58 @@ def create_orchestrator_app(
         # Counted per conversation (database session row), not per connection.
         session_completed_turns = 0
         session_recorded_turns = 0
+        # Conversations stay ephemeral in RAM unless explicitly opted in.
+        session_state["save_conversations"] = bool(config.storage.save_conversations)
+        session_state["db_session_created"] = False
+        ephemeral_records: list[dict[str, Any]] = []
+        dreamed_ephemeral_ids: set[str] = set()
+
+        def _ensure_db_session_created() -> None:
+            if session_state.get("db_session_created"):
+                return
+            repo.create_session(
+                session_id=str(session_state["db_session_id"]),
+                profile_id=str(profile["id"]),
+                character_id=session_state.get("character_id"),
+                character_version_id=session_state.get("character_version_id"),
+                audio_env_preset=str(session_state.get("audio_env") or "speakers"),
+                vision_mode=manager.vision_mode,
+                transport_mode=str(session_state.get("transport_mode") or "ws_pts"),
+                active_llm_model=manager.model or config.heylook.model or "",
+                active_tts_model=manager.tts_model or initial_tts_model or "",
+                active_renderer=config.renderer.backend,
+            )
+            session_state["db_session_created"] = True
+
+        def _update_db_session(**fields: Any) -> None:
+            if session_state.get("db_session_created"):
+                repo.update_session(str(session_state["db_session_id"]), **fields)
+
+        def _persist_record_to_db(record: dict[str, Any]) -> None:
+            # Privacy invariant: webcam images, audio, and video are never saved to disk.
+            repo.record_turn(
+                turn_id=record["turn_id"],
+                session_id=str(session_state["db_session_id"]),
+                seq_num=record["seq_num"],
+                character_version_id=record.get("character_version_id")
+                or session_state.get("character_version_id"),
+                trigger_kind=record["trigger_kind"],
+                user_text=record["user_text"],
+                assistant_text=record["assistant_text"],
+                thinking_text=record["thinking_text"],
+                status=record["status"],
+                abort_reason=record["abort_reason"],
+                metrics=record["metrics"],
+                vision_blob_sha256=None,
+                vocal_cues=record.get("vocal_cues"),
+            )
+
+        def _flush_ephemeral_to_db() -> None:
+            _ensure_db_session_created()
+            if ephemeral_records:
+                for rec in ephemeral_records:
+                    _persist_record_to_db(rec)
+                ephemeral_records.clear()
 
         async def _persist_turn(record: dict[str, Any]) -> None:
             nonlocal session_completed_turns, session_recorded_turns
@@ -4648,34 +4824,19 @@ def create_orchestrator_app(
                 "ptt",
             ):
                 session_completed_turns += 1
-            snap_sha: str | None = None
-            raw_vision = record.get("vision_b64")
-            if config.storage.store_vision_snapshots and isinstance(raw_vision, str) and raw_vision:
-                try:
-                    raw_img, mime = _decode_data_url(raw_vision)
-                    snap_sha = blobs.put_bytes(
-                        raw_img,
-                        kind="webcam_snap",
-                        mime_type=mime,
-                        ext=_ext_for_mime(mime),
-                    )
-                except ValueError as exc:
-                    logger.debug("Skipping non-image vision snapshot persistence: %s", exc)
-            repo.record_turn(
-                turn_id=record["turn_id"],
-                session_id=str(session_state["db_session_id"]),
-                seq_num=record["seq_num"],
-                character_version_id=session_state.get("character_version_id"),
-                trigger_kind=record["trigger_kind"],
-                user_text=record["user_text"],
-                assistant_text=record["assistant_text"],
-                thinking_text=record["thinking_text"],
-                status=record["status"],
-                abort_reason=record["abort_reason"],
-                metrics=record["metrics"],
-                vision_blob_sha256=snap_sha,
-                vocal_cues=record.get("vocal_cues"),
-            )
+            rec = dict(record)
+            rec["character_version_id"] = session_state.get("character_version_id")
+            if session_state.get("save_conversations"):
+                _ensure_db_session_created()
+                _persist_record_to_db(rec)
+            else:
+                ephemeral_records.append(rec)
+                if len(ephemeral_records) > 60:
+                    del ephemeral_records[:-60]
+
+        def _on_turn_metrics_late(turn_id: str, values: dict[str, float]) -> None:
+            if session_state.get("db_session_created"):
+                repo.update_turn_delivery(turn_id, values)
 
         def _memories_for_turn() -> list[str]:
             char_id = session_state.get("character_id")
@@ -4733,7 +4894,7 @@ def create_orchestrator_app(
             fallback_tts_model=config.tts.model or None,
             fallback_tts_voice=config.tts.voice or None,
             on_turn_finished=_persist_turn,
-            on_turn_metrics_late=repo.update_turn_delivery,
+            on_turn_metrics_late=_on_turn_metrics_late,
             memories_provider=_memories_for_turn,
             on_before_turn_start=dreamer.abort_active,
             avatar_portrait_b64=initial_portrait_b64,
@@ -4832,6 +4993,7 @@ def create_orchestrator_app(
                 "character_id": session_state.get("character_id"),
                 "character_version_id": session_state.get("character_version_id"),
                 "audio_env": session_state.get("audio_env", "speakers"),
+                "save_conversations": bool(session_state.get("save_conversations")),
                 "dumb_mode": manager.dumb_mode,
                 "model": manager.model or (prof_now.selected_model if prof_now else ""),
                 "tts_model": manager.tts_model or config.tts.model,
@@ -4906,8 +5068,7 @@ def create_orchestrator_app(
             session_state["character_id"] = load.char_id
             session_state["character_version_id"] = load.version_id
             if not temporary:
-                repo.update_session(
-                    str(session_state["db_session_id"]),
+                _update_db_session(
                     character_id=load.char_id,
                     character_version_id=load.version_id,
                     active_tts_model=manager.tts_model or "",
@@ -4942,7 +5103,35 @@ def create_orchestrator_app(
             if not temporary and not manager.history:
                 manager.schedule_system_prewarm()
 
-        def _dream_on_conversation_end() -> None:
+        def _peek_ephemeral_turns(char_id: str) -> list[dict[str, Any]]:
+            if str(session_state.get("character_id") or "") != char_id:
+                return []
+            picked: list[dict[str, Any]] = []
+            for rec in ephemeral_records:
+                tid = str(rec.get("turn_id") or "")
+                if tid in dreamed_ephemeral_ids:
+                    continue
+                if (
+                    rec.get("status") == "completed"
+                    and rec.get("trigger_kind") in ("voice", "text", "ptt")
+                    and str(rec.get("user_text") or "").strip()
+                ):
+                    picked.append(
+                        {
+                            "id": tid,
+                            "session_id": str(session_state["db_session_id"]),
+                            "user_text": str(rec.get("user_text") or ""),
+                            "assistant_text": str(rec.get("assistant_text") or ""),
+                        }
+                    )
+            return picked
+
+        def _mark_ephemeral_turns_dreamed(turn_ids: list[str]) -> None:
+            dreamed_ephemeral_ids.update(str(t) for t in turn_ids if t)
+
+        def _dream_on_conversation_end(
+            *, turns_override: list[dict[str, Any]] | None = None
+        ) -> None:
             """Extract memories for the character of the conversation that just ended."""
             if (
                 runtime_state.get("shutting_down")
@@ -4951,6 +5140,8 @@ def create_orchestrator_app(
                 or not session_state.get("character_id")
                 or config.heylook.backend == "mock"
             ):
+                return
+            if turns_override is not None and not turns_override:
                 return
             dream_char_id = str(session_state["character_id"])
             dream_pid = str(profile["id"])
@@ -4962,6 +5153,7 @@ def create_orchestrator_app(
                         profile_id=dream_pid,
                         job_type="session_close",
                         skip_if_busy=True,
+                        turns_override=turns_override,
                     )
                 except Exception:
                     logger.exception(
@@ -4972,31 +5164,48 @@ def create_orchestrator_app(
             dream_tasks.add(t)
             t.add_done_callback(dream_tasks.discard)
 
-        def _end_conversation() -> None:
-            repo.end_session(str(session_state["db_session_id"]))
-            _dream_on_conversation_end()
+        def _end_conversation(*, skip_dream: bool = False) -> None:
+            ram_turns: list[dict[str, Any]] | None = None
+            was_saved = bool(session_state.get("db_session_created"))
+            if not was_saved and session_state.get("character_id"):
+                ram_turns = _peek_ephemeral_turns(str(session_state["character_id"]))
+            ephemeral_records.clear()
+            dreamed_ephemeral_ids.clear()
+            if was_saved:
+                repo.end_session(str(session_state["db_session_id"]))
+                session_state["db_session_created"] = False
+            if not skip_dream:
+                if was_saved:
+                    _dream_on_conversation_end()
+                elif ram_turns:
+                    _dream_on_conversation_end(turns_override=ram_turns)
 
         def _begin_conversation() -> None:
             nonlocal session_completed_turns, session_recorded_turns
             new_id = uuid.uuid4().hex[:12]
-            repo.create_session(
-                session_id=new_id,
-                profile_id=str(profile["id"]),
-                character_id=session_state.get("character_id"),
-                character_version_id=session_state.get("character_version_id"),
-                audio_env_preset=str(session_state.get("audio_env") or "speakers"),
-                vision_mode=manager.vision_mode,
-                transport_mode=str(session_state.get("transport_mode") or "ws_pts"),
-                active_llm_model=manager.model or config.heylook.model or "",
-                active_tts_model=manager.tts_model or "",
-                active_renderer=config.renderer.backend,
-            )
             session_state["db_session_id"] = new_id
+            session_state["db_session_created"] = False
+            ephemeral_records.clear()
+            dreamed_ephemeral_ids.clear()
             session_completed_turns = 0
             session_recorded_turns = 0
             # Turn numbers count within one conversation row (B8). Only here, where a new row
             # exists, so a reused row can never see a number twice (UNIQUE(session_id, seq_num)).
             manager.restart_turn_numbering()
+            if session_state.get("save_conversations"):
+                _ensure_db_session_created()
+
+        async def _rotate_if_deleted(deleted_ids: set[str]) -> None:
+            if disconnected or str(session_state.get("db_session_id") or "") not in deleted_ids:
+                return
+            await _cancel_banter()
+            await manager.abort_active_turn(reason="conversation_deleted")
+            manager.clear_history()
+            session_state["db_session_created"] = False
+            ephemeral_records.clear()
+            dreamed_ephemeral_ids.clear()
+            _begin_conversation()
+            await emit({"type": "history_cleared", "reason": "conversation_deleted"})
 
         async def _start_new_conversation(
             reason: str,
@@ -5282,6 +5491,9 @@ def create_orchestrator_app(
             "emit": emit,
             "emit_config": _emit_config_updated,
             "apply_character_refresh": _apply_character_refresh,
+            "rotate_if_deleted": _rotate_if_deleted,
+            "peek_ephemeral_turns": _peek_ephemeral_turns,
+            "mark_ephemeral_turns_dreamed": _mark_ephemeral_turns_dreamed,
             "session_state": session_state,
         }
 
@@ -5296,18 +5508,9 @@ def create_orchestrator_app(
             await ws.close()
             return
 
-        # Recorded only once the call can actually happen. Writing the row before the renderer
-        # connected left one empty session behind for every reconnect attempt while the
-        # renderer was still starting.
-        repo.create_session(
-            session_id=session_id,
-            profile_id=str(profile["id"]),
-            character_id=session_state["character_id"],
-            character_version_id=session_state["character_version_id"],
-            active_llm_model=config.heylook.model or "",
-            active_tts_model=initial_tts_model or "",
-            active_renderer=config.renderer.backend,
-        )
+        # Only persist a session row when the user has opted into saving conversations.
+        if session_state.get("save_conversations"):
+            _ensure_db_session_created()
 
         prof: RuntimeProfile | None = runtime_state.get("profile")
         await emit(
@@ -5628,7 +5831,7 @@ def create_orchestrator_app(
                         if manager.vision_mode == "off":
                             manager.vision_mode = "smart_kv"
                     if vision_changed:
-                        repo.update_session(str(session_state["db_session_id"]), vision_mode=manager.vision_mode)
+                        _update_db_session(vision_mode=manager.vision_mode)
                         await _emit_config_updated()
                     await _cancel_banter()
                     await manager.start_show_and_tell_turn(
@@ -5758,7 +5961,7 @@ def create_orchestrator_app(
                             manager.vision_mode = req_vm
                             if "vision_enabled" not in msg:
                                 manager.vision_enabled = req_vm != "off"
-                            repo.update_session(str(session_state["db_session_id"]), vision_mode=req_vm)
+                            _update_db_session(vision_mode=req_vm)
                         if "vision_enabled" in msg:
                             manager.vision_enabled = bool(msg["vision_enabled"])
                             if manager.vision_enabled and manager.vision_mode == "off":
@@ -5767,10 +5970,7 @@ def create_orchestrator_app(
                                 manager.vision_mode = "off"
                             if not manager.vision_enabled:
                                 vad.set_pause_scale(1.0)
-                            repo.update_session(
-                                str(session_state["db_session_id"]),
-                                vision_mode=manager.vision_mode,
-                            )
+                            _update_db_session(vision_mode=manager.vision_mode)
                         if "avatar_awareness_mode" in msg:
                             req_aa = str(msg["avatar_awareness_mode"] or "auto").strip().lower()
                             if req_aa not in ("auto", "system_media", "turn0_prefill", "mirror_pass", "off"):
@@ -5817,8 +6017,14 @@ def create_orchestrator_app(
                                     setattr(vad_cfg, k, v)
                             # What the mic picked up from the speakers belongs to the old setup.
                             vad.forget_echo_level()
-                            repo.update_session(str(session_state["db_session_id"]), audio_env_preset=env_name)
+                            _update_db_session(audio_env_preset=env_name)
                             logger.info("Updated audio_env=%s session=%s", env_name, session_id)
+                        if "save_conversations" in msg:
+                            want_save = bool(msg["save_conversations"])
+                            prev_save = bool(session_state.get("save_conversations"))
+                            session_state["save_conversations"] = want_save
+                            if want_save and not prev_save:
+                                _flush_ephemeral_to_db()
                         if "dumb_mode" in msg:
                             # Call-wide: it stays through character switches until changed.
                             call_modes.dumb_mode = bool(msg["dumb_mode"])
@@ -5910,7 +6116,7 @@ def create_orchestrator_app(
                                 new_tts = msg["tts_model"].strip()
                                 manager.tts_model = new_tts
                                 call_overrides.set("tts_model", new_tts)
-                                repo.update_session(str(session_state["db_session_id"]), active_tts_model=new_tts)
+                                _update_db_session(active_tts_model=new_tts)
                                 if (
                                     isinstance(llm, HeylookMessagesClient)
                                     and config.tts.backend == "heylook_audio"
@@ -5977,7 +6183,7 @@ def create_orchestrator_app(
                             else:
                                 new_model = msg["model"].strip()
                                 manager.model = new_model
-                                repo.update_session(str(session_state["db_session_id"]), active_llm_model=new_model)
+                                _update_db_session(active_llm_model=new_model)
                                 if isinstance(llm, HeylookMessagesClient):
                                     await emit(
                                         {"type": "model_loading", "model": new_model, "kind": "llm"}

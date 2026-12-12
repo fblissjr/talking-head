@@ -260,9 +260,11 @@ def test_voice_design_preview_lock_and_rbac(tmp_path: Path) -> None:
 
 
 def test_ws_banter_soundboard_and_fts5_telemetry(tmp_path: Path) -> None:
+    from talking_head.config import StorageConfig
+
     data_dir = tmp_path / "data"
     app = create_orchestrator_app(
-        AppConfig().with_mock_mode(),
+        AppConfig(storage=StorageConfig(save_conversations=True)).with_mock_mode(),
         in_process_renderer=True,
         data_dir=data_dir,
     )

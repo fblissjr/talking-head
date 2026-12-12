@@ -47,6 +47,7 @@ class Database:
         self._writer.execute("PRAGMA journal_mode = WAL;")
         self._writer.execute("PRAGMA synchronous = NORMAL;")
         self._writer.execute("PRAGMA journal_size_limit = 67108864;")
+        self._writer.execute("PRAGMA secure_delete = ON;")
         _apply_common_pragmas(self._writer)
 
         # Reader connection enforces read-only queries (`PRAGMA query_only = ON`).

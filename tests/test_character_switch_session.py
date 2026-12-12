@@ -9,14 +9,15 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from talking_head.config import AppConfig, OrchestratorConfig
+from talking_head.config import AppConfig, OrchestratorConfig, StorageConfig
 from talking_head.orchestrator.app import create_orchestrator_app
 from talking_head.orchestrator.dreamer import MemoryDreamer
 
 
-def _app(tmp_path: Path, *, auto_dream: bool = False) -> Any:
+def _app(tmp_path: Path, *, auto_dream: bool = False, save_conversations: bool = True) -> Any:
     cfg = AppConfig(
         orchestrator=OrchestratorConfig(default_persona="dirk", auto_dream_on_close=auto_dream),
+        storage=StorageConfig(save_conversations=save_conversations),
     ).with_mock_mode()
     return create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
 

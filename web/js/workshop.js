@@ -5,6 +5,9 @@ import {
   createCharacter,
   createCharacterMemory,
   createCharacterPreset,
+  deleteMemory,
+  deleteSavedSession,
+  deleteSavedSessions,
   designCharacterVoice,
   downloadAllCharactersZip,
   downloadCharacterZip,
@@ -16,17 +19,18 @@ import {
   fetchCharacterVersions,
   fetchHeylookPresets,
   fetchModelsCatalog,
+  fetchSavedSessions,
   fetchVoiceCatalog,
   importCharactersZip,
   ingestMediaFile,
   linkCharacterPreset,
   mirrorCharacterPortrait,
   patchCharacter,
-  patchMemory,
   previewDesignedVoice,
   registerCharacterVoice,
   syncCharacterPreset,
 } from "./api.js";
+import { confirmAction } from "./confirm_dialog.js";
 import { createGuidedCreatorController } from "./guided_creator.js";
 
 /*
@@ -113,7 +117,16 @@ function referenceKindOf(v) {
   return v.voice_mode === "cloned_voice" ? "clone" : null;
 }
 
-export function createWorkshopController({ els, sendJson, logEvent, getProfileId, onCastUpdated, onCharacterActivated, onCallCharacter }) {
+export function createWorkshopController({
+  els,
+  sendJson,
+  logEvent,
+  getProfileId,
+  onCastUpdated,
+  onCharacterActivated,
+  onCallCharacter,
+  onConversationsChanged,
+}) {
   // Elements added with the voice rework are looked up here; main.js keeps the original map.
   const ui = {
     newForm: byId("ws-new-form"),
@@ -126,6 +139,11 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     emptyState: byId("ws-empty-state"),
     editorCard: byId("ws-editor-card"),
     memoriesCard: byId("ws-memories-card"),
+    conversationsCard: byId("ws-conversations-card"),
+    conversationsSummary: byId("ws-conversations-summary"),
+    conversationsList: byId("ws-conversations-list"),
+    conversationsDeleteAllBtn: byId("ws-conversations-delete-all-btn"),
+    conversationsStatus: byId("ws-conversations-status"),
     historyCard: byId("ws-history-card"),
     historySummary: byId("ws-history-summary"),
     memoryStatus: byId("ws-memory-status"),
@@ -692,7 +710,7 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
 
   function showEditor(hasCharacter) {
     if (ui.emptyState) ui.emptyState.classList.toggle("hidden", hasCharacter);
-    [ui.editorCard, ui.memoriesCard, ui.historyCard].forEach((card) => {
+    [ui.editorCard, ui.memoriesCard, ui.conversationsCard, ui.historyCard].forEach((card) => {
       if (card) card.classList.toggle("hidden", !hasCharacter);
     });
   }
@@ -859,13 +877,14 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     renderTuningSummary();
     renderDeliverySummary();
     renderDirty();
-    await Promise.all([loadVersions(char.id), loadMemories(char.id)]);
+    await Promise.all([loadVersions(char.id), loadMemories(char.id), loadConversations(char.id)]);
     if (char.preset_sync && char.preset_sync.warning) {
       setStatus(char.preset_sync.warning, "warn");
     } else {
       setStatus("Ready");
     }
     setLocalStatus(ui.memoryStatus, "");
+    setLocalStatus(ui.conversationsStatus, "");
   }
 
   // ── Voice section ─────────────────────────────────────────────────────
@@ -1242,18 +1261,85 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       btn.type = "button";
       btn.className = "btn btn-ghost btn-sm";
       btn.textContent = "Forget";
-      btn.title = "Stop using this memory";
+      btn.title = "Permanently erase this memory";
       btn.addEventListener("click", async () => {
         try {
-          await patchMemory(m.id, { row_version: m.row_version, active: false });
+          await deleteMemory(m.id);
           await loadMemories(charId);
-          setLocalStatus(ui.memoryStatus, "Memory removed.", "ok");
+          setLocalStatus(ui.memoryStatus, "Memory permanently deleted.", "ok");
         } catch (err) {
-          setLocalStatus(ui.memoryStatus, `Could not remove that memory: ${explain(err)}`, "error");
+          setLocalStatus(ui.memoryStatus, `Could not delete that memory: ${explain(err)}`, "error");
         }
       });
       row.append(txt, btn);
       els.wsMemoriesList.appendChild(row);
+    });
+  }
+
+  async function loadConversations(charId) {
+    if (!ui.conversationsList) return;
+    const pid = typeof getProfileId === "function" ? getProfileId() : "family";
+    let items = [];
+    try {
+      const data = await fetchSavedSessions({ profileId: pid, characterId: charId, limit: 50 });
+      items = Array.isArray(data.sessions) ? data.sessions : [];
+    } catch (err) {
+      setLocalStatus(ui.conversationsStatus, `Could not load saved conversations: ${explain(err)}`, "error");
+      return;
+    }
+    if (ui.conversationsSummary) {
+      ui.conversationsSummary.textContent = `${items.length} saved`;
+    }
+    if (ui.conversationsDeleteAllBtn) {
+      ui.conversationsDeleteAllBtn.classList.toggle("hidden", items.length === 0);
+    }
+    ui.conversationsList.innerHTML = "";
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "ws-hint";
+      empty.textContent = "No saved conversations for this character.";
+      ui.conversationsList.appendChild(empty);
+      return;
+    }
+    items.forEach((s) => {
+      const row = document.createElement("div");
+      row.className = "conversation-row";
+      const meta = document.createElement("div");
+      meta.className = "conversation-meta";
+      const head = document.createElement("span");
+      head.className = "conversation-head";
+      const ts = String(s.last_turn_at || s.started_at || "").slice(0, 16).replace("T", " ");
+      const count = Number(s.turn_count || 0);
+      head.textContent = `${ts || s.id} · ${count} ${count === 1 ? "turn" : "turns"}`;
+      meta.appendChild(head);
+      if (s.preview_text) {
+        const preview = document.createElement("span");
+        preview.className = "conversation-preview";
+        preview.textContent = s.preview_text;
+        meta.appendChild(preview);
+      }
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-ghost btn-sm";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        const ok = await confirmAction({
+          title: "Delete this saved conversation?",
+          message: "This permanently erases the conversation transcript and turn metrics from SQLite. Saved memories are kept.",
+          confirmLabel: "Delete",
+        });
+        if (!ok) return;
+        try {
+          await deleteSavedSession(s.id);
+          await loadConversations(charId);
+          onConversationsChanged?.();
+          setLocalStatus(ui.conversationsStatus, "Conversation permanently deleted.", "ok");
+        } catch (err) {
+          setLocalStatus(ui.conversationsStatus, `Could not delete conversation: ${explain(err)}`, "error");
+        }
+      });
+      row.append(meta, delBtn);
+      ui.conversationsList.appendChild(row);
     });
   }
 
@@ -2740,11 +2826,41 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         });
       });
     }
+    if (ui.conversationsDeleteAllBtn) {
+      ui.conversationsDeleteAllBtn.addEventListener("click", async () => {
+        if (!selectedChar) return;
+        const pid = typeof getProfileId === "function" ? getProfileId() : "family";
+        const ok = await confirmAction({
+          title: `Delete all saved conversations with ${selectedChar.display_name}?`,
+          message:
+            "Every saved conversation transcript and turn metric with this character for the active profile will be permanently erased. Saved memories are kept.",
+          confirmLabel: "Delete all",
+        });
+        if (!ok) return;
+        try {
+          const res = await deleteSavedSessions({ profileId: pid, characterId: selectedChar.id });
+          await loadConversations(selectedChar.id);
+          onConversationsChanged?.();
+          setLocalStatus(
+            ui.conversationsStatus,
+            `Deleted ${res.deleted_sessions || 0} saved conversation(s).`,
+            "ok"
+          );
+        } catch (err) {
+          setLocalStatus(
+            ui.conversationsStatus,
+            `Could not delete saved conversations: ${explain(err)}`,
+            "error"
+          );
+        }
+      });
+    }
   }
 
   return {
     bindEvents,
     refreshCatalog,
     reloadMemories: () => (selectedChar ? loadMemories(selectedChar.id) : Promise.resolve()),
+    reloadConversations: () => (selectedChar ? loadConversations(selectedChar.id) : Promise.resolve()),
   };
 }

@@ -204,7 +204,10 @@ flashhead_compile_mode = "default"
 # "data" is the default. Leave this commented unless you need another location: once it is
 # set, `talking-head --mock` uses this directory too instead of a throwaway one.
 # data_dir = "data"
-store_vision_snapshots = false
+# Conversations are ephemeral by default (not saved to SQLite; extracted memories still work).
+# Set true here or toggle "Save chat" during a call to persist transcripts.
+# Webcam images, audio, and video are never saved to disk.
+save_conversations = false
 
 [auth]
 # "none" = local family profile switcher; "trusted_proxy" = read identity from Caddy + Authelia forward_auth headers.

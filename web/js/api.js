@@ -260,6 +260,35 @@ export function patchMemory(memoryId, payload) {
   });
 }
 
+export function deleteMemory(memoryId) {
+  return reqJson(`/api/memories/${encodeURIComponent(memoryId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchSavedSessions({ profileId = "family", characterId = "", limit = 50 } = {}) {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (profileId) qs.set("profile_id", profileId);
+  if (characterId) qs.set("character_id", characterId);
+  return reqJson(`/api/sessions?${qs.toString()}`);
+}
+
+export function deleteSavedSession(sessionId) {
+  return reqJson(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function deleteSavedSessions({ profileId = "family", characterId = "" } = {}) {
+  const qs = new URLSearchParams();
+  if (profileId) qs.set("profile_id", profileId);
+  if (characterId) qs.set("character_id", characterId);
+  const query = qs.toString();
+  return reqJson(`/api/sessions${query ? `?${query}` : ""}`, {
+    method: "DELETE",
+  });
+}
+
 export function dreamCharacterMemories(characterId, profileId = "family") {
   return reqJson(`/api/characters/${encodeURIComponent(characterId)}/dream`, {
     method: "POST",

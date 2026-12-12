@@ -90,6 +90,7 @@ def test_dream_endpoint_watermark_busy_deferred_and_trusted_proxy_isolation(
     data_dir = tmp_path / "data"
     cfg = AppConfig(
         orchestrator=OrchestratorConfig(auto_dream_on_close=False),
+        storage=StorageConfig(save_conversations=True),
         auth=AuthConfig(
             mode="trusted_proxy",
             trusted_proxy_ips=["testclient"],
@@ -638,40 +639,35 @@ def test_persona_switch_preserves_configured_default_tts_voice(tmp_path: Path) -
                     break
 
 
-def test_store_vision_snapshots_persists_webcam_snap_blob(tmp_path: Path) -> None:
+def test_webcam_snapshots_are_never_persisted_even_when_saving_conversations(tmp_path: Path) -> None:
     img = np.full((64, 64, 3), 140, dtype=np.uint8)
     ok, enc = cv2.imencode(".jpg", img)
     assert ok
     jpeg_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
 
-    for enabled, expected_blob in ((True, True), (False, False)):
-        sub_dir = tmp_path / f"snap_{enabled}"
-        cfg = AppConfig(
-            orchestrator=OrchestratorConfig(auto_dream_on_close=False),
-            storage=StorageConfig(data_dir=str(sub_dir), store_vision_snapshots=enabled),
-        ).with_mock_mode()
-        app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=sub_dir)
-        with TestClient(app) as client:
-            with client.websocket_connect("/ws/session") as ws:
-                assert ws.receive_json()["type"] == "session_ready"
-                ws.send_json({"type": "set_config", "vision_enabled": True, "vision_mode": "show_and_tell"})
-                ws.send_json({"type": "webcam_frame", "jpeg_b64": jpeg_b64})
-                ws.send_json({"type": "text_turn", "text": "What do you see?"})
-                while True:
-                    if ws.receive_json()["type"] == "turn_complete":
-                        break
+    sub_dir = tmp_path / "snap_never"
+    cfg = AppConfig(
+        orchestrator=OrchestratorConfig(auto_dream_on_close=False),
+        storage=StorageConfig.model_validate(
+            {"data_dir": str(sub_dir), "save_conversations": True, "store_vision_snapshots": True}
+        ),
+    ).with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=sub_dir)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/session") as ws:
+            assert ws.receive_json()["type"] == "session_ready"
+            ws.send_json({"type": "set_config", "vision_enabled": True, "vision_mode": "show_and_tell"})
+            ws.send_json({"type": "webcam_frame", "jpeg_b64": jpeg_b64})
+            ws.send_json({"type": "text_turn", "text": "What do you see?"})
+            while True:
+                if ws.receive_json()["type"] == "turn_complete":
+                    break
 
-        with sqlite3.connect(str(sub_dir / "talking_head.db")) as conn:
-            trow = conn.execute("SELECT vision_blob_sha256 FROM turns LIMIT 1").fetchone()
-            assert trow is not None
-            if expected_blob:
-                assert trow[0]
-                brow = conn.execute(
-                    "SELECT kind, mime_type FROM media_blobs WHERE sha256 = ?", (trow[0],)
-                ).fetchone()
-                assert brow == ("webcam_snap", "image/jpeg")
-            else:
-                assert trow[0] is None
+    with sqlite3.connect(str(sub_dir / "talking_head.db")) as conn:
+        trow = conn.execute("SELECT vision_blob_sha256 FROM turns LIMIT 1").fetchone()
+        assert trow is not None
+        assert trow[0] is None
+        assert conn.execute("SELECT COUNT(*) FROM media_blobs WHERE kind = 'webcam_snap'").fetchone()[0] == 0
 
 
 def test_dream_unparseable_reply_does_not_advance_cursor(tmp_path: Path) -> None:

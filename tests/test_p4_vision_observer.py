@@ -264,8 +264,10 @@ async def test_turn_manager_proactive_spoken_speaks_and_updates_history() -> Non
 
 
 def test_ws_set_config_vision_mode_persists_to_sqlite(tmp_path: Path) -> None:
+    from talking_head.config import StorageConfig
+
     app = create_orchestrator_app(
-        AppConfig().with_mock_mode(),
+        AppConfig(storage=StorageConfig(save_conversations=True)).with_mock_mode(),
         in_process_renderer=True,
         data_dir=tmp_path / "data",
     )

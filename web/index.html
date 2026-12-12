@@ -141,6 +141,12 @@
           <button class="btn btn-ghost" id="clear-btn" type="button" title="The character forgets this conversation and starts fresh. Memories saved in the Workshop are kept.">
             New conversation
           </button>
+          <button class="btn btn-ghost" id="save-chat-btn" type="button" aria-pressed="false" title="Conversations are not saved unless you turn this on. Memories still extract automatically; webcam media is never saved.">
+            Save chat: OFF
+          </button>
+          <button class="btn btn-ghost" id="learn-chat-btn" type="button" title="Save lasting facts from this conversation to the character's Memories right now, without saving the transcript">
+            Learn from chat
+          </button>
           <label class="btn btn-ghost file-btn" title="Use a different picture for this character during this call">
             Change picture
             <input type="file" id="portrait-input" accept="image/*" hidden />
@@ -605,6 +611,32 @@
             <span class="ws-status" id="ws-memory-status" role="status"></span>
           </div>
 
+          <div class="card" id="ws-conversations-card">
+            <details class="tune-drawer" id="ws-conversations-drawer">
+              <summary>
+                <span>Saved conversations</span>
+                <span class="muted drawer-summary" id="ws-conversations-summary">0 saved</span>
+              </summary>
+              <div class="drawer-body">
+                <div class="ws-conversations-head">
+                  <p class="ws-hint">
+                    Conversations are not saved by default — only memories are kept, and webcam media is never stored.
+                    Turn on <strong>Save chat</strong> during a call to keep a transcript here.
+                  </p>
+                  <button
+                    class="btn btn-danger btn-sm hidden"
+                    id="ws-conversations-delete-all-btn"
+                    type="button"
+                  >
+                    Delete all
+                  </button>
+                </div>
+                <div class="conversations-list" id="ws-conversations-list"></div>
+                <span class="ws-status" id="ws-conversations-status" role="status"></span>
+              </div>
+            </details>
+          </div>
+
           <div class="card" id="ws-history-card">
             <details class="tune-drawer">
               <summary>
@@ -712,6 +744,10 @@
             <label class="toggle" title="Applies the clueless, gullible comedy AI modifier + disables thinking/DoLa">
               <input type="checkbox" id="dumb-mode-toggle" />
               <span>Dumb AI Mode</span>
+            </label>
+            <label class="toggle" title="Save this conversation's transcript to SQLite (off by default; memories still extract, webcam media is never saved)">
+              <input type="checkbox" id="save-conversations-toggle" />
+              <span>Save Chat</span>
             </label>
             <label class="toggle" id="mood-steering-field" title="Lets CustomVoice speakers pick a per-reply vocal mood (laughing, excited, whispered, etc.)">
               <input type="checkbox" id="mood-steering-toggle" />
@@ -846,11 +882,11 @@
           <details class="tune-drawer" id="drawer-telemetry">
             <summary>
               <span>SQLite Turn History</span>
-              <span class="mono muted drawer-summary">persisted</span>
+              <span class="mono muted drawer-summary">saved only</span>
             </summary>
             <div class="drawer-body">
               <div class="telemetry-toolbar">
-                <input type="text" id="telemetry-search" placeholder="Search turns (FTS5)..." autocomplete="off" />
+                <input type="text" id="telemetry-search" placeholder="Search saved turns (FTS5)..." autocomplete="off" />
                 <select id="telemetry-trigger-filter" aria-label="Filter by trigger kind">
                   <option value="">All Triggers</option>
                   <option value="voice">voice</option>
@@ -860,6 +896,7 @@
                   <option value="banter">banter</option>
                 </select>
                 <span class="mono muted" id="telemetry-summary">--</span>
+                <button type="button" class="btn btn-danger btn-xs" id="telemetry-delete-all-btn" title="Permanently delete all saved conversations for the active caller profile">Delete all</button>
               </div>
               <div class="telemetry-table-wrap">
                 <table class="telemetry-table">
@@ -873,6 +910,7 @@
                       <th>1st Frame</th>
                       <th>KV</th>
                       <th>Status</th>
+                      <th aria-label="Delete conversation"></th>
                     </tr>
                   </thead>
                   <tbody id="telemetry-history-body"></tbody>
@@ -1015,6 +1053,18 @@
             <p class="ws-hint">Populating personality, appearance, voice, delivery, and starter hooks.</p>
           </div>
         </div>
+      </div>
+    </dialog>
+
+    <!-- Native modal confirmation dialog for destructive actions -->
+    <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-dialog-title">
+      <div class="confirm-dialog-body">
+        <h1 id="confirm-dialog-title">Confirm</h1>
+        <p id="confirm-dialog-message" class="ws-hint"></p>
+        <form method="dialog" class="confirm-dialog-actions">
+          <button type="submit" value="cancel" class="btn btn-ghost btn-sm" id="confirm-dialog-cancel" autofocus>Cancel</button>
+          <button type="submit" value="confirm" class="btn btn-danger btn-sm" id="confirm-dialog-ok">Delete</button>
+        </form>
       </div>
     </dialog>
 

@@ -1,12 +1,22 @@
 import {
+  deleteSavedSession,
+  deleteSavedSessions,
   fetchModelsCatalog,
   fetchSystemPresets,
   fetchTelemetryTurns,
   reloadSystemPresets,
   triggerTune,
 } from "./api.js";
+import { confirmAction } from "./confirm_dialog.js";
 
-export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisionMode }) {
+export function createXrayController({
+  els,
+  sendJson,
+  onToggleWebcam,
+  onSetVisionMode,
+  getProfileId,
+  onConversationsChanged,
+}) {
   let llmModelsCatalog = [];
   let ttsModelsCatalog = [];
   let currentConfig = {};
@@ -599,6 +609,19 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
       els.dumbModeBtn.classList.toggle("active", isDumb);
       els.dumbModeBtn.classList.toggle("btn-ghost", !isDumb);
     }
+    if (msg.save_conversations != null) {
+      const saveOn = !!msg.save_conversations;
+      if (els.saveConversationsToggle) {
+        els.saveConversationsToggle.checked = saveOn;
+      }
+      if (els.saveChatBtn) {
+        els.saveChatBtn.textContent = saveOn ? "Save chat: ON" : "Save chat: OFF";
+        els.saveChatBtn.setAttribute("aria-pressed", saveOn ? "true" : "false");
+        els.saveChatBtn.classList.toggle("btn-primary", saveOn);
+        els.saveChatBtn.classList.toggle("active", saveOn);
+        els.saveChatBtn.classList.toggle("btn-ghost", !saveOn);
+      }
+    }
     if (msg.tts_instruct !== undefined) {
       setInputValueSafe(els.ttsInstructInput, msg.tts_instruct, useForce);
     } else if (msg.persona && msg.persona.tts_instruct !== undefined) {
@@ -727,6 +750,9 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
         els.telemetrySummary.textContent = `${s.count || 0} turns · ${ttft} · ${kvPct}`;
       }
       els.telemetryHistoryBody.innerHTML = "";
+      if (els.telemetryDeleteAllBtn) {
+        els.telemetryDeleteAllBtn.disabled = rows.length === 0 && !q && !triggerKind;
+      }
       rows.forEach((r) => {
         const tr = document.createElement("tr");
         const cells = [
@@ -745,6 +771,33 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
           td.textContent = val == null ? "--" : String(val);
           tr.appendChild(td);
         });
+        const actTd = document.createElement("td");
+        if (r.session_id) {
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn btn-ghost btn-xs telemetry-del-btn";
+          delBtn.textContent = "×";
+          delBtn.title = "Permanently delete this saved conversation";
+          delBtn.setAttribute("aria-label", `Delete conversation ${r.session_id}`);
+          delBtn.addEventListener("click", async () => {
+            const ok = await confirmAction({
+              title: "Delete this conversation?",
+              message: "All saved turns and timings in this conversation will be permanently erased. Saved memories are kept.",
+              confirmLabel: "Delete",
+            });
+            if (!ok) return;
+            try {
+              await deleteSavedSession(r.session_id);
+              logEvent(`Deleted saved conversation ${r.session_id}`);
+              await refreshTelemetryHistory();
+              onConversationsChanged?.();
+            } catch (err) {
+              logEvent(`Delete conversation failed: ${err.message}`);
+            }
+          });
+          actTd.appendChild(delBtn);
+        }
+        tr.appendChild(actTd);
         els.telemetryHistoryBody.appendChild(tr);
       });
     } catch (_) {}
@@ -945,6 +998,11 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
         sendJson({ type: "set_config", dumb_mode: els.dumbModeToggle.checked });
       });
     }
+    if (els.saveConversationsToggle) {
+      els.saveConversationsToggle.addEventListener("change", () => {
+        sendJson({ type: "set_config", save_conversations: els.saveConversationsToggle.checked });
+      });
+    }
     if (els.moodSteeringToggle) {
       els.moodSteeringToggle.addEventListener("change", () => {
         sendJson({ type: "set_config", dynamic_emotion_instruct: els.moodSteeringToggle.checked });
@@ -1005,6 +1063,27 @@ export function createXrayController({ els, sendJson, onToggleWebcam, onSetVisio
     if (els.telemetryTriggerFilter) {
       els.telemetryTriggerFilter.addEventListener("change", () => {
         refreshTelemetryHistory();
+      });
+    }
+    if (els.telemetryDeleteAllBtn) {
+      els.telemetryDeleteAllBtn.addEventListener("click", async () => {
+        const profileId = typeof getProfileId === "function" ? getProfileId() : "family";
+        const ok = await confirmAction({
+          title: "Delete all saved conversations?",
+          message: "All saved conversations and turn history for this caller profile will be permanently erased from SQLite. Characters and memories are kept.",
+          confirmLabel: "Delete all",
+        });
+        if (!ok) return;
+        try {
+          const res = await deleteSavedSessions({ profileId });
+          logEvent(
+            `Deleted ${res.deleted_sessions || 0} saved conversations (${res.deleted_turns || 0} turns)`
+          );
+          await refreshTelemetryHistory();
+          onConversationsChanged?.();
+        } catch (err) {
+          logEvent(`Delete saved conversations failed: ${err.message}`);
+        }
       });
     }
 

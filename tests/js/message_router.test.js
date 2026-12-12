@@ -108,6 +108,7 @@ function makeHarness() {
 
   const callCtrl = {
     historyClears: 0,
+    clearReasons: [],
     castStrips: [],
     renderCastStrip(chars, slug) {
       this.castStrips.push({ chars, slug });
@@ -128,8 +129,9 @@ function makeHarness() {
     onMicLevel() {},
     pushWebcamFrame() {},
     onRoomCalibrated() {},
-    onHistoryCleared() {
+    onHistoryCleared(reason = "") {
       this.historyClears += 1;
+      this.clearReasons.push(reason);
     },
   };
 
@@ -237,6 +239,12 @@ describe("web/js/message_router.js", () => {
     expect(h.welcomes).toEqual([
       { persona: { id: "dirk", name: "Dirk" }, opts: { hasHistory: false } },
     ]);
+
+    // Deleted live conversation: forwards reason and renders welcome
+    h.route({ type: "history_cleared", reason: "conversation_deleted" });
+    expect(h.callCtrl.historyClears).toBe(3);
+    expect(h.callCtrl.clearReasons).toEqual(["character_switch", "user", "conversation_deleted"]);
+    expect(h.welcomes.length).toBe(2);
   });
 
   test("banter suppresses overwriting stored active_character during guest config_updated", () => {

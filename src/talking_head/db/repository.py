@@ -1173,6 +1173,18 @@ class Repository:
             row = conn.execute("SELECT * FROM character_memories WHERE id = ?", (memory_id,)).fetchone()
         return dict(row) if row is not None else None
 
+    def delete_memory(self, memory_id: str, *, profile_id: str | None = None) -> bool:
+        """Permanently delete a memory (cascades `memory_embeddings` and `memories_fts`)."""
+        with self._db.write_tx() as conn:
+            if profile_id is not None:
+                cur = conn.execute(
+                    "DELETE FROM character_memories WHERE id = ? AND profile_id = ?",
+                    (memory_id, profile_id),
+                )
+            else:
+                cur = conn.execute("DELETE FROM character_memories WHERE id = ?", (memory_id,))
+        return int(cur.rowcount or 0) > 0
+
     def supersede_memory(
         self, old_memory_id: str, new_memory_id: str
     ) -> dict[str, Any] | None:
@@ -1564,6 +1576,173 @@ class Repository:
         params = [v for _, v in updates] + [session_id]
         with self._db.write_tx() as conn:
             conn.execute(f"UPDATE sessions SET {set_clause} WHERE id = ?", params)
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._db.read_conn() as conn:
+            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_sessions(
+        self,
+        *,
+        profile_id: str | None = None,
+        character_id: str | None = None,
+        include_empty: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List saved conversations newest-first with turn counts and first-message snippet."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if profile_id is not None:
+            clauses.append("s.profile_id = ?")
+            params.append(profile_id)
+        if character_id is not None:
+            char = self.get_character(character_id)
+            resolved_cid = str(char["id"]) if char is not None else str(character_id)
+            clauses.append("s.character_id = ?")
+            params.append(resolved_cid)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        having = "" if include_empty else "HAVING COUNT(t.id) > 0"
+        sql = f"""
+            SELECT s.id,
+                   s.profile_id,
+                   s.character_id,
+                   c.display_name AS character_name,
+                   c.slug AS character_slug,
+                   s.started_at,
+                   s.ended_at,
+                   COUNT(t.id) AS turn_count,
+                   MAX(t.created_at) AS last_turn_at,
+                   COALESCE(
+                       (
+                           SELECT CASE
+                               WHEN trim(t2.user_text) != '' THEN t2.user_text
+                               ELSE t2.assistant_text
+                           END
+                           FROM turns t2
+                           WHERE t2.session_id = s.id
+                             AND (trim(t2.user_text) != '' OR trim(t2.assistant_text) != '')
+                           ORDER BY t2.seq_num ASC, t2.rowid ASC
+                           LIMIT 1
+                       ),
+                       ''
+                   ) AS preview_text
+            FROM sessions s
+            LEFT JOIN characters c ON c.id = s.character_id
+            LEFT JOIN turns t ON t.session_id = s.id
+            {where}
+            GROUP BY s.id
+            {having}
+            ORDER BY COALESCE(MAX(t.created_at), s.started_at) DESC
+            LIMIT ?
+        """
+        capped = max(1, min(200, int(limit)))
+        with self._db.read_conn() as conn:
+            rows = conn.execute(sql, (*params, capped)).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            preview = " ".join(str(item.get("preview_text") or "").split())
+            item["preview_text"] = (preview[:117] + "...") if len(preview) > 120 else preview
+            out.append(item)
+        return out
+
+    def delete_sessions(
+        self,
+        *,
+        session_ids: list[str] | None = None,
+        profile_id: str | None = None,
+        character_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Permanently delete matching conversations (cascades turns, turn_metrics, turns_fts).
+
+        Requires at least one scope filter (`session_ids`, `profile_id`, or `character_id`) so
+        an accidental unfiltered call can never wipe the entire table. Also removes any
+        now-unreferenced `webcam_snap` blobs from `media_blobs` and returns their relative paths
+        so callers can unlink them from disk immediately.
+        """
+        if session_ids is None and profile_id is None and character_id is None:
+            raise ValueError("delete_sessions requires session_ids, profile_id, or character_id")
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_ids is not None:
+            clean_ids = [str(sid).strip() for sid in session_ids if str(sid).strip()]
+            if not clean_ids:
+                return {
+                    "deleted_sessions": 0,
+                    "deleted_turns": 0,
+                    "deleted_session_ids": [],
+                    "purged_blob_paths": [],
+                }
+            placeholders = ", ".join("?" for _ in clean_ids)
+            clauses.append(f"id IN ({placeholders})")
+            params.extend(clean_ids)
+        if profile_id is not None:
+            clauses.append("profile_id = ?")
+            params.append(profile_id)
+        if character_id is not None:
+            char = self.get_character(character_id)
+            resolved_cid = str(char["id"]) if char is not None else str(character_id)
+            clauses.append("character_id = ?")
+            params.append(resolved_cid)
+
+        where = " AND ".join(clauses)
+        purged_paths: list[str] = []
+        with self._db.write_tx() as conn:
+            target_rows = conn.execute(
+                f"SELECT id FROM sessions WHERE {where}",
+                params,
+            ).fetchall()
+            target_ids = [str(r["id"]) for r in target_rows]
+            if not target_ids:
+                return {
+                    "deleted_sessions": 0,
+                    "deleted_turns": 0,
+                    "deleted_session_ids": [],
+                    "purged_blob_paths": [],
+                }
+            ph = ", ".join("?" for _ in target_ids)
+            turn_count = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM turns WHERE session_id IN ({ph})",
+                    target_ids,
+                ).fetchone()[0]
+            )
+            snap_shas = [
+                str(r["vision_blob_sha256"])
+                for r in conn.execute(
+                    f"SELECT DISTINCT vision_blob_sha256 FROM turns "
+                    f"WHERE session_id IN ({ph}) AND vision_blob_sha256 IS NOT NULL",
+                    target_ids,
+                ).fetchall()
+            ]
+            conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", target_ids)
+
+            for sha in snap_shas:
+                still_used = conn.execute(
+                    "SELECT 1 FROM turns WHERE vision_blob_sha256 = ? LIMIT 1",
+                    (sha,),
+                ).fetchone()
+                if still_used is not None:
+                    continue
+                blob_row = conn.execute(
+                    "SELECT rel_path FROM media_blobs WHERE sha256 = ? AND kind = 'webcam_snap'",
+                    (sha,),
+                ).fetchone()
+                if blob_row is not None:
+                    conn.execute(
+                        "DELETE FROM media_blobs WHERE sha256 = ? AND kind = 'webcam_snap'",
+                        (sha,),
+                    )
+                    purged_paths.append(str(blob_row["rel_path"]))
+
+        return {
+            "deleted_sessions": len(target_ids),
+            "deleted_turns": turn_count,
+            "deleted_session_ids": target_ids,
+            "purged_blob_paths": purged_paths,
+        }
 
     def record_turn(
         self,

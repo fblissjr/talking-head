@@ -2315,7 +2315,6 @@ class TurnManager:
                             "thinking_text": full_thinking,
                             "status": final_status,
                             "abort_reason": self._abort_reason,
-                            "vision_b64": image_b64 or (video_frames_b64[-1] if video_frames_b64 else None),
                             "vocal_cues": dict(vocal_cues),
                             "metrics": metrics,
                         }

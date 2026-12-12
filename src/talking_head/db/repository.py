@@ -743,7 +743,9 @@ class Repository:
                 ),
             )
 
-            # Copy prior poses forward (skipping 'default' when portrait was cleared)
+            # Copy prior poses forward (skipping 'default' when portrait was cleared).
+            # 'full_frame' is the uncut picture behind the portrait, so it goes when the
+            # portrait changes; a caller that still has the same picture sends it again.
             if cur_ver.get("id"):
                 prior_poses = conn.execute(
                     "SELECT pose_key, blob_sha256, crop_json, sort_order FROM character_poses WHERE version_id = ?",
@@ -751,6 +753,8 @@ class Repository:
                 ).fetchall()
                 for pr in prior_poses:
                     if not next_portrait and pr["pose_key"] == "default":
+                        continue
+                    if pr["pose_key"] == "full_frame" and next_portrait != cur_ver.get("primary_portrait_sha256"):
                         continue
                     conn.execute(
                         "INSERT INTO character_poses(version_id, pose_key, blob_sha256, crop_json, sort_order) "

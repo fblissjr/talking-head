@@ -495,3 +495,31 @@ def test_loopback_xff_refused_and_uvicorn_proxy_headers_disabled(
     assert len(uv_calls) == 1
     assert uv_calls[0].get("proxy_headers") is False
     assert uv_calls[0].get("host") == "127.0.0.1"
+
+
+def test_a_replaced_portrait_does_not_keep_the_old_full_frame(tmp_path: Path) -> None:
+    """The full frame is what a re-framing cuts from, so it must belong to the current portrait."""
+    db = Database(tmp_path / "th.db")
+    db.migrate()
+    blobs = BlobStore(tmp_path, db)
+    repo = Repository(db, blobs)
+    repo.ensure_default_profile()
+
+    old, new, full = (
+        blobs.put_bytes(_PNG_1X1 + tag, kind="portrait", mime_type="image/png", ext="png")
+        for tag in (b"old", b"new", b"full")
+    )
+    char = repo.create_character(name="Framed", system_prompt="Hi.", primary_portrait_sha256=old)
+    repo.upsert_character_pose(char["active_version_id"], "full_frame", full, sort_order=1)
+
+    def pose_keys(c: dict) -> set[str]:
+        return {p["pose_key"] for p in repo.get_character(c["id"])["poses"]}
+
+    same = repo.patch_character(char["id"], row_version=char["row_version"], updates={"tagline": "x"})
+    assert pose_keys(same) == {"default", "full_frame"}
+
+    changed = repo.patch_character(
+        char["id"], row_version=same["row_version"], updates={"primary_portrait_sha256": new}
+    )
+    assert pose_keys(changed) == {"default"}
+    db.close()

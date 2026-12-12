@@ -1,0 +1,913 @@
+{
+ "date": "2026-12-12",
+ "code_commit": "22042e9",
+ "what": "Per-frame cost of candidate live camera-perception models next to today's EmbeddingGemma 2 probe path, on webcam-sized frames. Timing and face counts only: no labeled frames exist, so nothing here measures cue accuracy.",
+ "how": {
+  "scripts": "internal/perception_bench/ (gitignored): frames.py builds the test frames, bench.py runs one model per process (yunet | landmarker_cpu | landmarker_cuda | embedgemma_cuda), followup.py runs the CPU follow-up checks. Run from the repo root with .venv/bin/python -I.",
+  "landmarker_source": "ComfyUI core's pure-PyTorch port of MediaPipe face_landmarker_v2_with_blendshapes (comfy_extras/mediapipe/face_landmarker.py, GPL-3), loaded at runtime from the ComfyUI install; weights are the face_landmarker.* tensors in $MODEL_STORE/facebook_sam-3d-body-dinov3/sam_3d_body_dinov3.safetensors. Nothing from the port is vendored into this repo.",
+  "frames": "Built from the stored portraits in data/blobs that still have files (four of five; blobs/8d/8d6e08fe...png is missing on disk): each fitted onto a 384x288 grey canvas (VisionConfig.classifier_max_edge), JPEG q80. Plus two_0 (two portraits squeezed side by side: aspect-distorted, do not read blendshapes from it), none_0 (synthetic empty frame). Portraits: one_0 = cartoon turtle, one_1 and one_2 = photos of a person, one_3 = costume puppet.",
+  "gpu_state": "RTX 4090 otherwise idle (ComfyUI process up with no models loaded). Nothing measured contention with FlashHead, VAD, Smart Turn or the event loop.",
+  "timing": "p50/p90 over 30 reps after 5 warmup reps, synchronized on CUDA."
+ },
+ "yunet_cpu_all_threads": {
+  "cv2": "5.1.0",
+  "threads": 32,
+  "per_frame": {
+   "none_0.jpg": {
+    "faces": 0,
+    "p50_ms": 1.09,
+    "p90_ms": 1.2
+   },
+   "one_0.jpg": {
+    "faces": 0,
+    "p50_ms": 0.95,
+    "p90_ms": 0.97
+   },
+   "one_1.jpg": {
+    "faces": 1,
+    "p50_ms": 0.99,
+    "p90_ms": 1.02
+   },
+   "one_2.jpg": {
+    "faces": 1,
+    "p50_ms": 0.99,
+    "p90_ms": 1.02
+   },
+   "one_3.jpg": {
+    "faces": 0,
+    "p50_ms": 0.99,
+    "p90_ms": 1.01
+   },
+   "two_0.jpg": {
+    "faces": 1,
+    "p50_ms": 0.98,
+    "p90_ms": 1.01
+   }
+  },
+  "which": "yunet"
+ },
+ "embeddinggemma2_local_cuda": {
+  "torch": "2.17.0.dev20261207+cu135",
+  "per_frame": {
+   "none_0.jpg": {
+    "p50_ms": 31.99,
+    "p90_ms": 32.55
+   },
+   "one_0.jpg": {
+    "p50_ms": 31.94,
+    "p90_ms": 32.07
+   },
+   "one_1.jpg": {
+    "p50_ms": 32.05,
+    "p90_ms": 32.7
+   },
+   "one_2.jpg": {
+    "p50_ms": 31.98,
+    "p90_ms": 32.11
+   },
+   "one_3.jpg": {
+    "p50_ms": 32.11,
+    "p90_ms": 32.56
+   },
+   "two_0.jpg": {
+    "p50_ms": 32.04,
+    "p90_ms": 32.3
+   },
+   "_two_frame_motion": {
+    "p50_ms": 31.34,
+    "p90_ms": 32.78
+   }
+  },
+  "peak_alloc_mib_after_load": 906.6,
+  "allocated_mib": 836.9,
+  "which": "embedgemma_cuda"
+ },
+ "landmarker_cpu_all_threads": {
+  "torch": "2.17.0.dev20261207+cu135",
+  "device": "cpu",
+  "threads": 16,
+  "per_variant": {
+   "short": {
+    "none_0.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 4.01,
+     "p90_ms": 4.28
+    },
+    "one_0.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 4.03,
+     "p90_ms": 4.32
+    },
+    "one_1.jpg": {
+     "faces": 1,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.001,
+       "mouthSmileRight": 0.001,
+       "eyeWideLeft": 0.036,
+       "eyeWideRight": 0.048,
+       "jawOpen": 0.454,
+       "browInnerUp": 0.001,
+       "browDownLeft": 0.259,
+       "browDownRight": 0.249,
+       "eyeLookOutLeft": 0.05,
+       "eyeLookInLeft": 0.085,
+       "eyeLookUpLeft": 0.146,
+       "eyeLookDownLeft": 0.049,
+       "eyeBlinkLeft": 0.018,
+       "eyeBlinkRight": 0.008
+      }
+     ],
+     "p50_ms": 11.58,
+     "p90_ms": 12.0
+    },
+    "one_2.jpg": {
+     "faces": 1,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.007,
+       "mouthSmileRight": 0.008,
+       "eyeWideLeft": 0.05,
+       "eyeWideRight": 0.056,
+       "jawOpen": 0.415,
+       "browInnerUp": 0.001,
+       "browDownLeft": 0.251,
+       "browDownRight": 0.255,
+       "eyeLookOutLeft": 0.073,
+       "eyeLookInLeft": 0.052,
+       "eyeLookUpLeft": 0.158,
+       "eyeLookDownLeft": 0.047,
+       "eyeBlinkLeft": 0.014,
+       "eyeBlinkRight": 0.007
+      }
+     ],
+     "p50_ms": 11.71,
+     "p90_ms": 12.55
+    },
+    "one_3.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 2.28,
+     "p90_ms": 2.31
+    },
+    "two_0.jpg": {
+     "faces": 2,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.0,
+       "mouthSmileRight": 0.0,
+       "eyeWideLeft": 0.073,
+       "eyeWideRight": 0.05,
+       "jawOpen": 0.575,
+       "browInnerUp": 0.208,
+       "browDownLeft": 0.021,
+       "browDownRight": 0.055,
+       "eyeLookOutLeft": 0.068,
+       "eyeLookInLeft": 0.059,
+       "eyeLookUpLeft": 0.653,
+       "eyeLookDownLeft": 0.004,
+       "eyeBlinkLeft": 0.008,
+       "eyeBlinkRight": 0.009
+      },
+      {
+       "mouthSmileLeft": 0.376,
+       "mouthSmileRight": 0.262,
+       "eyeWideLeft": 0.0,
+       "eyeWideRight": 0.001,
+       "jawOpen": 0.092,
+       "browInnerUp": 0.005,
+       "browDownLeft": 0.242,
+       "browDownRight": 0.903,
+       "eyeLookOutLeft": 0.001,
+       "eyeLookInLeft": 0.723,
+       "eyeLookUpLeft": 0.986,
+       "eyeLookDownLeft": 0.0,
+       "eyeBlinkLeft": 0.7,
+       "eyeBlinkRight": 0.947
+      }
+     ],
+     "p50_ms": 8.95,
+     "p90_ms": 9.31
+    }
+   },
+   "full": {
+    "none_0.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 5.62,
+     "p90_ms": 5.77
+    },
+    "one_0.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 5.41,
+     "p90_ms": 5.62
+    },
+    "one_1.jpg": {
+     "faces": 1,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.01,
+       "mouthSmileRight": 0.008,
+       "eyeWideLeft": 0.032,
+       "eyeWideRight": 0.017,
+       "jawOpen": 0.434,
+       "browInnerUp": 0.001,
+       "browDownLeft": 0.34,
+       "browDownRight": 0.366,
+       "eyeLookOutLeft": 0.194,
+       "eyeLookInLeft": 0.015,
+       "eyeLookUpLeft": 0.152,
+       "eyeLookDownLeft": 0.05,
+       "eyeBlinkLeft": 0.024,
+       "eyeBlinkRight": 0.022
+      }
+     ],
+     "p50_ms": 8.86,
+     "p90_ms": 8.94
+    },
+    "one_2.jpg": {
+     "faces": 1,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.006,
+       "mouthSmileRight": 0.006,
+       "eyeWideLeft": 0.043,
+       "eyeWideRight": 0.023,
+       "jawOpen": 0.466,
+       "browInnerUp": 0.002,
+       "browDownLeft": 0.242,
+       "browDownRight": 0.266,
+       "eyeLookOutLeft": 0.179,
+       "eyeLookInLeft": 0.016,
+       "eyeLookUpLeft": 0.155,
+       "eyeLookDownLeft": 0.048,
+       "eyeBlinkLeft": 0.017,
+       "eyeBlinkRight": 0.016
+      }
+     ],
+     "p50_ms": 8.83,
+     "p90_ms": 8.97
+    },
+    "one_3.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 5.39,
+     "p90_ms": 5.45
+    },
+    "two_0.jpg": {
+     "faces": 1,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.0,
+       "mouthSmileRight": 0.0,
+       "eyeWideLeft": 0.154,
+       "eyeWideRight": 0.023,
+       "jawOpen": 0.77,
+       "browInnerUp": 0.119,
+       "browDownLeft": 0.01,
+       "browDownRight": 0.091,
+       "eyeLookOutLeft": 0.024,
+       "eyeLookInLeft": 0.219,
+       "eyeLookUpLeft": 0.614,
+       "eyeLookDownLeft": 0.005,
+       "eyeBlinkLeft": 0.004,
+       "eyeBlinkRight": 0.018
+      }
+     ],
+     "p50_ms": 8.89,
+     "p90_ms": 9.04
+    }
+   }
+  },
+  "which": "landmarker_cpu"
+ },
+ "landmarker_cuda": {
+  "torch": "2.17.0.dev20261207+cu135",
+  "device": "cuda",
+  "threads": 16,
+  "per_variant": {
+   "short": {
+    "none_0.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 2.98,
+     "p90_ms": 3.0
+    },
+    "one_0.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 2.98,
+     "p90_ms": 2.98
+    },
+    "one_1.jpg": {
+     "faces": 1,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.001,
+       "mouthSmileRight": 0.001,
+       "eyeWideLeft": 0.036,
+       "eyeWideRight": 0.048,
+       "jawOpen": 0.454,
+       "browInnerUp": 0.001,
+       "browDownLeft": 0.259,
+       "browDownRight": 0.249,
+       "eyeLookOutLeft": 0.051,
+       "eyeLookInLeft": 0.085,
+       "eyeLookUpLeft": 0.147,
+       "eyeLookDownLeft": 0.049,
+       "eyeBlinkLeft": 0.018,
+       "eyeBlinkRight": 0.008
+      }
+     ],
+     "p50_ms": 7.98,
+     "p90_ms": 8.03
+    },
+    "one_2.jpg": {
+     "faces": 1,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.007,
+       "mouthSmileRight": 0.008,
+       "eyeWideLeft": 0.05,
+       "eyeWideRight": 0.056,
+       "jawOpen": 0.415,
+       "browInnerUp": 0.001,
+       "browDownLeft": 0.25,
+       "browDownRight": 0.254,
+       "eyeLookOutLeft": 0.072,
+       "eyeLookInLeft": 0.052,
+       "eyeLookUpLeft": 0.158,
+       "eyeLookDownLeft": 0.047,
+       "eyeBlinkLeft": 0.014,
+       "eyeBlinkRight": 0.007
+      }
+     ],
+     "p50_ms": 7.98,
+     "p90_ms": 8.01
+    },
+    "one_3.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 3.01,
+     "p90_ms": 3.02
+    },
+    "two_0.jpg": {
+     "faces": 2,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.0,
+       "mouthSmileRight": 0.0,
+       "eyeWideLeft": 0.073,
+       "eyeWideRight": 0.05,
+       "jawOpen": 0.576,
+       "browInnerUp": 0.209,
+       "browDownLeft": 0.021,
+       "browDownRight": 0.054,
+       "eyeLookOutLeft": 0.068,
+       "eyeLookInLeft": 0.059,
+       "eyeLookUpLeft": 0.653,
+       "eyeLookDownLeft": 0.004,
+       "eyeBlinkLeft": 0.008,
+       "eyeBlinkRight": 0.009
+      },
+      {
+       "mouthSmileLeft": 0.356,
+       "mouthSmileRight": 0.246,
+       "eyeWideLeft": 0.0,
+       "eyeWideRight": 0.001,
+       "jawOpen": 0.086,
+       "browInnerUp": 0.005,
+       "browDownLeft": 0.249,
+       "browDownRight": 0.903,
+       "eyeLookOutLeft": 0.002,
+       "eyeLookInLeft": 0.712,
+       "eyeLookUpLeft": 0.986,
+       "eyeLookDownLeft": 0.0,
+       "eyeBlinkLeft": 0.693,
+       "eyeBlinkRight": 0.946
+      }
+     ],
+     "p50_ms": 8.48,
+     "p90_ms": 8.73
+    }
+   },
+   "full": {
+    "none_0.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 5.35,
+     "p90_ms": 5.38
+    },
+    "one_0.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 5.34,
+     "p90_ms": 5.36
+    },
+    "one_1.jpg": {
+     "faces": 1,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.01,
+       "mouthSmileRight": 0.008,
+       "eyeWideLeft": 0.032,
+       "eyeWideRight": 0.017,
+       "jawOpen": 0.434,
+       "browInnerUp": 0.001,
+       "browDownLeft": 0.34,
+       "browDownRight": 0.366,
+       "eyeLookOutLeft": 0.195,
+       "eyeLookInLeft": 0.014,
+       "eyeLookUpLeft": 0.152,
+       "eyeLookDownLeft": 0.05,
+       "eyeBlinkLeft": 0.024,
+       "eyeBlinkRight": 0.022
+      }
+     ],
+     "p50_ms": 3.69,
+     "p90_ms": 10.28
+    },
+    "one_2.jpg": {
+     "faces": 1,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.006,
+       "mouthSmileRight": 0.006,
+       "eyeWideLeft": 0.043,
+       "eyeWideRight": 0.023,
+       "jawOpen": 0.466,
+       "browInnerUp": 0.002,
+       "browDownLeft": 0.242,
+       "browDownRight": 0.267,
+       "eyeLookOutLeft": 0.178,
+       "eyeLookInLeft": 0.016,
+       "eyeLookUpLeft": 0.155,
+       "eyeLookDownLeft": 0.048,
+       "eyeBlinkLeft": 0.017,
+       "eyeBlinkRight": 0.015
+      }
+     ],
+     "p50_ms": 3.68,
+     "p90_ms": 3.72
+    },
+    "one_3.jpg": {
+     "faces": 0,
+     "blendshapes": [],
+     "p50_ms": 1.9,
+     "p90_ms": 1.93
+    },
+    "two_0.jpg": {
+     "faces": 1,
+     "blendshapes": [
+      {
+       "mouthSmileLeft": 0.0,
+       "mouthSmileRight": 0.0,
+       "eyeWideLeft": 0.154,
+       "eyeWideRight": 0.023,
+       "jawOpen": 0.77,
+       "browInnerUp": 0.118,
+       "browDownLeft": 0.01,
+       "browDownRight": 0.091,
+       "eyeLookOutLeft": 0.024,
+       "eyeLookInLeft": 0.219,
+       "eyeLookUpLeft": 0.614,
+       "eyeLookDownLeft": 0.005,
+       "eyeBlinkLeft": 0.004,
+       "eyeBlinkRight": 0.018
+      }
+     ],
+     "p50_ms": 3.69,
+     "p90_ms": 3.72
+    }
+   }
+  },
+  "peak_alloc_mib": 19.8,
+  "which": "landmarker_cuda"
+ },
+ "followup_cpu": {
+  "full_size": {
+   "turtle_cartoon": {
+    "size": [
+     360,
+     360
+    ],
+    "ingest_detect_primary_face": null,
+    "landmarker_short": [
+     {
+      "presence_logit": 1.61,
+      "det_score": 0.74,
+      "eyeLookUpLeft": 0.162,
+      "eyeLookUpRight": 0.021,
+      "eyeLookDownLeft": 0.098,
+      "eyeLookDownRight": 0.316,
+      "jawOpen": 0.001
+     }
+    ],
+    "landmarker_full": []
+   },
+   "user_photo_a": {
+    "size": [
+     768,
+     768
+    ],
+    "ingest_detect_primary_face": [
+     243,
+     159,
+     257,
+     369
+    ],
+    "landmarker_short": [
+     {
+      "presence_logit": 4.97,
+      "det_score": 0.83,
+      "eyeLookUpLeft": 0.163,
+      "eyeLookUpRight": 0.147,
+      "eyeLookDownLeft": 0.047,
+      "eyeLookDownRight": 0.057,
+      "jawOpen": 0.549
+     }
+    ],
+    "landmarker_full": [
+     {
+      "presence_logit": 5.58,
+      "det_score": 0.72,
+      "eyeLookUpLeft": 0.164,
+      "eyeLookUpRight": 0.147,
+      "eyeLookDownLeft": 0.045,
+      "eyeLookDownRight": 0.057,
+      "jawOpen": 0.458
+     }
+    ]
+   },
+   "user_photo_b": {
+    "size": [
+     1016,
+     1024
+    ],
+    "ingest_detect_primary_face": [
+     322,
+     206,
+     342,
+     499
+    ],
+    "landmarker_short": [
+     {
+      "presence_logit": 5.05,
+      "det_score": 0.86,
+      "eyeLookUpLeft": 0.18,
+      "eyeLookUpRight": 0.168,
+      "eyeLookDownLeft": 0.042,
+      "eyeLookDownRight": 0.05,
+      "jawOpen": 0.514
+     }
+    ],
+    "landmarker_full": [
+     {
+      "presence_logit": 5.29,
+      "det_score": 0.74,
+      "eyeLookUpLeft": 0.155,
+      "eyeLookUpRight": 0.146,
+      "eyeLookDownLeft": 0.047,
+      "eyeLookDownRight": 0.059,
+      "jawOpen": 0.433
+     }
+    ]
+   },
+   "puppet_costume": {
+    "size": [
+     930,
+     1024
+    ],
+    "ingest_detect_primary_face": null,
+    "landmarker_short": [],
+    "landmarker_full": []
+   }
+  },
+  "gaze_by_scale_user_photo_a": {
+   "edge_1024": {
+    "short": [
+     {
+      "presence_logit": 4.97,
+      "det_score": 0.83,
+      "eyeLookUpLeft": 0.163,
+      "eyeLookUpRight": 0.147,
+      "eyeLookDownLeft": 0.047,
+      "eyeLookDownRight": 0.057,
+      "jawOpen": 0.549
+     }
+    ],
+    "full": [
+     {
+      "presence_logit": 5.58,
+      "det_score": 0.72,
+      "eyeLookUpLeft": 0.164,
+      "eyeLookUpRight": 0.147,
+      "eyeLookDownLeft": 0.045,
+      "eyeLookDownRight": 0.057,
+      "jawOpen": 0.458
+     }
+    ]
+   },
+   "edge_768": {
+    "short": [
+     {
+      "presence_logit": 4.97,
+      "det_score": 0.83,
+      "eyeLookUpLeft": 0.165,
+      "eyeLookUpRight": 0.15,
+      "eyeLookDownLeft": 0.047,
+      "eyeLookDownRight": 0.056,
+      "jawOpen": 0.547
+     }
+    ],
+    "full": [
+     {
+      "presence_logit": 5.59,
+      "det_score": 0.74,
+      "eyeLookUpLeft": 0.176,
+      "eyeLookUpRight": 0.161,
+      "eyeLookDownLeft": 0.041,
+      "eyeLookDownRight": 0.051,
+      "jawOpen": 0.447
+     }
+    ]
+   },
+   "edge_512": {
+    "short": [
+     {
+      "presence_logit": 4.9,
+      "det_score": 0.84,
+      "eyeLookUpLeft": 0.174,
+      "eyeLookUpRight": 0.153,
+      "eyeLookDownLeft": 0.042,
+      "eyeLookDownRight": 0.052,
+      "jawOpen": 0.527
+     }
+    ],
+    "full": [
+     {
+      "presence_logit": 5.53,
+      "det_score": 0.75,
+      "eyeLookUpLeft": 0.163,
+      "eyeLookUpRight": 0.146,
+      "eyeLookDownLeft": 0.046,
+      "eyeLookDownRight": 0.057,
+      "jawOpen": 0.448
+     }
+    ]
+   },
+   "edge_384": {
+    "short": [
+     {
+      "presence_logit": 4.73,
+      "det_score": 0.84,
+      "eyeLookUpLeft": 0.163,
+      "eyeLookUpRight": 0.146,
+      "eyeLookDownLeft": 0.046,
+      "eyeLookDownRight": 0.057,
+      "jawOpen": 0.542
+     }
+    ],
+    "full": [
+     {
+      "presence_logit": 5.52,
+      "det_score": 0.77,
+      "eyeLookUpLeft": 0.156,
+      "eyeLookUpRight": 0.144,
+      "eyeLookDownLeft": 0.048,
+      "eyeLookDownRight": 0.058,
+      "jawOpen": 0.47
+     }
+    ]
+   },
+   "edge_256": {
+    "short": [
+     {
+      "presence_logit": 4.66,
+      "det_score": 0.85,
+      "eyeLookUpLeft": 0.151,
+      "eyeLookUpRight": 0.139,
+      "eyeLookDownLeft": 0.049,
+      "eyeLookDownRight": 0.058,
+      "jawOpen": 0.545
+     }
+    ],
+    "full": [
+     {
+      "presence_logit": 5.62,
+      "det_score": 0.78,
+      "eyeLookUpLeft": 0.156,
+      "eyeLookUpRight": 0.143,
+      "eyeLookDownLeft": 0.046,
+      "eyeLookDownRight": 0.057,
+      "jawOpen": 0.471
+     }
+    ]
+   },
+   "canvas_384x288": {
+    "short": [
+     {
+      "presence_logit": 4.74,
+      "det_score": 0.92,
+      "eyeLookUpLeft": 0.159,
+      "eyeLookUpRight": 0.153,
+      "eyeLookDownLeft": 0.046,
+      "eyeLookDownRight": 0.054,
+      "jawOpen": 0.485
+     }
+    ],
+    "full": [
+     {
+      "presence_logit": 5.46,
+      "det_score": 0.92,
+      "eyeLookUpLeft": 0.15,
+      "eyeLookUpRight": 0.134,
+      "eyeLookDownLeft": 0.05,
+      "eyeLookDownRight": 0.063,
+      "jawOpen": 0.481
+     }
+    ]
+   }
+  },
+  "two_real_faces": {
+   "384x288": {
+    "yunet_faces": 2,
+    "landmarker_short": [
+     {
+      "presence_logit": 4.84,
+      "det_score": 0.91,
+      "eyeLookUpLeft": 0.166,
+      "eyeLookUpRight": 0.155,
+      "eyeLookDownLeft": 0.043,
+      "eyeLookDownRight": 0.051,
+      "jawOpen": 0.527
+     },
+     {
+      "presence_logit": 4.62,
+      "det_score": 0.9,
+      "eyeLookUpLeft": 0.162,
+      "eyeLookUpRight": 0.152,
+      "eyeLookDownLeft": 0.042,
+      "eyeLookDownRight": 0.051,
+      "jawOpen": 0.529
+     }
+    ],
+    "landmarker_full": [
+     {
+      "presence_logit": 5.39,
+      "det_score": 0.96,
+      "eyeLookUpLeft": 0.155,
+      "eyeLookUpRight": 0.14,
+      "eyeLookDownLeft": 0.048,
+      "eyeLookDownRight": 0.06,
+      "jawOpen": 0.49
+     },
+     {
+      "presence_logit": 5.29,
+      "det_score": 0.96,
+      "eyeLookUpLeft": 0.134,
+      "eyeLookUpRight": 0.12,
+      "eyeLookDownLeft": 0.056,
+      "eyeLookDownRight": 0.07,
+      "jawOpen": 0.464
+     }
+    ]
+   },
+   "768x576": {
+    "yunet_faces": 2,
+    "landmarker_short": [
+     {
+      "presence_logit": 4.8,
+      "det_score": 0.91,
+      "eyeLookUpLeft": 0.172,
+      "eyeLookUpRight": 0.157,
+      "eyeLookDownLeft": 0.043,
+      "eyeLookDownRight": 0.053,
+      "jawOpen": 0.537
+     },
+     {
+      "presence_logit": 4.91,
+      "det_score": 0.9,
+      "eyeLookUpLeft": 0.173,
+      "eyeLookUpRight": 0.155,
+      "eyeLookDownLeft": 0.043,
+      "eyeLookDownRight": 0.053,
+      "jawOpen": 0.527
+     }
+    ],
+    "landmarker_full": [
+     {
+      "presence_logit": 5.58,
+      "det_score": 0.95,
+      "eyeLookUpLeft": 0.166,
+      "eyeLookUpRight": 0.149,
+      "eyeLookDownLeft": 0.044,
+      "eyeLookDownRight": 0.056,
+      "jawOpen": 0.48
+     },
+     {
+      "presence_logit": 5.37,
+      "det_score": 0.95,
+      "eyeLookUpLeft": 0.149,
+      "eyeLookUpRight": 0.132,
+      "eyeLookDownLeft": 0.05,
+      "eyeLookDownRight": 0.064,
+      "jawOpen": 0.478
+     }
+    ]
+   }
+  },
+  "cpu_2_threads": {
+   "torch_threads": 2,
+   "per_frame": {
+    "none_0.jpg": {
+     "yunet": {
+      "p50_ms": 1.74,
+      "p90_ms": 1.75
+     },
+     "landmarker_short": {
+      "p50_ms": 2.57,
+      "p90_ms": 2.61
+     },
+     "landmarker_full": {
+      "p50_ms": 5.9,
+      "p90_ms": 6.0
+     }
+    },
+    "one_0.jpg": {
+     "yunet": {
+      "p50_ms": 1.78,
+      "p90_ms": 2.74
+     },
+     "landmarker_short": {
+      "p50_ms": 2.57,
+      "p90_ms": 2.62
+     },
+     "landmarker_full": {
+      "p50_ms": 5.9,
+      "p90_ms": 5.98
+     }
+    },
+    "one_1.jpg": {
+     "yunet": {
+      "p50_ms": 1.76,
+      "p90_ms": 1.78
+     },
+     "landmarker_short": {
+      "p50_ms": 6.31,
+      "p90_ms": 6.48
+     },
+     "landmarker_full": {
+      "p50_ms": 9.84,
+      "p90_ms": 9.94
+     }
+    },
+    "one_2.jpg": {
+     "yunet": {
+      "p50_ms": 1.83,
+      "p90_ms": 1.92
+     },
+     "landmarker_short": {
+      "p50_ms": 6.34,
+      "p90_ms": 6.59
+     },
+     "landmarker_full": {
+      "p50_ms": 9.84,
+      "p90_ms": 9.96
+     }
+    },
+    "one_3.jpg": {
+     "yunet": {
+      "p50_ms": 1.78,
+      "p90_ms": 1.88
+     },
+     "landmarker_short": {
+      "p50_ms": 2.5,
+      "p90_ms": 2.56
+     },
+     "landmarker_full": {
+      "p50_ms": 5.9,
+      "p90_ms": 5.98
+     }
+    },
+    "two_0.jpg": {
+     "yunet": {
+      "p50_ms": 1.82,
+      "p90_ms": 1.84
+     },
+     "landmarker_short": {
+      "p50_ms": 8.36,
+      "p90_ms": 8.48
+     },
+     "landmarker_full": {
+      "p50_ms": 9.5,
+      "p90_ms": 9.57
+     }
+    }
+   }
+  }
+ }
+}

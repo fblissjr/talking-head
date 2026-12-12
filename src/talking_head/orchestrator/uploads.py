@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import binascii
 
-
 MAX_PORTRAIT_BYTES = 12 * 1024 * 1024
 
 

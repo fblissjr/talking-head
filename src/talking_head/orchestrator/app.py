@@ -34,7 +34,6 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
 from talking_head.audio_dsp import AudioDSPConfig, VALID_VOICE_FX, apply_audio_dsp
 from talking_head.audio_utils import pcm16_to_wav_bytes, resample_pcm16_bytes
@@ -42,7 +41,6 @@ from talking_head.auth import AuthError, RequestAuthResolver
 from talking_head.background import ThrottledWarning, spawn
 from talking_head.clients.heylook import (
     UNSET,
-    VOICE_NAME_RE,
     HeylookHTTPStatusError,
     HeylookMessagesClient,
     build_heylook_headers,
@@ -105,14 +103,11 @@ from talking_head.orchestrator.vad import (
     load_shared_vad_sessions,
 )
 from talking_head.prompts import (
-    AVATAR_MIRROR_SYSTEM,
     CHARACTER_DRAFT_MIN_TOKENS,
     CHARACTER_EDIT_MIN_TOKENS,
     CHARACTER_GUIDED_QUESTION_MIN_TOKENS,
     CHARACTER_GUIDED_SYNTHESIZE_MIN_TOKENS,
-    KNOWN_TTS_SPEAKER_HINTS,
     MAX_MEMORY_FACTS,
-    build_avatar_mirror_prompt,
     build_banter_cue,
     build_character_draft_prompt,
     build_character_edit_prompt,
@@ -128,8 +123,8 @@ from talking_head.orchestrator.call_settings import (
     resolve_call_settings,
     settings_keys,
 )
-from talking_head.protocol import DEFAULT_PERSONAS, Persona
-from talking_head.vision_geometry import VisionGeometry, prepare_aligned_jpeg_b64
+from talking_head.protocol import DEFAULT_PERSONAS
+from talking_head.vision_geometry import prepare_aligned_jpeg_b64
 from talking_head.renderer.base import create_renderer_backend
 from talking_head.transport.webrtc import MediaSyncBridge, WebRTCManager
 from talking_head.tuner import (
@@ -170,6 +165,9 @@ from talking_head.orchestrator.routes.schemas import (
     WebRTCOfferRequest,
     TuneRequest,
 )
+from talking_head.orchestrator.services import AppServices
+from talking_head.orchestrator.services import access, characters, live_sessions, model_info, presets, voices
+from talking_head.orchestrator.services.characters import LoadedCharacter
 
 logger = logging.getLogger(__name__)
 
@@ -247,21 +245,6 @@ _AUDIO_ENV_PRESETS: dict[str, dict[str, Any]] = {
 
 
 
-# Live controls a caller can tweak mid-call; kept as session overrides like prompt and voice.
-# Each name is both the set_config key and the TurnManager attribute.
-
-
-class LoadedCharacter(BaseModel):
-    """Everything a call needs to show and voice one character, resolved in one place."""
-
-    # Characters table id, or the built-in persona key for a character not in the database.
-    char_id: str
-    version_id: str | None = None
-    persona: Persona
-    tts_model: str | None = None
-    voice: str = "default"
-    portrait_sha256: str | None = None
-    portrait_b64: str | None = None
 
 
 
@@ -483,482 +466,57 @@ def create_orchestrator_app(
         dedup_supersede_threshold=config.orchestrator.memory_dedup_supersede_threshold,
     )
 
-    broadcast_failed = ThrottledWarning(logger, "Broadcast to a live session failed")
-
-    async def _broadcast(event: dict[str, Any]) -> None:
-        for sess in list(active_sessions.values()):
-            emit_fn = sess.get("emit")
-            if emit_fn is not None:
-                try:
-                    await emit_fn(event)
-                except Exception as exc:
-                    broadcast_failed(exc)
-
-    async def _sync_live_sessions_for_character(character_id: str) -> int:
-        """Refresh active call sessions currently talking to `character_id` after a Studio edit."""
-        refreshed = 0
-        for sid, sess in list(active_sessions.items()):
-            refresh_fn = sess.get("apply_character_refresh")
-            if refresh_fn is None:
-                continue
-            try:
-                if await refresh_fn(character_id):
-                    refreshed += 1
-            except Exception as exc:
-                logger.warning("Live session refresh failed session=%s char=%s: %s", sid, character_id, exc)
-        return refreshed
-
-    def _normalize_prompt_for_sync(text: str | None) -> str:
-        return (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-
-    def _prompt_sha256(text: str | None) -> str:
-        return hashlib.sha256(_normalize_prompt_for_sync(text).encode("utf-8")).hexdigest()
-
-    def _public_preset_sync(info: dict[str, Any]) -> dict[str, Any]:
-        return {
-            k: v
-            for k, v in info.items()
-            if k not in ("remote_prompt", "local_prompt", "local_hash", "remote_hash", "name_changed")
-        }
-
-    async def _inspect_linked_preset_for_character(
-        character_id: str,
-        *,
-        timeout_seconds: float = 3.0,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-        """Read-only 3-way inspection of local vs linked heylook preset state (never writes DB)."""
-        char = repo.get_character(character_id)
-        if char is None:
-            return None, {"status": "not_found", "synced": False, "changed": False}
-        pid = str(char.get("heylook_preset_id") or "").strip()
-        pname = str(char.get("heylook_preset_name") or "").strip()
-        synced_sha = str(char.get("heylook_preset_synced_sha256") or "").strip()
-        if not pid and not pname:
-            return char, {"status": "unlinked", "synced": False, "changed": False}
-        if not isinstance(llm, HeylookMessagesClient):
-            return char, {
-                "status": "unavailable",
-                "synced": False,
-                "changed": False,
-                "preset_id": pid or None,
-                "preset_name": pname or None,
-                "warning": "heylook presets are not available in this backend mode.",
-            }
-        try:
-            plist = await llm.list_presets(timeout_seconds=timeout_seconds)
-        except Exception as exc:
-            logger.warning("Failed to inspect heylook presets for %s: %s", char["id"], exc)
-            return char, {
-                "status": "offline",
-                "synced": False,
-                "changed": False,
-                "preset_id": pid or None,
-                "preset_name": pname or None,
-                "warning": f"Could not reach heylook presets; using cached prompt ({exc})",
-            }
-
-        preset = next((p for p in plist if pid and str(p.get("id") or "") == pid), None)
-        if preset is None:
-            cand = next((p for p in plist if pname and str(p.get("name") or "") == pname), None)
-            suggested = (
-                {"id": str(cand.get("id") or ""), "name": str(cand.get("name") or "")}
-                if cand is not None
-                else None
-            )
-            return char, {
-                "status": "missing",
-                "synced": False,
-                "changed": False,
-                "preset_id": pid or None,
-                "preset_name": pname or None,
-                "suggested_preset": suggested,
-                "warning": (
-                    "Linked heylook preset was not found on heylook. "
-                    + (
-                        f'A preset named "{suggested["name"]}" exists if you want to relink it.'
-                        if suggested
-                        else "You can unlink it or save as a new preset."
-                    )
-                ),
-            }
-
-        resolved_name = str(preset.get("name") or pid).strip()
-        remote_prompt = preset.get("system_prompt")
-        local_prompt = str((char.get("active_version") or {}).get("system_prompt") or "")
-        local_hash = _prompt_sha256(local_prompt)
-        has_remote_prompt = isinstance(remote_prompt, str) and remote_prompt.strip() != ""
-        remote_hash = _prompt_sha256(remote_prompt) if has_remote_prompt else local_hash
-
-        # Follow heylook's override-box rule: null/empty remote system_prompt makes no claim.
-        warning: str | None = None
-        if not has_remote_prompt or _normalize_prompt_for_sync(remote_prompt) == _normalize_prompt_for_sync(local_prompt):
-            status = "in_sync"
-        elif not synced_sha:
-            status = "conflict"
-            warning = (
-                "Local instructions differ from the heylook preset and no shared sync baseline is "
-                "recorded. Choose Pull or Push."
-            )
-        elif local_hash == synced_sha and remote_hash != synced_sha:
-            status = "remote_ahead"
-        elif local_hash != synced_sha and remote_hash == synced_sha:
-            status = "local_ahead"
-        else:
-            status = "conflict"
-            warning = (
-                "Both local instructions and the heylook preset changed since the last sync. "
-                "Choose Pull or Push."
-            )
-
-        info: dict[str, Any] = {
-            "status": status,
-            "synced": status == "in_sync",
-            "changed": False,
-            "preset_id": pid,
-            "preset_name": resolved_name,
-            "remote_prompt": remote_prompt,
-            "local_prompt": local_prompt,
-            "local_hash": local_hash,
-            "remote_hash": remote_hash,
-            "name_changed": resolved_name != pname,
-        }
-        if warning:
-            info["warning"] = warning
-        return char, info
-
-    async def _apply_preset_sync(
-        character_id: str,
-        *,
-        direction: str = "auto",
-        timeout_seconds: float = 5.0,
-        notify_sessions: bool = True,
-        preinspected: tuple[dict[str, Any] | None, dict[str, Any]] | None = None,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-        if preinspected is not None:
-            char, info = preinspected
-        else:
-            char, info = await _inspect_linked_preset_for_character(
-                character_id, timeout_seconds=timeout_seconds
-            )
-        if char is None:
-            return None, _public_preset_sync(info)
-        status = info["status"]
-        if status in ("not_found", "unlinked", "unavailable", "offline", "missing"):
-            return char, _public_preset_sync(info)
-
-        pid = str(info["preset_id"])
-        resolved_name = str(info["preset_name"])
-        if status == "in_sync":
-            cur_sha = str(char.get("heylook_preset_synced_sha256") or "").strip()
-            if info.get("name_changed") or cur_sha != str(info["local_hash"]):
-                refreshed = repo.update_character_preset_link(
-                    char["id"],
-                    preset_name=resolved_name,
-                    synced_sha256=info["local_hash"],
-                )
-                if refreshed is not None:
-                    char = refreshed
-            return char, _public_preset_sync(info)
-
-        eff_dir = direction
-        if eff_dir == "auto":
-            if status == "remote_ahead":
-                eff_dir = "pull"
-            elif status == "local_ahead":
-                eff_dir = "push"
-            else:
-                # Conflict on auto: never clobber either side silently.
-                return char, _public_preset_sync(info)
-
-        if eff_dir == "pull":
-            remote_prompt = info.get("remote_prompt")
-            if not (isinstance(remote_prompt, str) and remote_prompt.strip() != ""):
-                return char, _public_preset_sync(info)
-            try:
-                updated = repo.patch_character(
-                    char["id"],
-                    row_version=int(char["row_version"]),
-                    updates={
-                        "system_prompt": remote_prompt,
-                        "heylook_preset_name": resolved_name,
-                        "heylook_preset_synced_sha256": info["remote_hash"],
-                    },
-                    change_note=f"Synced prompt from heylook preset ({resolved_name})",
-                )
-            except ConflictError:
-                fresh = repo.get_character(char["id"]) or char
-                return fresh, {
-                    "status": "conflict",
-                    "synced": False,
-                    "changed": False,
-                    "preset_id": pid,
-                    "preset_name": resolved_name,
-                    "warning": "Character changed locally while pulling; reload and try again.",
-                }
-            if notify_sessions:
-                await _sync_live_sessions_for_character(char["id"])
-            return updated, {
-                "status": "in_sync",
-                "synced": True,
-                "changed": True,
-                "action": "pulled",
-                "preset_id": pid,
-                "preset_name": resolved_name,
-            }
-
-        if eff_dir == "push":
-            if not isinstance(llm, HeylookMessagesClient):
-                return char, _public_preset_sync(info)
-            local_prompt = str(info["local_prompt"])
-            try:
-                await llm.update_preset(
-                    pid, system_prompt=local_prompt, timeout_seconds=timeout_seconds
-                )
-            except HeylookHTTPStatusError as exc:
-                if exc.status_code == 404:
-                    return char, {
-                        "status": "missing",
-                        "synced": False,
-                        "changed": False,
-                        "preset_id": pid,
-                        "preset_name": resolved_name,
-                        "warning": "Linked heylook preset was not found on heylook.",
-                    }
-                return char, {
-                    "status": "offline",
-                    "synced": False,
-                    "changed": False,
-                    "preset_id": pid,
-                    "preset_name": resolved_name,
-                    "warning": f"Could not push to heylook preset: {exc}",
-                }
-            except Exception as exc:
-                return char, {
-                    "status": "offline",
-                    "synced": False,
-                    "changed": False,
-                    "preset_id": pid,
-                    "preset_name": resolved_name,
-                    "warning": f"Could not push to heylook preset: {exc}",
-                }
-            updated = (
-                repo.update_character_preset_link(
-                    char["id"],
-                    preset_name=resolved_name,
-                    synced_sha256=info["local_hash"],
-                )
-                or char
-            )
-            return updated, {
-                "status": "in_sync",
-                "synced": True,
-                "changed": True,
-                "action": "pushed",
-                "preset_id": pid,
-                "preset_name": resolved_name,
-            }
-
-        return char, _public_preset_sync(info)
-
-    def _supports_vision_model(model_id: str) -> bool:
-        if config.heylook.backend == "mock":
-            return True
-        if not isinstance(llm, HeylookMessagesClient):
-            return False
-        info = llm.get_cached_model_info(model_id)
-        return bool(info is not None and info.supports_vision)
-
-    def _active_llm_model_id(model_id: str | None = None) -> str:
-        if model_id and str(model_id).strip():
-            return str(model_id).strip()
-        if config.heylook.model and str(config.heylook.model).strip():
-            return str(config.heylook.model).strip()
-        prof_now: RuntimeProfile | None = runtime_state.get("profile")
-        if prof_now is not None and prof_now.selected_model:
-            return str(prof_now.selected_model).strip()
-        return ""
-
-    def _active_vision_geometry(model_id: str | None = None) -> VisionGeometry:
-        mid = _active_llm_model_id(model_id)
-        if isinstance(llm, HeylookMessagesClient) and mid:
-            info = llm.get_cached_model_info(mid)
-            if info is not None:
-                return info.vision_geometry()
-        prof_now: RuntimeProfile | None = runtime_state.get("profile")
-        if prof_now is not None:
-            return VisionGeometry(
-                patch_align_px=int(prof_now.vision_patch_align_px or 32),
-                min_pixels=int(prof_now.vision_min_pixels or 65536),
-                supports_system_media=bool(prof_now.supports_system_media),
-                supports_video=bool(prof_now.supports_video),
-            )
-        return VisionGeometry()
-
-    def _fallback_prompt_speakers(live_speakers: list[str]) -> list[str]:
-        if live_speakers:
-            return list(live_speakers)
-        cfg_voice = (config.tts.voice or "").strip()
-        if cfg_voice and cfg_voice.lower() != "default":
-            return [cfg_voice]
-        if config.tts.backend == "mock" or config.heylook.backend == "mock":
-            return list(KNOWN_TTS_SPEAKER_HINTS.keys())
-        return []
-
-    def _cached_mirror_summary(
-        portrait_sha: str | None, *, model_id: str | None = None
-    ) -> str:
-        if not portrait_sha:
-            return ""
-        mid = _active_llm_model_id(model_id)
-        row = repo.find_derived_cache_for_blob(
-            portrait_sha,
-            backend_id="heylook_mirror",
-            preferred_version=mid or "default",
-        )
-        if row is None:
-            return ""
-        meta = row.get("meta") or {}
-        text = str(meta.get("appearance_summary") or row.get("external_ref") or "").strip()
-        return text
-
-    def _resolve_portrait_bytes(
-        portrait_b64: str | None,
-        portrait_sha256: str | None,
-    ) -> tuple[bytes, str] | None:
-        if portrait_b64 and portrait_b64.strip():
-            raw, mime = _decode_data_url(portrait_b64)
-            sha = blobs.put_bytes(raw, kind="portrait", mime_type=mime, ext=_ext_for_mime(mime))
-            return raw, sha
-        clean_sha = (portrait_sha256 or "").strip()
-        if clean_sha:
-            raw = blobs.read_bytes(clean_sha)
-            if raw is not None:
-                return raw, clean_sha
-        return None
-
-    async def _get_or_compute_mirror_description(
-        raw_bytes: bytes,
-        portrait_sha: str,
-        *,
-        character_name: str = "",
-        force: bool = False,
-        model_id: str | None = None,
-    ) -> tuple[str, bool, str]:
-        mid = _active_llm_model_id(model_id) or ("mock-llm" if config.heylook.backend == "mock" else "default")
-        cache_key = f"mirror:{portrait_sha}:{mid}"
-        if not force:
-            cached = repo.get_derived_cache(cache_key)
-            if cached is not None and cached.get("status") == "ready":
-                summary = str(
-                    (cached.get("meta") or {}).get("appearance_summary")
-                    or cached.get("external_ref")
-                    or ""
-                ).strip()
-                if summary:
-                    return summary, True, mid
-
-        geom = _active_vision_geometry(mid)
-        aligned_b64, w, h, est_tokens = prepare_aligned_jpeg_b64(
-            raw_bytes,
-            max_tokens=config.vision.avatar_portrait_max_tokens,
-            patch_align_px=geom.patch_align_px,
-            min_pixels=geom.min_pixels,
-            max_pixels=geom.max_pixels,
-            quality=85,
-        )
-
-        if config.heylook.backend == "mock":
-            who = f" as {character_name.strip()}" if character_name.strip() else ""
-            summary = (
-                f"You appear{who} facing the camera in a studio video-call portrait ({w}x{h}). "
-                "Your outfit and expression stay warm, composed, and ready for conversation."
-            )
-        else:
-            if isinstance(llm, HeylookMessagesClient):
-                if llm.get_cached_model_info(mid) is None:
-                    try:
-                        await llm.list_model_info()
-                    except Exception:
-                        pass
-                if not _supports_vision_model(mid):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Active model {mid!r} does not advertise vision capability for Mirror Pass",
-                    )
-            chunks: list[str] = []
-            async for ev in llm.stream_turn(
-                system_prompt=AVATAR_MIRROR_SYSTEM,
-                messages=[{"role": "user", "content": build_avatar_mirror_prompt(character_name)}],
-                image_b64=aligned_b64,
-                model=mid if mid != "default" else None,
-                max_tokens=160,
-                temperature=0.2,
-                thinking_enabled=False,
-                request_id=f"th-mirror-{uuid.uuid4().hex[:8]}",
-            ):
-                if ev.kind == "text" and ev.text:
-                    chunks.append(ev.text)
-            summary = " ".join("".join(chunks).split()).strip()
-            if not summary:
-                raise HTTPException(
-                    status_code=502,
-                    detail="Mirror Pass returned an empty appearance description",
-                )
-
-        repo.upsert_derived_cache(
-            cache_key,
-            source_blob_sha256=portrait_sha,
-            backend_id="heylook_mirror",
-            backend_version=mid,
-            external_ref=summary,
-            meta={
-                "appearance_summary": summary,
-                "width": w,
-                "height": h,
-                "est_tokens": est_tokens,
-            },
-        )
-        return summary, False, mid
-
-    def _request_profile(request: Request) -> dict[str, Any]:
-        return getattr(request.state, "profile", None) or auth_resolver.resolve_profile(request)
-
-    def _is_admin_profile(prof: dict[str, Any]) -> bool:
-        if config.auth.mode != "trusted_proxy":
-            return True
-        return str(prof.get("role") or "member") == "admin"
-
-    def _scoped_profile_id(request: Request, requested: str | None) -> str:
-        caller = _request_profile(request)
-        if config.auth.mode == "trusted_proxy" and not _is_admin_profile(caller):
-            return str(caller["id"])
-        clean = (requested or "").strip()
-        return clean or str(caller["id"])
-
-    def _require_admin(request: Request, detail: str = "Admin role required for this action") -> None:
-        if config.auth.mode != "trusted_proxy":
-            return
-        prof = _request_profile(request)
-        if str(prof.get("role") or "member") != "admin":
-            raise HTTPException(status_code=403, detail=detail)
-
-    def _scope_voice_name(
-        char: dict[str, Any], raw_name: str, fallback_sha: str, caller: dict[str, Any]
-    ) -> str:
-        base_clean = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_name).strip("._-")
-        if config.auth.mode == "trusted_proxy" and not _is_admin_profile(caller):
-            prefix = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{char['slug']}_{char['id'][:6]}").strip("_")
-            if not base_clean.startswith(f"{prefix}_"):
-                base_clean = f"{prefix}_{base_clean or fallback_sha[:6]}"
-        safe_name = (base_clean or f"v_{fallback_sha[:8]}")[:60].strip("._-")
-        if not safe_name or not VOICE_NAME_RE.match(safe_name):
-            safe_name = f"v_{fallback_sha[:8]}"
-        if repo.is_voice_owned_by_other_character(safe_name, exclude_character_id=char["id"]):
-            raise HTTPException(
-                status_code=409,
-                detail=f"Voice name {safe_name!r} is already owned by another character",
-            )
-        return safe_name
+    services = AppServices(
+        config=config,
+        repo=repo,
+        blobs=blobs,
+        llm=llm,
+        clients=clients,
+        app_presets=app_presets,
+        auth_resolver=auth_resolver,
+        webrtc=webrtc,
+        active_sessions=active_sessions,
+        runtime_state=runtime_state,
+        shared_vision_embedder=shared_vision_embedder,
+        resolved_data_dir=resolved_data_dir,
+        in_process_renderer=in_process_renderer,
+        dreamer=dreamer,
+        ensure_system_presets_synced=_ensure_system_presets_synced,
+    )
+    services.access = access.build(services)
+    services.live_sessions = live_sessions.build(services)
+    services.model_info = model_info.build(services)
+    services.voices = voices.build(services)
+    services.characters = characters.build(services)
+    services.presets = presets.build(services)
+    _request_profile = services.access._request_profile
+    _is_admin_profile = services.access._is_admin_profile
+    _scoped_profile_id = services.access._scoped_profile_id
+    _require_admin = services.access._require_admin
+    _broadcast = services.live_sessions._broadcast
+    _sync_live_sessions_for_character = services.live_sessions._sync_live_sessions_for_character
+    _rotate_deleted_live_sessions = services.live_sessions._rotate_deleted_live_sessions
+    _supports_vision_model = services.model_info._supports_vision_model
+    _active_llm_model_id = services.model_info._active_llm_model_id
+    _active_vision_geometry = services.model_info._active_vision_geometry
+    _fallback_prompt_speakers = services.model_info._fallback_prompt_speakers
+    _resolve_tts_model_for_mode = services.model_info._resolve_tts_model_for_mode
+    _tts_instruct_policy = services.model_info._tts_instruct_policy
+    _tts_prosody_policy = services.model_info._tts_prosody_policy
+    _scope_voice_name = services.voices._scope_voice_name
+    _avoid_builtin_voice_collision = services.voices._avoid_builtin_voice_collision
+    _sync_persona_voice = services.voices._sync_persona_voice
+    _tts_voices_for_mode = services.voices._tts_voices_for_mode
+    _resolve_voice_fields = services.voices._resolve_voice_fields
+    _resolve_portrait_bytes = services.characters._resolve_portrait_bytes
+    _get_or_compute_mirror_description = services.characters._get_or_compute_mirror_description
+    _load_character = services.characters._load_character
+    _align_portrait_for_vlm = services.characters._align_portrait_for_vlm
+    _normalize_prompt_for_sync = services.presets._normalize_prompt_for_sync
+    _prompt_sha256 = services.presets._prompt_sha256
+    _public_preset_sync = services.presets._public_preset_sync
+    _inspect_linked_preset_for_character = services.presets._inspect_linked_preset_for_character
+    _apply_preset_sync = services.presets._apply_preset_sync
 
     def _decode_ws_pcm(raw_b64: Any, *, max_bytes: int) -> bytes | None:
         if not raw_b64:
@@ -974,231 +532,6 @@ def create_orchestrator_app(
         if len(decoded) > max_bytes:
             return None
         return decoded
-
-    def _avoid_builtin_voice_collision(
-        tts_model_id: str | None, name: str, fallback_sha: str
-    ) -> str:
-        """Suffix clone name if it collides with a built-in speaker (CustomVoice v2.0.351 rejects 422)."""
-        if not isinstance(llm, HeylookMessagesClient) or not tts_model_id:
-            return name
-        info = llm.get_cached_model_info(tts_model_id)
-        if info is None:
-            return name
-        builtin_lower = {v.lower() for v in info.audio_builtin_voices}
-        if name.lower() in builtin_lower:
-            return f"{name}_{str(fallback_sha)[:6]}"
-        return name
-
-    def _match_tts_model_from_cache(voice_mode: str) -> str | None:
-        if not isinstance(llm, HeylookMessagesClient):
-            return config.tts.model or None
-        infos = [info for info in llm._model_meta.values() if info.supports_tts]
-        if voice_mode == "cloned_voice":
-            # Prefer dual-capable models (voice_cloning + tts_instruct, e.g. CustomVoice v2.0.351+)
-            # so built-in and cloned characters run on one hot TTS model with live style steering.
-            dual = [i for i in infos if i.supports_voice_cloning and i.supports_tts_instruct]
-            if dual:
-                custom_dual = [
-                    i
-                    for i in dual
-                    if (i.tts_model_type or "").lower() in ("custom_voice", "customvoice")
-                    or "customvoice" in i.id.lower()
-                ]
-                return (custom_dual or dual)[0].id
-            base_models = [
-                i
-                for i in infos
-                if (i.tts_model_type or "").lower() == "base"
-                or "-base" in i.id.lower()
-                or "base-" in i.id.lower()
-            ]
-            if base_models:
-                return base_models[0].id
-            cloners = [i for i in infos if i.supports_voice_cloning]
-            return cloners[0].id if cloners else None
-        for info in infos:
-            mt = (info.tts_model_type or "").lower()
-            low = info.id.lower()
-            if voice_mode == "voice_design" and (
-                mt in ("voice_design", "voicedesign") or "voicedesign" in low
-            ):
-                return info.id
-            if voice_mode == "custom_voice" and (
-                mt in ("custom_voice", "customvoice") or "customvoice" in low
-            ):
-                return info.id
-        return None
-
-    async def _resolve_tts_model_for_mode(voice_mode: str) -> str | None:
-        if not isinstance(llm, HeylookMessagesClient):
-            return config.tts.model or None
-        matched = _match_tts_model_from_cache(voice_mode)
-        if matched:
-            return matched
-        try:
-            await llm.list_model_info()
-        except Exception as exc:
-            logger.debug("TTS model discovery failed for mode=%s: %s", voice_mode, exc)
-        matched = _match_tts_model_from_cache(voice_mode)
-        if matched:
-            return matched
-        if voice_mode in ("cloned_voice", "voice_design"):
-            return None
-        infos = [info for info in llm._model_meta.values() if info.supports_tts]
-        return config.tts.model or (infos[0].id if infos else None)
-
-    async def _sync_persona_voice(persona: Any) -> tuple[str | None, str]:
-        voice_mode = str(getattr(persona, "voice_mode", "custom_voice") or "custom_voice")
-        voice_name = str(getattr(persona, "voice", "default") or "default").strip() or "default"
-        target_tts = await _resolve_tts_model_for_mode(voice_mode)
-
-        if (
-            voice_mode == "custom_voice"
-            and voice_name != "default"
-            and isinstance(llm, HeylookMessagesClient)
-            and target_tts
-        ):
-            tts_info = llm.get_cached_model_info(target_tts)
-            builtin_list = tts_info.audio_builtin_voices if tts_info is not None else []
-            if builtin_list:
-                by_lower = {v.lower(): v for v in builtin_list}
-                matched = by_lower.get(voice_name.lower())
-                if matched:
-                    voice_name = matched
-                else:
-                    fallback = by_lower.get((config.tts.voice or "").lower()) or builtin_list[0]
-                    logger.warning(
-                        "TTS speaker %r is not offered by %s; falling back to %r",
-                        voice_name,
-                        target_tts,
-                        fallback,
-                    )
-                    voice_name = fallback
-
-        if (
-            voice_mode == "cloned_voice"
-            and getattr(persona, "voice_ref_sha256", None)
-            and isinstance(llm, HeylookMessagesClient)
-            and target_tts
-        ):
-            tts_info = llm.get_cached_model_info(target_tts)
-            if tts_info is None:
-                try:
-                    await llm.list_model_info()
-                    tts_info = llm.get_cached_model_info(target_tts)
-                except Exception:
-                    tts_info = None
-            audio_eng = (tts_info.audio_engine or {}) if tts_info is not None else {}
-            if tts_info is not None and isinstance(audio_eng.get("registered_voices"), list):
-                known_voices = set(tts_info.audio_registered_voices)
-            else:
-                known_voices = set(tts_info.audio_voices) if tts_info is not None else set()
-            safe_name = (
-                re.sub(r"[^a-zA-Z0-9._-]+", "_", voice_name)[:60].strip("._-")
-                or f"v_{str(persona.voice_ref_sha256)[:8]}"
-            )
-            safe_name = _avoid_builtin_voice_collision(
-                target_tts, safe_name, str(persona.voice_ref_sha256)
-            )
-            if safe_name in known_voices:
-                voice_name = safe_name
-            elif voice_name not in known_voices:
-                wav_bytes = blobs.read_bytes(str(persona.voice_ref_sha256))
-                if wav_bytes:
-                    try:
-                        await llm.register_voice(
-                            target_tts,
-                            safe_name,
-                            wav_bytes,
-                            ref_text=str(getattr(persona, "voice_ref_text", "") or ""),
-                            overwrite=True,
-                        )
-                        repo.upsert_derived_cache(
-                            f"voice:{target_tts}:{safe_name}",
-                            source_blob_sha256=str(persona.voice_ref_sha256),
-                            backend_id="heylook_audio",
-                            backend_version=target_tts,
-                            external_ref=safe_name,
-                            meta={"voice_name": safe_name, "auto_synced": True},
-                        )
-                        voice_name = safe_name
-                    except Exception as exc:
-                        logger.warning("Self-healing register_voice failed for %s: %s", safe_name, exc)
-        return target_tts, voice_name
-
-    async def _load_character(key: str, *, model_id: str | None = None) -> LoadedCharacter | None:
-        """Resolve a character id, slug or built-in persona key into what a call needs.
-
-        Every path that puts a character on a call (session start, switching, a Workshop save,
-        banter) goes through here, so the voice, portrait, appearance summary and config-wide
-        overrides are worked out the same way everywhere.
-        """
-        key = str(key or "").strip()
-        if not key:
-            return None
-        char_row = repo.get_character(key)
-        persona = repo.to_persona(key) if char_row is not None else None
-        if persona is None:
-            if key not in DEFAULT_PERSONAS:
-                return None
-            char_row = None
-            persona = DEFAULT_PERSONAS[key].model_copy(deep=True)
-        if config.tts.instruct.strip():
-            # A configured instruct replaces every character's own cue, not only the first one's.
-            persona = persona.model_copy(update={"tts_instruct": config.tts.instruct.strip()})
-        tts_model, synced_voice = await _sync_persona_voice(persona)
-        voice = (
-            synced_voice
-            if (persona.voice_mode == "cloned_voice" or synced_voice != "default")
-            else (config.tts.voice or "default")
-        )
-        persona = persona.model_copy(update={"voice": voice})
-        portrait_sha: str | None = None
-        portrait_b64: str | None = None
-        if char_row is not None:
-            portrait_sha = (char_row.get("active_version") or {}).get("primary_portrait_sha256")
-            if portrait_sha:
-                raw_portrait = blobs.read_bytes(portrait_sha)
-                if raw_portrait is not None:
-                    portrait_b64 = base64.b64encode(raw_portrait).decode("ascii")
-            if not persona.appearance_summary and portrait_sha:
-                cached_app = _cached_mirror_summary(portrait_sha, model_id=model_id)
-                if cached_app:
-                    persona = persona.model_copy(update={"appearance_summary": cached_app})
-        return LoadedCharacter(
-            char_id=char_row["id"] if char_row is not None else key,
-            version_id=char_row["active_version_id"] if char_row is not None else None,
-            persona=persona,
-            tts_model=tts_model,
-            voice=voice,
-            portrait_sha256=portrait_sha,
-            portrait_b64=portrait_b64,
-        )
-
-    def _tts_instruct_policy(tts_model_id: str | None) -> tuple[bool, int]:
-        if config.tts.backend == "mock":
-            return True, 512
-        if config.tts.backend != "heylook_audio":
-            return False, 512
-        if isinstance(llm, HeylookMessagesClient):
-            mid = tts_model_id or config.tts.model
-            info = llm.get_cached_model_info(mid)
-            if info is None:
-                return False, 512
-            return info.supports_tts_instruct, info.tts_max_instruct_chars
-        return False, 512
-
-    def _tts_prosody_policy(tts_model_id: str | None) -> tuple[bool, list[str], float, float, int]:
-        if config.tts.backend != "heylook_audio":
-            return False, [], -2.0, 2.0, 16
-        if isinstance(llm, HeylookMessagesClient):
-            mid = tts_model_id or config.tts.model
-            info = llm.get_cached_model_info(mid)
-            if info is None or not info.supports_tts_prosody or not info.tts_prosody_axes:
-                return False, [], -2.0, 2.0, 16
-            lo, hi, cap = info.tts_prosody_bounds
-            return True, list(info.tts_prosody_axes), lo, hi, cap
-        return False, [], -2.0, 2.0, 16
 
     async def _preload_model_bg(model_id: str) -> None:
         if not isinstance(llm, HeylookMessagesClient):
@@ -1778,196 +1111,6 @@ def create_orchestrator_app(
         _require_admin(request, "Creating caller profiles requires admin role")
         role = req.role if req.role in ("admin", "member", "kid") else "member"
         return repo.create_profile(display_name=req.display_name, role=role)
-
-    # ── Character voice consistency ───────────────────────────────────────
-    # A character's voice is stored as (voice_mode, voice_id, voice_ref_sha256). Every
-    # write goes through _resolve_voice_fields so the stored triple can always speak:
-    #   custom_voice  -> a built-in speaker of the TTS model, or "default"
-    #   cloned_voice  -> a named voice backed by a reference recording we hold, or a
-    #                    name the caller says is already registered on the speech server
-    voice_catalog_timeout_s = 4.0
-
-    async def _tts_voices_for_mode(voice_mode: str) -> tuple[str | None, list[str], bool]:
-        """(model id, voice names, verified) for the TTS model that serves `voice_mode`.
-
-        `verified` is True only when the names come from the speech server's own model
-        listing. An empty list means "cannot check", never "this model has no voices".
-        """
-        if not isinstance(llm, HeylookMessagesClient):
-            return (config.tts.model or None), [], False
-        try:
-            model_id = await asyncio.wait_for(
-                _resolve_tts_model_for_mode(voice_mode), timeout=voice_catalog_timeout_s
-            )
-        except Exception:
-            model_id = _match_tts_model_from_cache(voice_mode)
-        info = llm.get_cached_model_info(model_id) if model_id else None
-        if info is None:
-            return model_id, [], False
-        if voice_mode == "custom_voice":
-            raw_list = info.audio_builtin_voices
-        elif voice_mode == "cloned_voice" and isinstance(
-            (info.audio_engine or {}).get("registered_voices"), list
-        ):
-            raw_list = info.audio_registered_voices
-        else:
-            raw_list = info.audio_voices
-        voices = [str(v) for v in (raw_list or []) if str(v).strip()]
-        return model_id, voices, bool(voices)
-
-    def _is_generated_clone_name(char: dict[str, Any], voice_id: str, ref: str | None) -> bool:
-        """True when `voice_id` is a name this app derives from one of the character's recordings."""
-        refs = set(repo.list_character_voice_refs(str(char["id"])))
-        if ref:
-            refs.add(str(ref))
-        low = voice_id.lower()
-        return any(
-            low.endswith(f"_{sha[:6].lower()}") or low == f"v_{sha[:8].lower()}" for sha in refs if sha
-        )
-
-    async def _resolve_voice_fields(
-        char: dict[str, Any],
-        *,
-        current: dict[str, Any],
-        requested: dict[str, Any],
-        caller: dict[str, Any],
-    ) -> tuple[dict[str, Any], str | None]:
-        """Turn a requested voice change into voice fields that can actually speak.
-
-        `current` is the active version's voice fields ({} for a new character);
-        `requested` holds only the voice keys the request carried. Returns the fields to
-        store plus a plain-language notice when the request had to be adjusted. Raises
-        HTTP 400 when the request explicitly asks for something that cannot speak.
-        """
-        cur_mode = str(current.get("voice_mode") or "custom_voice")
-        cur_id = str(current.get("voice_id") or "default").strip() or "default"
-        cur_ref = current.get("voice_ref_sha256") or None
-
-        mode = str(requested.get("voice_mode") or cur_mode)
-        if mode not in ("custom_voice", "cloned_voice", "external"):
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Unknown voice source {mode!r}. Use 'custom_voice' for a built-in voice "
-                    "or 'cloned_voice' for a cloned one."
-                ),
-            )
-        mode_requested = "voice_mode" in requested
-        mode_changed = mode != cur_mode
-
-        ref = requested.get("voice_ref_sha256") or cur_ref
-        ref_changed = bool(requested.get("voice_ref_sha256")) and requested["voice_ref_sha256"] != cur_ref
-        if ref and blobs.get_metadata(str(ref)) is None:
-            if requested.get("voice_ref_sha256"):
-                raise HTTPException(
-                    status_code=400,
-                    detail="That voice recording is not in the library. Upload it again.",
-                )
-            ref = None
-
-        if "voice_id" in requested:
-            vid = str(requested["voice_id"] or "").strip()
-        elif mode_changed or (ref_changed and mode == "cloned_voice"):
-            # The stored name belongs to the other source or to the previous recording.
-            vid = ""
-        else:
-            vid = cur_id
-        if vid.lower() == "default":
-            vid = ""
-
-        out: dict[str, Any] = {
-            "voice_mode": mode,
-            "voice_id": vid or "default",
-            "voice_ref_sha256": ref,
-        }
-        if mode == "external":
-            # An external voice is a name some other speech backend understands. It must not
-            # become a way around the ownership rules the other sources enforce: a cloned
-            # voice that belongs to a different character cannot be borrowed by naming it.
-            if (
-                vid
-                and repo.find_character_clone(str(char["id"]), vid) is None
-                and (
-                    repo.is_known_clone_name(vid)
-                    or repo.is_voice_owned_by_other_character(
-                        vid, exclude_character_id=char["id"]
-                    )
-                )
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Voice name {vid!r} belongs to another character.",
-                )
-            return out, None
-
-        notice: str | None = None
-        if mode == "custom_voice":
-            if not vid:
-                return out, None
-            _model, speakers, _verified = await _tts_voices_for_mode("custom_voice")
-            by_lower = {s.lower(): s for s in speakers}
-            if vid.lower() in by_lower:
-                out["voice_id"] = by_lower[vid.lower()]
-                return out, None
-            clone = repo.find_character_clone(str(char["id"]), vid)
-            if clone is None:
-                if vid == (config.tts.voice or ""):
-                    return out, None
-                if speakers:
-                    out["voice_id"] = "default"
-                    names = ", ".join(sorted(speakers, key=str.lower))
-                    return out, (
-                        f"'{vid}' is not one of the built-in speakers, so the default built-in "
-                        f"voice was saved instead. Available speakers: {names}."
-                    )
-                if repo.is_known_clone_name(vid) or _is_generated_clone_name(char, vid, ref):
-                    out["voice_id"] = "default"
-                    return out, (
-                        f"'{vid}' is a cloned-voice name, not a built-in speaker, so the default "
-                        "built-in voice was saved instead. To use a recording, choose "
-                        "'Clone from a recording'."
-                    )
-                # The speaker list is unavailable and nothing marks this as a clone: keep it.
-                return out, None
-            # A built-in source carrying this character's own clone name: it is a clone.
-            mode = "cloned_voice"
-            mode_changed = mode != cur_mode
-            if clone.get("voice_ref_sha256"):
-                if clone["voice_ref_sha256"] != ref:
-                    out["voice_ref_text"] = str(clone.get("voice_ref_text") or "")
-                ref = clone["voice_ref_sha256"]
-            notice = (
-                f"'{vid}' is this character's cloned voice, not a built-in speaker, "
-                "so it was saved as a cloned voice."
-            )
-
-        # cloned_voice
-        if not vid:
-            if ref:
-                vid = (
-                    repo.find_clone_name_for_ref(str(char["id"]), str(ref))
-                    or f"{char['slug']}_{str(ref)[:6]}"
-                )
-            elif mode_requested:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "A cloned voice needs a recording. Add one under "
-                        "'Clone from a recording' first."
-                    ),
-                )
-            else:
-                return (
-                    {"voice_mode": "custom_voice", "voice_id": "default", "voice_ref_sha256": None},
-                    "This character was set to a cloned voice but has no recording, so the "
-                    "default built-in voice was saved instead.",
-                )
-        # Re-scope the name only when this request produced it; an untouched stored name
-        # is left alone so saving other fields can never rename (and break) the voice.
-        if "voice_id" in requested or mode_changed or ref_changed or vid != cur_id:
-            vid = _scope_voice_name(char, vid, str(ref or char["id"]), caller)
-        out.update({"voice_mode": "cloned_voice", "voice_id": vid, "voice_ref_sha256": ref})
-        return out, notice
 
     @app.get("/api/voices")
     async def voice_catalog() -> dict[str, Any]:
@@ -3542,42 +2685,6 @@ def create_orchestrator_app(
             "raw_text": raw_text,
         }
 
-    async def _align_portrait_for_vlm(
-        portrait_b64: str | None,
-        portrait_sha256: str | None,
-        active_mid: str,
-    ) -> tuple[str | None, str | None, bytes | None]:
-        """Resolve portrait bytes into BlobStore and return `(aligned_b64, sha, raw_bytes)`."""
-        try:
-            resolved = _resolve_portrait_bytes(portrait_b64, portrait_sha256)
-        except ValueError as exc:
-            status = 413 if "exceeds maximum" in str(exc) else 400
-            raise HTTPException(status_code=status, detail=str(exc)) from exc
-        if resolved is None:
-            return None, None, None
-        raw_bytes, sha = resolved
-        if isinstance(llm, HeylookMessagesClient) and active_mid and llm.get_cached_model_info(active_mid) is None:
-            try:
-                await llm.list_model_info()
-            except Exception:
-                pass
-        if not _supports_vision_model(active_mid):
-            return None, sha, raw_bytes
-        try:
-            geom = _active_vision_geometry(active_mid)
-            aligned_b64, _pw, _ph, _ptok = prepare_aligned_jpeg_b64(
-                raw_bytes,
-                max_tokens=config.vision.avatar_portrait_max_tokens,
-                patch_align_px=geom.patch_align_px,
-                min_pixels=geom.min_pixels,
-                max_pixels=geom.max_pixels,
-                quality=85,
-            )
-            return aligned_b64, sha, raw_bytes
-        except Exception as exc:
-            logger.debug("Guided creator portrait alignment skipped: %s", exc)
-            return None, sha, raw_bytes
-
     def _require_guided_session_access(request: Request, session: dict[str, Any]) -> dict[str, Any]:
         caller = _request_profile(request)
         if config.auth.mode == "trusted_proxy" and not _is_admin_profile(caller):
@@ -4361,17 +3468,6 @@ def create_orchestrator_app(
     ) -> dict[str, Any]:
         target_profile = _scoped_profile_id(request, profile_id)
         return {"jobs": repo.list_dream_jobs(character_id, target_profile)}
-
-    async def _rotate_deleted_live_sessions(target_ids: set[str]) -> None:
-        if not target_ids:
-            return
-        for sess in list(active_sessions.values()):
-            rotator = sess.get("rotate_if_deleted")
-            if callable(rotator):
-                try:
-                    await rotator(target_ids)
-                except Exception as exc:
-                    logger.warning("Failed to rotate live session after delete: %s", exc)
 
     def _unlink_purged_blobs(rel_paths: list[str]) -> None:
         for rel in rel_paths:

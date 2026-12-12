@@ -1,0 +1,159 @@
+"""What the active LLM and TTS models support."""
+
+from __future__ import annotations
+
+import logging
+from types import SimpleNamespace
+
+from talking_head.clients.heylook import HeylookMessagesClient
+from talking_head.orchestrator.services import AppServices
+from talking_head.prompts import KNOWN_TTS_SPEAKER_HINTS
+from talking_head.tuner import RuntimeProfile
+from talking_head.vision_geometry import VisionGeometry
+
+logger = logging.getLogger(__name__)
+
+
+def build(s: AppServices) -> SimpleNamespace:
+    """The helpers, bound to one app's services."""
+    config = s.config
+    llm = s.llm
+    runtime_state = s.runtime_state
+
+    def _supports_vision_model(model_id: str) -> bool:
+        if config.heylook.backend == "mock":
+            return True
+        if not isinstance(llm, HeylookMessagesClient):
+            return False
+        info = llm.get_cached_model_info(model_id)
+        return bool(info is not None and info.supports_vision)
+
+    def _active_llm_model_id(model_id: str | None = None) -> str:
+        if model_id and str(model_id).strip():
+            return str(model_id).strip()
+        if config.heylook.model and str(config.heylook.model).strip():
+            return str(config.heylook.model).strip()
+        prof_now: RuntimeProfile | None = runtime_state.get("profile")
+        if prof_now is not None and prof_now.selected_model:
+            return str(prof_now.selected_model).strip()
+        return ""
+
+    def _active_vision_geometry(model_id: str | None = None) -> VisionGeometry:
+        mid = _active_llm_model_id(model_id)
+        if isinstance(llm, HeylookMessagesClient) and mid:
+            info = llm.get_cached_model_info(mid)
+            if info is not None:
+                return info.vision_geometry()
+        prof_now: RuntimeProfile | None = runtime_state.get("profile")
+        if prof_now is not None:
+            return VisionGeometry(
+                patch_align_px=int(prof_now.vision_patch_align_px or 32),
+                min_pixels=int(prof_now.vision_min_pixels or 65536),
+                supports_system_media=bool(prof_now.supports_system_media),
+                supports_video=bool(prof_now.supports_video),
+            )
+        return VisionGeometry()
+
+    def _fallback_prompt_speakers(live_speakers: list[str]) -> list[str]:
+        if live_speakers:
+            return list(live_speakers)
+        cfg_voice = (config.tts.voice or "").strip()
+        if cfg_voice and cfg_voice.lower() != "default":
+            return [cfg_voice]
+        if config.tts.backend == "mock" or config.heylook.backend == "mock":
+            return list(KNOWN_TTS_SPEAKER_HINTS.keys())
+        return []
+
+    def _match_tts_model_from_cache(voice_mode: str) -> str | None:
+        if not isinstance(llm, HeylookMessagesClient):
+            return config.tts.model or None
+        infos = [info for info in llm._model_meta.values() if info.supports_tts]
+        if voice_mode == "cloned_voice":
+            # Prefer dual-capable models (voice_cloning + tts_instruct, e.g. CustomVoice v2.0.351+)
+            # so built-in and cloned characters run on one hot TTS model with live style steering.
+            dual = [i for i in infos if i.supports_voice_cloning and i.supports_tts_instruct]
+            if dual:
+                custom_dual = [
+                    i
+                    for i in dual
+                    if (i.tts_model_type or "").lower() in ("custom_voice", "customvoice")
+                    or "customvoice" in i.id.lower()
+                ]
+                return (custom_dual or dual)[0].id
+            base_models = [
+                i
+                for i in infos
+                if (i.tts_model_type or "").lower() == "base"
+                or "-base" in i.id.lower()
+                or "base-" in i.id.lower()
+            ]
+            if base_models:
+                return base_models[0].id
+            cloners = [i for i in infos if i.supports_voice_cloning]
+            return cloners[0].id if cloners else None
+        for info in infos:
+            mt = (info.tts_model_type or "").lower()
+            low = info.id.lower()
+            if voice_mode == "voice_design" and (
+                mt in ("voice_design", "voicedesign") or "voicedesign" in low
+            ):
+                return info.id
+            if voice_mode == "custom_voice" and (
+                mt in ("custom_voice", "customvoice") or "customvoice" in low
+            ):
+                return info.id
+        return None
+
+    async def _resolve_tts_model_for_mode(voice_mode: str) -> str | None:
+        if not isinstance(llm, HeylookMessagesClient):
+            return config.tts.model or None
+        matched = _match_tts_model_from_cache(voice_mode)
+        if matched:
+            return matched
+        try:
+            await llm.list_model_info()
+        except Exception as exc:
+            logger.debug("TTS model discovery failed for mode=%s: %s", voice_mode, exc)
+        matched = _match_tts_model_from_cache(voice_mode)
+        if matched:
+            return matched
+        if voice_mode in ("cloned_voice", "voice_design"):
+            return None
+        infos = [info for info in llm._model_meta.values() if info.supports_tts]
+        return config.tts.model or (infos[0].id if infos else None)
+
+    def _tts_instruct_policy(tts_model_id: str | None) -> tuple[bool, int]:
+        if config.tts.backend == "mock":
+            return True, 512
+        if config.tts.backend != "heylook_audio":
+            return False, 512
+        if isinstance(llm, HeylookMessagesClient):
+            mid = tts_model_id or config.tts.model
+            info = llm.get_cached_model_info(mid)
+            if info is None:
+                return False, 512
+            return info.supports_tts_instruct, info.tts_max_instruct_chars
+        return False, 512
+
+    def _tts_prosody_policy(tts_model_id: str | None) -> tuple[bool, list[str], float, float, int]:
+        if config.tts.backend != "heylook_audio":
+            return False, [], -2.0, 2.0, 16
+        if isinstance(llm, HeylookMessagesClient):
+            mid = tts_model_id or config.tts.model
+            info = llm.get_cached_model_info(mid)
+            if info is None or not info.supports_tts_prosody or not info.tts_prosody_axes:
+                return False, [], -2.0, 2.0, 16
+            lo, hi, cap = info.tts_prosody_bounds
+            return True, list(info.tts_prosody_axes), lo, hi, cap
+        return False, [], -2.0, 2.0, 16
+
+    return SimpleNamespace(
+        _supports_vision_model=_supports_vision_model,
+        _active_llm_model_id=_active_llm_model_id,
+        _active_vision_geometry=_active_vision_geometry,
+        _fallback_prompt_speakers=_fallback_prompt_speakers,
+        _match_tts_model_from_cache=_match_tts_model_from_cache,
+        _resolve_tts_model_for_mode=_resolve_tts_model_for_mode,
+        _tts_instruct_policy=_tts_instruct_policy,
+        _tts_prosody_policy=_tts_prosody_policy,
+    )

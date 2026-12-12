@@ -2,7 +2,7 @@
  "what": "Which detector finds the face a Workshop portrait is cropped around. CPU only, other jobs running on the machine, so times are rough.",
  "cases": "Three stored portraits (one person, one cartoon turtle, one costume puppet), each as stored, shrunk into a 1920x1080 frame at two sizes, tilted and dimmed; two face-free crops. Face boxes marked by eye.",
  "verdict_rule": "ok: top box centre inside the marked face and area within 0.35x-2.5x of it; for face-free crops, no box.",
- "not_covered": "Only three subjects, and the input-size and whole-picture rules were chosen after seeing these cases. SAM 3.1 was not run; the sam3 row is SAM 3 loaded through transformers.",
+ "not_covered": "Only three subjects, and the input-size and whole-picture rules were chosen after seeing these cases. The sam3 row is old SAM 3 loaded through transformers; see the sam31 section for SAM 3.1. The CPU run of SAM 3.1 did not finish within its time limit.",
  "detectors": {
   "yunet": {
    "model": "OpenCV YuNet 2026may (the previous detector)",
@@ -1351,5 +1351,442 @@
     }
    ]
   }
+ },
+ "sam31": {
+  "model": "facebook sam3.1_multiplex.pt, detector weights only",
+  "license": "SAM License",
+  "compared_how": "Meta's sam3 package (a local checkout), image builder, Meta's default confidence threshold, bfloat16 autocast, bare prompts 'head' and 'face', box chosen with the app's pick_face. On the 4090 with the app's renderer and orchestrator loaded. The shipped detector ran on the same cases through the app's own code, on the CPU.",
+  "extra_cases": "none/clouds, fuji, monument, province and rainbow are stock desktop wallpapers with no face, shrunk to a long side of 1920.",
+  "loading": "The image builder asks for a fourth neck scale the 3.1 file does not have; scalp=1 discards that scale, and scrambling those weights left the output identical. The interactive and propagation convs in the file go unused. Needs ftfy, iopath, timm and pycocotools, plus a stand-in for torch.jit.script on this torch build.",
+  "cuda": {
+   "process_gib_on_card": 4.37,
+   "peak_allocated_gib": 3.8,
+   "peak_reserved_gib": 3.91
+  },
+  "parameters_gib": 3.13,
+  "rows": [
+   {
+    "case": "puppet/original",
+    "prompt": "head",
+    "verdict": "WRONG",
+    "top_score": 0.805,
+    "ms": 79
+   },
+   {
+    "case": "puppet/original",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.93,
+    "ms": 34
+   },
+   {
+    "case": "puppet/small",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.727,
+    "ms": 81
+   },
+   {
+    "case": "puppet/small",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.871,
+    "ms": 34
+   },
+   {
+    "case": "puppet/tiny",
+    "prompt": "head",
+    "verdict": "WRONG",
+    "top_score": 0.699,
+    "ms": 80
+   },
+   {
+    "case": "puppet/tiny",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.758,
+    "ms": 34
+   },
+   {
+    "case": "puppet/tilted",
+    "prompt": "head",
+    "verdict": "WRONG",
+    "top_score": 0.789,
+    "ms": 79
+   },
+   {
+    "case": "puppet/tilted",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.93,
+    "ms": 32
+   },
+   {
+    "case": "puppet/dim",
+    "prompt": "head",
+    "verdict": "WRONG",
+    "top_score": 0.715,
+    "ms": 79
+   },
+   {
+    "case": "puppet/dim",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.914,
+    "ms": 33
+   },
+   {
+    "case": "human/original",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.848,
+    "ms": 80
+   },
+   {
+    "case": "human/original",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.93,
+    "ms": 32
+   },
+   {
+    "case": "human/small",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.863,
+    "ms": 80
+   },
+   {
+    "case": "human/small",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.922,
+    "ms": 34
+   },
+   {
+    "case": "human/tiny",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.883,
+    "ms": 80
+   },
+   {
+    "case": "human/tiny",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.914,
+    "ms": 34
+   },
+   {
+    "case": "human/tilted",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.793,
+    "ms": 79
+   },
+   {
+    "case": "human/tilted",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.914,
+    "ms": 33
+   },
+   {
+    "case": "human/dim",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.852,
+    "ms": 78
+   },
+   {
+    "case": "human/dim",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.918,
+    "ms": 32
+   },
+   {
+    "case": "cartoon/original",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.887,
+    "ms": 78
+   },
+   {
+    "case": "cartoon/original",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.938,
+    "ms": 33
+   },
+   {
+    "case": "cartoon/small",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.891,
+    "ms": 81
+   },
+   {
+    "case": "cartoon/small",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.91,
+    "ms": 36
+   },
+   {
+    "case": "cartoon/tiny",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.906,
+    "ms": 81
+   },
+   {
+    "case": "cartoon/tiny",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.883,
+    "ms": 35
+   },
+   {
+    "case": "cartoon/tilted",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.898,
+    "ms": 78
+   },
+   {
+    "case": "cartoon/tilted",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.926,
+    "ms": 32
+   },
+   {
+    "case": "cartoon/dim",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.773,
+    "ms": 79
+   },
+   {
+    "case": "cartoon/dim",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.891,
+    "ms": 33
+   },
+   {
+    "case": "none/wall",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 78
+   },
+   {
+    "case": "none/wall",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 31
+   },
+   {
+    "case": "none/sand",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 77
+   },
+   {
+    "case": "none/sand",
+    "prompt": "face",
+    "verdict": "FALSE+",
+    "top_score": 0.637,
+    "ms": 32
+   },
+   {
+    "case": "none/clouds",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 82
+   },
+   {
+    "case": "none/clouds",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 36
+   },
+   {
+    "case": "none/fuji",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 80
+   },
+   {
+    "case": "none/fuji",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 34
+   },
+   {
+    "case": "none/monument",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 80
+   },
+   {
+    "case": "none/monument",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 35
+   },
+   {
+    "case": "none/province",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 80
+   },
+   {
+    "case": "none/province",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 35
+   },
+   {
+    "case": "none/rainbow",
+    "prompt": "head",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 89
+   },
+   {
+    "case": "none/rainbow",
+    "prompt": "face",
+    "verdict": "ok",
+    "top_score": 0.0,
+    "ms": 39
+   }
+  ],
+  "shipped_grounding_dino_cpu_same_cases": [
+   {
+    "case": "puppet/original",
+    "verdict": "ok",
+    "ms": 2216
+   },
+   {
+    "case": "puppet/small",
+    "verdict": "ok",
+    "ms": 3044
+   },
+   {
+    "case": "puppet/tiny",
+    "verdict": "ok",
+    "ms": 3002
+   },
+   {
+    "case": "puppet/tilted",
+    "verdict": "ok",
+    "ms": 2264
+   },
+   {
+    "case": "puppet/dim",
+    "verdict": "ok",
+    "ms": 2195
+   },
+   {
+    "case": "human/original",
+    "verdict": "ok",
+    "ms": 1854
+   },
+   {
+    "case": "human/small",
+    "verdict": "ok",
+    "ms": 3044
+   },
+   {
+    "case": "human/tiny",
+    "verdict": "ok",
+    "ms": 2915
+   },
+   {
+    "case": "human/tilted",
+    "verdict": "ok",
+    "ms": 2267
+   },
+   {
+    "case": "human/dim",
+    "verdict": "ok",
+    "ms": 2035
+   },
+   {
+    "case": "cartoon/original",
+    "verdict": "ok",
+    "ms": 2033
+   },
+   {
+    "case": "cartoon/small",
+    "verdict": "ok",
+    "ms": 2933
+   },
+   {
+    "case": "cartoon/tiny",
+    "verdict": "ok",
+    "ms": 2803
+   },
+   {
+    "case": "cartoon/tilted",
+    "verdict": "ok",
+    "ms": 2028
+   },
+   {
+    "case": "cartoon/dim",
+    "verdict": "ok",
+    "ms": 1930
+   },
+   {
+    "case": "none/wall",
+    "verdict": "ok",
+    "ms": 2130
+   },
+   {
+    "case": "none/sand",
+    "verdict": "ok",
+    "ms": 2373
+   },
+   {
+    "case": "none/clouds",
+    "verdict": "FALSE+",
+    "ms": 3118
+   },
+   {
+    "case": "none/fuji",
+    "verdict": "FALSE+",
+    "ms": 2794
+   },
+   {
+    "case": "none/monument",
+    "verdict": "ok",
+    "ms": 2916
+   },
+   {
+    "case": "none/province",
+    "verdict": "ok",
+    "ms": 3116
+   },
+   {
+    "case": "none/rainbow",
+    "verdict": "FALSE+",
+    "ms": 2743
+   }
+  ],
+  "reading": "'face' boxes every face; its one false find is a sliver at the edge of the sand crop. The 'head' failures are the puppet's hood taken as part of the head, judged against a face-sized box. The shipped detector returns a box on clouds, fuji and rainbow, with scores that overlap its scores on real faces, so a higher threshold would not remove them.",
+  "decision": "Not adopted: its gain is on pictures with no face, and it needs GPU room that a ComfyUI job can take, extra packages and a second license."
  }
 }

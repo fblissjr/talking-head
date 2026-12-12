@@ -25,6 +25,8 @@ from talking_head.transport.webrtc import MediaSyncBridge
 
 def _app(tmp_path: Path) -> Any:
     cfg = AppConfig(orchestrator=OrchestratorConfig(default_persona="dirk")).with_mock_mode()
+    # Rows are only written for saved conversations.
+    cfg.storage.save_conversations = True
     return create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
 
 

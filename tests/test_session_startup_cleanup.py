@@ -30,9 +30,10 @@ def test_session_is_closed_when_the_first_renderer_configure_fails(
     monkeypatch.setattr(InProcessRendererClient, "configure", failing_configure)
     monkeypatch.setattr(InProcessRendererClient, "aclose", tracking_aclose)
 
-    app = create_orchestrator_app(
-        AppConfig().with_mock_mode(), in_process_renderer=True, data_dir=tmp_path / "data"
-    )
+    cfg = AppConfig().with_mock_mode()
+    # A session row only exists for a saved conversation.
+    cfg.storage.save_conversations = True
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
     seen: list[dict[str, Any]] = []
     with TestClient(app) as client:
         try:

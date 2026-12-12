@@ -7,10 +7,15 @@ Photos go in one folder per probe and option:
 
     <photos>/presence/away/*.jpg        choice probe: one folder per option
     <photos>/presence/present/*.jpg
-    <photos>/waving/yes/*.jpg           on/off probe: yes and no
-    <photos>/waving/no/*.jpg
+    <photos>/thumbs_up/yes/*.jpg        on/off probe: yes and no
+    <photos>/thumbs_up/no/*.jpg
+    <photos>/waving/yes/clip1/*.jpg     motion probe: one subfolder of frames per clip
 
-Only probes with photos are touched; everything else is copied unchanged. Run on the machine
+Probes that escalate to a video burst (waving, active_motion) are scored live on the still
+and on a two-frame motion clip, whichever is higher, so stills alone understate them: they
+take clips, the last two frames of each in name order. Photos are shrunk and re-encoded the
+way the browser prepares classifier frames. Only probes with photos are touched; everything
+else is copied unchanged. Run on the machine
 that runs the orchestrator, with the stack stopped (it loads the embedder onto the GPU):
 
     .venv/bin/python -m talking_head.orchestrator.probe_calibration PHOTOS --out probes.json
@@ -24,6 +29,7 @@ import argparse
 import asyncio
 import base64
 import copy
+import io
 import json
 import sys
 from pathlib import Path
@@ -44,6 +50,8 @@ DEFAULT_PRECISION = 0.95
 # A cut-off no probability reaches: the cue never fires.
 NEVER = 1.01
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
+# Inherited from the browser's classifier frames (web/js/call.js: toDataURL("image/jpeg", 0.85)).
+CLASSIFIER_JPEG_QUALITY = 85
 
 
 def precision_cutoff(
@@ -70,13 +78,41 @@ def _photos(folder: Path) -> list[Path]:
     return sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES)
 
 
-async def _snapshots(engine: VisualDecisionEngine, paths: list[Path]) -> list[dict[str, Any]]:
-    """Score each photo alone: no smoothing or hysteresis carried from the photo before."""
+def _samples(folder: Path, *, clips: bool) -> list[list[Path]]:
+    """Each sample is its frames: one photo, or the frames of one clip subfolder."""
+    if not clips:
+        return [[p] for p in _photos(folder)]
+    if not folder.is_dir():
+        return []
+    found = (_photos(d) for d in sorted(folder.iterdir()) if d.is_dir())
+    return [frames for frames in found if len(frames) >= 2]
+
+
+def _frame_b64(path: Path, max_edge: int | None) -> str:
+    """The file as the browser would send it: longest edge at most max_edge, JPEG."""
+    if max_edge is None:
+        return base64.b64encode(path.read_bytes()).decode("ascii")
+    from PIL import Image
+
+    with Image.open(path) as im:
+        im = im.convert("RGB")
+        im.thumbnail((max_edge, max_edge))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=CLASSIFIER_JPEG_QUALITY)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+async def _snapshots(
+    engine: VisualDecisionEngine, samples: list[list[Path]], max_edge: int | None
+) -> list[dict[str, Any]]:
+    """Score each sample alone: no smoothing or hysteresis carried from the one before."""
     out: list[dict[str, Any]] = []
-    for path in paths:
+    for frames in samples:
         engine.reset_temporal_state()
-        vec = await engine.embedder.embed_image(base64.b64encode(path.read_bytes()).decode("ascii"))
-        out.append(engine.score_vector(vec, mode="smart_kv").snapshot)
+        b64 = [_frame_b64(f, max_edge) for f in frames[-2:]]
+        vec = await engine.embedder.embed_image(b64[-1])
+        motion = await engine.embedder.embed_frames(b64) if len(b64) == 2 else None
+        out.append(engine.score_vector(vec, motion_vec=motion, mode="smart_kv").snapshot)
     return out
 
 
@@ -86,6 +122,7 @@ async def calibrate(
     catalog_path: Path,
     *,
     precision: float = DEFAULT_PRECISION,
+    max_edge: int | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Return the calibrated catalog (as JSON data) and a report, one line per cue."""
     raw = json.loads(catalog_path.read_text(encoding="utf-8"))
@@ -97,10 +134,10 @@ async def calibrate(
 
     for choice in out.get("choices", []):
         name = choice["name"]
-        by_option = {opt: _photos(photos / name / opt) for opt in choice["options"]}
+        by_option = {opt: _samples(photos / name / opt, clips=False) for opt in choice["options"]}
         if not any(by_option.values()):
             continue
-        snaps = {opt: await _snapshots(engine, paths) for opt, paths in by_option.items()}
+        snaps = {opt: await _snapshots(engine, ss, max_edge) for opt, ss in by_option.items()}
         for opt, cue in choice.get("cues", {}).items():
             # The cue fires only when its option is on top, so a photo counts with the
             # option's probability when on top, else 0.
@@ -114,11 +151,18 @@ async def calibrate(
 
     for binary in out.get("binaries", []):
         name = binary["name"]
-        yes, no = _photos(photos / name / "yes"), _photos(photos / name / "no")
+        clips = binary.get("escalates_media") == "video_burst"
+        yes = _samples(photos / name / "yes", clips=clips)
+        no = _samples(photos / name / "no", clips=clips)
         if not (yes or no):
+            if clips and (_photos(photos / name / "yes") or _photos(photos / name / "no")):
+                report.append(
+                    f"{name}: kept (scored live with two-frame motion; give clips, "
+                    "one subfolder of frames each, not single photos)"
+                )
             continue
-        pos = [float(s["binaries"][name]["prob"]) for s in await _snapshots(engine, yes)]
-        neg = [float(s["binaries"][name]["prob"]) for s in await _snapshots(engine, no)]
+        pos = [float(s["binaries"][name]["prob"]) for s in await _snapshots(engine, yes, max_edge)]
+        neg = [float(s["binaries"][name]["prob"]) for s in await _snapshots(engine, no, max_edge)]
         old_on = binary.get("on_threshold")
         gap = float(binary.get("on_threshold", 0.68)) - float(binary.get("off_threshold", 0.45))
         report.append(_apply(binary, "on_threshold", name, pos, neg, precision))
@@ -168,7 +212,13 @@ def main(argv: list[str] | None = None) -> int:
 
     async def run() -> tuple[dict[str, Any], list[str]]:
         try:
-            return await calibrate(embedder, args.photos, catalog_path, precision=args.precision)
+            return await calibrate(
+                embedder,
+                args.photos,
+                catalog_path,
+                precision=args.precision,
+                max_edge=config.vision.classifier_max_edge,
+            )
         finally:
             await embedder.aclose()
 

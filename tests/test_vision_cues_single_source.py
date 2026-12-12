@@ -7,6 +7,7 @@ so the pills can never show something the LLM was not told (or the reverse).
 from __future__ import annotations
 
 import base64
+import io
 import json
 from pathlib import Path
 
@@ -82,7 +83,8 @@ class _AxisEmbedder:
         return v / np.linalg.norm(v)
 
     async def embed_frames(self, frames_b64: list[str], *, request_id: str | None = None) -> np.ndarray:
-        return await self.embed_image(frames_b64[-1])
+        v = np.mean([await self.embed_image(f) for f in frames_b64], axis=0)
+        return v / np.linalg.norm(v)
 
     async def abort_request(self, request_id: str) -> None:
         return None
@@ -190,3 +192,44 @@ async def test_too_few_photos_keeps_the_old_numbers(tmp_path: Path) -> None:
     out, report = await calibrate(_AxisEmbedder(), photos, catalog)
     assert out["binaries"][0].get("on_threshold") is None  # CATALOG never set it
     assert "kept" in report[0]
+
+
+@pytest.mark.asyncio
+async def test_motion_probes_need_clips_and_score_them_with_motion(tmp_path: Path) -> None:
+    data = json.loads(json.dumps(CATALOG))
+    data["binaries"][0]["escalates_media"] = "video_burst"
+    catalog = tmp_path / "probes.json"
+    catalog.write_text(json.dumps(data))
+    photos = tmp_path / "photos"
+    n = MIN_PHOTOS_PER_SIDE
+
+    # Stills only: a motion probe keeps its numbers and says why.
+    for i in range(n):
+        _photo(photos / "waving" / "yes", f"y{i}", "present:1 wave:1")
+        _photo(photos / "waving" / "no", f"n{i}", "present:1 nowave:1")
+    out, report = await calibrate(_AxisEmbedder(), photos, catalog)
+    assert out["binaries"][0] == data["binaries"][0]
+    assert "give clips" in report[0]
+
+    # Clips: the wave is only in the earlier frame, so only the two-frame motion pass sees it.
+    for i in range(n):
+        _photo(photos / "waving" / "yes" / f"c{i}", "a", f"present:1 wave:{1.0 + i / n}")
+        _photo(photos / "waving" / "yes" / f"c{i}", "b", "present:1")
+        _photo(photos / "waving" / "no" / f"c{i}", "a", "present:1")
+        _photo(photos / "waving" / "no" / f"c{i}", "b", "present:1")
+    out, report = await calibrate(_AxisEmbedder(), photos, catalog)
+    # Last frames alike on both sides: without the motion pass no cut-off would separate them.
+    assert report[0].startswith("waving: ") and "->" in report[0]
+    assert 0.5 < out["binaries"][0]["on_threshold"] < NEVER
+
+
+def test_photos_are_prepared_like_browser_classifier_frames(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from talking_head.orchestrator.probe_calibration import _frame_b64
+
+    path = tmp_path / "big.png"
+    Image.new("RGB", (1600, 900), (10, 20, 30)).save(path)
+    with Image.open(io.BytesIO(base64.b64decode(_frame_b64(path, 384)))) as im:
+        assert im.format == "JPEG"
+        assert max(im.size) == 384

@@ -164,15 +164,17 @@ class _FakeHeylook:
             body = json.loads(request.content)
             self.message_bodies.append(body)
             thinking_on = body.get("thinking", {}).get("type") == "enabled"
-            has_image = bool(self._images_in(body))
+            imgs_in_body = self._images_in(body)
+            last_idx = len(body["messages"]) - 1
+            newest_has_image = any(idx == last_idx for idx, _ in imgs_in_body)
             follow_up = len(body["messages"]) > 1
-            if has_image:
+            if newest_has_image:
                 cache = {"outcome": "miss", "cause": "new_image_set", "cached_tokens": 0}
             elif follow_up and (self.text_after_image_hits or not self._prev_had_image):
                 cache = {"outcome": "hit", "cause": "prefix_reuse", "cached_tokens": 310}
             else:
                 cache = {"outcome": "miss", "cause": "cold_prefix", "cached_tokens": 0}
-            self._prev_had_image = has_image
+            self._prev_had_image = newest_has_image
             events: list[dict[str, Any]] = [{"type": "message_start", "message": {"id": "srv-1"}}]
             perf: dict[str, Any] = {"generation_tps": 53.0, "cache": cache}
             if thinking_on:
@@ -263,11 +265,14 @@ async def test_probes_mirror_a_live_turn_and_overlay_holds_only_measured_values(
     # Thinking-on probe uses the CONFIGURED budget, as a live turn would.
     assert [b["thinking"] for b in on_pair] == [{"type": "enabled", "budget_tokens": 64}] * 2
     assert [len(b["messages"]) for b in on_pair] == [1, 3]
-    # Vision: frame on turn 1, a DIFFERENT frame on turn 2 (newest message only), none on turn 3.
+    # Vision: frame on turn 1, retained turn-1 frame + DIFFERENT frame on turn 2, and both
+    # frames retained on text-only turn 3 (matching TurnManager's max_retained_media_turns=2).
     imgs = [server._images_in(b) for b in vision]
-    assert [len(i) for i in imgs] == [1, 1, 0]
-    assert imgs[0][0][0] == 0 and imgs[1][0][0] == 2
-    assert imgs[0][0][1] != imgs[1][0][1]
+    assert [len(i) for i in imgs] == [1, 2, 2]
+    assert imgs[0][0][0] == 0
+    assert [idx for idx, _ in imgs[1]] == [0, 2]
+    assert imgs[1][0][1] == imgs[0][0][1] and imgs[1][1][1] != imgs[0][0][1]
+    assert [idx for idx, _ in imgs[2]] == [0, 2]
     assert [len(b["messages"]) for b in vision] == [1, 3, 5]
 
     m = report.metrics

@@ -112,10 +112,27 @@ class CallRegistry:
             mgr = getattr(sess, "manager", None)
             if mgr is None:
                 continue
+            changed_knobs: set[str] = set()
             for knob, sec in session_knobs.items():
                 now_val = getattr(getattr(config, sec), knob)
                 if now_val != before[knob] and getattr(mgr, knob) == before[knob]:
                     setattr(mgr, knob, now_val)
+                    changed_knobs.add(knob)
+            if (
+                changed_knobs & {"first_chunk_min_chars", "chunk_min_chars", "chunk_max_chars"}
+                and hasattr(mgr, "chunk_max_chars")
+                and hasattr(mgr, "chunk_min_chars")
+                and hasattr(mgr, "first_chunk_min_chars")
+            ):
+                mgr.chunk_max_chars = max(
+                    int(mgr.chunk_max_chars),
+                    int(mgr.chunk_min_chars),
+                    int(mgr.first_chunk_min_chars),
+                )
+            if "reasoning_effort" in changed_knobs and not getattr(mgr, "is_busy", False):
+                prewarm = getattr(mgr, "schedule_system_prewarm", None)
+                if callable(prewarm):
+                    prewarm()
             emit_config = getattr(sess, "emit_config", None)
             if emit_config is not None:
                 try:

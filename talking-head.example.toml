@@ -21,13 +21,14 @@ auto_dream_on_close = true
 # Soft ceiling on characters spoken per reply: generation stops at the first sentence end past
 # it, so no character can monologue whatever its prompt says. 0 disables.
 max_spoken_chars = 280
-# SpeechChunker clause sizing (run `talking-head-tune` to adapt to your active model's tok/s).
-first_chunk_min_chars = 24
-chunk_min_chars = 40
-chunk_max_chars = 160
-# Longest edge (px) for browser webcam frames (auto-sized via /v1/models/{id}/image-plan)
-# across Call UI vision modes: off, show_and_tell, smart_kv, proactive ([PASS]).
-vision_max_edge = 512
+# SpeechChunker clause sizing (leave commented so `talking-head-tune` can adapt `first_chunk_min_chars`
+# to your active model's tok/s and TTS latency in `talking-head.tuned.toml`; uncomment to pin).
+# first_chunk_min_chars = 24
+# chunk_min_chars = 40
+# chunk_max_chars = 160
+# Longest edge (px) for browser webcam frames (leave commented so `talking-head-tune` can auto-size
+# via /v1/models/{id}/image-plan across Call UI vision modes: off, show_and_tell, smart_kv, proactive).
+# vision_max_edge = 512
 
 [heylook]
 # Your local heylookitsanllm server on the Mac (or leave unset and export HEYLOOK_URL).
@@ -67,9 +68,10 @@ thinking_budget_tokens = 256
 # layer_contrast = 0.0
 # Safety ceiling on generated tokens, not a style control.
 max_tokens = 512
-# Tight per-turn /v1/messages streaming read timeout (cold loads run on /v1/models/{id}/load?warm=true).
-timeout_seconds = 30.0
-load_timeout_seconds = 180.0
+# Per-turn streaming and model-load timeouts (leave commented so `talking-head-tune` can raise
+# them automatically for larger/slower models in `talking-head.tuned.toml`; uncomment to pin).
+# timeout_seconds = 30.0
+# load_timeout_seconds = 180.0
 preload_on_start = true
 
 [stt]
@@ -108,7 +110,8 @@ dynamic_emotion_instruct = false
 # Optional path to 3-10s reference wav for zero-shot voice cloning (uploaded inline as base64 on heylook_audio)
 ref_audio_path = ""
 ref_text = ""
-sample_rate = 24000
+# Leave sample_rate commented so Layer 1 / `talking-head-tune` follows the active TTS model's rate.
+# sample_rate = 24000
 timeout_seconds = 30.0
 
 [vad]
@@ -138,7 +141,7 @@ max_incomplete_silence_ms = 2200
 
 [vision]
 # Tier-1 continuous Decisions visual observer (actions, gestures, props, gaze, affect):
-#   "local_cuda"  -> run google/embeddinggemma-2 locally on RTX 4090 (audio_config=None, bfloat16, ~0.88 GiB VRAM)
+#   "local_cuda"  -> run google/embeddinggemma-2 locally on RTX 4090 (bfloat16, vision+text+audio ~1.98 GiB VRAM)
 #   "heylook_ane" -> call non-evicting CoreAI ANE POST /v1/embeddings on heylook (never evicts MLX LLM)
 #   "pixel_diff"  -> CPU-only 32x32 luminance frame-diff fallback (used automatically in --mock mode)
 classifier_backend = "local_cuda"
@@ -199,10 +202,10 @@ flashhead_portrait = ""
 flashhead_idle_loop_chunks = 3
 # Non-audible mouth-closing settle frames emitted after speech ends (0 disables; 8 = 320 ms).
 flashhead_settle_frames = 8
-# Optional native PyTorch torch._scaled_mm rowwise W8A8 FP8 GEMMs for DiT blocks (SM89+)
-flashhead_fp8 = false
+# Optional native PyTorch torch._scaled_mm rowwise W8A8 FP8 GEMMs for DiT blocks (SM89+; leave commented for default)
+# flashhead_fp8 = false
 # torch.compile mode for FlashHead DiT: "default", "reduce-overhead", "max-autotune-no-cudagraphs", "none"
-flashhead_compile_mode = "default"
+# flashhead_compile_mode = "default"
 
 [storage]
 # Local SQLite DB + SHA-256 blob store + character bundle exports (gitignored).

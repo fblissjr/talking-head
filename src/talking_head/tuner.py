@@ -29,6 +29,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import inspect
 import io
 import json
 import shutil
@@ -48,6 +49,7 @@ from talking_head.clients.heylook import (
     HeylookMessagesClient,
     HeylookModelInfo,
     build_heylook_headers,
+    build_http_async_client,
     select_best_ane_embedding_model,
     select_best_stt_model,
     select_best_tts_model,
@@ -71,6 +73,7 @@ DEFAULT_IMAGE_PLAN_SIZES: list[tuple[int, int]] = [
     (512, 512),
     (640, 480),
     (768, 768),
+    (1280, 720),
 ]
 
 # Version of the overlay's contract (which keys the tuner writes and what they mean).
@@ -326,10 +329,62 @@ def choose_vision_edge_from_plan(
     return smallest_edge, smallest_tok
 
 
+def _choose_probe_image_dims(
+    plan: dict[str, Any] | None,
+    *,
+    max_tokens_budget: int = 260,
+    default_edge: int = 512,
+) -> tuple[int, int]:
+    """Return the exact `(width, height)` pair behind `choose_vision_edge_from_plan`."""
+    if not isinstance(plan, dict):
+        return default_edge, default_edge
+    images = plan.get("images")
+    if not isinstance(images, list) or not images:
+        return default_edge, default_edge
+
+    rec_candidates: list[tuple[int, int, int]] = []
+    parsed: list[tuple[int, int, int]] = []
+    for item in images:
+        if not isinstance(item, dict):
+            continue
+        rec_size = item.get("recommended")
+        rec_tok = item.get("recommended_tokens")
+        if (
+            isinstance(rec_size, list)
+            and len(rec_size) == 2
+            and isinstance(rec_tok, (int, float))
+            and rec_tok > 0
+            and rec_tok <= max_tokens_budget
+        ):
+            rec_candidates.append((int(rec_size[0]), int(rec_size[1]), int(rec_tok)))
+        size = item.get("target") or item.get("size")
+        tokens = item.get("tokens")
+        if (
+            isinstance(size, list)
+            and len(size) == 2
+            and isinstance(tokens, (int, float))
+            and tokens > 0
+        ):
+            parsed.append((int(size[0]), int(size[1]), int(tokens)))
+
+    if rec_candidates:
+        w, h, _ = max(rec_candidates, key=lambda x: (max(x[0], x[1]), -x[2]))
+        return w, h
+    if not parsed:
+        return default_edge, default_edge
+    within = [p for p in parsed if p[2] <= max_tokens_budget]
+    if within:
+        w, h, _ = max(within, key=lambda x: (max(x[0], x[1]), -x[2]))
+        return w, h
+    w, h, _ = min(parsed, key=lambda x: (x[2], max(x[0], x[1])))
+    return w, h
+
+
 def tune_chunker_from_tps(
     generation_tps: float | None,
     *,
     tts_ttfa_ms: float | None = None,
+    max_first_chunk_chars: int | None = None,
 ) -> dict[str, int]:
     """Size the chunker's first clause from measured LLM throughput and TTS time-to-first-audio.
 
@@ -361,7 +416,12 @@ def tune_chunker_from_tps(
     raw_chars = (wait_ms / 1000.0) * generation_tps * _CHARS_PER_TOKEN
     stepped = int(round(raw_chars / _FIRST_CHUNK_STEP)) * _FIRST_CHUNK_STEP
     # The first clause may be more eager than later ones, never less.
-    ceiling = int(_field_default("orchestrator", "chunk_min_chars"))
+    default_ceiling = int(_field_default("orchestrator", "chunk_min_chars"))
+    ceiling = (
+        max(_FIRST_CHUNK_MIN_CHARS_FLOOR, int(max_first_chunk_chars))
+        if max_first_chunk_chars is not None
+        else default_ceiling
+    )
     return {
         "first_chunk_min_chars": max(_FIRST_CHUNK_MIN_CHARS_FLOOR, min(ceiling, stepped)),
     }
@@ -786,7 +846,13 @@ def apply_runtime_profile(cfg: AppConfig, profile: RuntimeProfile) -> dict[str, 
             if not cfg.is_explicit("stt", "base_url") and cfg.stt.base_url != cfg.heylook.base_url:
                 cfg.stt.base_url = cfg.heylook.base_url
                 applied["stt.base_url"] = cfg.heylook.base_url
-            if stt_model and not cfg.is_explicit("stt", "model") and cfg.stt.model not in profile.audio_stt_models:
+            tuned_stt = "model" in cfg.tuned_fields().get("stt", set())
+            if (
+                stt_model
+                and not cfg.is_explicit("stt", "model")
+                and (not tuned_stt or cfg.stt.model not in profile.audio_stt_models)
+                and cfg.stt.model != stt_model
+            ):
                 cfg.stt.model = stt_model
                 applied["stt.model"] = stt_model
 
@@ -798,7 +864,13 @@ def apply_runtime_profile(cfg: AppConfig, profile: RuntimeProfile) -> dict[str, 
             if not cfg.is_explicit("tts", "base_url") and cfg.tts.base_url != cfg.heylook.base_url:
                 cfg.tts.base_url = cfg.heylook.base_url
                 applied["tts.base_url"] = cfg.heylook.base_url
-            if tts_model and not cfg.is_explicit("tts", "model") and cfg.tts.model not in profile.audio_tts_models:
+            tuned_tts = "model" in cfg.tuned_fields().get("tts", set())
+            if (
+                tts_model
+                and not cfg.is_explicit("tts", "model")
+                and (not tuned_tts or cfg.tts.model not in profile.audio_tts_models)
+                and cfg.tts.model != tts_model
+            ):
                 cfg.tts.model = tts_model
                 applied["tts.model"] = tts_model
             if profile.recommended_tts_sample_rate and not cfg.is_explicit("tts", "sample_rate"):
@@ -872,18 +944,25 @@ class TuneReport:
         }
 
 
-def _make_probe_jpeg_b64(edge: int = 384, *, variant: int = 0) -> str:
+def _make_probe_jpeg_b64(
+    edge: int = 384, *, variant: int = 0, height: int | None = None
+) -> str:
     """Create a small synthetic portrait-like JPEG in memory for the vision probes.
 
     Each `variant` yields different pixels, the way consecutive webcam frames differ.
+    When `height` is provided, uses `(edge, height)` so the probe matches the exact
+    aspect-aligned frame size returned by `/image-plan`.
     """
     from PIL import Image, ImageDraw
 
+    w = max(32, int(edge))
+    h = max(32, int(height)) if height is not None else w
     backgrounds = ((36, 42, 58), (58, 44, 36), (40, 58, 44))
-    img = Image.new("RGB", (edge, edge), backgrounds[variant % len(backgrounds)])
+    img = Image.new("RGB", (w, h), backgrounds[variant % len(backgrounds)])
     draw = ImageDraw.Draw(img)
-    pad = edge // 5 + (variant % 3) * (edge // 24)
-    draw.ellipse((pad, pad, edge - pad, edge - pad), fill=(210, 175, 145))
+    pad_x = w // 5 + (variant % 3) * max(1, w // 24)
+    pad_y = h // 5 + (variant % 3) * max(1, h // 24)
+    draw.ellipse((pad_x, pad_y, w - pad_x, h - pad_y), fill=(210, 175, 145))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=82)
     return base64.b64encode(buf.getvalue()).decode("ascii")
@@ -921,13 +1000,17 @@ async def _probe_turn(
     parts: list[str] = []
     usage: dict[str, Any] = {}
     perf: dict[str, Any] = {}
+    turn_max_tokens = _PROBE_MAX_TOKENS
+    if thinking_enabled:
+        budget = int(getattr(getattr(client, "_cfg", None), "thinking_budget_tokens", 256) or 256)
+        turn_max_tokens = max(_PROBE_MAX_TOKENS, budget + _PROBE_MAX_TOKENS)
     t0 = time.perf_counter()
     async for ev in client.stream_turn(
         system_prompt=_PROBE_SYSTEM_PROMPT,
         messages=list(messages),
         model=model,
         thinking_enabled=thinking_enabled,
-        max_tokens=_PROBE_MAX_TOKENS,
+        max_tokens=turn_max_tokens,
         image_b64=image_b64,
     ):
         if ev.kind == "thinking":
@@ -980,22 +1063,37 @@ async def _probe_conversation(
     model: str,
     thinking_enabled: bool,
     images: tuple[str | None, ...],
+    max_retained_media_turns: int = 2,
 ) -> list[_TurnProbe]:
     """One probe conversation; turn `i` sends `_PROBE_USER_TURNS[i]` with `images[i]` attached.
 
-    Turn 1 primes the server's prefix cache with the system prompt. Later turns are what
-    a live call sees: history grows by one exchange and only the newest user message is new.
+    Turn 1 primes the server's prefix cache with the system prompt. Later turns mirror live
+    `TurnManager` history retention: up to `max_retained_media_turns` prior user messages keep
+    their `image_b64` in place so prefix-scoped media APC is actually exercised.
     """
     history: list[dict[str, Any]] = []
     out: list[_TurnProbe] = []
+    retain = max(0, int(max_retained_media_turns))
     for prompt, image in zip(_PROBE_USER_TURNS, images):
-        history.append({"role": "user", "content": prompt})
+        entry: dict[str, Any] = {"role": "user", "content": prompt}
+        if image and retain > 0:
+            entry["image_b64"] = image
+        history.append(entry)
+        if retain > 0:
+            # Keep `image_b64` only on the most recent `retain` media-bearing user turns.
+            media_indices = [
+                idx
+                for idx, m in enumerate(history)
+                if m.get("role") == "user" and m.get("image_b64")
+            ]
+            for stale_idx in media_indices[:-retain]:
+                history[stale_idx].pop("image_b64", None)
         probe = await _probe_turn(
             client,
             model=model,
             messages=history,
             thinking_enabled=thinking_enabled,
-            image_b64=image,
+            image_b64=image if (image and retain == 0) else None,
         )
         out.append(probe)
         # Keep roles alternating even if the reply came back empty.
@@ -1024,6 +1122,7 @@ async def _probe_tts_ttfa(
     base_url_override: str | None = None,
     model_override: str | None = None,
     meta_out: dict[str, Any] | None = None,
+    http_client: httpx.AsyncClient | None = None,
 ) -> tuple[float | None, bool | None]:
     backend = backend_override or cfg.tts.backend
     if backend == "mock":
@@ -1040,31 +1139,50 @@ async def _probe_tts_ttfa(
     # One probe is not a measurement: it opens a new connection, and the first request after
     # an idle spell is the slowest. A lone slow sample sits right at the point where
     # `first_chunk_min_chars` steps down, so the tuned value flipped between runs with nothing
-    # changed. Calls reuse a warm connection, so the median of a few probes is what they see.
+    # changed. Calls reuse a warm pooled connection, so reuse one client across all samples
+    # and take the median.
     samples: list[float] = []
     raw_pcm: bool | None = None
     voice_caches: list[str] = []
-    for _ in range(_TTS_PROBE_SAMPLES):
-        try:
-            res = await probe_tts_stream(
-                base_url=base,
-                model=model,
-                voice=cfg.tts.voice,
-                language=(cfg.tts.language or None) if backend == "heylook_audio" else None,
-                headers=headers,
-                timeout_seconds=cfg.tts.timeout_seconds,
-                read_full_stream=False,
-            )
-        except Exception:
-            continue
-        if not res.get("ok"):
-            continue
-        if res.get("raw_pcm") is not None:
-            raw_pcm = res.get("raw_pcm")
-        if res.get("voice_cache"):
-            voice_caches.append(str(res["voice_cache"]))
-        if res.get("ttfa_ms") is not None:
-            samples.append(float(res["ttfa_ms"]))
+    accepts_client = "client" in inspect.signature(probe_tts_stream).parameters
+    owns_pool = accepts_client and http_client is None
+    pooled_hc = (
+        build_http_async_client(
+            base_url=base,
+            headers=headers,
+            timeout=cfg.tts.timeout_seconds,
+        )
+        if owns_pool
+        else http_client
+    )
+    try:
+        for _ in range(_TTS_PROBE_SAMPLES):
+            probe_kwargs: dict[str, Any] = {
+                "base_url": base,
+                "model": model,
+                "voice": cfg.tts.voice,
+                "language": (cfg.tts.language or None) if backend == "heylook_audio" else None,
+                "headers": headers,
+                "timeout_seconds": cfg.tts.timeout_seconds,
+                "read_full_stream": False,
+            }
+            if accepts_client and pooled_hc is not None:
+                probe_kwargs["client"] = pooled_hc
+            try:
+                res = await probe_tts_stream(**probe_kwargs)
+            except Exception:
+                continue
+            if not res.get("ok"):
+                continue
+            if res.get("raw_pcm") is not None:
+                raw_pcm = res.get("raw_pcm")
+            if res.get("voice_cache"):
+                voice_caches.append(str(res["voice_cache"]))
+            if res.get("ttfa_ms") is not None:
+                samples.append(float(res["ttfa_ms"]))
+    finally:
+        if owns_pool and pooled_hc is not None:
+            await pooled_hc.aclose()
     if meta_out is not None and voice_caches:
         meta_out["voice_cache"] = voice_caches[-1]
         meta_out["voice_caches"] = list(voice_caches)
@@ -1210,11 +1328,14 @@ async def run_empirical_tune(
                     warm_vision=("vision" in profile.model_capabilities),
                 )
                 metrics.was_cold = True
-                metrics.cold_load_ms = float(load_res.get("elapsed_ms") or 0.0)
+                elapsed_raw = load_res.get("elapsed_ms")
+                if isinstance(elapsed_raw, (int, float)) and float(elapsed_raw) > 0:
+                    metrics.cold_load_ms = float(elapsed_raw)
                 # Refresh profile now that model is resident (observed decoding/speculative/memory_mb)
                 profile = await resolve_runtime_profile(cfg, llm=client, model_override=target_model)
 
             # 2. Query /v1/models/{id}/image-plan now that model is definitely resident
+            probe_img_dims: tuple[int, int] | None = None
             if "vision" in profile.model_capabilities:
                 plan = await client.plan_image_sizes(
                     target_model,
@@ -1225,6 +1346,11 @@ async def run_empirical_tune(
                     plan,
                     max_tokens_budget=cfg.vision.detail_max_tokens,
                     default_edge=cfg.orchestrator.vision_max_edge,
+                )
+                probe_img_dims = _choose_probe_image_dims(
+                    plan,
+                    max_tokens_budget=cfg.vision.detail_max_tokens,
+                    default_edge=edge,
                 )
                 profile.recommended_vision_max_edge = edge
                 profile.vision_tokens_est = tok
@@ -1276,15 +1402,17 @@ async def run_empirical_tune(
             if want_vision and "vision" in profile.model_capabilities:
                 try:
                     edge_px = profile.recommended_vision_max_edge
+                    img_w, img_h = probe_img_dims if probe_img_dims is not None else (edge_px, edge_px)
                     vis = await _probe_conversation(
                         client,
                         model=target_model,
                         thinking_enabled=False,
                         images=(
-                            _make_probe_jpeg_b64(edge_px, variant=0),
-                            _make_probe_jpeg_b64(edge_px, variant=1),
+                            _make_probe_jpeg_b64(img_w, variant=0, height=img_h),
+                            _make_probe_jpeg_b64(img_w, variant=1, height=img_h),
                             None,
                         ),
+                        max_retained_media_turns=cfg.vision.max_retained_media_turns,
                     )
                     metrics.vision_ttft_ms = vis[0].first_text_ms
                     metrics.vision_followup_ttft_ms = vis[1].first_text_ms
@@ -1336,12 +1464,21 @@ async def run_empirical_tune(
                         await client.load_model(tts_model_used, warm=True)
                     except Exception:
                         pass
+                tts_headers = build_heylook_headers(
+                    cfg.tts.api_key,
+                    explicit_key_file=cfg.tts.api_key_file,
+                    backend="heylook_audio",
+                    fallback_api_key=cfg.heylook.api_key,
+                    fallback_api_key_file=cfg.heylook.api_key_file,
+                )
+                shared_hc = client.shared_client_for(cfg.heylook.base_url, tts_headers)
                 metrics.tts_ttfa_ms, metrics.tts_raw_pcm = await _probe_tts_ttfa(
                     cfg,
                     backend_override="heylook_audio",
                     base_url_override=cfg.heylook.base_url,
                     model_override=tts_model_used,
                     meta_out=tts_meta,
+                    http_client=shared_hc,
                 )
             else:
                 metrics.tts_ttfa_ms, metrics.tts_raw_pcm = await _probe_tts_ttfa(
@@ -1358,7 +1495,9 @@ async def run_empirical_tune(
     # ── Tuned sections: a key is written only when a measurement moves it off its default ──
     orch_section: dict[str, Any] = {}
     for key, value in tune_chunker_from_tps(
-        metrics.warm_generation_tps, tts_ttfa_ms=metrics.tts_ttfa_ms
+        metrics.warm_generation_tps,
+        tts_ttfa_ms=metrics.tts_ttfa_ms,
+        max_first_chunk_chars=cfg.orchestrator.chunk_min_chars,
     ).items():
         if value != _field_default("orchestrator", key):
             orch_section[key] = value
@@ -1436,6 +1575,7 @@ async def run_empirical_tune(
                 if pinned_stt:
                     tuned_sections["stt"] = {"model": pinned_stt}
         if _audio_section_uses_heylook(cfg, "tts"):
+            tts_sec: dict[str, Any] = {}
             if cfg.is_explicit("tts", "model") and cfg.tts.model:
                 pinned_tts = cfg.tts.model
             else:
@@ -1445,11 +1585,16 @@ async def run_empirical_tune(
                     or (profile.audio_tts_models[0] if profile.audio_tts_models else "")
                 )
                 if pinned_tts:
-                    tts_sec: dict[str, Any] = {"model": pinned_tts}
-                    rate = profile.recommended_tts_sample_rate
-                    if rate and rate != _field_default("tts", "sample_rate"):
-                        tts_sec["sample_rate"] = rate
-                    tuned_sections["tts"] = tts_sec
+                    tts_sec["model"] = pinned_tts
+            rate = profile.recommended_tts_sample_rate
+            if (
+                rate
+                and not cfg.is_explicit("tts", "sample_rate")
+                and rate != _field_default("tts", "sample_rate")
+            ):
+                tts_sec["sample_rate"] = rate
+            if tts_sec:
+                tuned_sections["tts"] = tts_sec
 
     if cfg.renderer.backend == "flashhead_lite":
         r_sec: dict[str, Any] = {}
@@ -1492,10 +1637,14 @@ async def run_empirical_tune(
         "vision_followup_cache_outcome": metrics.vision_followup_cache_outcome,
         "vision_followup_cache_cause": metrics.vision_followup_cache_cause,
         "vision_followup_cache_read_tokens": metrics.vision_followup_cache_read_tokens,
+        "vision_followup_cached_images": metrics.vision_followup_cached_images,
+        "vision_followup_total_images": metrics.vision_followup_total_images,
         "text_after_vision_ttft_ms": metrics.text_after_vision_ttft_ms,
         "text_after_vision_cache_outcome": metrics.text_after_vision_cache_outcome,
         "text_after_vision_cache_cause": metrics.text_after_vision_cache_cause,
         "text_after_vision_cache_read_tokens": metrics.text_after_vision_cache_read_tokens,
+        "text_after_vision_cached_images": metrics.text_after_vision_cached_images,
+        "text_after_vision_total_images": metrics.text_after_vision_total_images,
         "cold_load_ms": metrics.cold_load_ms,
         "vision_tokens_est": profile.vision_tokens_est,
         "tts_ttfa_ms": metrics.tts_ttfa_ms,

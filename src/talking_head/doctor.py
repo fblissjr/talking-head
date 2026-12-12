@@ -30,7 +30,13 @@ from talking_head.clients.heylook import (
 )
 from talking_head.clients.tts import probe_tts_stream
 from talking_head.config import AppConfig, load_config
-from talking_head.tuner import probe_local_gpu, resolve_runtime_profile
+from talking_head.tuner import (
+    apply_runtime_profile,
+    discard_tuned_overlay,
+    overlay_stale_reasons,
+    probe_local_gpu,
+    resolve_runtime_profile,
+)
 
 
 @dataclass
@@ -361,36 +367,56 @@ async def check_vision(cfg: AppConfig) -> CheckResult:
 
 
 async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckResult]:
+    # Resolve Layer 1 on a working copy so STT/TTS probes target the actual auto-selected
+    # install-local models (even without talking-head.tuned.toml or when it is stale), while
+    # `check_tune_profile` still sees the original `cfg` to report overlay drift accurately.
+    probe_cfg = cfg
+    if cfg.heylook.backend != "mock" and cfg.orchestrator.auto_tune_runtime:
+        try:
+            working = cfg.model_copy(deep=True)
+            working._explicit_fields = {k: set(v) for k, v in cfg._explicit_fields.items()}
+            working._tuned_fields = {k: set(v) for k, v in cfg._tuned_fields.items()}
+            working._config_path = cfg._config_path
+            working._tuned_path = cfg._tuned_path
+            prof = await resolve_runtime_profile(working)
+            if overlay_stale_reasons(working, prof):
+                discard_tuned_overlay(working)
+                prof = await resolve_runtime_profile(working)
+            apply_runtime_profile(working, prof)
+            probe_cfg = working
+        except Exception:
+            probe_cfg = cfg
+
     return list(
         await asyncio.gather(
-            check_heylook(cfg),
+            check_heylook(probe_cfg),
             check_audio_endpoint(
                 "STT",
-                backend=cfg.stt.backend,
-                base_url=cfg.stt.base_url,
-                model=cfg.stt.model,
-                api_key=cfg.stt.api_key,
-                api_key_file=cfg.stt.api_key_file,
-                fallback_api_key=cfg.heylook.api_key,
-                fallback_api_key_file=cfg.heylook.api_key_file,
-                timeout_seconds=cfg.stt.timeout_seconds,
+                backend=probe_cfg.stt.backend,
+                base_url=probe_cfg.stt.base_url,
+                model=probe_cfg.stt.model,
+                api_key=probe_cfg.stt.api_key,
+                api_key_file=probe_cfg.stt.api_key_file,
+                fallback_api_key=probe_cfg.heylook.api_key,
+                fallback_api_key_file=probe_cfg.heylook.api_key_file,
+                timeout_seconds=probe_cfg.stt.timeout_seconds,
             ),
             check_audio_endpoint(
                 "TTS",
-                backend=cfg.tts.backend,
-                base_url=cfg.tts.base_url,
-                model=cfg.tts.model,
-                api_key=cfg.tts.api_key,
-                api_key_file=cfg.tts.api_key_file,
-                fallback_api_key=cfg.heylook.api_key,
-                fallback_api_key_file=cfg.heylook.api_key_file,
+                backend=probe_cfg.tts.backend,
+                base_url=probe_cfg.tts.base_url,
+                model=probe_cfg.tts.model,
+                api_key=probe_cfg.tts.api_key,
+                api_key_file=probe_cfg.tts.api_key_file,
+                fallback_api_key=probe_cfg.heylook.api_key,
+                fallback_api_key_file=probe_cfg.heylook.api_key_file,
                 probe_tts=probe_tts,
-                tts_voice=cfg.tts.voice,
-                tts_language=cfg.tts.language,
-                timeout_seconds=cfg.tts.timeout_seconds,
+                tts_voice=probe_cfg.tts.voice,
+                tts_language=probe_cfg.tts.language,
+                timeout_seconds=probe_cfg.tts.timeout_seconds,
             ),
-            check_vision(cfg),
-            check_renderer(cfg),
+            check_vision(probe_cfg),
+            check_renderer(probe_cfg),
             check_tune_profile(cfg),
         )
     )

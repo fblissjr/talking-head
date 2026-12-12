@@ -545,6 +545,8 @@ def select_best_tts_model(
                 score += 10.0
             if m.supports_voice_cloning and m.supports_tts_instruct:
                 score += 5.0
+        if m.supports_tts_prosody:
+            score += 10.0
         if m.id in resident_set:
             score += 10.0
         return (score, -idx)
@@ -583,6 +585,8 @@ def select_best_stt_model(
             score += 20.0
         if "nemotron" in low or "streaming" in low:
             score -= 10.0
+        if m.supports_tts_prosody:
+            score += 10.0
         if m.id in resident_set:
             score += 10.0
         return (score, -idx)
@@ -1108,7 +1112,8 @@ class HeylookMessagesClient:
                 pool=5.0,
             ),
         )
-        self._cached_model: str | None = config.model or None
+        self._init_model: str | None = config.model or None
+        self._cached_model: str | None = self._init_model
         self._warmed_model: str | None = None
         self._model_meta: dict[str, HeylookModelInfo] = {}
         self._cache_warm_supported: bool | None = None
@@ -1415,6 +1420,19 @@ class HeylookMessagesClient:
                 except Exception:
                     pass
             return override, self._model_meta.get(override)
+        cfg_model = (self._cfg.model or "").strip() or None
+        if cfg_model:
+            if cfg_model not in self._model_meta:
+                try:
+                    await self.list_model_info()
+                except Exception:
+                    pass
+            self._cached_model = cfg_model
+            return cfg_model, self._model_meta.get(cfg_model)
+        # If `config.model` was cleared after init (e.g. stale overlay discarded), drop
+        # the stale initial cache so we re-rank live models instead of staying pinned.
+        if self._init_model and self._cached_model == self._init_model:
+            self._cached_model = None
         if self._cached_model:
             if self._cached_model not in self._model_meta:
                 try:

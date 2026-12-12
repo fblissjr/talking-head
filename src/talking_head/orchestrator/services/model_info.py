@@ -68,17 +68,25 @@ def build(s: AppServices) -> SimpleNamespace:
         if not isinstance(llm, HeylookMessagesClient):
             return config.tts.model or None
         infos = [info for info in llm._model_meta.values() if info.supports_tts]
+        configured_id = (config.tts.model or "").strip()
+        configured = next((i for i in infos if i.id == configured_id), None) if configured_id else None
+
+        def _is_custom(info: Any) -> bool:
+            mt = (info.tts_model_type or "").lower()
+            return mt in ("custom_voice", "customvoice") or "customvoice" in info.id.lower()
+
+        def _is_design(info: Any) -> bool:
+            mt = (info.tts_model_type or "").lower()
+            return mt in ("voice_design", "voicedesign") or "voicedesign" in info.id.lower()
+
         if voice_mode == "cloned_voice":
             # Prefer dual-capable models (voice_cloning + tts_instruct, e.g. CustomVoice v2.0.351+)
             # so built-in and cloned characters run on one hot TTS model with live style steering.
             dual = [i for i in infos if i.supports_voice_cloning and i.supports_tts_instruct]
             if dual:
-                custom_dual = [
-                    i
-                    for i in dual
-                    if (i.tts_model_type or "").lower() in ("custom_voice", "customvoice")
-                    or "customvoice" in i.id.lower()
-                ]
+                if configured is not None and configured in dual:
+                    return configured.id
+                custom_dual = [i for i in dual if _is_custom(i)]
                 return (custom_dual or dual)[0].id
             base_models = [
                 i
@@ -88,20 +96,26 @@ def build(s: AppServices) -> SimpleNamespace:
                 or "base-" in i.id.lower()
             ]
             if base_models:
+                if configured is not None and configured in base_models:
+                    return configured.id
                 return base_models[0].id
             cloners = [i for i in infos if i.supports_voice_cloning]
+            if configured is not None and configured in cloners:
+                return configured.id
             return cloners[0].id if cloners else None
-        for info in infos:
-            mt = (info.tts_model_type or "").lower()
-            low = info.id.lower()
-            if voice_mode == "voice_design" and (
-                mt in ("voice_design", "voicedesign") or "voicedesign" in low
-            ):
-                return info.id
-            if voice_mode == "custom_voice" and (
-                mt in ("custom_voice", "customvoice") or "customvoice" in low
-            ):
-                return info.id
+        if voice_mode == "voice_design":
+            if configured is not None and _is_design(configured):
+                return configured.id
+            for info in infos:
+                if _is_design(info):
+                    return info.id
+            return None
+        if voice_mode == "custom_voice":
+            if configured is not None and _is_custom(configured):
+                return configured.id
+            for info in infos:
+                if _is_custom(info):
+                    return info.id
         return None
 
     async def _resolve_tts_model_for_mode(voice_mode: str) -> str | None:

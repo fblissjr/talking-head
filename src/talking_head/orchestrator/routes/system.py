@@ -223,6 +223,20 @@ def register(app: FastAPI, s: AppServices) -> None:
                 status_code=409,
                 detail="A live turn is in progress; re-tune when the call is idle",
             )
+        if (
+            not req.dry_run
+            and req.model
+            and config.is_explicit("heylook", "model")
+            and config.heylook.model
+            and req.model != config.heylook.model
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"[heylook].model is pinned to {config.heylook.model!r} in talking-head.toml; "
+                    f"pass dry_run=true to probe {req.model!r} without overwriting talking-head.tuned.toml"
+                ),
+            )
         report = await run_empirical_tune(
             config,
             model_override=req.model,
@@ -238,6 +252,9 @@ def register(app: FastAPI, s: AppServices) -> None:
 
         # `written_path` is unset for a dry run and in mock mode, where nothing was measured.
         if report.written_path:
+            from pathlib import Path
+
+            config._tuned_path = Path(report.written_path)
             # Knobs each open session copied from the config when it started.
             session_knobs: dict[str, str] = {
                 "first_chunk_min_chars": "orchestrator",

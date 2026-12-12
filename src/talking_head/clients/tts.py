@@ -640,6 +640,7 @@ async def probe_tts_stream(
     headers: dict[str, str] | None = None,
     timeout_seconds: float = 20.0,
     read_full_stream: bool = False,
+    client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     """Shared streaming PCM16 TTS probe used by `doctor.py` and `tuner.py`."""
     t0 = time.perf_counter()
@@ -648,6 +649,10 @@ async def probe_tts_stream(
     head = b""
     sr_hdr = "(unspecified)"
     voice_cache_hdr: str | None = None
+    req_id = f"th-tts-probe-{uuid.uuid4().hex[:10]}"
+    req_headers: dict[str, str] = {"X-Request-ID": req_id}
+    if client is None and headers:
+        req_headers.update(headers)
     req_body: dict[str, Any] = {
         "model": model,
         "input": "Hello there.",
@@ -658,15 +663,26 @@ async def probe_tts_stream(
     clean_lang = (language or "").strip()
     if clean_lang:
         req_body["language"] = clean_lang
-    async with httpx.AsyncClient(
-        base_url=base_url.rstrip("/"),
-        headers=headers or {},
-        timeout=timeout_seconds,
-    ) as hc:
+
+    owns_client = client is None
+    hc = (
+        client
+        if client is not None
+        else httpx.AsyncClient(
+            base_url=base_url.rstrip("/"),
+            headers=headers or {},
+            timeout=timeout_seconds,
+        )
+    )
+    broke_early = False
+    try:
+        stream_url = "/v1/audio/speech" if client is None else f"{base_url.rstrip('/')}/v1/audio/speech"
         async with hc.stream(
             "POST",
-            "/v1/audio/speech",
+            stream_url,
             json=req_body,
+            headers=req_headers,
+            timeout=timeout_seconds,
         ) as resp:
             if resp.status_code >= 400:
                 body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
@@ -682,7 +698,22 @@ async def probe_tts_stream(
                     head += chunk[: 16 - len(head)]
                 total_bytes += len(chunk)
                 if not read_full_stream and len(head) >= 16 and ttfa_ms is not None:
+                    broke_early = True
                     break
+        if broke_early:
+            # Cancel server-side synthesis cleanly so back-to-back probe samples never collide.
+            try:
+                cancel_url = (
+                    f"/v1/requests/{req_id}"
+                    if client is None
+                    else f"{base_url.rstrip('/')}/v1/requests/{req_id}"
+                )
+                await hc.delete(cancel_url, headers=req_headers, timeout=2.0)
+            except Exception:
+                pass
+    finally:
+        if owns_client:
+            await hc.aclose()
     is_wav = len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE"
     return {
         "ok": True,

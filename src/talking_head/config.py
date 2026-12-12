@@ -213,7 +213,7 @@ class VisionConfig(BaseModel):
     """Tier-1 Decisions visual observer, Qwen4 patch-aligned sizing, and avatar self-awareness."""
 
     # Tier-1 classifier backend:
-    #   "local_cuda": run google/embeddinggemma-2 locally on RTX 4090 (audio_config=None, bfloat16)
+    #   "local_cuda": run google/embeddinggemma-2 locally on RTX 4090 (bfloat16; vision+text+audio ~1.98 GiB VRAM)
     #   "heylook_ane": call non-evicting CoreAI ANE POST /v1/embeddings on heylook
     #   "pixel_diff": CPU-only 32x32 luminance frame-diff (SmartVisionObserver legacy fallback)
     classifier_backend: Literal["local_cuda", "heylook_ane", "pixel_diff"] = "local_cuda"
@@ -393,6 +393,29 @@ def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[st
     return merged
 
 
+_EMPTY_AS_UNSET_MODEL_KEYS: dict[str, frozenset[str]] = {
+    "heylook": frozenset({"model"}),
+    "stt": frozenset({"model"}),
+    "tts": frozenset({"model"}),
+}
+
+
+def _strip_empty_auto_keys(raw: dict[str, Any]) -> dict[str, Any]:
+    """Treat `model = ""` as unset so it neither shadows `.tuned.toml` nor blocks auto-ranking."""
+    out: dict[str, Any] = {}
+    for sec, val in raw.items():
+        auto_keys = _EMPTY_AS_UNSET_MODEL_KEYS.get(sec)
+        if isinstance(val, dict) and auto_keys:
+            out[sec] = {
+                k: v
+                for k, v in val.items()
+                if not (k in auto_keys and isinstance(v, str) and not v.strip())
+            }
+        else:
+            out[sec] = val
+    return out
+
+
 def _extract_explicit_fields(raw: dict[str, Any]) -> dict[str, set[str]]:
     out: dict[str, set[str]] = {}
     for sec, val in raw.items():
@@ -442,7 +465,7 @@ def load_config(
     user_raw: dict[str, Any] = {}
     if chosen is not None:
         with chosen.open("rb") as f:
-            user_raw = tomllib.load(f)
+            user_raw = _strip_empty_auto_keys(tomllib.load(f))
 
     tuned_path = tuned_config_path_for(chosen)
     tuned_raw: dict[str, Any] = {}

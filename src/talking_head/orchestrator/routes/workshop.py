@@ -166,12 +166,16 @@ def register(app: FastAPI, s: AppServices) -> None:
                     silero_path=config.vad.silero_onnx_path,
                 )
             else:
+                # Like the face detector, the second-voice check leaves the CPU to a reply.
                 clip_pcm, clip_meta = await asyncio.to_thread(
                     pick_clean_voice_clip,
                     pcm_audio,
                     sample_rate=target_sr,
                     silero_path=config.vad.silero_onnx_path,
+                    speaker_model_path=None if turn_running else config.vision.voice_speaker_model_path,
                 )
+                if turn_running and config.vision.voice_speaker_model_path:
+                    clip_meta["voice_check"] = "skipped_busy"
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             job_id = repo.record_ingest_job(
                 source_blob_sha256=source_sha,

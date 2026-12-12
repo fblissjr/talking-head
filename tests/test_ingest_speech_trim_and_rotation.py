@@ -128,15 +128,18 @@ def test_ingest_route_passes_the_configured_silero_model(tmp_path: Path, monkeyp
     from talking_head.orchestrator import app as app_module
     from talking_head.orchestrator.routes import workshop
 
-    seen: list[str | None] = []
+    seen: list[tuple[str | None, str | None]] = []
 
-    def recording_picker(pcm16: bytes, *, sample_rate: int, silero_path: str | None = None):
-        seen.append(silero_path)
+    def recording_picker(
+        pcm16: bytes, *, sample_rate: int, silero_path: str | None = None, speaker_model_path: str | None = None
+    ):
+        seen.append((silero_path, speaker_model_path))
         return b"", {"duration_s": 0.0, "rms": 0.0, "speech_ratio": 0.0, "no_speech": True}
 
     monkeypatch.setattr(workshop, "pick_clean_voice_clip", recording_picker)
     cfg = AppConfig().with_mock_mode()
     cfg.vad.silero_onnx_path = "models/vad/silero_vad.onnx"
+    cfg.vision.voice_speaker_model_path = "models/speaker"
     app = app_module.create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
     img = np.full((240, 320, 3), 120, np.uint8)
     ok, jpg = cv2.imencode(".jpg", img)
@@ -144,7 +147,7 @@ def test_ingest_route_passes_the_configured_silero_model(tmp_path: Path, monkeyp
     with TestClient(app) as client:
         res = client.post("/api/ingest/media?filename=still.jpg", content=jpg.tobytes())
     assert res.status_code == 200
-    assert seen == ["models/vad/silero_vad.onnx"]
+    assert seen == [("models/vad/silero_vad.onnx", "models/speaker")]
 
 
 def test_ingest_route_says_no_speech_instead_of_failing(tmp_path: Path, monkeypatch: Any) -> None:
@@ -155,7 +158,9 @@ def test_ingest_route_says_no_speech_instead_of_failing(tmp_path: Path, monkeypa
     from talking_head.orchestrator import app as app_module
     from talking_head.orchestrator.routes import workshop
 
-    def no_speech_picker(pcm16: bytes, *, sample_rate: int, silero_path: str | None = None):
+    def no_speech_picker(
+        pcm16: bytes, *, sample_rate: int, silero_path: str | None = None, speaker_model_path: str | None = None
+    ):
         # Like the real picker: "no speech" is only said about sound that is there.
         return b"", {"duration_s": 0.0, "rms": 0.0, "speech_ratio": 0.0, "no_speech": len(pcm16) >= 200}
 

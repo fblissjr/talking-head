@@ -146,6 +146,9 @@ embedding_model_path = "models/google_embeddinggemma-2"
 # Finds the face in a Workshop photo or video (CPU, loaded on the first upload). "" uses OpenCV
 # YuNet instead, which only finds people.
 portrait_detector_path = "models/IDEA-Research_grounding-dino-tiny"
+# Keeps a second voice (an interviewer, someone off camera) out of a Workshop voice clip (CPU,
+# loaded on the first upload). "" turns the check off.
+voice_speaker_model_path = "models/Wespeaker_wespeaker-voxceleb-resnet34-LM"
 embedding_device = "cuda"
 # Prompt preset from config_sentence_transformers.json for text probes ("Retrieval-query" or "Classification").
 embedding_prompt_name = "Retrieval-query"

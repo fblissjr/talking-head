@@ -16,6 +16,7 @@
 #   bash scripts/setup_4090.sh flashhead    # env + SoulX-FlashHead-1.3B Lite + YuNet
 #   bash scripts/setup_4090.sh yunet        # env + OpenCV YuNet face detector only
 #   bash scripts/setup_4090.sh portrait     # env + Grounding DINO tiny (Workshop portrait cropping)
+#   bash scripts/setup_4090.sh speaker      # env + Wespeaker ResNet34-LM (Workshop second-voice check)
 #   CUDA_TAG=cu134 bash scripts/setup_4090.sh flashhead
 #   MODEL_STORE=/path/to/models bash scripts/setup_4090.sh
 #
@@ -32,13 +33,13 @@ PYTHON_VERSION="${PYTHON_VERSION:-3.14}"
 VENV_DIR="${VENV_DIR:-${REPO_ROOT}/.venv}"
 
 case "${TARGET}" in
-  all|flashhead|yunet|portrait) ;;
+  all|flashhead|yunet|portrait|speaker) ;;
   musetalk)
-    echo "ERROR: MuseTalk 1.5 has been retired. Use: $0 [all|flashhead|yunet|portrait]" >&2
+    echo "ERROR: MuseTalk 1.5 has been retired. Use: $0 [all|flashhead|yunet|portrait|speaker]" >&2
     exit 1
     ;;
   *)
-    echo "Usage: $0 [all|flashhead|yunet|portrait]" >&2
+    echo "Usage: $0 [all|flashhead|yunet|portrait|speaker]" >&2
     exit 1
     ;;
 esac
@@ -182,6 +183,14 @@ if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "portrait" ]; then
   model_dir "${GDINO_DIR}" "IDEA-Research_grounding-dino-tiny"
   "${HF_CLI}" download IDEA-Research/grounding-dino-tiny \
     --local-dir "${GDINO_DIR}" --exclude "pytorch_model.bin"
+fi
+
+if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "speaker" ]; then
+  SPEAKER_DIR="${REPO_ROOT}/models/Wespeaker_wespeaker-voxceleb-resnet34-LM"
+  echo "==> Setting up the second-voice check (Wespeaker ResNet34-LM, CC-BY-4.0) in ${SPEAKER_DIR}"
+  model_dir "${SPEAKER_DIR}" "Wespeaker_wespeaker-voxceleb-resnet34-LM"
+  "${HF_CLI}" download Wespeaker/wespeaker-voxceleb-resnet34-LM \
+    --local-dir "${SPEAKER_DIR}" --include "voxceleb_resnet34_LM.onnx" "config.yaml" "README.md"
 fi
 
 cat <<EOF

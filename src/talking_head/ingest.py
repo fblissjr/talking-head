@@ -16,7 +16,9 @@ import numpy as np
 
 from talking_head.audio_utils import pcm16_to_wav_bytes, resample_pcm16_mono
 from talking_head.clients.embeddings import MIN_AUDIO_PROBE_SECONDS, l2_normalize_rows
+from talking_head import speaker_check
 from talking_head.portrait_detector import FaceFinder
+from talking_head.speaker_check import VoiceSplit
 
 logger = logging.getLogger(__name__)
 
@@ -586,30 +588,46 @@ def _pick_clip_by_speech(
     min_s: float,
     max_s: float,
     target_s: float,
+    voices: VoiceSplit | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """The best stretch that starts and ends in a pause around speech, at most `max_s` long."""
+    """The best stretch that starts and ends in a pause around speech, at most `max_s` long.
+
+    With two voices found (`voices`), only the main voice's speech is used: the other voice's
+    speech, and speech too short to tell whose it is, end a clip like a long pause does.
+    """
     total_s = len(samples) / float(sample_rate)
     sub_win = max(240, int(round(sample_rate * 0.025)))
     pad = _SPEECH_PAD_S
+    two_voices = voices is not None and voices.voices > 1
+    # (start_s, end_s, usable): stretches of speech, and whether a clip may hold them.
+    units = (
+        [(s, e, lab == "main") for s, e, lab in voices.segments]
+        if voices is not None and two_voices
+        else [(s, e, True) for s, e in runs]
+    )
 
-    # (start_s, end_s, speech_s, cut_inside_speech) for every run of consecutive stretches
-    # that fits in a clip without crossing a long pause.
-    candidates: list[tuple[float, float, float, bool]] = []
-    for i, (run_start, run_end) in enumerate(runs):
-        s0 = max(0.0, run_start - pad)
+    # (start_s, end_s, speech_s, cut_inside_speech, end_limit_s) for every run of consecutive
+    # usable stretches that fits in a clip without crossing a long pause or another voice.
+    candidates: list[tuple[float, float, float, bool, float]] = []
+    for i, (run_start, run_end, usable) in enumerate(units):
+        if not usable:
+            continue
+        lo = units[i - 1][1] if i > 0 and not units[i - 1][2] else 0.0
+        s0 = max(lo, run_start - pad)
         speech = 0.0
-        for j in range(i, len(runs)):
-            if j > i and runs[j][0] - runs[j - 1][1] > _SPEECH_MAX_INNER_GAP_S:
+        for j in range(i, len(units)):
+            if j > i and (not units[j][2] or units[j][0] - units[j - 1][1] > _SPEECH_MAX_INNER_GAP_S):
                 break
-            e1 = min(total_s, runs[j][1] + pad)
+            hi = units[j + 1][0] if j + 1 < len(units) and not units[j + 1][2] else total_s
+            e1 = min(hi, units[j][1] + pad)
             if e1 - s0 > max_s:
                 if j == i:
                     # One unbroken stretch longer than a clip: end it at a quiet point below.
-                    cut_end = min(total_s, s0 + target_s)
-                    candidates.append((s0, cut_end, cut_end - max(s0, run_start), True))
+                    cut_end = min(hi, s0 + target_s)
+                    candidates.append((s0, cut_end, cut_end - max(s0, run_start), True, hi))
                 break
-            speech += runs[j][1] - runs[j][0]
-            candidates.append((s0, e1, speech, False))
+            speech += units[j][1] - units[j][0]
+            candidates.append((s0, e1, speech, False, hi))
 
     # Level per 25 ms frame, and which frames Silero called speech.
     n_frames = len(samples) // sub_win
@@ -646,13 +664,21 @@ def _pick_clip_by_speech(
             - 15.0 * clipped
         )
 
-    best: tuple[float, float, float, bool] | None = None
+    best: tuple[float, float, float, bool, float] | None = None
     best_score = -1e9
-    for s0, e1, speech, cut in candidates:
-        cand_score = score(s0, e1, speech)
+    for cand in candidates:
+        cand_score = score(cand[0], cand[1], cand[2])
         if cand_score > best_score:
             best_score = cand_score
-            best = (s0, e1, speech, cut)
+            best = cand
+
+    voice_meta: dict[str, Any] = {"voice_check": "off"}
+    if voices is not None:
+        voice_meta = {
+            "voice_check": "two_voices" if two_voices else "one_voice",
+            "voices": voices.voices,
+            "other_voice_s": voices.other_s,
+        }
 
     if best is None or best[2] < _MIN_CLIP_SPEECH_S:
         return b"", {
@@ -662,9 +688,10 @@ def _pick_clip_by_speech(
             "speech_s": round(best[2], 2) if best else 0.0,
             "speech_check": "silero",
             "no_speech": True,
+            **voice_meta,
         }
 
-    s0, e1, speech, cut = best
+    s0, e1, speech, cut, hi = best
     start_i = int(round(s0 * sample_rate))
     end_i = int(round(e1 * sample_rate))
     if cut:
@@ -678,8 +705,9 @@ def _pick_clip_by_speech(
             min_samples=min_samples,
             max_samples=max_samples,
         )
+        end_i = min(end_i, int(round(hi * sample_rate)))  # never into another voice
         t0, t1 = start_i / float(sample_rate), end_i / float(sample_rate)
-        speech = sum(max(0.0, min(e, t1) - max(s, t0)) for s, e in runs)
+        speech = sum(max(0.0, min(e, t1) - max(s, t0)) for s, e, usable in units if usable)
     final_seg = samples[start_i:end_i]
     final_rms, final_ratio, _, _ = _compute_speech_stats(final_seg, sub_win)
     return pcm16[start_i * 2 : end_i * 2], {
@@ -689,6 +717,7 @@ def _pick_clip_by_speech(
         "speech_ratio": round(final_ratio, 3),
         "speech_s": round(speech, 2),
         "speech_check": "silero",
+        **voice_meta,
     }
 
 
@@ -700,6 +729,7 @@ def pick_clean_voice_clip(
     max_s: float = 10.0,
     target_s: float = 8.5,
     silero_path: str | None = None,
+    speaker_model_path: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Select a `~8.5 s` (`[min_s, max_s]`) voice clip from mono PCM16.
 
@@ -707,12 +737,26 @@ def pick_clean_voice_clip(
     around detected speech, short uploads included, and no clip is returned when there is no
     speech (`no_speech` in the metadata). Without it, or when the model cannot be loaded, the
     clip is the loudest pause-aligned window, as before (`speech_check` is "off").
+
+    With `speaker_model_path` as well (`[vision] voice_speaker_model_path`), an upload holding a
+    second voice is cloned from the voice with more speech only (`voice_check` "two_voices").
     """
     n_even = len(pcm16) - (len(pcm16) % 2)
     if n_even >= 200:
         runs = find_speech_runs(pcm16[:n_even], sample_rate=sample_rate, silero_path=silero_path)
         if runs is not None:
             samples = np.frombuffer(pcm16[:n_even], dtype="<i2").astype(np.float32) / 32768.0
+            voices = None
+            if speaker_model_path and runs:
+                try:
+                    wave16k = (
+                        resample_pcm16_mono(pcm16[:n_even], sample_rate, speaker_check.SAMPLE_RATE)
+                        .astype(np.float32)
+                        / 32768.0
+                    )
+                    voices = speaker_check.split_voices(wave16k, runs, speaker_model_path)
+                except Exception as exc:
+                    logger.warning("Voice clip speaker check failed (clip picked without it): %s", exc)
             return _pick_clip_by_speech(
                 pcm16[:n_even],
                 samples,
@@ -721,6 +765,7 @@ def pick_clean_voice_clip(
                 min_s=min_s,
                 max_s=max_s,
                 target_s=target_s,
+                voices=voices,
             )
     clip, meta = _pick_clip_by_energy(
         pcm16, sample_rate=sample_rate, min_s=min_s, max_s=max_s, target_s=target_s

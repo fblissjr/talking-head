@@ -40,6 +40,7 @@ this file does not repeat it.
 ## Where things live
 
 **Docs**
+- [`docs/HANDOFF.md`](docs/HANDOFF.md): session handoff, current verified state, live rig summary, and next priorities.
 - [`docs/SYSTEM_MAP.md`](docs/SYSTEM_MAP.md): how the system works today; where each feature's code is.
 - [`docs/FOUNDATION_PLAN.md`](docs/FOUNDATION_PLAN.md): open engineering items, invariants, and order of work.
 - [`README.md`](README.md): setup, running, configuration, and Caddy/Authelia SSO deployment.

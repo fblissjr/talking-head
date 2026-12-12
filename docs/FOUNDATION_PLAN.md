@@ -38,41 +38,14 @@ Pointers use `path::symbol`, relative to `src/talking_head/` unless noted.
 | EmbeddingGemma 2 Phase 2A & 2B | Semantic visual/motion deixis probes (`decisions_vision.py`); live audio vocal cues (`decisions_audio.py`) running on RTX 4090 CUDA audio tower (~70 ms, hidden inside STT) with Mac CoreAI ANE failover | `ffd1f96`, `0f48aa1`, `79e273e` |
 | Speed Wave 1 & B11 | P9 (`warm_cache` marks model warm), P2 (warm/live thinking parity), P1 (mid-call re-warm), P7 (WS-PTS barge-in emit/abort before HTTP cancels — cut `barge_in_to_last_old_frame_ms` mean 44%: `866.0 -> 485.6 ms`, p90 `1929 -> 1151 ms`), B11 (`client_playback_end_ms` gate snap), P12 (turn-level DSP + `Repository.memories_revision` cache), P4 (FlashHead JPEG/crop outside `_gpu_lock`) | `f2f6786`, `f6ba9df`, `25112f9`, `77e0acf`; paired `heylook 2.0.417` bench: `bench/results/2026-12-12-cb093cf-bench-before-app-split.json` vs `2026-12-12-77e0acf-bench-after-split-2ab-perf.json` |
 | Tuner & Config Overlay Audit | Fixed multi-turn retained-image vision APC probe, 16:9 `/image-plan` (`vision_max_edge=672`), pooled HTTP/2 TTS TTFA probe, `model = ""` handling, tier-scoped `config.tts.model` matching, Layer 1 legacy default override, cold-model `talking-head-check` sync | `1671e61`, `20f04cc` (`tests/test_tuner_audit_fixes.py`) |
+| Step 6 — Dead Code & Duplication (`D`) | Removed dead symbols (`observe_frame`, `DEFAULT_PROSODY_AXES`, `estimate_vision_tokens`, `doctor.py` `"auto"`), unused endpoints/handlers (`ptt_audio`, `/api/workshop/mirror`, `GET /api/workshop/guided/{id}`, `POST /api/characters/{id}/export`), collapsed 6 duplications, fixed stale docstrings; pruned 6 obsolete docs | `f8b61f0`, `a251701` |
+| Step 5 — Contracts & Reliability | Expanded `LLMClient` protocol with 5 capability flags + `cached_model_infos()` removing all 41 `isinstance(HeylookMessagesClient)` checks (S6); unified character IDs to DB `id` with one-time `localStorage` slug fallback (S7); added `WebSocketRendererClient` auto-reconnect with face-config replay on both abrupt drops and graceful `1000/1001` closes (F4); used `auto_dream_on_close` as the sole dream gate (`with_mock_mode()` defaults it to `False`, T3) | `1aa3db1`, `c4a84ca`, `33d02ff`, `022554f` |
 
 ---
 
 ## Remaining Open Backlog
 
-### Step 5 — Contracts & Reliability
-
-| # | Item | Why it matters | Pointer |
-|---|---|---|---|
-| S6 | Expand `LLMClient` protocol so orchestrator stops branching on `isinstance(llm, HeylookMessagesClient)` | Mock runs skip real code paths and capability checks; drives most Pyright type noise | `clients/heylook.py::LLMClient`, `orchestrator/` |
-| S7 | Unify character identifier to DB `id` everywhere (keeping a one-time slug fallback for browser `localStorage`) | Eliminates dual `id` vs `slug` comparisons across `CallSession`, routes, and `web/js/` | `orchestrator/services/characters.py`, `orchestrator/call_session.py`, `web/js/main.js` |
-| F4 | Auto-reconnect in `WebSocketRendererClient` if the renderer process restarts mid-call | Today a lost loopback WS logs an error and stops sending frames until the browser reconnects | `clients/renderer_client.py::WebSocketRendererClient` |
-| T3 | Explicit config flag for dreaming in tests instead of flipping `cfg.heylook.backend` past `!= "mock"` | Cleaner test intent | `orchestrator/conversation.py`, `tests/test_character_switch_session.py` |
-
-### Step 6 — Dead Code, Duplication & Stale Comments (`D`)
-
-- **Dead symbols to remove** (verify zero callers before deleting):
-  - `prompts.py::DEFAULT_PROSODY_AXES`
-  - `vision_geometry.py::estimate_vision_tokens`
-  - `paralinguistic_voice.py` (`turns_seen`, `baseline_f0_hz` properties)
-  - `decisions_vision.py::DecisionsVisionObserver.observe_frame`
-  - `doctor.py::check_vision` `"auto"` branch
-  - `tuner.py` dead renderer FP8 / compile recommendation branch (if unused by tests)
-- **Unused routes / handlers** (owner approved cleanup; verify any test dependencies first):
-  - `ptt_audio` WS message handler (`call_session.py`)
-  - `/api/workshop/mirror`, `GET /api/workshop/guided/{id}`, `POST /api/characters/{id}/export` (note: check `GET /api/profile` — used by `test_tuner_empirical.py` and useful for debugging overlay provenance)
-- **Small duplications to collapse**:
-  - Video-burst alignment (`decisions_vision.py` twice, `turn_manager.py` once)
-  - XML tag extraction (`guided_creator.py::_extract_tag` vs `ingest.py::parse_cocreator_tags`)
-  - Smart Turn loader checks in `vad.py`
-  - Linear resampler in `audio_utils.py`
-  - Model-info refresh helper repeated across routes/services
-  - `_AUDIO_ENV_PRESETS["speakers"]` restating `VADConfig` defaults by hand
-- **Stale docstrings**: `dreamer.py` ("on idle"), `prompts.py` (layer list), `clients/stt.py` & `clients/tts.py` (deleted `docs/HEYLOOK_AUDIO_SPEC.md` links), `decisions_vision.py` (~0.88 GiB audio_config=None comment).
-- **Write-only DB columns/tables** (keep schema intact; leave for future ingest caching): `ingest_jobs` / `ingest_artifacts` cache reads, `derived_caches.status='stale'`.
+All planned structural foundation steps (Steps 1–6), EmbeddingGemma 2 Phases 2A/2B, Speed Wave 1, and the tuner/overlay audit are complete. Only measured-need performance candidates and hands-on product calibrations remain.
 
 ### Deferred Performance Candidates (Only If Measured Traces Warrant)
 

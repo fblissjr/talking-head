@@ -82,8 +82,8 @@ the index routes and `ws_session`.
 `app.state.calls` and `app.state.services`). Inside it:
 
 - **Character:** `_load_character` (`orchestrator/services/characters.py`) resolves a database character or a built-in
-  into a `LoadedCharacter`. `CallSession._apply_character` puts it on the call: persona, voice, portrait
-  and settings.
+  into a `LoadedCharacter` keyed by DB `id` (with a one-time slug fallback for older browser `localStorage`).
+  `CallSession._apply_character` puts it on the call: persona, voice, portrait and settings.
 - **Conversation:** `orchestrator/conversation.py::Conversation` owns the SQLite session row,
   RAM ephemeral buffer, mid-call opt-in flush, turn numbering reset, and end-of-call memory pass.
   A different character, "New conversation", or disconnect closes the conversation row, runs the
@@ -152,8 +152,9 @@ What the metrics do and do not cover:
   - the decoded idle-clip cache (`turn_manager.py::_DECODED_IDLE_CLIP_CACHE`);
   - model metadata;
   - the NVENC probe.
-- **Per call:** the renderer WebSocket, `TurnManager`, the end-of-turn detector,
-  `MediaSyncBridge`, the vision observer, the cached memory facts (`Repository.memories_revision`),
-  and the WebRTC peer connection.
+- **Per call:** the renderer WebSocket (`clients/renderer_client.py::WebSocketRendererClient`,
+  which auto-reconnects and replays active face config if the renderer restarts), `TurnManager`,
+  the end-of-turn detector, `MediaSyncBridge`, the vision observer, the cached memory facts
+  (`Repository.memories_revision`), and the WebRTC peer connection.
 - **Per turn** (candidates still open in the foundation plan, section P):
   - full re-serialisation of history and retained media into every request (P11).

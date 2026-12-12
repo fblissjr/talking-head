@@ -16,9 +16,10 @@ from talking_head.orchestrator.dreamer import MemoryDreamer
 
 def _app(tmp_path: Path, *, auto_dream: bool = False, save_conversations: bool = True) -> Any:
     cfg = AppConfig(
-        orchestrator=OrchestratorConfig(default_persona="dirk", auto_dream_on_close=auto_dream),
+        orchestrator=OrchestratorConfig(default_persona="dirk"),
         storage=StorageConfig(save_conversations=save_conversations),
     ).with_mock_mode()
+    cfg.orchestrator.auto_dream_on_close = auto_dream
     return create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
 
 
@@ -146,7 +147,6 @@ def test_memory_pass_runs_for_each_character_not_only_the_last(tmp_path: Path) -
     dreamed: list[str] = []
     with TestClient(app) as client:
         dreamer = app.state.services.dreamer
-        cfg = app.state.services.config
 
         async def _record(character_id: str, **_: Any) -> None:
             dreamed.append(character_id)
@@ -154,9 +154,6 @@ def test_memory_pass_runs_for_each_character_not_only_the_last(tmp_path: Path) -
         dreamer.dream = _record  # type: ignore[method-assign]
         with client.websocket_connect("/ws/session") as ws:
             ws.receive_json()
-            # The memory pass is skipped for a mock LLM. Its gate reads the config only when a
-            # conversation ends, so flip it after the session (and its mock clients) started.
-            cfg.heylook.backend = "heylook_messages"
             _talk(ws)
             _switch(ws, "teacher")
             _talk(ws)
@@ -165,7 +162,6 @@ def test_memory_pass_runs_for_each_character_not_only_the_last(tmp_path: Path) -
         deadline = time.monotonic() + 10.0
         while len(dreamed) < 2 and time.monotonic() < deadline:
             time.sleep(0.05)
-    cfg.heylook.backend = "mock"
     # Before, only the character on the call when it ended ("teacher") got a memory pass.
     assert dreamed == ["dirk", "teacher"]
 
@@ -255,7 +251,6 @@ def test_a_failing_cleanup_step_still_closes_the_conversation(tmp_path: Path, mo
     dreamed: list[str] = []
     with TestClient(app) as client:
         dreamer = app.state.services.dreamer
-        cfg = app.state.services.config
 
         async def _record(character_id: str, **_: Any) -> None:
             dreamed.append(character_id)
@@ -264,11 +259,9 @@ def test_a_failing_cleanup_step_still_closes_the_conversation(tmp_path: Path, mo
         with client.websocket_connect("/ws/session") as ws:
             ws.receive_json()
             row_id = _the_session(app).db_session_id
-            cfg.heylook.backend = "heylook_messages"
             _talk(ws)
         deadline = time.monotonic() + 10.0
         while not dreamed and time.monotonic() < deadline:
             time.sleep(0.05)
-    cfg.heylook.backend = "mock"
     assert dreamed == ["dirk"]
     assert _db_rows(tmp_path, "SELECT ended_at IS NOT NULL FROM sessions WHERE id = ?", (row_id,)) == [(1,)]

@@ -100,7 +100,6 @@ def test_conversation_ephemeral_flush_rotate_and_dream(tmp_path: Path) -> None:
     repo.seed_defaults()
     try:
         cfg = AppConfig().with_mock_mode()
-        cfg.heylook.backend = "heylook_messages"
         cfg.orchestrator.auto_dream_on_close = True
 
         dream_calls: list[dict[str, Any]] = []

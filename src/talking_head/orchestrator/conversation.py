@@ -191,7 +191,6 @@ class Conversation:
             or not self._config.orchestrator.auto_dream_on_close
             or self.completed_turns <= 0
             or not snap.character_id
-            or self._config.heylook.backend == "mock"
         ):
             return
         if turns_override is not None and not turns_override:

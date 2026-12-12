@@ -366,6 +366,7 @@ class AppConfig(BaseModel):
         copy.vision.live_audio_probes_enabled = False
         copy.vision.speculative_warm_on_stt = False
         copy.orchestrator.sync_system_presets = False
+        copy.orchestrator.auto_dream_on_close = False
         copy._explicit_fields = {k: set(v) for k, v in self._explicit_fields.items()}
         copy._config_path = self._config_path
         copy._tuned_path = self._tuned_path

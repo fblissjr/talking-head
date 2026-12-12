@@ -152,11 +152,17 @@ def register(app: FastAPI, s: AppServices) -> None:
                         cands, shared_vision_embedder, max_keep=4
                     )
                 clip_pcm, clip_meta = await pick_clean_voice_clip_semantic(
-                    pcm_audio, shared_vision_embedder, sample_rate=target_sr
+                    pcm_audio,
+                    shared_vision_embedder,
+                    sample_rate=target_sr,
+                    silero_path=config.vad.silero_onnx_path,
                 )
             else:
                 clip_pcm, clip_meta = await asyncio.to_thread(
-                    pick_clean_voice_clip, pcm_audio, sample_rate=target_sr
+                    pick_clean_voice_clip,
+                    pcm_audio,
+                    sample_rate=target_sr,
+                    silero_path=config.vad.silero_onnx_path,
                 )
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             job_id = repo.record_ingest_job(

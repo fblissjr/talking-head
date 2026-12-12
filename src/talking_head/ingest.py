@@ -192,6 +192,24 @@ def crop_portrait_non_destructive(
     return _encode_jpeg(resized), meta
 
 
+def apply_display_rotation(bgr: np.ndarray, rotation: float | None) -> np.ndarray:
+    """Turn a decoded video frame the way the player would show it.
+
+    Phones store video frames as the sensor captured them and tag the stream with a display
+    rotation (PyAV's `VideoFrame.rotation`, degrees counter-clockwise, e.g. -90 for a portrait
+    iPhone video). Decoded frames ignore that tag, so without this a portrait video yields
+    sideways frames: no face is found and the crop falls back to the middle of the picture.
+    """
+    turns = int(round(float(rotation or 0.0) / 90.0)) % 4
+    if turns == 1:
+        return cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    if turns == 2:
+        return cv2.rotate(bgr, cv2.ROTATE_180)
+    if turns == 3:
+        return cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE)
+    return bgr
+
+
 def _score_frame(bgr: np.ndarray) -> tuple[float, tuple[int, int, int, int] | None, float]:
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
@@ -256,20 +274,25 @@ def extract_portrait_candidates(
             sample_interval = max(0.25, dur / 16.0)
             next_sample_t = 0.0
 
+            done = False
             for packet in container.demux(vstream):
                 for frame in packet.decode():
                     pts_s = float(frame.pts * tb) if frame.pts is not None else next_sample_t
                     if pts_s > max_seconds:
+                        done = True
                         break
                     if pts_s + 1e-4 < next_sample_t:
                         continue
                     next_sample_t = pts_s + sample_interval
-                    bgr = frame.to_ndarray(format="bgr24")
+                    bgr = apply_display_rotation(
+                        frame.to_ndarray(format="bgr24"), getattr(frame, "rotation", 0)
+                    )
                     score, face, sharpness = _score_frame(bgr)
                     sampled.append((score, pts_s, bgr, face, sharpness))
                     if len(sampled) >= 24:
+                        done = True
                         break
-                if len(sampled) >= 24:
+                if done:
                     break
     except Exception as exc:
         logger.debug("extract_portrait_candidates decode aborted for %s: %s", media_path, exc)
@@ -443,6 +466,207 @@ def _snap_window_to_valleys(
     return snapped_start, snapped_end
 
 
+# Voice clips are cut where Silero hears speech, the detector the live call uses.
+# A cloned voice is built from the whole clip (heylook embeds all of it on CustomVoice
+# models), so silence, music or noise around the speech ends up in the voice.
+_SPEECH_SR = 16000
+_SPEECH_FRAME = 512  # Silero's frame at 16 kHz
+_SPEECH_ON = 0.5  # speech starts at this probability (Silero's usual default)
+_SPEECH_OFF = 0.35  # and ends below this one, so one word doesn't flicker on and off
+_SPEECH_MERGE_GAP_S = 0.35  # pauses shorter than this stay inside one stretch of speech
+_SPEECH_MIN_RUN_S = 0.15  # shorter blips are clicks or breaths, not speech
+_SPEECH_PAD_S = 0.2  # kept around speech so onsets and word endings are not clipped
+_SPEECH_MAX_INNER_GAP_S = 2.0  # a clip does not span a longer pause
+_MIN_CLIP_SPEECH_S = 1.0  # less speech than this is no basis for a voice
+
+_SILERO_SESSIONS: dict[str, Any] = {}
+_SILERO_LOCK = threading.Lock()
+
+
+def _silero_session(path: str | None) -> Any:
+    """One shared Silero ONNX session per model path, or None (reported once) when unavailable."""
+    if not path:
+        return None
+    key = str(Path(path).expanduser())
+    with _SILERO_LOCK:
+        if key in _SILERO_SESSIONS:
+            return _SILERO_SESSIONS[key]
+        session = None
+        try:
+            from talking_head.orchestrator.vad import SileroVADOnnx
+
+            session = SileroVADOnnx.from_path(key)._session
+        except Exception as exc:
+            logger.warning(
+                "Voice clips are cut by loudness only: the Silero VAD at %s could not be loaded (%s)",
+                key,
+                exc,
+            )
+        _SILERO_SESSIONS[key] = session
+        return session
+
+
+def find_speech_runs(
+    pcm16: bytes, *, sample_rate: int, silero_path: str | None
+) -> list[tuple[float, float]] | None:
+    """Stretches of speech `(start_s, end_s)` in mono PCM16, or None when Silero is unavailable."""
+    session = _silero_session(silero_path)
+    if session is None:
+        return None
+    from talking_head.orchestrator.vad import SileroVADOnnx
+
+    vad = SileroVADOnnx(session, sample_rate=_SPEECH_SR)
+    x = resample_pcm16_mono(pcm16, sample_rate, _SPEECH_SR).astype(np.float32) / 32768.0
+    frame_s = _SPEECH_FRAME / float(_SPEECH_SR)
+    raw: list[tuple[float, float]] = []
+    start: float | None = None
+    n_frames = len(x) // _SPEECH_FRAME
+    for i in range(n_frames):
+        prob = vad.score_chunk(x[i * _SPEECH_FRAME : (i + 1) * _SPEECH_FRAME])
+        t = i * frame_s
+        if start is None and prob >= _SPEECH_ON:
+            start = t
+        elif start is not None and prob < _SPEECH_OFF:
+            raw.append((start, t))
+            start = None
+    if start is not None:
+        raw.append((start, n_frames * frame_s))
+
+    merged: list[tuple[float, float]] = []
+    for s, e in raw:
+        if merged and s - merged[-1][1] < _SPEECH_MERGE_GAP_S:
+            merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((s, e))
+    return [(s, e) for s, e in merged if e - s >= _SPEECH_MIN_RUN_S]
+
+
+def _trim_to_speech(
+    runs: list[tuple[float, float]], start_s: float, end_s: float, total_s: float
+) -> tuple[float, float]:
+    """Shrink `[start_s, end_s]` to the speech inside it plus padding; unchanged if none is inside."""
+    inside = [(s, e) for s, e in runs if e > start_s and s < end_s]
+    if not inside:
+        return start_s, end_s
+    return (
+        max(start_s, max(0.0, inside[0][0] - _SPEECH_PAD_S)),
+        min(end_s, min(total_s, inside[-1][1] + _SPEECH_PAD_S)),
+    )
+
+
+def _pick_clip_by_speech(
+    pcm16: bytes,
+    samples: np.ndarray,
+    runs: list[tuple[float, float]],
+    *,
+    sample_rate: int,
+    min_s: float,
+    max_s: float,
+    target_s: float,
+) -> tuple[bytes, dict[str, Any]]:
+    """The best stretch that starts and ends in a pause around speech, at most `max_s` long."""
+    total_s = len(samples) / float(sample_rate)
+    sub_win = max(240, int(round(sample_rate * 0.025)))
+    pad = _SPEECH_PAD_S
+
+    # (start_s, end_s, speech_s, cut_inside_speech) for every run of consecutive stretches
+    # that fits in a clip without crossing a long pause.
+    candidates: list[tuple[float, float, float, bool]] = []
+    for i, (run_start, run_end) in enumerate(runs):
+        s0 = max(0.0, run_start - pad)
+        speech = 0.0
+        for j in range(i, len(runs)):
+            if j > i and runs[j][0] - runs[j - 1][1] > _SPEECH_MAX_INNER_GAP_S:
+                break
+            e1 = min(total_s, runs[j][1] + pad)
+            if e1 - s0 > max_s:
+                if j == i:
+                    # One unbroken stretch longer than a clip: end it at a quiet point below.
+                    cut_end = min(total_s, s0 + target_s)
+                    candidates.append((s0, cut_end, cut_end - max(s0, run_start), True))
+                break
+            speech += runs[j][1] - runs[j][0]
+            candidates.append((s0, e1, speech, False))
+
+    # Level per 25 ms frame, and which frames Silero called speech.
+    n_frames = len(samples) // sub_win
+    frames = samples[: n_frames * sub_win].reshape(n_frames, sub_win)
+    frame_rms = np.sqrt(np.mean(frames * frames, axis=1)) + 1e-6
+    frame_peak = np.max(np.abs(frames), axis=1)
+    is_speech = np.zeros(n_frames, dtype=bool)
+    frame_s = sub_win / float(sample_rate)
+    for s, e in runs:
+        is_speech[int(s / frame_s) : int(math.ceil(e / frame_s))] = True
+    global_floor = (
+        float(np.median(frame_rms[~is_speech])) if (~is_speech).sum() >= 8 else None
+    )
+
+    def score(s0: float, e1: float, speech: float) -> float:
+        f0, f1 = int(s0 / frame_s), max(int(s0 / frame_s) + 1, int(e1 / frame_s))
+        rms, sp = frame_rms[f0:f1], is_speech[f0:f1]
+        if not sp.any():
+            return -1e9
+        speech_level = float(np.sqrt(np.mean(rms[sp] ** 2)))
+        # Noise between words (music, room, hiss) measured in this clip's own pauses.
+        if (~sp).sum() >= 8:
+            floor = float(np.median(rms[~sp]))
+        elif global_floor is not None:
+            floor = global_floor
+        else:
+            floor = float(np.percentile(rms, 10))
+        snr_db = 20.0 * math.log10(speech_level / max(floor, 1e-6))
+        clipped = float(np.mean(frame_peak[f0:f1] > 0.98))
+        return (
+            3.0 * min(speech, target_s) / target_s  # enough speech for a voice
+            + 2.0 * min(max(snr_db, 0.0), 40.0) / 40.0  # clean: speech well above the pauses
+            + 1.0 * speech / max(e1 - s0, 1e-6)  # little dead air
+            - 15.0 * clipped
+        )
+
+    best: tuple[float, float, float, bool] | None = None
+    best_score = -1e9
+    for s0, e1, speech, cut in candidates:
+        cand_score = score(s0, e1, speech)
+        if cand_score > best_score:
+            best_score = cand_score
+            best = (s0, e1, speech, cut)
+
+    if best is None or best[2] < _MIN_CLIP_SPEECH_S:
+        return b"", {
+            "duration_s": 0.0,
+            "rms": 0.0,
+            "speech_ratio": 0.0,
+            "speech_s": round(best[2], 2) if best else 0.0,
+            "speech_check": "silero",
+            "no_speech": True,
+        }
+
+    s0, e1, speech, cut = best
+    start_i = int(round(s0 * sample_rate))
+    end_i = int(round(e1 * sample_rate))
+    if cut:
+        min_samples = min(len(samples), int(round(min_s * sample_rate)))
+        max_samples = min(len(samples), int(round(max_s * sample_rate)))
+        start_i, end_i = _snap_window_to_valleys(
+            samples,
+            raw_start=start_i,
+            raw_end=end_i,
+            sample_rate=sample_rate,
+            min_samples=min_samples,
+            max_samples=max_samples,
+        )
+    final_seg = samples[start_i:end_i]
+    final_rms, final_ratio, _, _ = _compute_speech_stats(final_seg, sub_win)
+    return pcm16[start_i * 2 : end_i * 2], {
+        "start_s": round(start_i / float(sample_rate), 2),
+        "duration_s": round((end_i - start_i) / float(sample_rate), 2),
+        "rms": round(final_rms, 4),
+        "speech_ratio": round(final_ratio, 3),
+        "speech_s": round(speech, 2),
+        "speech_check": "silero",
+    }
+
+
 def pick_clean_voice_clip(
     pcm16: bytes,
     *,
@@ -450,8 +674,44 @@ def pick_clean_voice_clip(
     min_s: float = 6.0,
     max_s: float = 10.0,
     target_s: float = 8.5,
+    silero_path: str | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """Select a `~8.5 s` (`[min_s, max_s]`) voice clip from mono PCM16.
+
+    With `silero_path` (the `[vad] silero_onnx_path` model) the clip starts and ends in a pause
+    around detected speech, short uploads included, and no clip is returned when there is no
+    speech (`no_speech` in the metadata). Without it, or when the model cannot be loaded, the
+    clip is the loudest pause-aligned window, as before (`speech_check` is "off").
+    """
+    n_even = len(pcm16) - (len(pcm16) % 2)
+    if n_even >= 200:
+        runs = find_speech_runs(pcm16[:n_even], sample_rate=sample_rate, silero_path=silero_path)
+        if runs is not None:
+            samples = np.frombuffer(pcm16[:n_even], dtype="<i2").astype(np.float32) / 32768.0
+            return _pick_clip_by_speech(
+                pcm16[:n_even],
+                samples,
+                runs,
+                sample_rate=sample_rate,
+                min_s=min_s,
+                max_s=max_s,
+                target_s=target_s,
+            )
+    clip, meta = _pick_clip_by_energy(
+        pcm16, sample_rate=sample_rate, min_s=min_s, max_s=max_s, target_s=target_s
+    )
+    return clip, {**meta, "speech_check": "off"}
+
+
+def _pick_clip_by_energy(
+    pcm16: bytes,
+    *,
+    sample_rate: int = 24000,
+    min_s: float = 6.0,
+    max_s: float = 10.0,
+    target_s: float = 8.5,
 ) -> tuple[bytes, dict[str, float]]:
-    """Select the cleanest `~8.5 s` (`[min_s, max_s]`) pause-aligned speech window from mono PCM16."""
+    """The loudest pause-aligned `~8.5 s` window by level alone (no speech detection)."""
     n_even = len(pcm16) - (len(pcm16) % 2)
     if n_even < 200:
         return b"", {"duration_s": 0.0, "rms": 0.0, "speech_ratio": 0.0}
@@ -651,6 +911,7 @@ async def pick_clean_voice_clip_semantic(
     target_s: float = 8.5,
     stride_s: float = 3.0,
     probe_scale: float = 16.0,
+    silero_path: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Select the cleanest solo-speech window using EmbeddingGemma 2 audio windows + valley snap.
 
@@ -672,7 +933,12 @@ async def pick_clean_voice_clip_semantic(
         or total_s < MIN_AUDIO_PROBE_SECONDS
     ):
         return pick_clean_voice_clip(
-            pcm16, sample_rate=sample_rate, min_s=min_s, max_s=max_s, target_s=target_s
+            pcm16,
+            sample_rate=sample_rate,
+            min_s=min_s,
+            max_s=max_s,
+            target_s=target_s,
+            silero_path=silero_path,
         )
 
     win_s = max(min_s, min(max_s, target_s))
@@ -695,7 +961,12 @@ async def pick_clean_voice_clip_semantic(
     except Exception as exc:
         logger.warning("Semantic voice-clip scoring skipped (falling back to SNR heuristic): %s", exc)
         return pick_clean_voice_clip(
-            pcm16, sample_rate=sample_rate, min_s=min_s, max_s=max_s, target_s=target_s
+            pcm16,
+            sample_rate=sample_rate,
+            min_s=min_s,
+            max_s=max_s,
+            target_s=target_s,
+            silero_path=silero_path,
         )
 
     valid_windows = [
@@ -703,7 +974,12 @@ async def pick_clean_voice_clip_semantic(
     ]
     if not valid_windows:
         return pick_clean_voice_clip(
-            pcm16, sample_rate=sample_rate, min_s=min_s, max_s=max_s, target_s=target_s
+            pcm16,
+            sample_rate=sample_rate,
+            min_s=min_s,
+            max_s=max_s,
+            target_s=target_s,
+            silero_path=silero_path,
         )
 
     sub_win = max(240, int(round(sample_rate * 0.025)))
@@ -744,6 +1020,18 @@ async def pick_clean_voice_clip_semantic(
         min_samples=min_samples,
         max_samples=max_samples,
     )
+    # Drop silence at the window's edges the same way the plain picker does.
+    speech_check = "off"
+    runs = find_speech_runs(pcm16[:n_even], sample_rate=sample_rate, silero_path=silero_path)
+    if runs is not None:
+        speech_check = "silero"
+        t0, t1 = _trim_to_speech(
+            runs,
+            snapped_start / float(sample_rate),
+            snapped_end / float(sample_rate),
+            len(samples) / float(sample_rate),
+        )
+        snapped_start, snapped_end = int(round(t0 * sample_rate)), int(round(t1 * sample_rate))
 
     final_seg = samples[snapped_start:snapped_end]
     final_rms, final_ratio, _, _ = _compute_speech_stats(final_seg, sub_win)
@@ -755,6 +1043,7 @@ async def pick_clean_voice_clip_semantic(
         "speech_ratio": round(final_ratio, 3),
         "semantic_clean_score": round(best_sem_score, 3),
         "selector": "embedding_audio_windows",
+        "speech_check": speech_check,
     }
 
 

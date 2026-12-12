@@ -58,6 +58,7 @@ from talking_head.clients.stt import create_stt_client
 from talking_head.clients.tts import HTTPTTSClient, create_tts_client, sanitize_prosody_weights
 from talking_head.config import AppConfig, StorageConfig, load_config
 from talking_head.db import BlobStore, ConflictError, Database, NotFoundError, Repository
+from talking_head.db.cleanup import cleanup_stored_media
 from talking_head.db.bundles import (
     BundleError,
     MAX_IMPORT_ZIP_BYTES,
@@ -1466,6 +1467,11 @@ def create_orchestrator_app(
     async def lifespan(_app: FastAPI):
         db.migrate()
         repo.seed_defaults()
+        if config.storage.cleanup_on_start:
+            try:
+                await asyncio.to_thread(cleanup_stored_media, db, blobs.blobs_dir)
+            except Exception:
+                logger.exception("Stored media cleanup failed; startup continues")
         if config.vad.backend == "silero_smart_turn":
             sil_sess, st_runner = await asyncio.to_thread(load_shared_vad_sessions, config.vad)
             shared_vad["silero_session"] = sil_sess

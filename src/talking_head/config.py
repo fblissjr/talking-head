@@ -259,6 +259,8 @@ class VisionConfig(BaseModel):
 class StorageConfig(BaseModel):
     data_dir: str = "data"
     store_vision_snapshots: bool = False
+    # At app start, delete stored media nothing uses (`db/cleanup.py`).
+    cleanup_on_start: bool = True
 
 
 class AuthConfig(BaseModel):

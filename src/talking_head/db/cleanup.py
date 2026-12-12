@@ -23,10 +23,17 @@ Run from the repo root (the default is a dry run that only lists what would go):
 from __future__ import annotations
 
 import argparse
+import logging
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from talking_head.db.database import Database
+
+logger = logging.getLogger(__name__)
 
 # How long a finished upload stays cached, so the Studio can go back to its frames the same day.
 # Reasoned, not measured.
@@ -174,6 +181,19 @@ def remove_files(blobs_dir: Path, plan: CleanupPlan) -> None:
         (blobs_dir.parent / blob[3]).unlink(missing_ok=True)
     for path in plan.stray_files:
         path.unlink(missing_ok=True)
+
+
+def cleanup_stored_media(db: "Database", blobs_dir: Path) -> CleanupPlan:
+    """Plan and delete under the write lock, then remove the files. Used at app start."""
+    with db.write_tx() as conn:
+        plan = plan_cleanup(conn, blobs_dir)
+        drop_rows(conn, plan)
+    remove_files(blobs_dir, plan)
+    if plan.blobs or plan.stray_files or plan.upload_jobs or plan.studio_sessions:
+        logger.info("Stored media cleanup: %s", "; ".join(report(plan)))
+    for rel in plan.missing_files:
+        logger.warning("Stored media in use but missing from disk: %s", rel)
+    return plan
 
 
 def report(plan: CleanupPlan) -> list[str]:

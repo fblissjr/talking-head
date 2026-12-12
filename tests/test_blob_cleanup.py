@@ -137,3 +137,18 @@ def test_a_used_file_missing_from_disk_is_reported_not_deleted(tmp_path: Path) -
 
     assert plan.blobs == []
     assert plan.missing_files == [path.relative_to(tmp_path).as_posix()]
+
+
+def test_startup_cleanup_deletes_unused_media_and_keeps_used(tmp_path: Path) -> None:
+    from talking_head.db.cleanup import cleanup_stored_media
+
+    db, blobs, repo = _setup(tmp_path)
+    used, unused = _put(blobs, "used"), _put(blobs, "unused")
+    repo.create_character(name="Ana", system_prompt="You are Ana.", primary_portrait_sha256=used)
+    _age_everything(db, tmp_path)
+
+    plan = cleanup_stored_media(db, blobs.blobs_dir)
+
+    assert {b[0] for b in plan.blobs} == {unused}
+    assert blobs.read_bytes(used) is not None
+    assert blobs.get_metadata(unused) is None

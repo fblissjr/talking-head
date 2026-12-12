@@ -397,11 +397,18 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
         setStatus(
           res.voice_clip && !recrop
             ? "Portrait and speech clip ready for guided creation."
-            : "Portrait ready for guided creation.",
+            : res.no_speech && !recrop
+              ? "Portrait ready for guided creation. The file has no clear speech, so its voice cannot be cloned."
+              : "Portrait ready for guided creation.",
           "ok"
         );
       } else {
-        setStatus("No portrait frames were found in that file.", "warn");
+        setStatus(
+          res.no_speech
+            ? `No picture and no clear speech were found in ${file.name}.`
+            : "No portrait frames were found in that file.",
+          "warn"
+        );
       }
     } catch (err) {
       if (!forVoice && isImage) {

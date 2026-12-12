@@ -249,7 +249,10 @@ def register(app: FastAPI, s: AppServices) -> None:
                 }
                 repo.add_ingest_artifact(job_id, "voice_clip", blob_sha256=voice_sha, payload=voice_info)
 
-            if not portrait_rows and voice_info is None:
+            # The file had sound, but nobody talking in it: there is no voice to clone. That is an
+            # answer about the file, not a failure to read it, so the browser can say so.
+            no_speech = voice_info is None and bool(pcm_audio) and bool(clip_meta.get("no_speech"))
+            if not portrait_rows and voice_info is None and not no_speech:
                 raise HTTPException(
                     status_code=400,
                     detail="Could not extract any portrait frames or audio from uploaded file",
@@ -262,6 +265,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                 "duration_ms": elapsed_ms,
                 "portraits": portrait_rows,
                 "voice_clip": voice_info,
+                "no_speech": no_speech,
             }
         finally:
             try:

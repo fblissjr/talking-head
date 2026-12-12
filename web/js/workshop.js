@@ -1239,7 +1239,9 @@ export function createWorkshopController({
       setStatus(
         res.voice_clip && !recrop
           ? `No usable picture was found in ${file.name}, but it has clear speech you can clone under Voice.`
-          : `Nothing usable was found in ${file.name}.`,
+          : res.no_speech
+            ? `No picture and no clear speech were found in ${file.name}.`
+            : `Nothing usable was found in ${file.name}.`,
         res.voice_clip && !recrop ? "warn" : "error"
       );
     } else {
@@ -1254,6 +1256,7 @@ export function createWorkshopController({
               : "New portrait ready. Press Save to keep it",
       ];
       if (res.voice_clip && !recrop) bits.push("The video also has clear speech: tick the box under the portraits to use it as the voice");
+      else if (res.no_speech && !recrop) bits.push("It has no clear speech, so its voice cannot be cloned");
       setStatus(`${bits.join(". ")}.`, noFace && !isImage ? "warn" : "ok");
     }
     logEvent(`Imported ${file.name} (${portraits.length} frames${res.voice_clip ? " + voice clip" : ""})`);

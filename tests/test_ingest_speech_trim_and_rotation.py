@@ -147,6 +147,41 @@ def test_ingest_route_passes_the_configured_silero_model(tmp_path: Path, monkeyp
     assert seen == ["models/vad/silero_vad.onnx"]
 
 
+def test_ingest_route_says_no_speech_instead_of_failing(tmp_path: Path, monkeypatch: Any) -> None:
+    """Audio with nobody talking is an answer about the file, not a 400 'could not extract'."""
+    import io
+    import wave
+
+    from talking_head.orchestrator import app as app_module
+    from talking_head.orchestrator.routes import workshop
+
+    def no_speech_picker(pcm16: bytes, *, sample_rate: int, silero_path: str | None = None):
+        # Like the real picker: "no speech" is only said about sound that is there.
+        return b"", {"duration_s": 0.0, "rms": 0.0, "speech_ratio": 0.0, "no_speech": len(pcm16) >= 200}
+
+    monkeypatch.setattr(workshop, "pick_clean_voice_clip", no_speech_picker)
+    app = app_module.create_orchestrator_app(
+        AppConfig().with_mock_mode(), in_process_renderer=True, data_dir=tmp_path / "data"
+    )
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(_signal(6.0, []))
+    ok, jpg = cv2.imencode(".jpg", np.full((240, 320, 3), 120, np.uint8))
+    assert ok
+    with TestClient(app) as client:
+        audio_only = client.post("/api/ingest/media?filename=hum.wav&transcribe=false", content=buf.getvalue())
+        picture = client.post("/api/ingest/media?filename=still.jpg", content=jpg.tobytes())
+    assert audio_only.status_code == 200
+    assert audio_only.json()["voice_clip"] is None
+    assert audio_only.json()["no_speech"] is True
+    assert audio_only.json()["portraits"] == []
+    # A photo has no sound at all, which is not the same as sound with no speech.
+    assert picture.status_code == 200 and picture.json()["no_speech"] is False
+
+
 @pytest.mark.parametrize(
     ("rotation", "expected_corner"),
     [(0, (0, 0)), (-90, (0, 1)), (90, (1, 0)), (180, (1, 1)), (270, (0, 1))],

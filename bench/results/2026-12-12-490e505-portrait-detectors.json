@@ -926,5 +926,430 @@
    "median_ms_1920x1080": 814,
    "median_ms_square": 569
   }
+ },
+ "mm_grounding_dino": {
+  "model": "openmmlab-community/mm_grounding_dino_tiny_o365v1_goldg_v3det",
+  "license": "tagged apache-2.0 on the model hub",
+  "compared_how": "same cases, prompt, thresholds and whole-picture rule as the shipped grounding-dino-tiny, at the shipped input size and at 800x1333. Larger variants and other prompts were not tried.",
+  "shipped_input_size": {
+   "original tiny (shipped)": [
+    {
+     "case": "puppet/original",
+     "verdict": "ok",
+     "score": 0.773,
+     "ms": 2327
+    },
+    {
+     "case": "puppet/small",
+     "verdict": "ok",
+     "score": 0.716,
+     "ms": 3301
+    },
+    {
+     "case": "puppet/tiny",
+     "verdict": "ok",
+     "score": 0.619,
+     "ms": 3187
+    },
+    {
+     "case": "puppet/tilted",
+     "verdict": "ok",
+     "score": 0.782,
+     "ms": 2361
+    },
+    {
+     "case": "puppet/dim",
+     "verdict": "ok",
+     "score": 0.752,
+     "ms": 2187
+    },
+    {
+     "case": "human/original",
+     "verdict": "ok",
+     "score": 0.801,
+     "ms": 2047
+    },
+    {
+     "case": "human/small",
+     "verdict": "ok",
+     "score": 0.702,
+     "ms": 3083
+    },
+    {
+     "case": "human/tiny",
+     "verdict": "ok",
+     "score": 0.606,
+     "ms": 2753
+    },
+    {
+     "case": "human/tilted",
+     "verdict": "ok",
+     "score": 0.772,
+     "ms": 1024
+    },
+    {
+     "case": "human/dim",
+     "verdict": "ok",
+     "score": 0.817,
+     "ms": 1798
+    },
+    {
+     "case": "cartoon/original",
+     "verdict": "ok",
+     "score": 0.479,
+     "ms": 1816
+    },
+    {
+     "case": "cartoon/small",
+     "verdict": "ok",
+     "score": 0.511,
+     "ms": 2124
+    },
+    {
+     "case": "cartoon/tiny",
+     "verdict": "ok",
+     "score": 0.495,
+     "ms": 1937
+    },
+    {
+     "case": "cartoon/tilted",
+     "verdict": "ok",
+     "score": 0.631,
+     "ms": 1140
+    },
+    {
+     "case": "cartoon/dim",
+     "verdict": "ok",
+     "score": 0.588,
+     "ms": 1375
+    },
+    {
+     "case": "none/wall",
+     "verdict": "ok",
+     "score": 0.0,
+     "ms": 1298
+    },
+    {
+     "case": "none/sand",
+     "verdict": "ok",
+     "score": 0.0,
+     "ms": 1585
+    }
+   ],
+   "MM tiny": [
+    {
+     "case": "puppet/original",
+     "verdict": "ok",
+     "score": 0.741,
+     "ms": 1290
+    },
+    {
+     "case": "puppet/small",
+     "verdict": "ok",
+     "score": 0.573,
+     "ms": 2022
+    },
+    {
+     "case": "puppet/tiny",
+     "verdict": "ok",
+     "score": 0.48,
+     "ms": 2683
+    },
+    {
+     "case": "puppet/tilted",
+     "verdict": "ok",
+     "score": 0.846,
+     "ms": 1180
+    },
+    {
+     "case": "puppet/dim",
+     "verdict": "ok",
+     "score": 0.717,
+     "ms": 1733
+    },
+    {
+     "case": "human/original",
+     "verdict": "ok",
+     "score": 0.755,
+     "ms": 2041
+    },
+    {
+     "case": "human/small",
+     "verdict": "ok",
+     "score": 0.731,
+     "ms": 2531
+    },
+    {
+     "case": "human/tiny",
+     "verdict": "ok",
+     "score": 0.506,
+     "ms": 2039
+    },
+    {
+     "case": "human/tilted",
+     "verdict": "ok",
+     "score": 0.727,
+     "ms": 1246
+    },
+    {
+     "case": "human/dim",
+     "verdict": "ok",
+     "score": 0.756,
+     "ms": 1506
+    },
+    {
+     "case": "cartoon/original",
+     "verdict": "ok",
+     "score": 0.481,
+     "ms": 1609
+    },
+    {
+     "case": "cartoon/small",
+     "verdict": "WRONG",
+     "score": 0.495,
+     "ms": 2521
+    },
+    {
+     "case": "cartoon/tiny",
+     "verdict": "WRONG",
+     "score": 0.394,
+     "ms": 2059
+    },
+    {
+     "case": "cartoon/tilted",
+     "verdict": "ok",
+     "score": 0.699,
+     "ms": 1003
+    },
+    {
+     "case": "cartoon/dim",
+     "verdict": "ok",
+     "score": 0.583,
+     "ms": 1195
+    },
+    {
+     "case": "none/wall",
+     "verdict": "ok",
+     "score": 0.0,
+     "ms": 1260
+    },
+    {
+     "case": "none/sand",
+     "verdict": "FALSE+",
+     "score": 0.335,
+     "ms": 1366
+    }
+   ]
+  },
+  "default_input_size": {
+   "original tiny (shipped)": [
+    {
+     "case": "puppet/original",
+     "verdict": "ok",
+     "score": 0.796,
+     "ms": 2197
+    },
+    {
+     "case": "puppet/small",
+     "verdict": "ok",
+     "score": 0.754,
+     "ms": 2758
+    },
+    {
+     "case": "puppet/tiny",
+     "verdict": "ok",
+     "score": 0.677,
+     "ms": 3383
+    },
+    {
+     "case": "puppet/tilted",
+     "verdict": "ok",
+     "score": 0.795,
+     "ms": 3217
+    },
+    {
+     "case": "puppet/dim",
+     "verdict": "ok",
+     "score": 0.78,
+     "ms": 3734
+    },
+    {
+     "case": "human/original",
+     "verdict": "ok",
+     "score": 0.814,
+     "ms": 2836
+    },
+    {
+     "case": "human/small",
+     "verdict": "ok",
+     "score": 0.765,
+     "ms": 3267
+    },
+    {
+     "case": "human/tiny",
+     "verdict": "ok",
+     "score": 0.622,
+     "ms": 3205
+    },
+    {
+     "case": "human/tilted",
+     "verdict": "ok",
+     "score": 0.768,
+     "ms": 2271
+    },
+    {
+     "case": "human/dim",
+     "verdict": "ok",
+     "score": 0.828,
+     "ms": 2818
+    },
+    {
+     "case": "cartoon/original",
+     "verdict": "ok",
+     "score": 0.494,
+     "ms": 2784
+    },
+    {
+     "case": "cartoon/small",
+     "verdict": "ok",
+     "score": 0.558,
+     "ms": 4402
+    },
+    {
+     "case": "cartoon/tiny",
+     "verdict": "ok",
+     "score": 0.525,
+     "ms": 4692
+    },
+    {
+     "case": "cartoon/tilted",
+     "verdict": "ok",
+     "score": 0.536,
+     "ms": 2842
+    },
+    {
+     "case": "cartoon/dim",
+     "verdict": "ok",
+     "score": 0.631,
+     "ms": 1795
+    },
+    {
+     "case": "none/wall",
+     "verdict": "ok",
+     "score": 0.0,
+     "ms": 1865
+    },
+    {
+     "case": "none/sand",
+     "verdict": "FALSE+",
+     "score": 0.436,
+     "ms": 2850
+    }
+   ],
+   "MM tiny": [
+    {
+     "case": "puppet/original",
+     "verdict": "ok",
+     "score": 0.786,
+     "ms": 3118
+    },
+    {
+     "case": "puppet/small",
+     "verdict": "ok",
+     "score": 0.59,
+     "ms": 3734
+    },
+    {
+     "case": "puppet/tiny",
+     "verdict": "ok",
+     "score": 0.513,
+     "ms": 2814
+    },
+    {
+     "case": "puppet/tilted",
+     "verdict": "ok",
+     "score": 0.854,
+     "ms": 1959
+    },
+    {
+     "case": "puppet/dim",
+     "verdict": "ok",
+     "score": 0.767,
+     "ms": 2115
+    },
+    {
+     "case": "human/original",
+     "verdict": "ok",
+     "score": 0.77,
+     "ms": 2216
+    },
+    {
+     "case": "human/small",
+     "verdict": "ok",
+     "score": 0.728,
+     "ms": 2449
+    },
+    {
+     "case": "human/tiny",
+     "verdict": "ok",
+     "score": 0.542,
+     "ms": 2849
+    },
+    {
+     "case": "human/tilted",
+     "verdict": "ok",
+     "score": 0.728,
+     "ms": 2117
+    },
+    {
+     "case": "human/dim",
+     "verdict": "ok",
+     "score": 0.793,
+     "ms": 2464
+    },
+    {
+     "case": "cartoon/original",
+     "verdict": "ok",
+     "score": 0.597,
+     "ms": 2258
+    },
+    {
+     "case": "cartoon/small",
+     "verdict": "WRONG",
+     "score": 0.447,
+     "ms": 3480
+    },
+    {
+     "case": "cartoon/tiny",
+     "verdict": "WRONG",
+     "score": 0.398,
+     "ms": 2955
+    },
+    {
+     "case": "cartoon/tilted",
+     "verdict": "ok",
+     "score": 0.666,
+     "ms": 2210
+    },
+    {
+     "case": "cartoon/dim",
+     "verdict": "ok",
+     "score": 0.482,
+     "ms": 1532
+    },
+    {
+     "case": "none/wall",
+     "verdict": "ok",
+     "score": 0.0,
+     "ms": 1531
+    },
+    {
+     "case": "none/sand",
+     "verdict": "FALSE+",
+     "score": 0.352,
+     "ms": 1798
+    }
+   ]
+  }
  }
 }

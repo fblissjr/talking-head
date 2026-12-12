@@ -49,13 +49,21 @@ and the tuner/overlay audit are **complete and committed on `main`**.
   both abrupt drops and graceful `1000/1001` closes, plus brief `send_audio_chunk` reconnect wait.
 - `022554f`: Step 5D (`T3`) — `auto_dream_on_close` as the sole dream gate (`with_mock_mode()`
   defaults it to `False`).
+- `a574395`, `87c6147`, `70d5ee0`, `c7307e6`: Test suite speedup, hygiene, pruning & coverage —
+  added `fast_mocks` fixture in `tests/conftest.py` (preserving real-time defaults for `--mock`
+  CLI and `@pytest.mark.realtime_mocks` on `test_bench.py:70`), fixed silent-pass WS loops,
+  global logger/codec leaks, 18 unclosed `RenderConnection` task groups, and dead assertions,
+  pruned theater/strict-subset duplicate tests and replaced all 34 `.__closure__` hacks with
+  `app.state.services`, and added coverage for non-mock `doctor.py` checks, fail-closed HTTP
+  `401` / WS `4401` + IPv4-mapped IPv6 + cross-profile Guided Creator `403`, `safe_extract_zip`
+  bomb/Finder guards, `WebRTCManager` offer/tracks/mic/callbacks, and `tests/js/audio.test.js`.
 
-### Verified Test Suite (at `022554f`)
-- **Python (`pytest`)**: `549/549` passing (`0` failed, `0` skipped — 525 sandboxed + 23
-  `test_bench.py`/`test_ingest_speech_trim_and_rotation.py` + 1 real-YuNet test in
-  `test_ingest_face_detection.py`).
-- **Browser JS (`bun test tests/js/`)**: `26/26` passing (82 `expect()` calls, ~16 ms).
-- **Total**: `575/575` passing.
+### Verified Test Suite (at `c7307e6`)
+- **Python (`pytest`)**: `540/540` passing (`0` failed, `0` skipped — 511 core tests in **29.2 s**,
+  down from 7m 37s, plus 29 real-time bench / real-Silero / real-YuNet tests in 47.0 s).
+- **Browser JS (`bun test tests/js/`)**: `29/29` passing across 6 files (100 `expect()` calls,
+  ~31 ms, including new `tests/js/audio.test.js`).
+- **Total**: `569/569` passing.
 
 ### Verified Paired Live Benchmark (`heylook 2.0.417`, 3 repeats + barge-in, `dirk`)
 Comparing `bench/results/2026-12-12-cb093cf-bench-before-app-split.json` (pre-split `app.py`)
@@ -109,37 +117,25 @@ regression.)*
 
 ---
 
-## 4. Next Priorities (Pending Owner Input / Hands-On Work)
+## 4. Next Priorities (Hands-On Calibration & Real-World Use)
 
-1. **Test suite cleanup & speedup (read-only audit complete; awaiting owner approval before editing)**:
-   - A full 3-slice read-only audit of all 67 test files (~26k LOC) identified:
-     - **Wall-clock bottleneck (~7.5 min → ~30–45 s possible)**: `MockHeylookClient` (`28 ms/word`),
-       `MockTTSClient` (`15 ms/chunk`), `MockAvatarBackend` (`25 ms/frame` real-time sleep), and
-       `RenderConnection` (`UNCONFIGURED_GRACE_S = 2.0 s`, `IDLE_TICK_S = 0.25 s`) cause almost all
-       runtime; only `tests/test_bench.py::test_bench_replays_utterances_times_barge_in_and_writes_results`
-       genuinely requires real-time mock pacing.
-     - **Real test-hygiene bugs**: silent-pass `for _ in range(30)` loops without `else: raise` in
-       `test_review_hardening.py`; global logger `propagate = False` leak in
-       `test_logging_and_correlation.py:36-45`; un-restored `H264Encoder._encode_frame` patch in
-       `test_review_hardening.py:364-377`; 18 unclosed `RenderConnection` task groups in
-       `test_call_polish.py:89-108`; 34 obsolete `.__closure__` lookups across 9 test files that
-       should use `app.state.services`.
-     - **Prune/merge candidates**: ~20 redundant or theater tests across grab-bag files.
-     - **Top real coverage gaps**: non-mock `doctor.py` checks, `WebRTCManager.handle_offer` /
-       track lifecycle, `web/js/audio.js` WS-PTS scheduler, HTTP 401 / WS 4401 fail-closed auth
-       under `TestClient`, cross-profile guided session 403 isolation, and `safe_extract_zip` bomb
-       guards.
-2. **Hands-on product / calibration items** (see [`AGENTS.md`](../AGENTS.md) and
+All foundation refactoring, EmbeddingGemma 2 Phase 2A/2B, Speed Wave 1, tuner/overlay audit,
+doc cleanup, and test-suite speedup/hardening are done. Focus next on real-world calls and
+hands-on calibration before doing any further engineering:
+
+1. **Multimodal & Workshop hands-on calibrations** (see [`AGENTS.md`](../AGENTS.md) and
    [`FOUNDATION_PLAN.md`](FOUNDATION_PLAN.md)):
-   - Collect labeled webcam photos and run `talking_head.orchestrator.probe_calibration` to calibrate
+   - Collect labeled webcam photos and run `talking_head.orchestrator.probe_calibration` to
+     calibrate the EmbeddingGemma 2 camera probe cutoffs in
      `src/talking_head/orchestrator/probes/default.json`.
-   - Listen to the dumb voice on a character with an accented style text and decide whether
-     blanking style text is worth losing the accent.
-   - Verify phone video display-rotation handling on a real iPhone video upload.
-   - Calibrate Workshop semantic ingest on real uploads before enabling
+   - Calibrate Workshop semantic portrait/voice ingest on real uploads before enabling
      `[vision] workshop_semantic_ingest`.
-3. **Deferred perf candidates (`P5`, `P6`, `P8`, `P10`, `P11`)**:
-   - Leave untouched unless live traces show an actual bottleneck (see `FOUNDATION_PLAN.md`).
+   - Verify phone video display-rotation handling on a real iPhone video upload.
+   - Listen to dumb mode on an accented character and decide whether blanking style text is
+     worth losing the accent.
+2. **Deferred perf candidates (`P5`, `P6`, `P8`, `P10`, `P11`)**:
+   - Leave untouched unless live calls or traces show an actual bottleneck (see
+     `FOUNDATION_PLAN.md`).
 
 ---
 

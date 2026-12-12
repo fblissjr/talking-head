@@ -32,17 +32,33 @@ def test_configure_logging_file_and_level_normalization(tmp_path: Path) -> None:
     assert normalize_log_level("not-a-level") == "INFO"
     assert uvicorn_log_level("DEBUG") == "debug"
 
+    root = logging.getLogger("talking_head")
+    orig_handlers = list(root.handlers)
+    orig_level = root.level
+    orig_propagate = root.propagate
     log_file = tmp_path / "logs" / "test_orch.log"
-    log = configure_logging(level="DEBUG", log_file=log_file, component="test-orch")
-    log.debug("debug line visible")
-    log.info("info line visible")
-    for h in logging.getLogger("talking_head").handlers:
-        h.flush()
+    try:
+        log = configure_logging(level="DEBUG", log_file=log_file, component="test-orch")
+        log.debug("debug line visible")
+        log.info("info line visible")
+        for h in root.handlers:
+            h.flush()
 
-    text = log_file.read_text(encoding="utf-8")
-    assert "Logging configured (component=test-orch, level=DEBUG" in text
-    assert "debug line visible" in text
-    assert "info line visible" in text
+        text = log_file.read_text(encoding="utf-8")
+        assert "Logging configured (component=test-orch, level=DEBUG" in text
+        assert "debug line visible" in text
+        assert "info line visible" in text
+    finally:
+        for h in list(root.handlers):
+            if h not in orig_handlers:
+                root.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:
+                    pass
+        root.handlers[:] = orig_handlers
+        root.setLevel(orig_level)
+        root.propagate = orig_propagate
 
 
 def test_bounded_id_set_evicts_oldest() -> None:

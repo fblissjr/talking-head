@@ -139,7 +139,7 @@ def test_migration_007_and_repository_embedding_space_isolation(tmp_path: Path) 
         db.close()
 
 
-def test_dreamer_semantic_dedup_defaults_off(tmp_path: Path) -> None:
+def test_dreamer_semantic_dedup_can_be_disabled_explicitly(tmp_path: Path) -> None:
     db = Database(tmp_path / "th.db")
     try:
         db.migrate()
@@ -161,7 +161,7 @@ def test_dreamer_semantic_dedup_defaults_off(tmp_path: Path) -> None:
             model_getter=lambda: "mock-llm",
             is_busy_fn=lambda: False,
             embedder=embedder,
-            # semantic_dedup_enabled defaults to False
+            semantic_dedup_enabled=False,
         )
         res = asyncio.run(dreamer.dream(char["id"], profile_id=profile["id"]))
         assert len(res["added"]) == 1
@@ -169,6 +169,19 @@ def test_dreamer_semantic_dedup_defaults_off(tmp_path: Path) -> None:
         assert embedder.calls == []
     finally:
         db.close()
+
+
+def test_orchestrator_app_wires_semantic_dedup_defaults(tmp_path: Path) -> None:
+    """Production OrchestratorConfig enables skip-only dedup at 0.95 by default."""
+    from talking_head.config import AppConfig
+    from talking_head.orchestrator.app import create_orchestrator_app
+
+    cfg = AppConfig().with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    dreamer = app.state.services.dreamer
+    assert dreamer._semantic_dedup_enabled is True
+    assert dreamer._dedup_supersede_enabled is False
+    assert dreamer._dedup_skip_threshold == pytest.approx(0.95)
 
 
 def test_dreamer_semantic_dedup_skip_supersede_pin_guard_and_category_guard(tmp_path: Path) -> None:

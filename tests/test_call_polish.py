@@ -86,6 +86,18 @@ class FailingVoiceTTS(MockTTSClient):
             yield chunk
 
 
+_OPEN_RENDERERS: list[InProcessRendererClient] = []
+
+
+@pytest.fixture(autouse=True)
+async def _close_open_renderers() -> Any:
+    """Close every InProcessRendererClient opened by `_make_manager` so tasks never leak."""
+    yield
+    while _OPEN_RENDERERS:
+        r = _OPEN_RENDERERS.pop()
+        await r.aclose()
+
+
 async def _make_manager(
     llm: Any, *, tts: Any = None, stt: Any = None, **kwargs: Any
 ) -> tuple[TurnManager, list[dict[str, Any]]]:
@@ -105,6 +117,7 @@ async def _make_manager(
         **kwargs,
     )
     await renderer.connect(mgr.on_renderer_frame)
+    _OPEN_RENDERERS.append(renderer)
     return mgr, events
 
 
@@ -250,7 +263,13 @@ class FakeBridge:
         self.active_turn_id = None
 
 
-async def test_webrtc_captions_are_released_by_the_bridge_audio_clock() -> None:
+async def test_webrtc_captions_are_released_by_the_bridge_audio_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from talking_head.orchestrator import turn_manager as tm_mod
+
+    monkeypatch.setattr(tm_mod, "CAPTION_CLOCK_TICK_S", 0.005)
+    monkeypatch.setattr(tm_mod, "CAPTION_LINGER_S", 0.02)
     llm = ScriptedLLM("First part is here. Second part comes next.")
     mgr, events = await _make_manager(llm)
     bridge = FakeBridge()
@@ -264,16 +283,16 @@ async def test_webrtc_captions_are_released_by_the_bridge_audio_clock() -> None:
     # Over WebRTC the browser gets no cue offsets; the server decides when each clause shows.
     assert not any(e["type"] == "caption_cue" for e in events)
     (first_start, _), (second_start, _) = mgr._turn_cues
-    await asyncio.sleep(0.15)
+    await asyncio.sleep(0.03)
     assert shown() == ["First part is here."], "the second clause must wait for its audio"
 
     bridge.audio_clock_ms = second_start + 1.0
-    await asyncio.sleep(0.15)
+    await asyncio.sleep(0.03)
     assert shown() == ["First part is here.", "Second part comes next."]
     assert not any(e["type"] == "caption_hide" for e in events)
 
     bridge.playing = False
-    await asyncio.sleep(1.0)
+    await asyncio.sleep(0.06)
     assert [e["type"] for e in events if e["type"].startswith("caption_")][-1] == "caption_hide"
 
 

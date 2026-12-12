@@ -361,20 +361,25 @@ def test_webrtc_nvenc_reformats_non_yuv420p_and_probe_is_clean(monkeypatch: pyte
 
     import aiortc.codecs.h264 as h264_mod
 
-    enc_mode = webrtc_mod.install_nvenc_h264_encoder()
-    assert enc_mode == "h264_nvenc"
+    orig_encode_frame = h264_mod.H264Encoder._encode_frame
+    try:
+        enc_mode = webrtc_mod.install_nvenc_h264_encoder()
+        assert enc_mode == "h264_nvenc"
 
-    enc = h264_mod.H264Encoder()
-    rgb_frame = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24")
-    rgb_frame.pts = 10
-    rgb_frame.time_base = fractions.Fraction(1, 25)
-    pkts = list(enc._encode_frame(rgb_frame, True))
-    assert not getattr(enc, "_nvenc_disabled", False)
-    assert len(pkts) >= 1
-
-    # Restore module state for downstream tests
-    webrtc_mod._NVENC_PROBED = None
-    webrtc_mod._NVENC_PATCHED = False
+        enc = h264_mod.H264Encoder()
+        rgb_frame = av.VideoFrame.from_ndarray(
+            np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24"
+        )
+        rgb_frame.pts = 10
+        rgb_frame.time_base = fractions.Fraction(1, 25)
+        pkts = list(enc._encode_frame(rgb_frame, True))
+        assert not getattr(enc, "_nvenc_disabled", False)
+        assert len(pkts) >= 1
+    finally:
+        # Restore both the monkeypatched encoder method and module probe flags.
+        h264_mod.H264Encoder._encode_frame = orig_encode_frame  # type: ignore[method-assign]
+        webrtc_mod._NVENC_PROBED = None
+        webrtc_mod._NVENC_PATCHED = False
 
 
 def test_select_best_stt_model_prefers_ane_parakeet_regardless_of_order() -> None:
@@ -502,30 +507,23 @@ def test_audio_env_speakers_preserves_explicit_vad_toml_keys(tmp_path: Path, mon
             assert vad_cfg.silence_ms == 910
             assert vad_cfg.barge_in_grace_ms == 420
 
+            from _helpers import recv_type
+
             # Sending "speakers" restores/preserves explicit TOML [vad] keys rather than wiping them
             ws.send_json({"type": "set_config", "audio_env": "speakers"})
-            for _ in range(20):
-                ev = ws.receive_json()
-                if ev.get("type") == "config_updated":
-                    break
+            recv_type(ws, "config_updated", max_msgs=50)
             assert vad_cfg.silence_ms == 910
             assert vad_cfg.barge_in_grace_ms == 420
 
             # Switching to another preset ("headphones") applies preset values
             ws.send_json({"type": "set_config", "audio_env": "headphones"})
-            for _ in range(20):
-                ev = ws.receive_json()
-                if ev.get("type") == "config_updated":
-                    break
+            recv_type(ws, "config_updated", max_msgs=50)
             assert vad_cfg.silence_ms == 600
             assert vad_cfg.barge_in_grace_ms == 50
 
             # Switching back to "speakers" restores explicit TOML [vad] keys again
             ws.send_json({"type": "set_config", "audio_env": "speakers"})
-            for _ in range(20):
-                ev = ws.receive_json()
-                if ev.get("type") == "config_updated":
-                    break
+            recv_type(ws, "config_updated", max_msgs=50)
             assert vad_cfg.silence_ms == 910
             assert vad_cfg.barge_in_grace_ms == 420
 
@@ -954,10 +952,10 @@ def test_ptt_audio_env_drops_unheld_mic_frames(tmp_path: Path) -> None:
             ready = ws.receive_json()
             assert ready["type"] == "session_ready"
 
+            from _helpers import recv_type
+
             ws.send_json({"type": "set_config", "audio_env": "ptt"})
-            for _ in range(30):
-                if ws.receive_json().get("type") == "config_updated":
-                    break
+            recv_type(ws, "config_updated", max_msgs=50)
 
             # Continuous WebRTC/WS mic frames while PTT is NOT held must never trigger VAD or turn_start
             for _ in range(5):
@@ -1150,30 +1148,23 @@ def test_dumb_mode_modifies_prompt_and_llm_runtime_knobs(tmp_path: Path) -> None
             assert ready["persona"]["id"] == "dirk"
             assert ready["dumb_mode"] is False
 
+            from _helpers import recv_type
+
             # Switching to a character saved with dumb_mode=True enables it automatically
             ws.send_json({"type": "set_config", "character_id": "interviewer"})
-            for _ in range(30):
-                ev = ws.receive_json()
-                if ev.get("type") == "config_updated":
-                    assert ev["persona"]["id"] == "interviewer"
-                    assert ev["dumb_mode"] is True
-                    break
+            ev, _ = recv_type(ws, "config_updated", max_msgs=50)
+            assert ev["persona"]["id"] == "interviewer"
+            assert ev["dumb_mode"] is True
 
             # Live session toggle turns Dumb AI ON and carries across character switches
             ws.send_json({"type": "set_config", "dumb_mode": True})
-            for _ in range(30):
-                ev = ws.receive_json()
-                if ev.get("type") == "config_updated":
-                    assert ev["dumb_mode"] is True
-                    break
+            ev, _ = recv_type(ws, "config_updated", max_msgs=50)
+            assert ev["dumb_mode"] is True
 
             ws.send_json({"type": "set_config", "character_id": "teacher"})
-            for _ in range(30):
-                ev = ws.receive_json()
-                if ev.get("type") == "config_updated":
-                    assert ev["persona"]["id"] == "teacher"
-                    assert ev["dumb_mode"] is True
-                    break
+            ev, _ = recv_type(ws, "config_updated", max_msgs=50)
+            assert ev["persona"]["id"] == "teacher"
+            assert ev["dumb_mode"] is True
 
 
 def test_ptt_trigger_kind_and_cancel_calibrate_room(tmp_path: Path) -> None:

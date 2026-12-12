@@ -173,10 +173,10 @@ class _DeterministicAudioWindowEmbedder:
         return [
             # Window 0: louder music/laughter -> negative semantic score
             AudioWindowEmbedding(0.0, 8.5, np.array([0.0, 1.0], dtype=np.float32)),
-            # Window 1: clean solo speech -> strong positive semantic score
-            AudioWindowEmbedding(12.0, 20.5, np.array([1.0, 0.0], dtype=np.float32)),
-            # Trailing ultra-short window (< 0.45 s) -> must be gated out!
-            AudioWindowEmbedding(23.7, 24.0, np.array([1.0, 0.0], dtype=np.float32)),
+            # Window 1: clean solo speech -> strong positive semantic score (below short window)
+            AudioWindowEmbedding(12.0, 20.5, np.array([0.85, 0.15], dtype=np.float32)),
+            # Voiced ultra-short window (< 1.0 s) with HIGHER semantic score -> must be gated out!
+            AudioWindowEmbedding(23.0, 23.4, np.array([1.0, 0.0], dtype=np.float32)),
         ]
 
 
@@ -194,8 +194,8 @@ def test_pick_clean_voice_clip_semantic_prefers_clean_speech_over_music() -> Non
     assert embedder.window_calls == 1
     assert len(chosen_pcm) > 0
     assert meta["selector"] == "embedding_audio_windows"
-    assert meta["semantic_clean_score"] > 0.9
-    # Chosen start is in the second half (around 12 s), NOT the louder first half
+    assert meta["semantic_clean_score"] > 0.85
+    # Chosen start is in the second half (around 12 s), NOT the louder first half or gated 23 s window
     assert 11.0 <= meta["start_s"] <= 13.0
     assert 6.0 <= meta["duration_s"] <= 10.0
 

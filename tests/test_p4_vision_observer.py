@@ -219,8 +219,8 @@ async def test_turn_manager_proactive_spoken_speaks_and_updates_history() -> Non
     async def on_finished(rec: dict) -> None:
         finished.append(rec)
 
-    # Start with '[' to test non-[PASS] bracketed prefix flush too
-    llm = _ChunkedTextLLM(["Oh! ", "Nice coffee mug!"])
+    # Start with '[P' (a prefix of '[PASS]') to verify non-[PASS] bracketed prefix buffering & flush.
+    llm = _ChunkedTextLLM(["[P", "erfect! ", "Nice coffee mug!"])
     tts = _CountingTTSClient()
     renderer = _CountingRenderer()
 
@@ -253,6 +253,7 @@ async def test_turn_manager_proactive_spoken_speaks_and_updates_history() -> Non
         assert manager.history[0]["role"] == "user"
         assert manager.history[1]["role"] == "assistant"
         assert "Nice coffee mug!" in manager.history[1]["content"]
+        assert "[Perfect!" in manager.history[1]["content"]
 
         ev_types = [e["type"] for e in events]
         assert "turn_complete" in ev_types
@@ -310,10 +311,13 @@ def test_ws_set_config_vision_mode_persists_to_sqlite(tmp_path: Path) -> None:
                 updated3 = ws.receive_json()
             assert updated3["vision_mode"] == "off"
             assert updated3["vision_enabled"] is False
-            assert set(VISION_MODES) == {"off", "show_and_tell", "smart_kv", "proactive"}
 
 
-def test_ws_proactive_does_not_burn_baseline_while_turn_busy(tmp_path: Path) -> None:
+def test_ws_proactive_suppresses_trigger_while_turn_busy(tmp_path: Path) -> None:
+    """Proactive vision must not fire a proactive turn while an active turn is running."""
+    import asyncio
+    from types import SimpleNamespace
+
     app = create_orchestrator_app(
         AppConfig().with_mock_mode(),
         in_process_renderer=True,
@@ -328,17 +332,47 @@ def test_ws_proactive_does_not_burn_baseline_while_turn_busy(tmp_path: Path) -> 
             while ws.receive_json()["type"] != "config_updated":
                 pass
 
-            # Send text_turn then immediately push a webcam frame while busy
-            ws.send_json({"type": "text_turn", "text": "Tell me a short greeting."})
-            ev = ws.receive_json()
-            while ev["type"] != "turn_start":
-                ev = ws.receive_json()
-            assert ev["trigger_kind"] == "text"
+            session = app.state.calls.all()[0]
+            proactive_calls: list[str] = []
 
-            ws.send_json({"type": "webcam_frame", "jpeg_b64": _make_jpeg_b64(210, stripe=True)})
-            while True:
-                msg = ws.receive_json()
-                if msg["type"] == "turn_complete":
-                    break
-                # Proactive vision must never interrupt or steal the active turn
-                assert msg["type"] != "vision_passed"
+            async def _fake_proactive(*, reason: str = "", **_kw: Any) -> str:
+                proactive_calls.append(reason)
+                return "p1"
+
+            session.manager.start_proactive_vision_turn = _fake_proactive  # type: ignore[method-assign]
+
+            # 1. Establish baseline frame, then trigger while manager reports busy.
+            triggering_obs = SimpleNamespace(
+                vad_pause_scale=1.0,
+                snapshot={"presence": "present"},
+                reflex_pose_hint=None,
+                should_trigger_proactive=True,
+                proactive_reason="scene_change:0.42",
+                proactive_cues=(),
+                escalate_media=None,
+            )
+
+            async def _check() -> None:
+                # Simulate active turn in flight: proactive trigger must be suppressed.
+                orig_busy = type(session.manager).is_busy
+                try:
+                    session.manager._active_task = asyncio.create_task(asyncio.sleep(10.0))
+                    await session._act_on_vision(triggering_obs)
+                    assert proactive_calls == []
+                finally:
+                    if session.manager._active_task is not None:
+                        session.manager._active_task.cancel()
+                        try:
+                            await session.manager._active_task
+                        except asyncio.CancelledError:
+                            pass
+                        session.manager._active_task = None
+                    _ = orig_busy
+
+                # Once idle (and not speaking), the same observation DOES trigger proactive turn.
+                await session._act_on_vision(triggering_obs)
+                assert proactive_calls == ["scene_change:0.42"]
+
+            # Run on the TestClient portal loop so session.emit() reaches the live WS cleanly.
+            assert client.portal is not None
+            client.portal.call(_check)

@@ -48,7 +48,6 @@ from talking_head.orchestrator.routes.schemas import (
     WorkshopDraftRequest,
 )
 from talking_head.orchestrator.services import AppServices
-from talking_head.portrait_detector import face_finder
 from talking_head.prompts import (
     CHARACTER_DRAFT_MIN_TOKENS,
     CHARACTER_EDIT_MIN_TOKENS,
@@ -138,17 +137,15 @@ def register(app: FastAPI, s: AppServices) -> None:
                 and config.vision.classifier_backend != "pixel_diff"
             )
 
-            # A reply being produced has first claim on the CPU, so YuNet answers for the
-            # detector then. An open session alone does not count: the page always has one.
+            # A reply being produced has first claim on the CPU, so the second-voice check
+            # waits for a quiet moment. An open session alone does not count: the page always has one.
             turn_running = any(sess["manager"].is_busy for sess in active_sessions.values())
 
             def _extract_sync() -> tuple[list[dict[str, Any]], bytes]:
-                finder = None if turn_running else face_finder(config.vision.portrait_detector_path)
                 cands = extract_portrait_candidates(
                     tmp_path,
                     framing=clean_framing,
                     max_candidates=8 if use_semantic_ingest else 4,
-                    face_finder=finder,
                 )
                 pcm_audio = extract_audio_pcm16(tmp_path, target_sr=target_sr)
                 return cands, pcm_audio
@@ -166,7 +163,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                     silero_path=config.vad.silero_onnx_path,
                 )
             else:
-                # Like the face detector, the second-voice check leaves the CPU to a reply.
+                # The second-voice check leaves the CPU to a reply.
                 clip_pcm, clip_meta = await asyncio.to_thread(
                     pick_clean_voice_clip,
                     pcm_audio,

@@ -15,7 +15,6 @@
 #   bash scripts/setup_4090.sh              # env + FlashHead Lite + YuNet
 #   bash scripts/setup_4090.sh flashhead    # env + SoulX-FlashHead-1.3B Lite + YuNet
 #   bash scripts/setup_4090.sh yunet        # env + OpenCV YuNet face detector only
-#   bash scripts/setup_4090.sh portrait     # env + Grounding DINO tiny (Workshop portrait cropping)
 #   bash scripts/setup_4090.sh speaker      # env + Wespeaker ResNet34-LM (Workshop second-voice check)
 #   CUDA_TAG=cu134 bash scripts/setup_4090.sh flashhead
 #   MODEL_STORE=/path/to/models bash scripts/setup_4090.sh
@@ -33,13 +32,13 @@ PYTHON_VERSION="${PYTHON_VERSION:-3.14}"
 VENV_DIR="${VENV_DIR:-${REPO_ROOT}/.venv}"
 
 case "${TARGET}" in
-  all|flashhead|yunet|portrait|speaker) ;;
+  all|flashhead|yunet|speaker) ;;
   musetalk)
-    echo "ERROR: MuseTalk 1.5 has been retired. Use: $0 [all|flashhead|yunet|portrait|speaker]" >&2
+    echo "ERROR: MuseTalk 1.5 has been retired. Use: $0 [all|flashhead|yunet|speaker]" >&2
     exit 1
     ;;
   *)
-    echo "Usage: $0 [all|flashhead|yunet|portrait|speaker]" >&2
+    echo "Usage: $0 [all|flashhead|yunet|speaker]" >&2
     exit 1
     ;;
 esac
@@ -175,14 +174,6 @@ if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "flashhead" ] || [ "${TARGET}" = "
   else
     echo "    (${YUNET_FILE} already present; skipping)"
   fi
-fi
-
-if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "portrait" ]; then
-  GDINO_DIR="${REPO_ROOT}/models/IDEA-Research_grounding-dino-tiny"
-  echo "==> Setting up the portrait face detector (Grounding DINO tiny, Apache-2.0) in ${GDINO_DIR}"
-  model_dir "${GDINO_DIR}" "IDEA-Research_grounding-dino-tiny"
-  "${HF_CLI}" download IDEA-Research/grounding-dino-tiny \
-    --local-dir "${GDINO_DIR}" --exclude "pytorch_model.bin"
 fi
 
 if [ "${TARGET}" = "all" ] || [ "${TARGET}" = "speaker" ]; then

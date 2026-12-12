@@ -1,6 +1,6 @@
 # talking-head
 
-last updated: 2026-12-11
+last updated: 2026-12-12
 
 An inspectable, low-latency, two-machine talking-head avatar pipeline that puts the entire **VAD -> STT -> LLM (+ optional Vision) -> Streaming TTS -> GPU Face Renderer** loop behind a live **"Behind the Curtain" X-Ray HUD**.
 
@@ -36,7 +36,7 @@ TORCHINDUCTOR_FX_GRAPH_CACHE=1 .venv/bin/talking-head-renderer --config talking-
 Open the UI (`http://127.0.0.1:8765` locally, or `https://<your-subdomain>` over LAN):
 - Use the **Call** view to switch characters via the Cast Strip. The call bar under the portrait has **Mic**, **Camera**, **Sound**, **Stop talking** and **Settings**. Mic and Camera need `localhost` or HTTPS; switching the mic off keeps the call open. **Settings** holds the microphone, speaker and camera pickers (speaker choice only where the browser allows it; Safari and iOS use the system output), a volume slider, the listening setup (speakers, headphones, noisy room, hold-to-talk) and **Measure room noise**. **New conversation** makes the character forget the current chat; conversations are not saved to SQLite unless you toggle **Save chat** on (memories still extract automatically, and webcam media is never saved)
 - Open **Workshop** to create/edit SQLite-persisted versioned characters, upload portraits, roll back snapshots, and export `character.toml` bundles
-- Importing a photo or video in the Workshop crops the portrait around the face, found by Grounding DINO tiny (people, cartoons and puppets). `scripts/setup_4090.sh portrait` downloads it to `models/IDEA-Research_grounding-dino-tiny` (symlinked into `$MODEL_STORE` when set); `[vision] portrait_detector_path` names another folder, and empty turns it off. It loads on the first upload and runs on the CPU; an upload made while a reply is being produced uses YuNet instead. Without it OpenCV's YuNet is used, which only finds people: it needs `face_detection_yunet_2026may.onnx` (OpenCV Zoo's model for OpenCV 5; the older `face_detection_yunet_2023mar.onnx` also works) in `models/yunet/` or at the path in `TALKING_HEAD_YUNET_MODEL`. With neither, a photo is used whole and a video frame is cropped around its middle. **Adjust framing** in the Workshop and the guided creator lets you drag and zoom the square yourself.
+- Importing a photo or video in the Workshop crops the portrait around the face with OpenCV's YuNet detector. It needs `face_detection_yunet_2026may.onnx` (OpenCV Zoo's model for OpenCV 5; the older `face_detection_yunet_2023mar.onnx` also works) in `models/yunet/` (`scripts/setup_4090.sh` downloads it there, symlinked to `$MODEL_STORE/opencv_yunet` when `MODEL_STORE` is set) or at the path in `TALKING_HEAD_YUNET_MODEL`. Without it the server logs a warning, a photo is used whole and a video frame is cropped around its middle. YuNet only finds people: for a puppet or a cartoon, **Adjust framing** in the Workshop and the guided creator lets you drag and zoom the square yourself.
 - A voice cloned from an upload is cut from its speech (Silero, the same detector the call uses), and an upload holding a second voice is cloned from the voice with more speech only. The second-voice check uses [Wespeaker](https://github.com/wenet-e2e/wespeaker) ResNet34-LM trained on VoxCeleb (CC-BY-4.0), on the CPU: `scripts/setup_4090.sh speaker` downloads it to `models/Wespeaker_wespeaker-voxceleb-resnet34-LM`; `[vision] voice_speaker_model_path` names another folder, and empty turns the check off. An upload made while a reply is being produced skips the check.
 - Toggle **X-Ray Lab** to inspect live latency waterfalls, correlated `th-<turn_id>-*` traces, KV cache telemetry, and SQLite Turn History
 - Click **Stop talking** (or speak over the avatar) to cut the character off mid-sentence
@@ -84,7 +84,7 @@ Run `heylookitsanllm` with the optional `[audio]` extra (`uv sync --extra audio`
 
 ### 2. CUDA Box (One Unified `.venv`)
 
-[`scripts/setup_4090.sh`](scripts/setup_4090.sh) installs one Python 3.14 `.venv` with the latest CUDA PyTorch matching your `nvcc` toolkit (`cu135` / `cu134`), SoulX-FlashHead-1.3B Lite weights, OpenCV YuNet and Grounding DINO tiny — zero `flash-attn`, `xformers`, `xfuser`, `mediapipe`, or `mmcv` builds:
+[`scripts/setup_4090.sh`](scripts/setup_4090.sh) installs one Python 3.14 `.venv` with the latest CUDA PyTorch matching your `nvcc` toolkit (`cu135` / `cu134`), SoulX-FlashHead-1.3B Lite weights, and OpenCV YuNet — zero `flash-attn`, `xformers`, `xfuser`, `mediapipe`, or `mmcv` builds:
 
 ```bash
 # Env + SoulX-FlashHead-1.3B Lite weights (~4.9 GiB VRAM, ~102 FPS on 4090) + OpenCV YuNet
@@ -92,9 +92,6 @@ bash scripts/setup_4090.sh all
 
 # Or OpenCV YuNet face detector only
 bash scripts/setup_4090.sh yunet
-
-# Or the portrait face detector only
-bash scripts/setup_4090.sh portrait
 ```
 
 To keep model weights outside the repo, set `MODEL_STORE`. Each model then lives at

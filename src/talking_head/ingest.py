@@ -17,7 +17,6 @@ import numpy as np
 from talking_head.audio_utils import pcm16_to_wav_bytes, resample_pcm16_mono
 from talking_head.clients.embeddings import MIN_AUDIO_PROBE_SECONDS, l2_normalize_rows
 from talking_head import speaker_check
-from talking_head.portrait_detector import FaceFinder
 from talking_head.speaker_check import VoiceSplit
 
 logger = logging.getLogger(__name__)
@@ -228,28 +227,12 @@ def _score_frame(bgr: np.ndarray) -> tuple[float, tuple[int, int, int, int] | No
     return score, face, round(sharpness, 1)
 
 
-def _crop_face(
-    bgr: np.ndarray,
-    cheap_face: tuple[int, int, int, int] | None,
-    face_finder: FaceFinder | None,
-) -> tuple[int, int, int, int] | None:
-    """The face to crop around: the detector's when there is one, else YuNet's."""
-    if face_finder is None:
-        return cheap_face
-    try:
-        return face_finder(bgr) or cheap_face
-    except Exception as exc:
-        logger.warning("Portrait face detection failed, using YuNet's answer: %s", exc)
-        return cheap_face
-
-
 def extract_portrait_candidates(
     media_path: Path,
     *,
     framing: str = "head_shoulders",
     max_candidates: int = 4,
     max_seconds: float = MAX_DECODE_SECONDS,
-    face_finder: FaceFinder | None = None,
 ) -> list[dict[str, Any]]:
     """Extract & score portrait candidates from an image or video file using OpenCV / PyAV."""
     suffix = media_path.suffix.lower()
@@ -258,7 +241,6 @@ def extract_portrait_candidates(
         if bgr is None:
             return []
         _, face, sharpness = _score_frame(bgr)
-        face = _crop_face(bgr, face, face_finder)
         cropped_jpeg, crop_meta = crop_portrait_non_destructive(
             bgr, framing=framing, face_box=face
         )
@@ -337,9 +319,7 @@ def extract_portrait_candidates(
         chosen = sampled[:max_candidates]
 
     out: list[dict[str, Any]] = []
-    # Frames are ranked with the quick detector; only the ones offered get the thorough one.
     for idx, (_score, pts_s, bgr, face, sharpness) in enumerate(chosen):
-        face = _crop_face(bgr, face, face_finder)
         cropped_jpeg, crop_meta = crop_portrait_non_destructive(
             bgr, framing=framing, face_box=face
         )

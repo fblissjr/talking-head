@@ -60,7 +60,7 @@ does not repeat it.
 - `orchestrator/decisions_vision.py` and `orchestrator/probes/default.json`: camera probes and cues.
 - `orchestrator/dreamer.py`: memory extraction after a call.
 - `prompts.py`: system prompt assembly.
-- `ingest.py`, `portrait_detector.py`: Workshop uploads and the face their portraits are cropped around.
+- `ingest.py`: Workshop uploads: the portrait crop (YuNet) and the voice clip.
 - `clients/heylook.py`, `clients/stt.py`, `clients/tts.py`, `clients/embeddings.py`: the heylook API and the embedders.
 - `renderer/server.py`, `renderer/flashhead_backend.py`: the face renderer.
 - `transport/webrtc.py`: WebRTC media.

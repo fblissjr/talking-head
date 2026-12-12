@@ -37,7 +37,7 @@ def register(app: FastAPI, s: AppServices) -> None:
     app_presets = s.app_presets
     auth_resolver = s.auth_resolver
     webrtc = s.webrtc
-    active_sessions = s.active_sessions
+    calls = s.calls
     runtime_state = s.runtime_state
     shared_vision_embedder = s.shared_vision_embedder
     in_process_renderer = s.in_process_renderer
@@ -218,7 +218,7 @@ def register(app: FastAPI, s: AppServices) -> None:
         _require_admin(request, "Only admins may re-tune live server models")
         # Probes run on the same single generation slot as live turns: they would stall the
         # caller's reply, and the contention would be measured as if it were the server's speed.
-        if any(s["manager"].is_busy for s in active_sessions.values()):
+        if calls.any_busy():
             raise HTTPException(
                 status_code=409,
                 detail="A live turn is in progress; re-tune when the call is idle",
@@ -255,32 +255,18 @@ def register(app: FastAPI, s: AppServices) -> None:
                 config, report.tuned_sections, report.profile
             )
             runtime_state["tuned_overlay_ignored"] = []
-
-            for sess in list(active_sessions.values()):
-                mgr: TurnManager = sess["manager"]
-                for knob, sec in session_knobs.items():
-                    now_val = getattr(getattr(config, sec), knob)
-                    # Follow the config only where the session never diverged from it, so
-                    # a value the user set live in X-Ray survives a re-tune.
-                    if now_val != before[knob] and getattr(mgr, knob) == before[knob]:
-                        setattr(mgr, knob, now_val)
-                sync_fn = sess.get("emit_config")
-                if sync_fn is not None:
-                    try:
-                        await sync_fn()
-                    except Exception:
-                        pass
+            await calls.apply_tuned_knobs(session_knobs, before, config)
 
         return payload
 
     @app.post("/api/webrtc/offer")
     async def webrtc_offer(request: Request, req: WebRTCOfferRequest) -> dict[str, str]:
-        sess = active_sessions.get(req.session_id)
+        sess = calls.get(req.session_id)
         if sess is None:
             raise HTTPException(status_code=404, detail=f"Unknown session_id: {req.session_id}")
         if config.auth.mode == "trusted_proxy":
             caller = _request_profile(request)
-            if not _is_admin_profile(caller) and sess.get("profile_id") != str(caller["id"]):
+            if not _is_admin_profile(caller) and sess.profile_id != str(caller["id"]):
                 raise HTTPException(status_code=403, detail="Cannot access another caller's WebRTC session")
         if not (config.orchestrator.prefer_webrtc and webrtc.available):
             raise HTTPException(
@@ -288,9 +274,9 @@ def register(app: FastAPI, s: AppServices) -> None:
                 detail="WebRTC unavailable on server (install with `uv sync --extra webrtc`)",
             )
 
-        bridge: MediaSyncBridge = sess["bridge"]
-        manager: TurnManager = sess["manager"]
-        on_mic_pcm16 = sess["on_mic_pcm16"]
+        bridge: MediaSyncBridge = sess.bridge
+        manager: TurnManager = sess.manager
+        on_mic_pcm16 = sess.on_mic_pcm16
         # Seed the idle frame immediately so the first WebRTC video frame shows the avatar,
         # but keep WS frames flowing until ICE actually reaches `connected` (critical for iOS Safari).
         manager.set_media_bridge(None)
@@ -298,18 +284,12 @@ def register(app: FastAPI, s: AppServices) -> None:
             bridge.push_frame(manager._last_idle_frame)
 
         def _on_connected() -> None:
-            if active_sessions.get(req.session_id) is sess:
-                manager.set_media_bridge(bridge)
-                sess["session_state"]["transport_mode"] = "webrtc"
-                if sess["session_state"].get("db_session_created"):
-                    repo.update_session(sess["session_state"]["db_session_id"], transport_mode="webrtc")
+            if calls.get(req.session_id) is sess:
+                sess.on_webrtc_connected()
 
         def _on_disconnected() -> None:
-            if active_sessions.get(req.session_id) is sess:
-                manager.set_media_bridge(None)
-                sess["session_state"]["transport_mode"] = "ws_pts"
-                if sess["session_state"].get("db_session_created"):
-                    repo.update_session(sess["session_state"]["db_session_id"], transport_mode="ws_pts")
+            if calls.get(req.session_id) is sess:
+                sess.on_webrtc_disconnected()
 
         answer = await webrtc.handle_offer(
             session_id=req.session_id,
@@ -325,15 +305,15 @@ def register(app: FastAPI, s: AppServices) -> None:
 
     @app.delete("/api/webrtc/{session_id}")
     async def webrtc_close(session_id: str, request: Request) -> dict[str, str]:
-        sess = active_sessions.get(session_id)
+        sess = calls.get(session_id)
         if config.auth.mode == "trusted_proxy":
             caller = _request_profile(request)
-            if sess is not None and not _is_admin_profile(caller) and sess.get("profile_id") != str(caller["id"]):
+            if sess is not None and not _is_admin_profile(caller) and sess.profile_id != str(caller["id"]):
                 raise HTTPException(status_code=403, detail="Cannot close another caller's WebRTC session")
             if sess is None and not _is_admin_profile(caller):
                 return {"status": "not_active", "session_id": session_id}
-        if sess is not None:
-            sess["manager"].set_media_bridge(None)
+        if sess is not None and sess.manager is not None:
+            sess.manager.set_media_bridge(None)
         await webrtc.close_session(session_id)
         return {"status": "closed", "session_id": session_id}
 

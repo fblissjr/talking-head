@@ -218,12 +218,9 @@ def test_dumb_mode_keeps_a_temperature_the_caller_chose() -> None:
 
 
 def _the_manager(app: Any) -> Any:
-    for route in app.routes:
-        for cell in getattr(getattr(route, "endpoint", None), "__closure__", None) or ():
-            obj = cell.cell_contents
-            if isinstance(obj, dict) and obj and all(isinstance(v, dict) and "manager" in v for v in obj.values()):
-                return next(iter(obj.values()))["manager"]
-    raise AssertionError("no open call")
+    sessions = app.state.calls.all()
+    assert sessions, "no open call"
+    return sessions[0].manager
 
 
 def _drain_until(ws: Any, kind: str) -> dict[str, Any]:

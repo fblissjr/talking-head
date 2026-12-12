@@ -1,0 +1,165 @@
+"""Typed registry of live calls (`CallSession` instances) for HTTP routes and background tasks.
+
+Replaces the untyped `active_sessions: dict[str, dict[str, Any]]` bag so routes, background
+preloads, tuning, WebRTC signalling, and tests interact with live calls through explicit methods.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from typing import Any
+
+from talking_head.background import ThrottledWarning
+from talking_head.config import AppConfig
+from talking_head.vision_geometry import VisionGeometry
+
+logger = logging.getLogger(__name__)
+
+
+class CallRegistry:
+    """Thread-affine (event-loop) directory of active live calls keyed by WebSocket `session_id`."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, Any] = {}
+        self.broadcast_failed = ThrottledWarning(logger, "Broadcast to a live session failed")
+
+    def register(self, session_id: str, session: Any) -> None:
+        self._sessions[session_id] = session
+
+    def unregister(self, session_id: str) -> Any | None:
+        return self._sessions.pop(session_id, None)
+
+    def get(self, session_id: str) -> Any | None:
+        return self._sessions.get(session_id)
+
+    def all(self) -> list[Any]:
+        return list(self._sessions.values())
+
+    def items(self) -> list[tuple[str, Any]]:
+        return list(self._sessions.items())
+
+    def __len__(self) -> int:
+        return len(self._sessions)
+
+    def __contains__(self, session_id: object) -> bool:
+        return session_id in self._sessions
+
+    def any_busy(self) -> bool:
+        """True if any live call currently has a turn in progress."""
+        return any(
+            bool(getattr(getattr(sess, "manager", None), "is_busy", False))
+            for sess in self._sessions.values()
+        )
+
+    def set_vision_geometry(self, geom: VisionGeometry) -> None:
+        """Push refreshed model vision geometry onto every active call's TurnManager."""
+        for sess in list(self._sessions.values()):
+            mgr = getattr(sess, "manager", None)
+            if mgr is not None and hasattr(mgr, "set_vision_geometry"):
+                mgr.set_vision_geometry(geom)
+
+    async def broadcast(self, event: dict[str, Any]) -> None:
+        """Send an event to every live call; throttle repeated transport errors."""
+        for sess in list(self._sessions.values()):
+            emit_fn = getattr(sess, "emit", None)
+            if emit_fn is None:
+                continue
+            try:
+                await emit_fn(event)
+            except Exception as exc:
+                self.broadcast_failed(exc)
+
+    async def sync_character(self, character_id: str) -> int:
+        """Refresh active calls currently talking to `character_id` after a Workshop save."""
+        refreshed = 0
+        for sid, sess in list(self._sessions.items()):
+            refresh_fn = getattr(sess, "apply_character_refresh", None)
+            if refresh_fn is None:
+                continue
+            try:
+                if await refresh_fn(character_id):
+                    refreshed += 1
+            except Exception as exc:
+                logger.warning(
+                    "Live session refresh failed session=%s char=%s: %s",
+                    sid,
+                    character_id,
+                    exc,
+                )
+        return refreshed
+
+    async def rotate_deleted(self, target_ids: set[str]) -> None:
+        """Rotate any live call whose persisted DB session row is being deleted."""
+        if not target_ids:
+            return
+        for sess in list(self._sessions.values()):
+            rotator = getattr(sess, "rotate_if_deleted", None)
+            if callable(rotator):
+                try:
+                    await rotator(target_ids)
+                except Exception as exc:
+                    logger.warning("Failed to rotate live session after delete: %s", exc)
+
+    async def apply_tuned_knobs(
+        self,
+        session_knobs: dict[str, str],
+        before: dict[str, Any],
+        config: AppConfig,
+    ) -> None:
+        """Propagate newly tuned config knobs to live calls that have not overridden them."""
+        for sid, sess in list(self._sessions.items()):
+            mgr = getattr(sess, "manager", None)
+            if mgr is None:
+                continue
+            for knob, sec in session_knobs.items():
+                now_val = getattr(getattr(config, sec), knob)
+                if now_val != before[knob] and getattr(mgr, knob) == before[knob]:
+                    setattr(mgr, knob, now_val)
+            emit_config = getattr(sess, "emit_config", None)
+            if emit_config is not None:
+                try:
+                    await emit_config()
+                except Exception as exc:
+                    logger.warning("Failed to push tuned config to session=%s: %s", sid, exc)
+
+    def collect_ephemeral_turns(
+        self, profile_id: str, character_id: str
+    ) -> tuple[list[dict[str, Any]], list[tuple[Callable[[list[str]], None], list[str]]]]:
+        """Collect undreamed RAM-only turns across live calls for one `(profile, character)`."""
+        turns: list[dict[str, Any]] = []
+        mark_callbacks: list[tuple[Callable[[list[str]], None], list[str]]] = []
+        for sess in list(self._sessions.values()):
+            if str(getattr(sess, "profile_id", "") or "") != profile_id:
+                continue
+            peeker = getattr(sess, "peek_ephemeral_turns", None)
+            marker = getattr(sess, "mark_ephemeral_turns_dreamed", None)
+            if callable(peeker):
+                picked = peeker(character_id)
+                if picked:
+                    turns.extend(picked)
+                    if callable(marker):
+                        mark_callbacks.append((marker, [str(t["id"]) for t in picked]))
+        return turns, mark_callbacks
+
+    def active_db_session_ids(
+        self, profile_id: str, *, character_id: str | None = None
+    ) -> set[str]:
+        """Return persisted DB session IDs currently active for `profile_id` (optionally filtered)."""
+        ids: set[str] = set()
+        for sess in list(self._sessions.values()):
+            if str(getattr(sess, "profile_id", "") or "") != profile_id:
+                continue
+            if character_id is not None and str(getattr(sess, "character_id", "") or "") != character_id:
+                continue
+            conv = getattr(sess, "conversation", None)
+            if conv is not None and conv.db_session_created and conv.db_session_id:
+                ids.add(str(conv.db_session_id))
+        return ids
+
+    def on_memories_changed(self, character_id: str | None = None) -> None:
+        """Notify live calls that saved memories changed (invalidates cache + re-warms if idle)."""
+        for sess in list(self._sessions.values()):
+            hook = getattr(sess, "on_memories_changed", None)
+            if callable(hook):
+                hook(character_id)

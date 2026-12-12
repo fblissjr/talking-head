@@ -769,15 +769,9 @@ def test_api_tune_reports_live_apply_follows_undiverged_sessions_and_refuses_mid
         assert calls[-1]["probe_vision"] is None
 
         # A probe must not share the generation slot with a live turn.
-        tune_ep = next(r.endpoint for r in app.routes if getattr(r, "path", None) == "/api/tune")
-        sessions = next(
-            c.cell_contents
-            for c in (tune_ep.__closure__ or ())
-            if isinstance(c.cell_contents, dict)
-            and c.cell_contents
-            and all(isinstance(v, dict) and "manager" in v for v in c.cell_contents.values())
-        )
-        mgr = next(iter(sessions.values()))["manager"]
+        sessions = app.state.calls.all()
+        assert sessions, "expected a live call in app.state.calls"
+        mgr = sessions[0].manager
         mgr._active_task = types.SimpleNamespace(done=lambda: False)
         busy = client.post("/api/tune", json={})
         assert busy.status_code == 409 and "live turn" in busy.json()["detail"]

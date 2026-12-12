@@ -188,17 +188,9 @@ def test_p1_ws_set_config_rewarms_mid_call_on_camera_thinking_and_dumb_toggles(t
                     break
 
             # Grab TurnManager and spy on schedule_system_prewarm
-            mgr = None
-            for route in app.routes:
-                ep = getattr(route, "endpoint", None)
-                for cell in getattr(ep, "__closure__", None) or ():
-                    val = cell.cell_contents
-                    if isinstance(val, dict) and val and all(
-                        isinstance(v, dict) and "manager" in v for v in val.values()
-                    ):
-                        mgr = next(iter(val.values()))["manager"]
-                        break
-            assert mgr is not None
+            sessions = app.state.calls.all()
+            assert sessions, "expected a live call in app.state.calls"
+            mgr = sessions[0].manager
             assert len(mgr.history) >= 2
             scheduled: list[int] = []
             mgr.schedule_system_prewarm = lambda: scheduled.append(1)

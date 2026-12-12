@@ -22,25 +22,10 @@ def _app(tmp_path: Path, *, auto_dream: bool = False, save_conversations: bool =
     return create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
 
 
-def _closure_values(app: Any) -> list[Any]:
-    out: list[Any] = []
-    for route in app.routes:
-        for cell in getattr(getattr(route, "endpoint", None), "__closure__", None) or ():
-            out.append(cell.cell_contents)
-    return out
-
-
-def _active_sessions(app: Any) -> dict[str, Any]:
-    for obj in _closure_values(app):
-        if isinstance(obj, dict) and obj and all(
-            isinstance(v, dict) and "manager" in v for v in obj.values()
-        ):
-            return obj
-    raise AssertionError("no live session found in the app's closures")
-
-
-def _the_session(app: Any) -> dict[str, Any]:
-    return next(iter(_active_sessions(app).values()))
+def _the_session(app: Any) -> Any:
+    sessions = app.state.calls.all()
+    assert sessions, "no live session found in app.state.calls"
+    return sessions[0]
 
 
 def _drain_until(ws: Any, kind: str) -> tuple[dict[str, Any], list[str]]:
@@ -77,7 +62,7 @@ def test_switching_character_starts_a_fresh_conversation(tmp_path: Path) -> None
         with client.websocket_connect("/ws/session") as ws:
             ready = ws.receive_json()
             assert ready["type"] == "session_ready"
-            manager = _the_session(app)["manager"]
+            manager = _the_session(app).manager
 
             _talk(ws)
             assert manager.history, "the mock turn should have left history behind"
@@ -99,32 +84,32 @@ def test_each_character_gets_its_own_session_row(tmp_path: Path) -> None:
     with TestClient(app) as client:
         with client.websocket_connect("/ws/session") as ws:
             ready = ws.receive_json()
-            state = _the_session(app)["session_state"]
-            first_row = state["db_session_id"]
+            sess = _the_session(app)
+            first_row = sess.db_session_id
             assert first_row == ready["session_id"]
 
             _talk(ws)
             _switch(ws, "dirk")
-            assert state["db_session_id"] == first_row, "same character, same conversation"
+            assert sess.db_session_id == first_row, "same character, same conversation"
 
             _switch(ws, "teacher")
-            second_row = state["db_session_id"]
+            second_row = sess.db_session_id
             assert second_row != first_row
             _talk(ws)
 
             # A switch before anything was said reuses the empty row instead of piling up rows.
             _switch(ws, "dirk")
-            third_row = state["db_session_id"]
+            third_row = sess.db_session_id
             assert third_row != second_row
             _switch(ws, "teacher")
-            assert state["db_session_id"] == third_row
+            assert sess.db_session_id == third_row
 
             # "New conversation" closes the row too, once something was said.
             _talk(ws)
             ws.send_json({"type": "reset_history"})
             cleared, _ = _drain_until(ws, "history_cleared")
             assert cleared["reason"] == "reset"
-            fourth_row = state["db_session_id"]
+            fourth_row = sess.db_session_id
             assert fourth_row != third_row
 
         rows = dict(
@@ -160,8 +145,8 @@ def test_memory_pass_runs_for_each_character_not_only_the_last(tmp_path: Path) -
     app = _app(tmp_path, auto_dream=True)
     dreamed: list[str] = []
     with TestClient(app) as client:
-        dreamer = next(o for o in _closure_values(app) if isinstance(o, MemoryDreamer))
-        cfg = next(o for o in _closure_values(app) if isinstance(o, AppConfig))
+        dreamer = app.state.services.dreamer
+        cfg = app.state.services.config
 
         async def _record(character_id: str, **_: Any) -> None:
             dreamed.append(character_id)
@@ -192,7 +177,7 @@ def test_session_starts_as_the_character_the_browser_names(tmp_path: Path) -> No
             ready = ws.receive_json()
             assert ready["type"] == "session_ready"
             assert ready["persona"]["id"] == "teacher"
-            assert _the_session(app)["session_state"]["character_id"] == "teacher"
+            assert _the_session(app).character_id == "teacher"
 
         # A character that no longer exists falls back to the configured default.
         with client.websocket_connect("/ws/session?character_id=deleted-long-ago") as ws:
@@ -205,7 +190,7 @@ def test_live_tweaks_survive_workshop_save_and_banter_but_not_a_switch(tmp_path:
     with TestClient(app) as client:
         with client.websocket_connect("/ws/session") as ws:
             ws.receive_json()
-            manager = _the_session(app)["manager"]
+            manager = _the_session(app).manager
             ws.send_json({"type": "set_config", "temperature": 0.33, "dynamic_emotion_instruct": True})
             _drain_until(ws, "config_updated")
             assert manager.temperature == 0.33
@@ -239,7 +224,7 @@ def test_reselecting_the_current_character_keeps_the_callers_tweaks(tmp_path: Pa
     with TestClient(app) as client:
         with client.websocket_connect("/ws/session") as ws:
             ws.receive_json()
-            manager = _the_session(app)["manager"]
+            manager = _the_session(app).manager
             ws.send_json(
                 {
                     "type": "set_config",
@@ -269,8 +254,8 @@ def test_a_failing_cleanup_step_still_closes_the_conversation(tmp_path: Path, mo
     app = _app(tmp_path, auto_dream=True)
     dreamed: list[str] = []
     with TestClient(app) as client:
-        dreamer = next(o for o in _closure_values(app) if isinstance(o, MemoryDreamer))
-        cfg = next(o for o in _closure_values(app) if isinstance(o, AppConfig))
+        dreamer = app.state.services.dreamer
+        cfg = app.state.services.config
 
         async def _record(character_id: str, **_: Any) -> None:
             dreamed.append(character_id)
@@ -278,7 +263,7 @@ def test_a_failing_cleanup_step_still_closes_the_conversation(tmp_path: Path, mo
         dreamer.dream = _record  # type: ignore[method-assign]
         with client.websocket_connect("/ws/session") as ws:
             ws.receive_json()
-            row_id = _the_session(app)["session_state"]["db_session_id"]
+            row_id = _the_session(app).db_session_id
             cfg.heylook.backend = "heylook_messages"
             _talk(ws)
         deadline = time.monotonic() + 10.0

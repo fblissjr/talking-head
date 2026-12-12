@@ -146,13 +146,13 @@ def test_a_banter_error_is_reported_and_the_host_comes_back(
     with TestClient(app) as client:
         with client.websocket_connect("/ws/session") as ws:
             assert ws.receive_json()["type"] == "session_ready"
-            manager = _the_session(app)["manager"]
+            manager = _the_session(app).manager
 
             async def _broken_turn(*_a: Any, **_k: Any) -> None:
                 raise RuntimeError("banter turn exploded")
 
             manager.start_banter_turn = _broken_turn
-            with caplog.at_level(logging.ERROR, logger="talking_head.orchestrator.app"):
+            with caplog.at_level(logging.ERROR, logger="talking_head.orchestrator.call_session"):
                 ws.send_json({"type": "banter_turn", "partner_character_id": "teacher", "rounds": 1})
                 err, _ = _drain_until(ws, "error")
                 done, _ = _drain_until(ws, "banter_complete")
@@ -216,12 +216,12 @@ def test_vision_worker_failure_is_logged_and_the_next_frame_still_works(
         return _Obs(fail=len(calls) == 1)
 
     with TestClient(app) as client, caplog.at_level(
-        logging.WARNING, logger="talking_head.orchestrator.app"
+        logging.WARNING, logger="talking_head.orchestrator.call_session"
     ):
         with client.websocket_connect("/ws/session") as ws:
             assert ws.receive_json()["type"] == "session_ready"
             session = _the_session(app)
-            manager = session["manager"]
+            manager = session.manager
             manager.vision_observer.process_frame = _process_frame
             ws.send_json({"type": "set_config", "vision_enabled": True, "vision_mode": "smart_kv"})
             _drain_until(ws, "config_updated")

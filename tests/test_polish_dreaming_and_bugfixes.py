@@ -199,21 +199,20 @@ def test_dream_endpoint_watermark_busy_deferred_and_trusted_proxy_isolation(
         assert alice_char["memory_count"] == 2
 
         # Busy session check -> 409 Conflict
-        active_sessions = _find_closure_obj(
-            app, "/api/webrtc/offer", lambda x: isinstance(x, dict) and all(isinstance(k, str) for k in x.keys())
-        )
-
         class _FakeBusyMgr:
             is_busy = True
 
-        active_sessions["busy-sess"] = {"manager": _FakeBusyMgr()}
+        class _FakeBusySess:
+            manager = _FakeBusyMgr()
+
+        app.state.calls.register("busy-sess", _FakeBusySess())
         try:
             busy_resp = client.post(
                 "/api/characters/teacher/dream", headers=alice_hdrs, json={}
             )
             assert busy_resp.status_code == 409
         finally:
-            active_sessions.pop("busy-sess", None)
+            app.state.calls.unregister("busy-sess")
 
 
 def test_audition_strips_instruct_for_base_model_and_ignores_global_tts_instruct(
@@ -551,9 +550,11 @@ def test_shared_vad_sessions_loaded_once_and_per_session_silero_isolated(
 
     # Hold the objects, not their id()s: once the first session closes its wrapper can be
     # collected and CPython may hand the same address to the second one.
+    import talking_head.orchestrator.call_session as call_session_mod
+
     created_sileros: list[Any] = []
     created_smart_turns: list[Any] = []
-    orig_det = app_mod.TurnEndpointDetector
+    orig_det = call_session_mod.TurnEndpointDetector
 
     def tracking_detector(*args: Any, **kwargs: Any) -> Any:
         det = orig_det(*args, **kwargs)
@@ -561,7 +562,7 @@ def test_shared_vad_sessions_loaded_once_and_per_session_silero_isolated(
         created_smart_turns.append(det._smart_turn)
         return det
 
-    monkeypatch.setattr(app_mod, "TurnEndpointDetector", tracking_detector)
+    monkeypatch.setattr(call_session_mod, "TurnEndpointDetector", tracking_detector)
 
     cfg = AppConfig(
         vad=VADConfig(

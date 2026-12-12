@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 def register(app: FastAPI, s: AppServices) -> None:
     config = s.config
     repo = s.repo
-    active_sessions = s.active_sessions
+    calls = s.calls
     resolved_data_dir = s.resolved_data_dir
     dreamer = s.dreamer
     _scoped_profile_id = s.access._scoped_profile_id
@@ -45,13 +45,15 @@ def register(app: FastAPI, s: AppServices) -> None:
         if repo.get_profile(target_profile) is None:
             raise HTTPException(status_code=404, detail=f"Profile not found: {target_profile}")
         try:
-            return repo.add_memory(
+            mem = repo.add_memory(
                 character_id,
                 fact_text=req.fact_text,
                 profile_id=target_profile,
                 category=req.category,
                 pinned=req.pinned,
             )
+            calls.on_memories_changed(str(mem["character_id"]))
+            return mem
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -67,13 +69,15 @@ def register(app: FastAPI, s: AppServices) -> None:
             if not _is_admin_profile(caller) and str(existing_mem["profile_id"]) != str(caller["id"]):
                 raise HTTPException(status_code=403, detail="Cannot edit another caller's memory")
         try:
-            return repo.update_memory(
+            updated = repo.update_memory(
                 memory_id,
                 row_version=req.row_version,
                 fact_text=req.fact_text,
                 pinned=req.pinned,
                 active=req.active,
             )
+            calls.on_memories_changed(str(existing_mem["character_id"]))
+            return updated
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
@@ -91,6 +95,7 @@ def register(app: FastAPI, s: AppServices) -> None:
         deleted = repo.delete_memory(memory_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Memory not found: {memory_id}")
+        calls.on_memories_changed(str(existing_mem["character_id"]))
         return {"deleted": True, "id": memory_id}
 
     @app.post("/api/characters/{character_id}/dream")
@@ -106,19 +111,9 @@ def register(app: FastAPI, s: AppServices) -> None:
                 raise NotFoundError(character_id)
             res = await dreamer.dream(char["id"], profile_id=target_profile, job_type="manual")
             if res.get("skipped") and res.get("reason") == "no_new_turns":
-                ephemeral_turns: list[dict[str, Any]] = []
-                mark_callbacks: list[tuple[Any, list[str]]] = []
-                for sess in list(active_sessions.values()):
-                    if str(sess.get("profile_id") or "") != target_profile:
-                        continue
-                    peeker = sess.get("peek_ephemeral_turns")
-                    marker = sess.get("mark_ephemeral_turns_dreamed")
-                    if callable(peeker):
-                        picked = peeker(str(char["id"]))
-                        if picked:
-                            ephemeral_turns.extend(picked)
-                            if callable(marker):
-                                mark_callbacks.append((marker, [str(t["id"]) for t in picked]))
+                ephemeral_turns, mark_callbacks = calls.collect_ephemeral_turns(
+                    target_profile, str(char["id"])
+                )
                 if ephemeral_turns:
                     res = await dreamer.dream(
                         char["id"],
@@ -129,6 +124,8 @@ def register(app: FastAPI, s: AppServices) -> None:
                     if not res.get("error") and not res.get("deferred") and not res.get("skipped"):
                         for marker, ids in mark_callbacks:
                             marker(ids)
+            if not res.get("error") and not res.get("deferred") and not res.get("skipped"):
+                calls.on_memories_changed(str(char["id"]))
             return res
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -198,14 +195,9 @@ def register(app: FastAPI, s: AppServices) -> None:
         if character_id:
             ch = repo.get_character(character_id)
             char_resolved = str(ch["id"]) if ch is not None else str(character_id)
-        for sess in list(active_sessions.values()):
-            if str(sess.get("profile_id") or "") != target_profile:
-                continue
-            st = sess.get("session_state") or {}
-            if char_resolved is not None and str(st.get("character_id") or "") != char_resolved:
-                continue
-            if st.get("db_session_created") and st.get("db_session_id"):
-                target_ids.add(str(st["db_session_id"]))
+        target_ids.update(
+            calls.active_db_session_ids(target_profile, character_id=char_resolved)
+        )
         await _rotate_deleted_live_sessions(target_ids)
         res = repo.delete_sessions(profile_id=target_profile, character_id=character_id)
         _unlink_purged_blobs(res.pop("purged_blob_paths", []))

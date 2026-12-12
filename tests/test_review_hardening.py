@@ -481,17 +481,17 @@ def test_audio_env_speakers_preserves_explicit_vad_toml_keys(tmp_path: Path, mon
         encoding="utf-8",
     )
     from talking_head.config import load_config
-    from talking_head.orchestrator import app as app_mod
+    from talking_head.orchestrator import call_session as call_session_mod
 
     cfg = load_config(toml_path, load_tuned=False).with_mock_mode()
     seen_vad_cfgs: list[Any] = []
-    orig_vad_cls = app_mod.TurnEndpointDetector
+    orig_vad_cls = call_session_mod.TurnEndpointDetector
 
     def _capture_vad(vad_cfg: Any, **kwargs: Any) -> Any:
         seen_vad_cfgs.append(vad_cfg)
         return orig_vad_cls(vad_cfg, **kwargs)
 
-    monkeypatch.setattr(app_mod, "TurnEndpointDetector", _capture_vad)
+    monkeypatch.setattr(call_session_mod, "TurnEndpointDetector", _capture_vad)
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
     with TestClient(app) as client:
         with client.websocket_connect("/ws/session") as ws:

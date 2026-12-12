@@ -178,6 +178,9 @@ class Repository:
     def __init__(self, db: Database, blobs: BlobStore) -> None:
         self._db = db
         self._blobs = blobs
+        # Monotonic counter bumped on any memory or character memory_enabled mutation so live
+        # CallSessions can cache per-turn memory lists with zero SQLite reads and zero staleness.
+        self.memories_revision: int = 0
 
     # ── Profiles ──────────────────────────────────────────────────────────
 
@@ -817,6 +820,8 @@ class Repository:
                     f"Character {char_pk} modified concurrently (expected row_version={row_version})"
                 )
 
+        if "memory_enabled" in updates:
+            self.memories_revision += 1
         return self.get_character(char_pk)  # type: ignore[return-value]
 
     def update_character_preset_link(
@@ -1135,6 +1140,7 @@ class Repository:
                     now,
                 ),
             ).fetchone()
+        self.memories_revision += 1
         return dict(row)
 
     def update_memory(
@@ -1170,6 +1176,7 @@ class Repository:
             ).fetchone()
             if row is None:
                 raise ConflictError(f"Memory {memory_id} conflict (expected row_version={row_version})")
+        self.memories_revision += 1
         return dict(row)
 
     def get_memory(self, memory_id: str) -> dict[str, Any] | None:
@@ -1187,7 +1194,10 @@ class Repository:
                 )
             else:
                 cur = conn.execute("DELETE FROM character_memories WHERE id = ?", (memory_id,))
-        return int(cur.rowcount or 0) > 0
+        deleted = int(cur.rowcount or 0) > 0
+        if deleted:
+            self.memories_revision += 1
+        return deleted
 
     def supersede_memory(
         self, old_memory_id: str, new_memory_id: str
@@ -1207,6 +1217,8 @@ class Repository:
                 """,
                 (new_memory_id, now, old_memory_id),
             ).fetchone()
+        if row is not None:
+            self.memories_revision += 1
         return dict(row) if row is not None else None
 
     def upsert_memory_embedding(

@@ -6,8 +6,9 @@ has `build(services)`, which returns its functions bound to those objects.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,9 @@ from talking_head.clients.heylook import LLMClient
 from talking_head.config import AppConfig
 from talking_head.db import BlobStore, Repository
 from talking_head.orchestrator.app_presets import AppPresetRegistry
-from talking_head.orchestrator.decisions_vision import VisionEmbedder
+from talking_head.orchestrator.call_registry import CallRegistry
+from talking_head.orchestrator.decisions_audio import DecisionsAudioObserver
+from talking_head.orchestrator.decisions_vision import ProbeCatalog, VisionEmbedder
 from talking_head.orchestrator.dreamer import MemoryDreamer
 from talking_head.transport.webrtc import WebRTCManager
 
@@ -31,13 +34,19 @@ class AppServices:
     app_presets: AppPresetRegistry
     auth_resolver: RequestAuthResolver
     webrtc: WebRTCManager
-    active_sessions: dict[str, dict[str, Any]]  # one entry per live call
+    calls: CallRegistry  # active live calls keyed by WebSocket session_id
     runtime_state: dict[str, Any]
     shared_vision_embedder: VisionEmbedder | None
     resolved_data_dir: Path
     in_process_renderer: bool
     dreamer: MemoryDreamer
     ensure_system_presets_synced: Callable[[], Awaitable[None]]
+    probe_catalog: ProbeCatalog
+    shared_audio_observer: DecisionsAudioObserver | None = None
+    dream_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    shared_vad: dict[str, Any] = field(
+        default_factory=lambda: {"silero_session": None, "smart_turn": None}
+    )
 
     # Helper namespaces, set in dependency order by `create_orchestrator_app`.
     access: Any = None

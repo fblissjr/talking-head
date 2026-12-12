@@ -106,16 +106,9 @@ def test_conversations_are_ephemeral_by_default_and_opt_in_flushes_current_chat(
             _recv_until(ws, "turn_complete")
 
             # Verify TurnManager kept both turns in RAM for multi-turn LLM context.
-            active_mgr = None
-            for route in app.routes:
-                for cell in getattr(getattr(route, "endpoint", None), "__closure__", None) or ():
-                    val = cell.cell_contents
-                    if isinstance(val, dict) and ready["session_id"] in val:
-                        active_mgr = val[ready["session_id"]]["manager"]
-                        break
-                if active_mgr is not None:
-                    break
-            assert active_mgr is not None
+            sess = app.state.calls.get(ready["session_id"])
+            assert sess is not None
+            active_mgr = sess.manager
             assert len(active_mgr.history) == 4
             assert "off the record" in str(active_mgr.history[0]["content"])
             assert "What did I just ask" in str(active_mgr.history[2]["content"])
@@ -304,15 +297,8 @@ def test_live_call_learn_from_chat_dreams_from_ram_without_saving_transcript(
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=data_dir)
 
     # Swap dreamer's LLM to emit one memory tag deterministically.
-    dreamer = None
-    for route in app.routes:
-        for cell in getattr(getattr(route, "endpoint", None), "__closure__", None) or ():
-            if isinstance(cell.cell_contents, MemoryDreamer):
-                dreamer = cell.cell_contents
-                break
-        if dreamer is not None:
-            break
-    assert dreamer is not None
+    dreamer = app.state.services.dreamer
+    assert isinstance(dreamer, MemoryDreamer)
 
     class _MemLLM:
         async def stream_turn(self, **_kwargs: Any):

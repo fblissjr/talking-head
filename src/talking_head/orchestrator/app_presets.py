@@ -21,7 +21,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from talking_head.clients.heylook import HeylookHTTPStatusError, HeylookMessagesClient
+from talking_head.clients.heylook import HeylookHTTPStatusError
 from talking_head.db.repository import Repository
 from talking_head.prompts import (
     APP_PRESET_PREFIX,

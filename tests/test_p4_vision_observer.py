@@ -354,7 +354,6 @@ def test_ws_proactive_suppresses_trigger_while_turn_busy(tmp_path: Path) -> None
 
             async def _check() -> None:
                 # Simulate active turn in flight: proactive trigger must be suppressed.
-                orig_busy = type(session.manager).is_busy
                 try:
                     session.manager._active_task = asyncio.create_task(asyncio.sleep(10.0))
                     await session._act_on_vision(triggering_obs)
@@ -367,7 +366,6 @@ def test_ws_proactive_suppresses_trigger_while_turn_busy(tmp_path: Path) -> None
                         except asyncio.CancelledError:
                             pass
                         session.manager._active_task = None
-                    _ = orig_busy
 
                 # Once idle (and not speaking), the same observation DOES trigger proactive turn.
                 await session._act_on_vision(triggering_obs)

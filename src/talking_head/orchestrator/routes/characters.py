@@ -13,7 +13,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from talking_head.clients.heylook import HeylookHTTPStatusError, HeylookMessagesClient
+from talking_head.clients.heylook import HeylookHTTPStatusError
 from talking_head.clients.tts import sanitize_prosody_weights
 from talking_head.db import ConflictError, NotFoundError
 from talking_head.db.bundles import (

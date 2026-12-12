@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from fastapi import HTTPException
 from pydantic import BaseModel
 
-from talking_head.clients.heylook import HeylookMessagesClient
 from talking_head.orchestrator.services import AppServices
 from talking_head.orchestrator.uploads import _decode_data_url, _ext_for_mime
 from talking_head.prompts import AVATAR_MIRROR_SYSTEM, build_avatar_mirror_prompt

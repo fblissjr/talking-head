@@ -11,7 +11,6 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 from talking_head.audio_dsp import AudioDSPConfig, apply_audio_dsp
 from talking_head.audio_utils import pcm16_to_wav_bytes
-from talking_head.clients.heylook import HeylookMessagesClient
 from talking_head.clients.tts import HTTPTTSClient, sanitize_prosody_weights
 from talking_head.db import ConflictError
 from talking_head.orchestrator.routes.schemas import (

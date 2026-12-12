@@ -28,7 +28,6 @@ from fastapi.staticfiles import StaticFiles
 from talking_head.auth import AuthError, RequestAuthResolver
 from talking_head.background import spawn
 from talking_head.clients.heylook import (
-    HeylookMessagesClient,
     build_heylook_headers,
     create_llm_client,
 )

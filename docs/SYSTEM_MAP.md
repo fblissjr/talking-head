@@ -34,7 +34,7 @@ use that mode.
 |---|---|---|---|
 | Live call | Talk to a character that answers with a lip-synced face and voice | `orchestrator/call_session.py::CallSession`, `orchestrator/conversation.py::Conversation`, `orchestrator/call_registry.py::CallRegistry`, `orchestrator/turn_manager.py::TurnManager` | `web/js/call.js`, `web/js/main.js` |
 | Turn endpointing and barge-in | The app hears when you have finished, lets you pause mid-thought, and lets you interrupt | `orchestrator/vad.py::TurnEndpointDetector` (Silero plus Smart Turn), `TurnManager.abort_active_turn` | `web/js/pcm-worklet.js` (WS mic only) |
-| Room calibration and audio environments | Tune speech detection to the room, or pick headphones, speakers, noisy or hold-to-talk | `vad.py::calibrate_noise_floor`, `orchestrator/call_session.py::_AUDIO_ENV_PRESETS` | `call.js` |
+| Room calibration and audio environments | Tune speech detection to the room, or pick headphones, speakers, noisy or hold-to-talk | `orchestrator/vad.py::calibrate_noise_floor`, `orchestrator/call_session.py::_AUDIO_ENV_PRESETS` | `call.js` |
 | Media transport | WebRTC (H.264 over NVENC, Opus, browser echo cancellation), with a WebSocket fallback that schedules JPEG frames against an audio clock ("WS-PTS") | `transport/webrtc.py::MediaSyncBridge`, `WebRTCManager` | `web/js/webrtc.js`, `web/js/audio.js`, `web/pcm-player-worklet.js` |
 | Characters (Workshop) | Create, edit, version, roll back, archive, import and export characters, with a portrait and a voice | `orchestrator/routes/characters.py`, `db/repository.py` | `web/js/workshop.js` |
 | Guided creator | Answer multiple-choice questions written by the LLM and get a finished character | `orchestrator/guided_creator.py`, `/api/workshop/guided/*` in `orchestrator/routes/workshop.py` | `web/js/guided_creator.js` |
@@ -44,7 +44,7 @@ use that mode.
 | Voice | Clone, design, audition, and per-character speed, pitch and effects | `orchestrator/routes/voices.py` (`/voice`, `/voice-design`, `/audition`), `audio_dsp.py::AudioDSPProcessor` | `workshop.js` |
 | Expressive voice | Each reply opens with a mood tag, which changes the voice's prosody or style text | `prompts.py::MoodPrefixParser`, `compose_tts_prosody`, `TurnManager.effective_tts_instruct` | `xray.js` (the `dynamic_emotion_instruct` toggle) |
 | Paralinguistic & audio vocal cues | The character notices whispering, speed, animation, laughter, frustration, sadness or excitement in the caller's voice | `orchestrator/paralinguistic_voice.py::ParalinguisticVoiceObserver`, `orchestrator/decisions_audio.py::DecisionsAudioObserver` (EmbeddingGemma 2 audio tower on local CUDA with Mac CoreAI ANE failover, overlapped with STT) | `main.js` (`voice_cues`) |
-| Webcam vision | The character sees the caller cheaply, mentions what changes, and routes visual/motion deixis semantically for sharper stills or short clips | `orchestrator/decisions_vision.py::DecisionsVisionObserver` (probes + semantic deixis), `vision_observer.py::SmartVisionObserver` (fallback), `vision_geometry.py` | `call.js` (`webcam_frame`, vision modes), `xray.js` |
+| Webcam vision | The character sees the caller cheaply, mentions what changes, and routes visual/motion deixis semantically for sharper stills or short clips | `orchestrator/decisions_vision.py::DecisionsVisionObserver` (probes + semantic deixis), `orchestrator/vision_observer.py::SmartVisionObserver` (fallback), `vision_geometry.py` | `call.js` (`webcam_frame`, vision modes), `xray.js` |
 | Show & Tell | Send one high-detail still on demand | `show_and_tell` handler in `orchestrator/call_session.py::CallSession` | `call.js` |
 | Proactive turns | The character speaks unprompted when the scene changes; the model may answer with a pass token to stay silent | `TurnManager.start_proactive_vision_turn`, `prompts.py::build_proactive_cue` | none |
 | Avatar awareness | The character knows what its own portrait looks like ("mirror") | `/mirror` in `orchestrator/routes/workshop.py`, `prompts.py::AVATAR_APPEARANCE_HEADER` | `workshop.js` |
@@ -106,18 +106,18 @@ The stages below run from "the caller stops speaking" to "the first frame reache
 | Stage | Code | Order | Hop | Measured by (`protocol.py::TurnMetrics`) |
 |---|---|---|---|---|
 | Mic in (WebRTC Opus, or WS `audio_pcm`) | `transport/webrtc.py` (`_consume_mic`), `call_session.py` (`process_mic_pcm16`) | continuous | LAN | nothing |
-| End-of-turn detection (Silero, then Smart Turn after the silence window) | `vad.py::TurnEndpointDetector.push_pcm16` | sequential gate | in process (on the event loop) | `vad_endpoint_ms` (the trailing silence it waited, in audio time; before `_turn_t0`) |
+| End-of-turn detection (Silero, then Smart Turn after the silence window) | `orchestrator/vad.py::TurnEndpointDetector.push_pcm16` | sequential gate | in process (on the event loop) | `vad_endpoint_ms` (the trailing silence it waited, in audio time; before `_turn_t0`) |
 | Turn start: abort any dream, abort a busy turn, start `_run_turn` | `TurnManager.start_audio_turn` | sequential | LAN for aborts | nothing (before `_turn_t0`) |
-| Vision choice for this turn (camera on) | `DecisionsVisionObserver.inspect_turn` + `classify_deixis` | sequential, before STT | in process, or LAN with the heylook embedder | `vision_media_tier`, `vision_attached` |
-| System prompt and memories | `prompts.py::build_system_prompt`, `call_session.py::_memories_for_turn` (cached per `Repository.memories_revision`) | sequential | in process (cached; SQLite only on revision bump) | nothing |
+| Vision choice for this turn (camera on) | `DecisionsVisionObserver.inspect_turn` (pre-STT) + `classify_deixis` (post-STT on transcript) | `inspect_turn` pre-STT; `classify_deixis` post-STT | in process, or LAN with the heylook embedder | `vision_media_tier`, `vision_attached` |
+| System prompt and memories | `prompts.py::build_system_prompt`, `orchestrator/call_session.py::_memories_for_turn` (cached per `Repository.memories_revision`) | sequential | in process (cached; SQLite only on revision bump) | nothing |
 | Cache prewarm at call start & mid-call prompt changes | `TurnManager.schedule_system_prewarm`, `HeylookMessagesClient.warm_cache` | background | LAN | nothing |
-| Speculative warm & audio vocal probes | `TurnManager._run_turn` (warm task + `DecisionsAudioObserver.observe_utterance` on 4090 CUDA / ANE failover) | overlapped with STT | LAN (warm) + local GPU (audio probes) | `notes["speculative_warm"]`, `vocal_cues` |
+| Speculative warm & audio vocal probes | `TurnManager._run_turn` (warm task + `DecisionsAudioObserver.observe_pcm16` on 4090 CUDA / ANE failover) | overlapped with STT | LAN (warm) + local GPU (audio probes) | `notes["speculative_warm"]`, `notes["caller_voice_cues"]`, `notes["caller_audio_probes"]` |
 | Speech to text (whole utterance, not streamed) | `clients/stt.py::HTTPSTTClient.transcribe` | sequential | LAN | `stt_ms` |
 | LLM first token | `HeylookMessagesClient.stream_turn`, `build_messages_payload` | sequential until the first token | LAN | `llm_ttft_ms` (from `llm_t0`, not `_turn_t0`) |
 | Mood tag, clause chunking | `prompts.py::MoodPrefixParser`, `chunking.py::SpeechChunker` | overlapped | in process | `chunking_enabled` |
-| Text to speech, one clause at a time | `turn_manager.py` (`tts_and_render_worker`, `_tts_target`), `clients/tts.py::HTTPTTSClient.synthesize_stream` | pipelined with the LLM, serial across clauses | LAN | `tts_first_audio_ms`, `tts_voice_cache` |
+| Text to speech, one clause at a time | `orchestrator/turn_manager.py` (`tts_and_render_worker`, `_tts_target`), `clients/tts.py::HTTPTTSClient.synthesize_stream` | pipelined with the LLM, serial across clauses | LAN | `tts_first_audio_ms`, `tts_voice_cache` |
 | Speed, pitch and effects | `audio_dsp.py::AudioDSPProcessor` (one graph per turn) | inline | in process | inside `tts_first_audio_ms` |
-| Audio to renderer, frames back | `clients/renderer_client.py`, `renderer/server.py::_handle_request`, `renderer/flashhead_backend.py::FlashHeadLiteBackend.render_audio_chunk` (JPEG encoding outside `_gpu_lock`) | overlapped; the first frame waits for one full FlashHead audio slice | loopback | `renderer_first_frame_ms`, `renderer_avg_frame_ms` |
+| Audio to renderer, frames back | `clients/renderer_client.py`, `renderer/server.py::ws_render`, `renderer/connection.py::RenderConnection`, `renderer/flashhead_backend.py::FlashHeadLiteBackend.render_audio_chunk` (JPEG encoding outside `_gpu_lock`) | overlapped; the first frame waits for one full FlashHead audio slice | loopback | `renderer_first_frame_ms`, `renderer_avg_frame_ms` |
 | Delivery (WebRTC encode, or WS-PTS) | `MediaSyncBridge.push_frame`, `AvatarVideoTrack.recv` | overlapped | LAN | `delivery_first_frame_ms` (WebRTC: pulled by the video track; WS-PTS: sent), `delivery_playback_end_ms` (WebRTC: last speech audio sent) |
 | Display and playback in the browser | `web/js/audio.js` (`pumpVideoQueue`), `web/js/turn_timing.js` | overlapped | LAN back (`client_turn_timing`) | WS-PTS: `client_first_frame_ms`, `client_playback_end_ms`; WebRTC: `client_rtc_audio_jitter_ms`, `client_rtc_video_jitter_ms` |
 | Barge-in | `TurnManager.abort_active_turn` (`bridge.abort()` + `turn_aborted` + `renderer.abort()` before heylook HTTP cancels) | sequential chain | all three | `aborted` |
@@ -148,8 +148,8 @@ What the metrics do and do not cover:
   - one pooled HTTP/2 client to heylook (`clients/heylook.py::build_http_async_client`);
     STT and TTS share it only when their base URL and headers match exactly
     (`shared_client_for`);
-  - the VAD ONNX sessions (`vad.py::load_shared_vad_sessions`);
-  - the decoded idle-clip cache (`turn_manager.py::_DECODED_IDLE_CLIP_CACHE`);
+  - the VAD ONNX sessions (`orchestrator/vad.py::load_shared_vad_sessions`);
+  - the decoded idle-clip cache (`orchestrator/turn_manager.py::_DECODED_IDLE_CLIP_CACHE`);
   - model metadata;
   - the NVENC probe.
 - **Per call:** the renderer WebSocket (`clients/renderer_client.py::WebSocketRendererClient`,

@@ -22,7 +22,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from talking_head.audio_utils import resample_pcm16_bytes
 from talking_head.background import ThrottledWarning, spawn
-from talking_head.clients.heylook import UNSET, HeylookMessagesClient
+from talking_head.clients.heylook import UNSET
 from talking_head.clients.renderer_client import (
     InProcessRendererClient,
     RendererClient,

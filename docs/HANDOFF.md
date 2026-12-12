@@ -29,8 +29,8 @@ and the tuner/overlay audit are **complete and committed on `main`**.
   `B11` (`client_playback_end_ms` playback-end gate snap), `P12` (turn-level `AudioDSPProcessor`),
   `P4` (FlashHead JPEG encoding & portrait crop outside `_gpu_lock`).
 - `77e0acf`: Step 4 — extracted `CallRegistry` (`call_registry.py`), `Conversation`
-  (`conversation.py`), and `CallSession` (`call_session.py`) out of `app.py` (2,407 → 633 lines);
-  added `Repository.memories_revision` per-turn memory cache (`P12`).
+  (`conversation.py`), and `CallSession` (`call_session.py`) out of `app.py` (2,407 → 637 lines;
+  632 after Step 5/6 cleanup); added `Repository.memories_revision` per-turn memory cache (`P12`).
 - `1671e61`, `20f04cc`: Tuner, config overlay & `doctor.py` audit fixes (multi-turn retained-image
   vision APC probe, 16:9 `/image-plan`, pooled HTTP/2 TTS TTFA probe + cancel, empty `model = ""`
   unset handling, tier-scoped `config.tts.model` matching, Layer 1 legacy default override,

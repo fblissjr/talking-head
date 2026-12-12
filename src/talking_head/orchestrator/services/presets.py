@@ -7,7 +7,7 @@ import logging
 from types import SimpleNamespace
 from typing import Any
 
-from talking_head.clients.heylook import HeylookHTTPStatusError, HeylookMessagesClient
+from talking_head.clients.heylook import HeylookHTTPStatusError
 from talking_head.db import ConflictError
 from talking_head.orchestrator.services import AppServices
 

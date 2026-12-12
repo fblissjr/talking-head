@@ -131,29 +131,43 @@ class WebSocketRendererClient:
                     exc,
                 )
                 continue
-            async with self._send_lock:
-                self._ws = new_ws
-                if self._configured:
-                    cfg_msg = RenderConfigureRequest(
-                        portrait_b64=self._last_portrait_b64,
-                        persona_id=self._last_persona_id,
-                        show_inpaint_box=self._last_show_inpaint_box,
-                    )
-                    try:
-                        await new_ws.send(cfg_msg.model_dump_json())
-                    except Exception as exc:
-                        logger.warning(
-                            "Renderer configure replay failed after reconnect (%s): %s",
-                            self._ws_url,
-                            exc,
-                        )
+            try:
+                async with self._send_lock:
+                    if self._closing:
                         try:
                             await new_ws.close()
                         except Exception:
                             pass
-                        self._ws = None
-                        continue
-                self._connected.set()
+                        return False
+                    self._ws = new_ws
+                    if self._configured:
+                        cfg_msg = RenderConfigureRequest(
+                            portrait_b64=self._last_portrait_b64,
+                            persona_id=self._last_persona_id,
+                            show_inpaint_box=self._last_show_inpaint_box,
+                        )
+                        try:
+                            await new_ws.send(cfg_msg.model_dump_json())
+                        except Exception as exc:
+                            logger.warning(
+                                "Renderer configure replay failed after reconnect (%s): %s",
+                                self._ws_url,
+                                exc,
+                            )
+                            try:
+                                await new_ws.close()
+                            except Exception:
+                                pass
+                            self._ws = None
+                            continue
+                    self._connected.set()
+            except BaseException:
+                if self._ws is not new_ws:
+                    try:
+                        await new_ws.close()
+                    except Exception:
+                        pass
+                raise
             logger.info("Reconnected to renderer %s after %d attempt(s)", self._ws_url, attempt)
             return True
         return False
@@ -208,6 +222,7 @@ class WebSocketRendererClient:
             )
             reconnected = await self._reconnect_loop()
             if not reconnected:
+                self._connected.set()  # wake any waiting send_audio_chunk to fail fast
                 if not self._closing:
                     logger.error(
                         "Renderer connection %s lost after reconnect attempts; "
@@ -305,7 +320,7 @@ class WebSocketRendererClient:
 
     async def aclose(self) -> None:
         self._closing = True
-        self._connected.clear()
+        self._connected.set()  # wake any send_audio_chunk waiting on reconnect so it exits immediately
         if self._recv_task:
             self._recv_task.cancel()
             try:

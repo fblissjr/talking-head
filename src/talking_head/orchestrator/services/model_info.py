@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from types import SimpleNamespace
 
-from talking_head.clients.heylook import HeylookMessagesClient
 from talking_head.orchestrator.services import AppServices
 from talking_head.prompts import KNOWN_TTS_SPEAKER_HINTS
 from talking_head.tuner import RuntimeProfile

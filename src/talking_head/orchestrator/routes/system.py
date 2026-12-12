@@ -8,7 +8,6 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
-from talking_head.clients.heylook import HeylookMessagesClient
 from talking_head.orchestrator.routes.schemas import (
     ProfileCreateRequest,
     TuneRequest,

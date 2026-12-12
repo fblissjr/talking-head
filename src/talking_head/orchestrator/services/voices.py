@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from talking_head.clients.heylook import VOICE_NAME_RE, HeylookMessagesClient
+from talking_head.clients.heylook import VOICE_NAME_RE
 from talking_head.orchestrator.services import AppServices
 
 logger = logging.getLogger(__name__)

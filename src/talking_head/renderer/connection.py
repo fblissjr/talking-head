@@ -52,12 +52,12 @@ class RenderConnection:
         *,
         send_frame: SendFrame,
         send_idle_clip: SendIdleClip | None = None,
-        grace_s: float = UNCONFIGURED_GRACE_S,
+        grace_s: float | None = None,
     ) -> None:
         self._backend = backend
         self._send_frame = send_frame
         self._send_idle_clip = send_idle_clip
-        self._grace_s = grace_s
+        self._grace_s = UNCONFIGURED_GRACE_S if grace_s is None else grace_s
         self._queue: asyncio.Queue[tuple[Any, asyncio.Future[None] | None]] = asyncio.Queue()
         self._aborted_turns = BoundedIdSet(256)
         self._speaking_turns: set[str] = set()

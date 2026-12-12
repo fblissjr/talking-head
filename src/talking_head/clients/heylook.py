@@ -1874,8 +1874,10 @@ class MockHeylookClient:
     supports_remote_embeddings: bool = False
     supports_model_preload: bool = False
 
-    def __init__(self, token_delay_s: float = 0.028) -> None:
-        self._delay = token_delay_s
+    DEFAULT_TOKEN_DELAY_S: float = 0.028
+
+    def __init__(self, token_delay_s: float | None = None) -> None:
+        self._delay = self.DEFAULT_TOKEN_DELAY_S if token_delay_s is None else token_delay_s
         self.aborted_ids: list[str] = []
         self.reasoning_ended_ids: list[str] = []
         self.registered_voices: dict[str, dict[str, Any]] = {}
@@ -2109,7 +2111,8 @@ class MockHeylookClient:
             for word in thought.split(" "):
                 if req_id in self.reasoning_ended_ids:
                     break
-                await asyncio.sleep(self._delay)
+                if self._delay > 0:
+                    await asyncio.sleep(self._delay)
                 yield LLMStreamEvent(kind="thinking", text=word + " ")
 
         vision_note = (
@@ -2200,7 +2203,8 @@ class MockHeylookClient:
 
         words = reply.split(" ")
         for idx, word in enumerate(words):
-            await asyncio.sleep(self._delay)
+            if self._delay > 0:
+                await asyncio.sleep(self._delay)
             suffix = " " if idx < len(words) - 1 else ""
             yield LLMStreamEvent(kind="text", text=word + suffix)
 

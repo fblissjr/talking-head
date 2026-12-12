@@ -81,6 +81,9 @@ testpaths = ["tests"]
 # A hung WebSocket wait fails the test instead of stalling the suite. Reasoned, not tuned:
 # several times the slowest test (`pytest --durations=10`), so only a hang trips it.
 timeout = 120
+markers = [
+    "realtime_mocks: keep real-time mock pacing for live barge-in timing tests",
+]
 
 [tool.uv]
 prerelease = "if-necessary"

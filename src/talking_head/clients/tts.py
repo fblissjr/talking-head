@@ -488,9 +488,24 @@ class HTTPTTSClient:
 class MockTTSClient:
     """Synthesizes gentle, syllable-modulated PCM16 so lip-sync reacts realistically offline."""
 
-    def __init__(self, sample_rate: int = 24000, chunk_ms: int = 160) -> None:
+    DEFAULT_CHUNK_DELAY_S: float = 0.015
+    DEFAULT_MAX_DURATION_S: float = 4.0
+
+    def __init__(
+        self,
+        sample_rate: int = 24000,
+        chunk_ms: int = 160,
+        chunk_delay_s: float | None = None,
+        max_duration_s: float | None = None,
+    ) -> None:
         self._sr = sample_rate
         self._chunk_ms = chunk_ms
+        self._chunk_delay_s = (
+            self.DEFAULT_CHUNK_DELAY_S if chunk_delay_s is None else chunk_delay_s
+        )
+        self._max_duration_s = (
+            self.DEFAULT_MAX_DURATION_S if max_duration_s is None else max_duration_s
+        )
         self._inflight_ids: set[str] = set()
         self.aborted_ids: list[str] = []
         self.last_call: dict[str, Any] = {}
@@ -531,7 +546,7 @@ class MockTTSClient:
         try:
             words = max(1, len(text.split()))
             # Rough natural speech pace (~3.3 words/sec), bounded so tests stay snappy
-            total_s = min(max(0.32, words * 0.24), 4.0)
+            total_s = min(max(0.32, words * 0.24), self._max_duration_s)
             total_samples = int(total_s * self._sr)
             t = np.arange(total_samples, dtype=np.float32) / self._sr
 
@@ -549,7 +564,8 @@ class MockTTSClient:
             chunk_bytes = int(self._sr * 2 * (self._chunk_ms / 1000.0))
             chunk_bytes -= chunk_bytes % 2
             for offset in range(0, len(pcm), chunk_bytes):
-                await asyncio.sleep(0.015)
+                if self._chunk_delay_s > 0:
+                    await asyncio.sleep(self._chunk_delay_s)
                 yield TTSAudioChunk(
                     pcm16=pcm[offset : offset + chunk_bytes],
                     sample_rate=self._sr,

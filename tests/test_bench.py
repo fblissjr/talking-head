@@ -67,6 +67,7 @@ def mock_server(tmp_path: Path) -> Any:
     thread.join(timeout=10)
 
 
+@pytest.mark.realtime_mocks
 def test_bench_replays_utterances_times_barge_in_and_writes_results(
     tmp_path: Path, mock_server: Any, monkeypatch: Any
 ) -> None:

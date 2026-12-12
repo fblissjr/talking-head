@@ -47,6 +47,7 @@ def _fit_cover(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
 
 class MockAvatarBackend(AvatarBackend):
     name = "mock"
+    PACE_REALTIME: bool = True
 
     def __init__(
         self,
@@ -54,9 +55,11 @@ class MockAvatarBackend(AvatarBackend):
         target_fps: int = 25,
         jpeg_quality: int = 80,
         show_inpaint_box: bool = False,
+        pace_realtime: bool | None = None,
     ) -> None:
         self._fps = max(5, target_fps)
         self._jpeg_quality = jpeg_quality
+        self._pace_realtime = self.PACE_REALTIME if pace_realtime is None else pace_realtime
         self._portrait: Image.Image | None = None
         self._persona_id: str = "dirk"
         self._show_inpaint_box: bool = show_inpaint_box
@@ -260,10 +263,13 @@ class MockAvatarBackend(AvatarBackend):
                 inpaint_bbox=bbox if self._show_inpaint_box else None,
             )
             pts_ms += dur_ms
-            # Pace gently close to real time without adding excess latency
-            remaining = frame_budget_s - (time.perf_counter() - t0)
-            if remaining > 0.002:
-                await asyncio.sleep(min(remaining, 0.025))
+            if self._pace_realtime:
+                # Pace gently close to real time without adding excess latency
+                remaining = frame_budget_s - (time.perf_counter() - t0)
+                if remaining > 0.002:
+                    await asyncio.sleep(min(remaining, 0.025))
+        if not self._pace_realtime:
+            await asyncio.sleep(0)
 
         if is_final or turn_id in self._aborted:
             self._turn_pts_ms.pop(turn_id, None)

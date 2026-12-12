@@ -735,12 +735,7 @@ async def test_tts_voice_cache_header_propagates_to_turn_metrics() -> None:
 
 @pytest.mark.asyncio
 async def test_standing_prosody_preserves_instruct_on_neutral_turns_and_suppresses_on_opposing() -> None:
-    from talking_head.clients.heylook import MockHeylookClient
     from talking_head.protocol import Persona
-
-    mock_hl = MockHeylookClient()
-    infos = await mock_hl.list_model_info()
-    assert any(m.supports_steering and "warm" in m.steering_axes for m in infos)
 
     persona = Persona(
         id="tester",

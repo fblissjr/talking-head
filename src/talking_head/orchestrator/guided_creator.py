@@ -7,7 +7,6 @@ import re
 from typing import Any
 
 from talking_head.audio_dsp import VALID_VOICE_FX
-from talking_head.clients.heylook import sanitize_steering_weights
 from talking_head.clients.tts import sanitize_prosody_weights
 from talking_head.prompts import (
     KNOWN_TTS_SPEAKER_HINTS,
@@ -480,41 +479,6 @@ def _infer_prosody_weights(
     )
 
 
-def _infer_steering_weights(
-    clue_text: str,
-    allowed_axes: list[str],
-    *,
-    weight_min: float = -2.0,
-    weight_max: float = 2.0,
-) -> dict[str, float]:
-    """Derive subtle decode-time LLM steering weights in ±0.3..0.6 when axes exist."""
-    if not allowed_axes:
-        return {}
-    low = clue_text.lower()
-    raw: dict[str, float] = {}
-    if any(k in low for k in ("playful", "funny", "goofy", "silly", "witty", "impostor", "pirate", "comedy")):
-        raw["playful"] = 0.5
-    if any(k in low for k in ("warm", "kind", "friendly", "gentle", "cozy", "wholesome")):
-        raw["warm"] = 0.35
-    if any(k in low for k in ("skeptical", "suspicious", "detective", "dry", "cynical", "dubious")):
-        raw["skeptical"] = 0.4
-    if any(k in low for k in ("teacher", "mentor", "curious", "question", "coach", "riddle")):
-        raw["socratic"] = 0.35
-    if any(k in low for k in ("direct", "brisk", "no-nonsense", "captain", "sharp", "blunt")):
-        raw["direct"] = 0.35
-    if any(k in low for k in ("terse", "concise", "brief", "short")):
-        raw["concise"] = 0.35
-    if not raw:
-        raw["warm"] = 0.3
-        raw["playful"] = 0.3
-    return sanitize_steering_weights(
-        raw,
-        allowed_axes=allowed_axes,
-        weight_min=max(weight_min, -1.0),
-        weight_max=min(weight_max, 1.0),
-    )
-
-
 def parse_guided_synthesis(
     raw_text: str,
     *,
@@ -530,8 +494,6 @@ def parse_guided_synthesis(
     mirror_fallback_summary: str = "",
     prosody_axes: list[str] = (),
     prosody_bounds: tuple[float, float, int] = (-2.0, 2.0, 16),
-    steering_axes: list[str] = (),
-    steering_bounds: tuple[float, float] = (-2.0, 2.0),
 ) -> dict[str, Any]:
     """Parse and guarantee 100% populated Character Studio fields from guided synthesis output."""
     text = strip_code_fences(raw_text)
@@ -661,20 +623,6 @@ def parse_guided_synthesis(
             clue_all, p_list, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap
         )
 
-    s_lo, s_hi = steering_bounds
-    s_list = [str(a).strip() for a in (steering_axes or ()) if str(a).strip()]
-    parsed_steering = _parse_axis_weights(_extract_tag(text, "llm_steering"))
-    llm_steering = sanitize_steering_weights(
-        parsed_steering,
-        allowed_axes=s_list if s_list else None,
-        weight_min=max(s_lo, -1.2),
-        weight_max=min(s_hi, 1.2),
-    )
-    if not llm_steering and s_list:
-        llm_steering = _infer_steering_weights(
-            clue_all, s_list, weight_min=s_lo, weight_max=s_hi
-        )
-
     llm_temperature: float
     raw_temp = _extract_tag(text, "llm_temperature")
     parsed_temp: float | None = None
@@ -727,7 +675,6 @@ def parse_guided_synthesis(
         "speech_pitch_semitones": speech_pitch,
         "voice_fx_preset": voice_fx_preset,
         "tts_prosody": tts_prosody,
-        "llm_steering": llm_steering,
         "llm_temperature": llm_temperature,
         "dynamic_emotion_instruct": dynamic_emotion_instruct,
         "tags": tags,

@@ -34,10 +34,6 @@ def _prosody_policy(model: str | None) -> tuple[bool, list[str], float, float, i
     return True, (["warm"] if model == "narrow" else list(_AXES)), -2.0, 2.0, 16
 
 
-def _steering_policy(_model: str | None) -> tuple[bool, list[str], float, float]:
-    return True, ["formal", "playful"], -2.0, 2.0
-
-
 def _persona(**updates: Any) -> Persona:
     return DEFAULT_PERSONAS["dirk"].model_copy(update=updates, deep=True)
 
@@ -58,7 +54,6 @@ def _resolve(
         modes=modes or CallModes(),
         llm_model="llm",
         prosody_policy=_prosody_policy,
-        steering_policy=_steering_policy,
         strict_caps=True,
         default_tts_model="config-tts",
         default_temperature=0.8,
@@ -93,7 +88,6 @@ def test_caller_tweaks_win_and_a_guest_ignores_them() -> None:
         modes=CallModes(),
         llm_model="llm",
         prosody_policy=_prosody_policy,
-        steering_policy=_steering_policy,
         strict_caps=True,
         default_tts_model=None,
         default_temperature=0.8,
@@ -131,7 +125,6 @@ def test_dumb_mode_is_call_wide_and_off_beats_a_saved_on() -> None:
         modes=CallModes(dumb_mode=True),
         llm_model="llm",
         prosody_policy=_prosody_policy,
-        steering_policy=_steering_policy,
         strict_caps=True,
         default_tts_model=None,
         default_temperature=0.8,

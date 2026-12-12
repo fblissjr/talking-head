@@ -1157,7 +1157,6 @@ def test_bundle_roundtrip_preserves_extended_studio_and_illusion_fields(tmp_path
                 "voice_design_description": "Young theatrical sky captain voice.",
                 "dynamic_emotion_instruct": True,
                 "tts_prosody": {"warm": 0.4, "energetic": 0.5},
-                "llm_steering": {"playful": 0.6},
                 "llm_temperature": 0.92,
                 "tags": ["skyship", "navigator"],
             },
@@ -1192,6 +1191,5 @@ def test_bundle_roundtrip_preserves_extended_studio_and_illusion_fields(tmp_path
         assert ver["extras"]["voice_design_description"] == "Young theatrical sky captain voice."
         assert ver["extras"]["dynamic_emotion_instruct"] is True
         assert ver["engine_overrides"]["tts_prosody"] == {"warm": 0.4, "energetic": 0.5}
-        assert ver["engine_overrides"]["llm_steering"] == {"playful": 0.6}
         assert ver["engine_overrides"]["llm"]["temperature"] == pytest.approx(0.92)
         assert loaded["tags"] == ["skyship", "navigator"]

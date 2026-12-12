@@ -26,7 +26,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from talking_head.clients.heylook import sanitize_steering_weights
 from talking_head.clients.tts import sanitize_prosody_weights
 from talking_head.protocol import Persona
 
@@ -42,7 +41,6 @@ PERSONA_OVERRIDE_FIELDS: tuple[str, ...] = (
 LIVE_OVERRIDE_FIELDS: tuple[str, ...] = (
     "temperature",
     "tts_prosody",
-    "llm_steering",
     "dynamic_emotion_instruct",
 )
 OVERRIDE_FIELDS: tuple[str, ...] = (
@@ -58,8 +56,6 @@ _TEMPERATURE_MAX = 2.0
 
 # (supported, axes, weight_min, weight_max, max_axes) for a TTS model id.
 ProsodyPolicy = Callable[[str | None], tuple[bool, list[str], float, float, int]]
-# (supported, axes, weight_min, weight_max) for an LLM model id.
-SteeringPolicy = Callable[[str | None], tuple[bool, list[str], float, float]]
 
 
 class CallOverrides:
@@ -123,7 +119,6 @@ class ResolvedSettings:
     tts_model: str | None
     voice: str
     tts_prosody: dict[str, float]
-    llm_steering: dict[str, float]
     temperature: Any
     temperature_from_caller: bool
     dynamic_emotion_instruct: bool
@@ -150,19 +145,6 @@ def _resolve_prosody(
     )
 
 
-def _resolve_steering(
-    raw: Any, llm_model: str | None, policy: SteeringPolicy, *, strict_caps: bool
-) -> dict[str, float]:
-    if not isinstance(raw, dict) or not raw:
-        return {}
-    supported, axes, lo, hi = policy(llm_model)
-    if strict_caps and (not supported or not axes):
-        return {}
-    return sanitize_steering_weights(
-        raw, allowed_axes=axes if axes else None, weight_min=lo, weight_max=hi
-    )
-
-
 def resolve_call_settings(
     *,
     persona: Persona,
@@ -172,7 +154,6 @@ def resolve_call_settings(
     modes: CallModes,
     llm_model: str | None,
     prosody_policy: ProsodyPolicy,
-    steering_policy: SteeringPolicy,
     strict_caps: bool,
     default_tts_model: str | None,
     default_temperature: Any,
@@ -182,9 +163,10 @@ def resolve_call_settings(
 
     `persona`, `tts_model` and `voice` are the character as loaded (its voice already checked
     against the TTS server). Pass `overrides=None` for a character that must not take the
-    caller's tweaks (a banter guest). `strict_caps` drops prosody or steering the active model
+    caller's tweaks (a banter guest). `strict_caps` drops prosody the active TTS model
     does not support instead of passing it through unchecked (the real heylook client).
     """
+    _ = llm_model
     ov = overrides if overrides is not None else CallOverrides()
 
     persona_updates: dict[str, Any] = {
@@ -199,7 +181,6 @@ def resolve_call_settings(
     )
 
     raw_prosody = ov.get("tts_prosody") if ov.is_set("tts_prosody") else persona.tts_prosody
-    raw_steering = ov.get("llm_steering") if ov.is_set("llm_steering") else persona.llm_steering
 
     if ov.is_set("temperature"):
         temperature = ov.get("temperature")
@@ -225,9 +206,6 @@ def resolve_call_settings(
         # axes the new model does not have.
         tts_prosody=_resolve_prosody(
             raw_prosody, eff_tts_model, prosody_policy, strict_caps=strict_caps
-        ),
-        llm_steering=_resolve_steering(
-            raw_steering, llm_model, steering_policy, strict_caps=strict_caps
         ),
         temperature=temperature,
         temperature_from_caller=temperature_from_caller,

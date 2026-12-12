@@ -701,7 +701,7 @@ matching speaker from the supplied list (matching gender and overall vibe); only
 <speech_speed>, <speech_pitch_semitones>, or <voice_fx_preset> when the character clearly \
 calls for a non-default delivery adjustment. You may also emit <appearance_summary>, \
 <show_own_portrait>, <voice_design_description>, <tags>, <starter_hooks>, <tts_prosody>, \
-<llm_steering>, <llm_temperature>, and <dynamic_emotion_instruct> when requested.\
+<llm_temperature>, and <dynamic_emotion_instruct> when requested.\
 """
 
 CHARACTER_EDIT_SYSTEM = """\
@@ -734,7 +734,6 @@ def build_character_draft_prompt(
     available_speakers: Iterable[str] = (),
     has_portrait: bool = False,
     prosody_axes: Iterable[str] = (),
-    steering_axes: Iterable[str] = (),
 ) -> str:
     """User message asking the model for a tagged character draft (parsed by `parse_cocreator_tags`)."""
     parts = [
@@ -768,9 +767,6 @@ def build_character_draft_prompt(
     p_axes = [str(a).strip() for a in prosody_axes if str(a).strip()]
     if p_axes:
         parts.append(f"<available_prosody_axes>{', '.join(p_axes)}</available_prosody_axes>")
-    s_axes = [str(a).strip() for a in steering_axes if str(a).strip()]
-    if s_axes:
-        parts.append(f"<available_steering_axes>{', '.join(s_axes)}</available_steering_axes>")
     parts += [
         "",
         "Required XML output format (replace each placeholder with your text):",
@@ -797,8 +793,6 @@ def build_character_draft_prompt(
     ]
     if p_axes:
         parts.append("<tts_prosody>axis=weight pairs in -0.6..0.6 or none</tts_prosody>")
-    if s_axes:
-        parts.append("<llm_steering>axis=weight pairs in -0.8..0.8 or none</llm_steering>")
     return "\n".join(parts)
 
 
@@ -810,7 +804,6 @@ def build_character_edit_prompt(
     speech_sample: str = "",
     has_portrait: bool = False,
     prosody_axes: Iterable[str] = (),
-    steering_axes: Iterable[str] = (),
 ) -> str:
     """User message asking for minimal-delta XML edits to an existing character & its voice/delivery."""
     cur = current_character or {}
@@ -840,7 +833,6 @@ def build_character_edit_prompt(
         f"dynamic_emotion_instruct: {cur.get('dynamic_emotion_instruct', '')}",
         f"llm_temperature: {cur.get('llm_temperature', '')}",
         f"tts_prosody: {cur.get('tts_prosody', {})}",
-        f"llm_steering: {cur.get('llm_steering', {})}",
         f"tags: {cur.get('tags', [])}",
         f"starter_hooks: {cur.get('starter_hooks', [])}",
         "system_prompt:",
@@ -872,9 +864,6 @@ def build_character_edit_prompt(
     p_axes = [str(a).strip() for a in prosody_axes if str(a).strip()]
     if p_axes:
         lines.append(f"<available_prosody_axes>{', '.join(p_axes)}</available_prosody_axes>")
-    s_axes = [str(a).strip() for a in steering_axes if str(a).strip()]
-    if s_axes:
-        lines.append(f"<available_steering_axes>{', '.join(s_axes)}</available_steering_axes>")
     lines += [
         "",
         "Allowed XML tags (emit ONLY tags that change, plus <summary>):",
@@ -895,7 +884,6 @@ def build_character_edit_prompt(
         "<dynamic_emotion_instruct>true|false</dynamic_emotion_instruct>",
         "<llm_temperature>0.4 to 1.2</llm_temperature>",
         "<tts_prosody>axis=weight pairs or none</tts_prosody>",
-        "<llm_steering>axis=weight pairs or none</llm_steering>",
         "<tags>comma-separated tags</tags>",
         "<starter_hooks>newline-separated hooks</starter_hooks>",
         "<summary>One concise sentence summarizing what changed.</summary>",
@@ -1032,7 +1020,6 @@ warmth, cadence, mood)—always populated.
 - <speech_pitch_semitones>: Number between `-6.0` and `6.0` (`0.0` if neutral pitch fits best).
 - <voice_fx_preset>: One of `none`, `warm`, `radio`, `robot`, `phone`, `whisper`.
 - <tts_prosody>: Comma-separated `axis=weight` pairs from `<available_prosody_axes>` setting a subtle standing vocal baseline in `-0.6..0.6` (e.g. `warm=0.3, energetic=0.3`), or `none` if no axes are listed. Keep correlated pairs (`warm+amused`, `warm+tender`, `whisper+tender`) combined `<= 0.65`.
-- <llm_steering>: Comma-separated `axis=weight` pairs from `<available_steering_axes>` in the `-0.8..0.8` sweet spot (e.g. `playful=0.5, warm=0.3`), or `none` if no axes are listed.
 - <llm_temperature>: Sampling temperature in `0.4..1.2` tailored to this character (`0.7` grounded/serious, `0.85..0.95` lively/conversational, `1.0..1.1` quirky/chaotic).
 - <dynamic_emotion_instruct>: `true` or `false` (`true` for expressive characters that benefit from per-reply vocal mood acting; `false` for deadpan/monotone characters).
 - <tags>: Comma-separated 2-4 concise lowercase tags (e.g. `pirate, space, bedtime, storytelling`).
@@ -1126,7 +1113,6 @@ def build_guided_synthesize_prompt(
     voice_design_available: bool = False,
     available_speakers: Iterable[str] = (),
     prosody_axes: Iterable[str] = (),
-    steering_axes: Iterable[str] = (),
     qa_history: list[dict[str, Any]] = (),
     skipped_early: bool = False,
 ) -> str:
@@ -1190,9 +1176,6 @@ def build_guided_synthesize_prompt(
     clean_prosody = [str(a).strip() for a in prosody_axes if str(a).strip()]
     if clean_prosody:
         parts.append(f"<available_prosody_axes>{', '.join(clean_prosody)}</available_prosody_axes>")
-    clean_steering = [str(a).strip() for a in steering_axes if str(a).strip()]
-    if clean_steering:
-        parts.append(f"<available_steering_axes>{', '.join(clean_steering)}</available_steering_axes>")
 
     parts += [
         "",
@@ -1213,7 +1196,6 @@ def build_guided_synthesize_prompt(
         "<speech_pitch_semitones>-6.0 to 6.0</speech_pitch_semitones>",
         "<voice_fx_preset>none|warm|radio|robot|phone|whisper</voice_fx_preset>",
         "<tts_prosody>axis=weight, ... (or none)</tts_prosody>",
-        "<llm_steering>axis=weight, ... (or none)</llm_steering>",
         "<llm_temperature>0.4-1.2</llm_temperature>",
         "<dynamic_emotion_instruct>true|false</dynamic_emotion_instruct>",
         "<tags>tag1, tag2, tag3</tags>",

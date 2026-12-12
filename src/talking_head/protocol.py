@@ -59,7 +59,6 @@ class Persona(BaseModel):
     tts_instruct: str = ""
     tts_overrides: dict[str, Any] = Field(default_factory=dict)
     tts_prosody: dict[str, float] = Field(default_factory=dict)
-    llm_steering: dict[str, float] = Field(default_factory=dict)
     llm_temperature: float | None = None
     dynamic_emotion_instruct: bool | None = None
     speech_speed: float = 1.0

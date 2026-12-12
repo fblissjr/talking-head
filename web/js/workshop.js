@@ -197,10 +197,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     ttsProsodyHint: byId("ws-tts-prosody-hint"),
     ttsProsodyResetBtn: byId("ws-tts-prosody-reset-btn"),
     ttsProsodySliders: byId("ws-tts-prosody-sliders"),
-    llmSteeringBlock: byId("ws-llm-steering-block"),
-    llmSteeringHint: byId("ws-llm-steering-hint"),
-    llmSteeringResetBtn: byId("ws-llm-steering-reset-btn"),
-    llmSteeringSliders: byId("ws-llm-steering-sliders"),
   };
 
   let catalog = [];
@@ -225,7 +221,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
   let auditionObjectUrl = null;
   let designObjectUrl = null;
   let pendingTtsProsody = {};
-  let pendingLlmSteering = {};
   let pendingProsodyOrder = [];
   let activateOnNextSave = false;
 
@@ -448,8 +443,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     if (temp != null) parts.push(`T ${temp}`);
     const pCount = Object.values(pendingTtsProsody || {}).filter((v) => Math.abs(Number(v)) >= 0.01).length;
     if (pCount > 0) parts.push(`prosody (${pCount})`);
-    const sCount = Object.values(pendingLlmSteering || {}).filter((v) => Math.abs(Number(v)) >= 0.01).length;
-    if (sCount > 0) parts.push(`steer (${sCount})`);
     ui.tuningSummary.textContent = parts.length ? parts.join(" · ") : "defaults";
   }
 
@@ -462,27 +455,12 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     );
   }
 
-  function activeSteeringLlmModel() {
-    const rows = Array.isArray(modelsCatalog.models) ? modelsCatalog.models : [];
-    return (
-      rows.find((m) => m.resident && m.supports_steering) ||
-      rows.find((m) => m.supports_steering) ||
-      null
-    );
-  }
-
   function updateWorkshopProsodyHint(maxAxes = null) {
     if (!ui.ttsProsodyHint) return;
     const txt = formatAxisWeightsSummary(pendingTtsProsody);
     const activeCount = Object.keys(pendingTtsProsody || {}).length;
     const capNote = maxAxes && activeCount >= maxAxes ? ` (max ${maxAxes})` : "";
     ui.ttsProsodyHint.textContent = txt ? `${txt}${capNote}` : "neutral (0)";
-  }
-
-  function updateWorkshopSteeringHint() {
-    if (!ui.llmSteeringHint) return;
-    const txt = formatAxisWeightsSummary(pendingLlmSteering);
-    ui.llmSteeringHint.textContent = txt || "neutral (sweet spot ±0.5..1.0)";
   }
 
   function renderWorkshopProsodySliders() {
@@ -559,64 +537,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       if (valSpan) valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
     });
     updateWorkshopProsodyHint(maxAxes);
-  }
-
-  function renderWorkshopSteeringSliders() {
-    if (!ui.llmSteeringBlock || !ui.llmSteeringSliders) return;
-    const llmInfo = activeSteeringLlmModel();
-    const axes =
-      llmInfo && llmInfo.supports_steering && Array.isArray(llmInfo.steering_axes)
-        ? llmInfo.steering_axes
-        : [];
-    if (axes.length === 0) {
-      ui.llmSteeringBlock.classList.add("hidden");
-      return;
-    }
-    ui.llmSteeringBlock.classList.remove("hidden");
-    const minW = Number.isFinite(Number(llmInfo.steering_weight_min)) ? Number(llmInfo.steering_weight_min) : -2.0;
-    const maxW = Number.isFinite(Number(llmInfo.steering_weight_max)) ? Number(llmInfo.steering_weight_max) : 2.0;
-    const nextKey = `${axes.join(",")}|${minW}|${maxW}`;
-    if ((ui.llmSteeringSliders.dataset.axesKey || "") !== nextKey) {
-      ui.llmSteeringSliders.dataset.axesKey = nextKey;
-      ui.llmSteeringSliders.innerHTML = "";
-      axes.forEach((axis) => {
-        const row = document.createElement("label");
-        row.className = "prosody-slider-row";
-        const name = document.createElement("span");
-        name.className = "prosody-axis-name";
-        name.textContent = axis;
-        const input = document.createElement("input");
-        input.type = "range";
-        input.min = String(minW);
-        input.max = String(maxW);
-        input.step = "0.1";
-        input.dataset.axis = axis;
-        const valSpan = document.createElement("span");
-        valSpan.className = "prosody-axis-val mono";
-        input.addEventListener("input", () => {
-          const v = Math.round((parseFloat(input.value) || 0) * 100) / 100;
-          if (Math.abs(v) >= 0.01) {
-            pendingLlmSteering[axis] = v;
-          } else {
-            delete pendingLlmSteering[axis];
-          }
-          valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
-          updateWorkshopSteeringHint();
-          renderTuningSummary();
-          markDirty();
-        });
-        row.append(name, input, valSpan);
-        ui.llmSteeringSliders.appendChild(row);
-      });
-    }
-    ui.llmSteeringSliders.querySelectorAll("input[data-axis]").forEach((inp) => {
-      if (document.activeElement === inp) return;
-      const v = Number((pendingLlmSteering && pendingLlmSteering[inp.dataset.axis]) || 0);
-      inp.value = String(v);
-      const valSpan = inp.nextElementSibling;
-      if (valSpan) valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
-    });
-    updateWorkshopSteeringHint();
   }
 
   async function loadVoiceCatalog() {
@@ -796,7 +716,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
       .then(() => {
         if (!selectedChar) return;
         renderWorkshopProsodySliders();
-        renderWorkshopSteeringSliders();
         renderTuningSummary();
       })
       .catch(() => {});
@@ -873,7 +792,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     const v = char.active_version || {};
     pendingTtsProsody = { ...((v.engine_overrides && v.engine_overrides.tts_prosody) || {}) };
     pendingProsodyOrder = Object.keys(pendingTtsProsody);
-    pendingLlmSteering = { ...((v.engine_overrides && v.engine_overrides.llm_steering) || {}) };
 
     els.wsName.value = v.name || "";
     els.wsTagline.value = v.tagline || "";
@@ -938,7 +856,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
     renderPresetBox(char.preset_sync || null);
     renderMetaSummary();
     renderWorkshopProsodySliders();
-    renderWorkshopSteeringSliders();
     renderTuningSummary();
     renderDeliverySummary();
     renderDirty();
@@ -1441,14 +1358,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         markDirty();
       });
     }
-    if (ui.llmSteeringResetBtn) {
-      ui.llmSteeringResetBtn.addEventListener("click", () => {
-        pendingLlmSteering = {};
-        renderWorkshopSteeringSliders();
-        renderTuningSummary();
-        markDirty();
-      });
-    }
     if (els.wsDumbMode) els.wsDumbMode.addEventListener("change", markDirty);
     if (els.wsShowOwnPortrait) els.wsShowOwnPortrait.addEventListener("change", markDirty);
     if (els.wsMirrorBtn) {
@@ -1831,7 +1740,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
         dumb_mode: !!(els.wsDumbMode && els.wsDumbMode.checked),
         tts_prosody: { ...pendingTtsProsody },
-        llm_steering: { ...pendingLlmSteering },
         llm_temperature: readLlmTemperatureInput(),
         dynamic_emotion_instruct: !!(ui.dynamicMood && ui.dynamicMood.checked),
       };
@@ -1922,10 +1830,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           pendingProsodyOrder = Object.keys(pendingTtsProsody);
           if (Object.keys(pendingTtsProsody).length) applied.push("prosody");
         }
-        if (d.llm_steering && typeof d.llm_steering === "object") {
-          pendingLlmSteering = { ...d.llm_steering };
-          if (Object.keys(pendingLlmSteering).length) applied.push("steering");
-        }
         if (d.tts_instruct) {
           els.wsTtsInstruct.value = d.tts_instruct;
           // Never overwrite the VoiceDesign description while an unsaved generated take
@@ -1971,7 +1875,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
         renderVoice();
         renderMetaSummary();
         renderWorkshopProsodySliders();
-        renderWorkshopSteeringSliders();
         renderTuningSummary();
         renderDeliverySummary();
         if (applied.length > 0) {
@@ -2163,10 +2066,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
               draft && draft.tts_prosody && typeof draft.tts_prosody === "object"
                 ? draft.tts_prosody
                 : undefined,
-            llm_steering:
-              draft && draft.llm_steering && typeof draft.llm_steering === "object"
-                ? draft.llm_steering
-                : undefined,
             llm_temperature:
               draft && typeof draft.llm_temperature === "number" && Number.isFinite(draft.llm_temperature)
                 ? draft.llm_temperature
@@ -2226,7 +2125,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           tags: parseTagsInput(),
           starter_hooks: parseStarterHooksInput(),
           tts_prosody: { ...pendingTtsProsody },
-          llm_steering: { ...pendingLlmSteering },
           llm_temperature: readLlmTemperatureInput(),
           dynamic_emotion_instruct: ui.dynamicMood ? !!ui.dynamicMood.checked : false,
           speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
@@ -2615,8 +2513,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           pendingTtsProsody =
             draft.tts_prosody && typeof draft.tts_prosody === "object" ? { ...draft.tts_prosody } : {};
           pendingProsodyOrder = Object.keys(pendingTtsProsody);
-          pendingLlmSteering =
-            draft.llm_steering && typeof draft.llm_steering === "object" ? { ...draft.llm_steering } : {};
           activateOnNextSave = true;
 
           els.wsName.value = draft.name || "";
@@ -2698,7 +2594,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           renderVoice();
           renderMetaSummary();
           renderWorkshopProsodySliders();
-          renderWorkshopSteeringSliders();
           renderTuningSummary();
           renderDeliverySummary();
           markDirty();
@@ -2734,8 +2629,6 @@ export function createWorkshopController({ els, sendJson, logEvent, getProfileId
           voice_fx_preset: draft.voice_fx_preset || "none",
           tts_prosody:
             draft.tts_prosody && typeof draft.tts_prosody === "object" ? draft.tts_prosody : undefined,
-          llm_steering:
-            draft.llm_steering && typeof draft.llm_steering === "object" ? draft.llm_steering : undefined,
           llm_temperature:
             typeof draft.llm_temperature === "number" && Number.isFinite(draft.llm_temperature)
               ? draft.llm_temperature

@@ -960,16 +960,6 @@ class Repository:
             if isinstance(raw_prosody, dict)
             else {}
         )
-        raw_steering = overrides.get("llm_steering")
-        llm_steering = (
-            {
-                str(k): float(val)
-                for k, val in raw_steering.items()
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
-            }
-            if isinstance(raw_steering, dict)
-            else {}
-        )
         llm_ov = overrides.get("llm") if isinstance(overrides.get("llm"), dict) else {}
         raw_temp = llm_ov.get("temperature")
         llm_temperature = (
@@ -992,7 +982,6 @@ class Repository:
             tts_instruct=str(qtts.get("instruct") or ""),
             tts_overrides=tts_overrides,
             tts_prosody=tts_prosody,
-            llm_steering=llm_steering,
             llm_temperature=llm_temperature,
             dynamic_emotion_instruct=dynamic_emotion_instruct,
             speech_speed=float(v.get("speech_speed") or 1.0),
@@ -1066,11 +1055,6 @@ class Repository:
                 "tts_prosody": (
                     dict(overrides.get("tts_prosody") or {})
                     if isinstance(overrides.get("tts_prosody"), dict)
-                    else {}
-                ),
-                "llm_steering": (
-                    dict(overrides.get("llm_steering") or {})
-                    if isinstance(overrides.get("llm_steering"), dict)
                     else {}
                 ),
                 "llm_temperature": (
@@ -1965,19 +1949,8 @@ class Repository:
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
                     toml_lines.append(f"{ax} = {float(val)}")
         llm_temp = v.get("llm_temperature")
-        llm_steering = v.get("llm_steering") or {}
-        if (isinstance(llm_temp, (int, float)) and not isinstance(llm_temp, bool) and math.isfinite(float(llm_temp))) or (
-            isinstance(llm_steering, dict) and llm_steering
-        ):
-            toml_lines += ["", "[llm]"]
-            if isinstance(llm_temp, (int, float)) and not isinstance(llm_temp, bool) and math.isfinite(float(llm_temp)):
-                toml_lines.append(f"temperature = {float(llm_temp)}")
-            if isinstance(llm_steering, dict) and llm_steering:
-                toml_lines += ["", "[llm.steering]"]
-                for ax in sorted(llm_steering.keys()):
-                    val = llm_steering[ax]
-                    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
-                        toml_lines.append(f"{ax} = {float(val)}")
+        if isinstance(llm_temp, (int, float)) and not isinstance(llm_temp, bool) and math.isfinite(float(llm_temp)):
+            toml_lines += ["", "[llm]", f"temperature = {float(llm_temp)}"]
         (out_dir / "character.toml").write_text("\n".join(toml_lines) + "\n", encoding="utf-8")
         return out_dir
 
@@ -2196,17 +2169,7 @@ class Repository:
                     if abs(clamped) >= 1e-3:
                         imported_prosody[clean_ax] = clamped
         imported_overrides["tts_prosody"] = imported_prosody or None
-
-        raw_steer_sec = llm_sec.get("steering")
-        imported_steering: dict[str, float] = {}
-        if isinstance(raw_steer_sec, dict):
-            for ak, av in raw_steer_sec.items():
-                clean_ax = str(ak or "").strip().lower()
-                if clean_ax and isinstance(av, (int, float)) and not isinstance(av, bool) and math.isfinite(float(av)):
-                    clamped = round(max(-2.0, min(2.0, float(av))), 3)
-                    if abs(clamped) >= 1e-3:
-                        imported_steering[clean_ax] = clamped
-        imported_overrides["llm_steering"] = imported_steering or None
+        # Ignore legacy [llm.steering] sections in older bundles cleanly.
 
         imported_temp: float | None = None
         if "temperature" in llm_sec and llm_sec.get("temperature") is not None:
@@ -2417,7 +2380,6 @@ class Repository:
                 if str(h).strip()
             ]
             existing_prosody = dict(existing_ver.get("tts_prosody") or {})
-            existing_steering = dict(existing_ver.get("llm_steering") or {})
             existing_temp = existing_ver.get("llm_temperature")
             temp_matches = (
                 (imported_temp is None and existing_temp is None)
@@ -2455,7 +2417,6 @@ class Repository:
                 and tags == list(active_existing.get("tags") or [])
                 and hooks_match
                 and imported_prosody == existing_prosody
-                and imported_steering == existing_steering
                 and temp_matches
                 and bool(memory_enabled) == bool(active_existing.get("memory_enabled", True))
                 and raw_preset_id == active_existing.get("heylook_preset_id")

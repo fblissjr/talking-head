@@ -548,7 +548,7 @@
 
               <details class="tune-drawer" id="ws-tuning-drawer">
                 <summary>
-                  <span>Character mood, temperature &amp; live steering defaults</span>
+                  <span>Character mood, temperature &amp; prosody defaults</span>
                   <span class="mono muted drawer-summary" id="ws-tuning-summary">defaults</span>
                 </summary>
                 <div class="drawer-body">
@@ -568,13 +568,6 @@
                       <button type="button" class="btn btn-ghost btn-xs" id="ws-tts-prosody-reset-btn">Reset</button>
                     </div>
                     <div class="prosody-grid" id="ws-tts-prosody-sliders"></div>
-                  </div>
-                  <div class="prosody-panel hidden" id="ws-llm-steering-block">
-                    <div class="prosody-panel-head">
-                      <span>Default LLM Steering <small class="field-hint" id="ws-llm-steering-hint"></small></span>
-                      <button type="button" class="btn btn-ghost btn-xs" id="ws-llm-steering-reset-btn">Reset</button>
-                    </div>
-                    <div class="prosody-grid" id="ws-llm-steering-sliders"></div>
                   </div>
                 </div>
               </details>
@@ -758,24 +751,6 @@
               <button type="button" class="btn btn-ghost btn-xs" id="tts-prosody-reset-btn">Reset</button>
             </div>
             <div class="prosody-grid" id="tts-prosody-sliders"></div>
-          </div>
-          <div
-            class="prosody-panel hidden"
-            id="llm-steering-section"
-            title="Decode-time steering vectors (sweet spot: ±0.5 to ±1.0; preserves KV cache and MTP)"
-          >
-            <div class="prosody-panel-head">
-              <span><span id="llm-steering-title">Live LLM Steering</span> <small class="field-hint" id="llm-steering-hint"></small></span>
-              <button type="button" class="btn btn-ghost btn-xs" id="llm-steering-reset-btn">Reset</button>
-            </div>
-            <div class="prosody-grid" id="llm-steering-sliders"></div>
-            <datalist id="llm-steering-ticks">
-              <option value="-1"></option>
-              <option value="-0.5"></option>
-              <option value="0"></option>
-              <option value="0.5"></option>
-              <option value="1"></option>
-            </datalist>
           </div>
 
           <details class="tune-drawer" id="drawer-samplers" open>

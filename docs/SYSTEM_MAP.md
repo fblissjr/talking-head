@@ -52,7 +52,7 @@ use that mode.
 | Banter | Two characters talk to each other for a few rounds while the caller watches | `banter_turn` handler and `_run_banter_relay` in `app.py::ws_session` | `call.js` |
 | Soundboard | Play a sound effect; the character can react to it | `soundboard_sfx` handler, `prompts.py::build_sfx_cue` | `web/js/soundboard.js` |
 | Clip recorder | Save a highlight clip of the call, entirely in the browser | none | `web/js/recorder.js` |
-| X-Ray lab | Latency waterfall, live model, sampler, prosody and steering controls, telemetry history | `set_config` handler, `/api/telemetry/turns`, `/api/tune` | `web/js/xray.js` |
+| X-Ray lab | Latency waterfall, live model, sampler and prosody controls, telemetry history | `set_config` handler, `/api/telemetry/turns`, `/api/tune` | `web/js/xray.js` |
 | Runtime tuning | Measure the live stack and write a tuned config overlay | `tuner.py` (`talking-head-tune`, `POST /api/tune`) | `xray.js` |
 | heylook preset sync | The app's internal prompts can be edited in heylook's preset UI | `orchestrator/app_presets.py::AppPresetRegistry` | `xray.js` |
 | Profiles and SSO | Family profiles with no login, or identity from a trusted SSO proxy | `auth.py::RequestAuthResolver` | `main.js`, `api.js` |

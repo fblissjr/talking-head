@@ -22,7 +22,7 @@ from typing import Any, Awaitable, Callable
 from talking_head.audio_dsp import AudioDSPConfig, AudioDSPProcessor
 from talking_head.background import ThrottledWarning
 from talking_head.chunking import SpeechChunker, clean_for_speech, ends_sentence
-from talking_head.clients.heylook import UNSET, LLMClient, sanitize_steering_weights
+from talking_head.clients.heylook import UNSET, LLMClient
 from talking_head.clients.renderer_client import RendererClient
 from talking_head.clients.stt import STTClient
 from talking_head.clients.tts import HTTPTTSClient, TTSClient, sanitize_prosody_weights
@@ -226,10 +226,6 @@ def _record_llm_accounting(metrics: TurnMetrics, ev: Any) -> None:
                 v_total = cache_info.get("vision_total")
             if v_total is not None:
                 metrics.vision_total = int(v_total)
-        dec_info = ev.performance.get("decoding")
-        if isinstance(dec_info, dict) and isinstance(dec_info.get("steering"), dict):
-            if dec_info["steering"]:
-                metrics.notes["llm_steering"] = dict(dec_info["steering"])
 
 
 class TurnManager:
@@ -260,8 +256,6 @@ class TurnManager:
         tts_instruct_policy: Callable[[str | None], tuple[bool, int]] | None = None,
         tts_prosody_policy: Callable[[str | None], tuple[bool, list[str], float, float, int]] | None = None,
         tts_prosody: dict[str, float] | None = None,
-        llm_steering_policy: Callable[[str | None], tuple[bool, list[str], float, float]] | None = None,
-        llm_steering: dict[str, float] | None = None,
         max_tokens: int | None = UNSET,
         temperature: float | None = UNSET,
         top_p: float | None = UNSET,
@@ -326,10 +320,6 @@ class TurnManager:
         self._tts_instruct_policy = tts_instruct_policy
         self._tts_prosody_policy = tts_prosody_policy
         self.tts_prosody: dict[str, float] = sanitize_prosody_weights(tts_prosody) if tts_prosody else {}
-        self._llm_steering_policy = llm_steering_policy
-        self.llm_steering: dict[str, float] = (
-            sanitize_steering_weights(llm_steering) if llm_steering else {}
-        )
         self.max_tokens = max_tokens
         self.temperature = temperature
         # True when the caller set `temperature` during the call. Dumb mode raises a
@@ -771,29 +761,6 @@ class TurnManager:
         if self.tts_voice:
             return self.tts_voice
         return self.persona.voice or "default"
-
-    def supports_llm_steering(self, model: str | None = None) -> bool:
-        """True when the active LLM supports decode-time `steering` vectors (heylook v2.0.371+)."""
-        if self._llm_steering_policy is None:
-            return False
-        supported, axes, _lo, _hi = self._llm_steering_policy(model or self.model)
-        return bool(supported and axes)
-
-    def effective_llm_steering(self, model: str | None = None) -> dict[str, float]:
-        """Return sanitized LLM `steering` weights for the active model (empty if unsupported)."""
-        if not self.llm_steering:
-            return {}
-        if self._llm_steering_policy is not None:
-            supported, axes, lo, hi = self._llm_steering_policy(model or self.model)
-            if not supported or not axes:
-                return {}
-            return sanitize_steering_weights(
-                self.llm_steering,
-                allowed_axes=axes,
-                weight_min=lo,
-                weight_max=hi,
-            )
-        return sanitize_steering_weights(self.llm_steering)
 
     def supports_tts_prosody(self, tts_model: str | None = None) -> bool:
         """True when the active TTS model supports zero-prefix-miss `prosody` vector steering."""
@@ -1914,7 +1881,6 @@ class TurnManager:
             eff_thinking = False if (is_proactive or self.dumb_mode) else self.thinking_enabled
             eff_reasoning = None if (is_proactive or self.dumb_mode) else self.reasoning_effort
             eff_layer_contrast = None if self.dumb_mode else self.layer_contrast
-            eff_llm_steering = self.effective_llm_steering() or None
             eff_temperature = self.temperature
             if self.dumb_mode:
                 if eff_temperature is UNSET or eff_temperature is None:
@@ -1993,7 +1959,6 @@ class TurnManager:
                 min_p=self.min_p,
                 presence_penalty=self.presence_penalty,
                 layer_contrast=eff_layer_contrast,
-                steering=eff_llm_steering,
                 image_b64=image_b64,
                 avatar_portrait_b64=avatar_portrait_b64,
                 avatar_portrait_label=avatar_portrait_label,

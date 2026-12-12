@@ -134,7 +134,7 @@ async def test_bad_saas_chunking_off_buffers_single_clause_and_tracks_cache() ->
         t1_clauses = [e for e in events if e["type"] == "tts_clause" and e["turn_id"] == m1.turn_id]
         assert len(t1_clauses) == 1
         # Speaking state cleared by explicit turn-end flush
-        assert len(renderer._speaking_turns) == 0
+        assert len(renderer.speaking_turns) == 0
 
         await manager.start_text_turn("Tell me more")
         m2 = await manager.wait_active_turn()

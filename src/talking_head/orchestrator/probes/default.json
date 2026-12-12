@@ -11,7 +11,8 @@
     "is what the LLM reads.",
     "binary: sigmoid(scale * (cos(positive) - cos(negative)) + bias), on/off hysteresis.",
     "score: expected level over ordered anchors; shown in X-Ray only.",
-    "deixis: contrastive text-to-text probes on user turns (calibrated on EmbeddingGemma 2) to escalate spoken/typed visual or motion requests to a detail still or video burst."
+    "deixis: contrastive text-to-text probes on user turns (calibrated on EmbeddingGemma 2) to escalate spoken/typed visual or motion requests to a detail still or video burst.",
+    "audio_probes: contrastive audio-to-text probes over live caller speech (run in parallel with STT on non-evicting ANE) for laughter, frustration, downcast tone, and excitement."
   ],
   "choices": [
     {
@@ -267,5 +268,67 @@
     "motion_threshold": 0.015,
     "motion_tie_margin": 0.03,
     "min_words": 2
-  }
+  },
+  "audio_probes": [
+    {
+      "name": "laughing",
+      "positive_prompts": [
+        "a person laughing out loud, giggling, or chuckling",
+        "human laughter and amused giggling"
+      ],
+      "negative_prompts": [
+        "calm serious speech with no laughter",
+        "plain neutral talking without laughing"
+      ],
+      "threshold": 0.068,
+      "cue_phrase": "laughing or chuckling",
+      "suppresses": [
+        "excited"
+      ]
+    },
+    {
+      "name": "angry_frustrated",
+      "positive_prompts": [
+        "an angry, furious, irritated, yelling or frustrated human voice",
+        "harsh angry speech"
+      ],
+      "negative_prompts": [
+        "calm, friendly, relaxed, gentle, or happy speaking voice",
+        "warm neutral speech"
+      ],
+      "threshold": 0.082,
+      "cue_phrase": "sounding frustrated or tense",
+      "suppresses": [
+        "excited"
+      ]
+    },
+    {
+      "name": "sad_downcast",
+      "positive_prompts": [
+        "a sad, crying, downcast, somber, or melancholic speaking voice",
+        "sad low-energy voice"
+      ],
+      "negative_prompts": [
+        "happy, excited, laughing, or energetic speaking voice",
+        "neutral matter-of-fact speech"
+      ],
+      "threshold": 0.085,
+      "cue_phrase": "sounding downcast or subdued",
+      "suppresses": []
+    },
+    {
+      "name": "excited",
+      "positive_prompts": [
+        "an excited, thrilled, enthusiastic, high-energy shouting or cheering voice",
+        "very excited animated speech"
+      ],
+      "negative_prompts": [
+        "calm, quiet, flat, neutral, or sad low-energy speech",
+        "monotone calm speaking voice"
+      ],
+      "threshold": 0.085,
+      "cue_phrase": "sounding excited and upbeat",
+      "suppresses": []
+    }
+  ]
 }

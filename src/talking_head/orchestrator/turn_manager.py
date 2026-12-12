@@ -27,6 +27,11 @@ from talking_head.clients.renderer_client import RendererClient
 from talking_head.clients.stt import STTClient
 from talking_head.clients.tts import HTTPTTSClient, TTSClient, sanitize_prosody_weights
 from talking_head.interfaces import VisionDecision, VisionObserver
+from talking_head.orchestrator.decisions_audio import (
+    AudioCueObservation,
+    DecisionsAudioObserver,
+    merge_caller_voice_cues,
+)
 from talking_head.orchestrator.decisions_vision import (
     DecisionsVisionObserver,
     DeixisDecision,
@@ -244,6 +249,8 @@ class TurnManager:
         vision_enabled: bool = False,
         vision_mode: str | None = None,
         vision_observer: VisionObserver | None = None,
+        audio_observer: DecisionsAudioObserver | None = None,
+        audio_probe_max_wait_s: float = 0.25,
         chunking_enabled: bool = True,
         first_chunk_min_chars: int = 24,
         chunk_min_chars: int = 40,
@@ -308,6 +315,8 @@ class TurnManager:
             self.vision_mode = "smart_kv" if vision_enabled else "off"
         self.vision_observer: VisionObserver = vision_observer or SmartVisionObserver()
         self.voice_observer: ParalinguisticVoiceObserver = ParalinguisticVoiceObserver()
+        self.audio_observer: DecisionsAudioObserver | None = audio_observer
+        self.audio_probe_max_wait_s: float = max(0.05, float(audio_probe_max_wait_s))
         self.chunking_enabled = chunking_enabled
         self.first_chunk_min_chars = first_chunk_min_chars
         self.chunk_min_chars = chunk_min_chars
@@ -368,6 +377,8 @@ class TurnManager:
         self._active_heylook_req_id: str | None = None
         self._active_warm_req_id: str | None = None
         self._active_warm_task: asyncio.Task[Any] | None = None
+        self._active_audio_probe_req_id: str | None = None
+        self._active_audio_probe_task: asyncio.Task[Any] | None = None
         self._prewarm_req_id: str | None = None
         self._prewarm_task: asyncio.Task[Any] | None = None
         self._prewarmed_signature: tuple[Any, ...] | None = None
@@ -932,12 +943,16 @@ class TurnManager:
         req_id = self._active_heylook_req_id
         warm_req_id = self._active_warm_req_id
         warm_task = self._active_warm_task
+        audio_probe_req_id = self._active_audio_probe_req_id
+        audio_probe_task = self._active_audio_probe_task
         prewarm_req_id = self._prewarm_req_id
         self.cancel_system_prewarm()
         self._active_stt_req_id = None
         self._active_heylook_req_id = None
         self._active_warm_req_id = None
         self._active_warm_task = None
+        self._active_audio_probe_req_id = None
+        self._active_audio_probe_task = None
         self._prewarm_req_id = None
         task = self._active_task
         was_playing = (
@@ -1002,18 +1017,27 @@ class TurnManager:
                     except Exception as exc:
                         logger.debug("Warm abort_request failed turn=%s: %s", turn_id, exc)
 
-        tts_aborted_ids, _, _, _ = await asyncio.gather(
+        async def _abort_audio_probe() -> None:
+            if audio_probe_req_id and self.audio_observer is not None:
+                try:
+                    await self.audio_observer.abort_request(audio_probe_req_id)
+                except Exception as exc:
+                    logger.debug("Audio probe abort_request failed turn=%s: %s", turn_id, exc)
+
+        tts_aborted_ids, _, _, _, _ = await asyncio.gather(
             _abort_tts(),
             _abort_stt(),
             _abort_llm(),
             _abort_warm(),
+            _abort_audio_probe(),
         )
-        if warm_task is not None and not warm_task.done():
-            warm_task.cancel()
-            try:
-                await warm_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        for bg_task in (warm_task, audio_probe_task):
+            if bg_task is not None and not bg_task.done():
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except (asyncio.CancelledError, Exception):
+                    pass
 
         if task is not None and not task.done():
             task.cancel()
@@ -1405,6 +1429,8 @@ class TurnManager:
             # ── Stage 1: STT (+ optional parallel Mac Metal prefix/visual warm) ──
             proactive_cue = ""
             voice_obs = VoiceCueObservation()
+            caller_voice_cues: list[str] = []
+            caller_voice_summary = ""
             if is_proactive:
                 metrics.stt_ms = 0.0
                 proactive_cue = build_proactive_cue(
@@ -1484,14 +1510,35 @@ class TurnManager:
                     warm_task = asyncio.create_task(_do_warm())
                     self._active_warm_task = warm_task
 
+                audio_probe_task: asyncio.Task[AudioCueObservation] | None = None
+                audio_probe_req_id: str | None = None
+                if self.audio_observer is not None and self.audio_observer.supports_audio:
+                    audio_probe_req_id = f"th-{turn_id}-aud"
+                    self._active_audio_probe_req_id = audio_probe_req_id
+                    audio_probe_task = asyncio.create_task(
+                        self.audio_observer.observe_pcm16(
+                            pcm16,
+                            sample_rate=sample_rate,
+                            request_id=audio_probe_req_id,
+                        )
+                    )
+                    self._active_audio_probe_task = audio_probe_task
+
                 try:
                     stt_res = await self._stt.transcribe(
                         pcm16, sample_rate=sample_rate, request_id=stt_req_id
                     )
-                except Exception as exc:
+                except BaseException as exc:
                     if warm_task is not None and not warm_task.done():
                         warm_task.cancel()
-                    if self._abort_reason is not None:
+                    if audio_probe_task is not None:
+                        if not audio_probe_task.done():
+                            audio_probe_task.cancel()
+                        if self._active_audio_probe_task is audio_probe_task:
+                            self._active_audio_probe_task = None
+                        if self._active_audio_probe_req_id == audio_probe_req_id:
+                            self._active_audio_probe_req_id = None
+                    if isinstance(exc, Exception) and self._abort_reason is not None:
                         raise asyncio.CancelledError() from exc
                     raise
                 finally:
@@ -1520,8 +1567,58 @@ class TurnManager:
                     )
                     if voice_obs.acoustics:
                         metrics.notes["caller_acoustics"] = dict(voice_obs.acoustics)
-                    if voice_obs.cues:
-                        metrics.notes["caller_voice_cues"] = list(voice_obs.cues)
+
+                audio_obs: AudioCueObservation | None = None
+                if audio_probe_task is not None:
+                    try:
+                        if self._abort_reason is not None or not user_text or voice_obs.is_whisper:
+                            if not audio_probe_task.done():
+                                audio_probe_task.cancel()
+                                if audio_probe_req_id and self.audio_observer is not None:
+                                    try:
+                                        await self.audio_observer.abort_request(audio_probe_req_id)
+                                    except Exception:
+                                        pass
+                            try:
+                                await audio_probe_task
+                            except (asyncio.CancelledError, Exception):
+                                pass
+                        else:
+                            try:
+                                audio_obs = await asyncio.wait_for(
+                                    audio_probe_task,
+                                    timeout=self.audio_probe_max_wait_s,
+                                )
+                            except asyncio.TimeoutError:
+                                audio_probe_task.cancel()
+                                if audio_probe_req_id and self.audio_observer is not None:
+                                    try:
+                                        await self.audio_observer.abort_request(audio_probe_req_id)
+                                    except Exception:
+                                        pass
+                                try:
+                                    await audio_probe_task
+                                except (asyncio.CancelledError, Exception):
+                                    pass
+                                audio_obs = AudioCueObservation(skipped_reason="timeout")
+                            except asyncio.CancelledError:
+                                if self._abort_reason is not None:
+                                    raise
+                            except Exception as exc:
+                                logger.debug("Live audio probe failed turn=%s: %s", turn_id, exc)
+                    finally:
+                        if self._active_audio_probe_task is audio_probe_task:
+                            self._active_audio_probe_task = None
+                        if self._active_audio_probe_req_id == audio_probe_req_id:
+                            self._active_audio_probe_req_id = None
+
+                caller_voice_cues, caller_voice_summary = merge_caller_voice_cues(
+                    voice_obs, audio_obs
+                )
+                if caller_voice_cues:
+                    metrics.notes["caller_voice_cues"] = list(caller_voice_cues)
+                if audio_obs is not None and (audio_obs.margins or audio_obs.skipped_reason):
+                    metrics.notes["caller_audio_probes"] = audio_obs.snapshot
                 if carry_text:
                     # The caller kept talking after an earlier pause had already started a
                     # reply. That reply was dropped; answer both halves as one message.
@@ -1580,11 +1677,13 @@ class TurnManager:
                 }
                 if voice_obs.acoustics:
                     stt_ev["acoustics"] = dict(voice_obs.acoustics)
-                if voice_obs.cues:
-                    stt_ev["voice_cues"] = list(voice_obs.cues)
-                    stt_ev["voice_summary"] = voice_obs.summary
+                if caller_voice_cues:
+                    stt_ev["voice_cues"] = list(caller_voice_cues)
+                    stt_ev["voice_summary"] = caller_voice_summary
                 if voice_obs.deltas:
                     stt_ev["voice_deltas"] = dict(voice_obs.deltas)
+                if audio_obs is not None and audio_obs.margins:
+                    stt_ev["audio_probes"] = audio_obs.snapshot
                 await self._emit(stt_ev)
             else:
                 metrics.stt_ms = 0.0
@@ -1630,8 +1729,8 @@ class TurnManager:
                 cue_prefix = (vision_decision.visual_summary or "").strip()
                 if cue_prefix.startswith("[Live camera cues:"):
                     cue_lines.append(cue_prefix)
-                if voice_obs.summary:
-                    cue_lines.append(voice_obs.summary)
+                if caller_voice_summary:
+                    cue_lines.append(caller_voice_summary)
                 llm_user_text = "\n".join([*cue_lines, user_text]) if cue_lines else user_text
                 user_entry = {"role": "user", "content": llm_user_text}
                 if image_b64:

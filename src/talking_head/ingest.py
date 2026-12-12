@@ -816,11 +816,18 @@ VOICE_CLEAN_NEG_PROMPTS: tuple[str, ...] = (
 )
 
 
-async def _embed_probe_texts(embedder: Any, texts: list[str]) -> np.ndarray:
+async def _embed_probe_texts(
+    embedder: Any, texts: list[str], *, for_audio: bool = False
+) -> np.ndarray:
+    fn = (
+        getattr(embedder, "embed_texts_for_audio", embedder.embed_texts)
+        if for_audio
+        else embedder.embed_texts
+    )
     try:
-        mat = await embedder.embed_texts(texts, task="query")
+        mat = await fn(texts, task="query")
     except TypeError:
-        mat = await embedder.embed_texts(texts)
+        mat = await fn(texts)
     return l2_normalize_rows(np.asarray(mat, dtype=np.float32))
 
 
@@ -958,7 +965,7 @@ async def pick_clean_voice_clip_semantic(
 
         prompt_texts = list(VOICE_CLEAN_POS_PROMPTS) + list(VOICE_CLEAN_NEG_PROMPTS)
         n_pos = len(VOICE_CLEAN_POS_PROMPTS)
-        text_vecs = await _embed_probe_texts(embedder, prompt_texts)
+        text_vecs = await _embed_probe_texts(embedder, prompt_texts, for_audio=True)
         pos_vecs = text_vecs[:n_pos]
         neg_vecs = text_vecs[n_pos:]
 

@@ -171,6 +171,8 @@ video_burst_fps = 2.0
 max_retained_media_turns = 2
 # Optional: pause Tier-1 classifier inference while avatar speech is actively playing (ring buffer still updates).
 pause_classifier_during_speech = false
+# Run EmbeddingGemma 2 live audio affect probes (laughter, frustration, downcast, excited) in parallel with STT on non-evicting ANE.
+live_audio_probes_enabled = true
 
 [renderer]
 # WebSocket URL of talking-head-renderer (run on your RTX 4090 box over LAN, or locally in mock mode)

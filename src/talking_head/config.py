@@ -223,9 +223,12 @@ class VisionConfig(BaseModel):
     embedding_prompt_name: str = "Retrieval-query"
     embedding_dimensions: int = Field(default=768, ge=128, le=768)
     # Load the gemma4_audio tower on local CUDA EmbeddingGemma 2 (off by default to keep 4090
-    # VRAM lean alongside FlashHead until Phase 2A live audio probes need it; FailoverEmbedder
-    # still routes audio calls to heylook CoreAI ANE when available).
+    # VRAM lean alongside FlashHead; FailoverEmbedder still routes live audio probes to heylook
+    # CoreAI ANE when available).
     embedding_enable_audio_tower: bool = False
+    # Live Tier-1 audio affect probes (laughter, frustration, downcast, excited) overlapped with
+    # STT via EmbeddingGemma 2 audio (non-evicting CoreAI ANE or local CUDA audio tower).
+    live_audio_probes_enabled: bool = True
     # Preferred per-image soft-token budget sent to heylook ANE when advertised in
     # engine.embedding.vision_tokens (pinning 280 keeps CUDA BF16 <-> ANE FP16 parity at ~0.996+).
     embedding_vision_tokens: int = Field(default=280, ge=70, le=1120)
@@ -358,6 +361,7 @@ class AppConfig(BaseModel):
         copy.tts.backend = "mock"
         copy.renderer.backend = "mock"
         copy.vision.classifier_backend = "pixel_diff"
+        copy.vision.live_audio_probes_enabled = False
         copy.vision.speculative_warm_on_stt = False
         copy.orchestrator.sync_system_presets = False
         copy._explicit_fields = {k: set(v) for k, v in self._explicit_fields.items()}

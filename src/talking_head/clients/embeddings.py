@@ -348,12 +348,28 @@ class LocalCudaEmbeddingGemma2:
     def supports_audio(self) -> bool:
         return self.enable_audio_tower and (self._audio_loaded if self._loaded else self.available)
 
+    @property
+    def audio_backend_name(self) -> str:
+        return self.backend_name
+
     def space_key(self) -> EmbeddingSpace:
         return EmbeddingSpace(
             model_id=self.model_path.name or "google_embeddinggemma-2",
             runtime=self.backend_name,
             dimensions=self.dimensions,
         )
+
+    def audio_space_key(self) -> EmbeddingSpace:
+        return self.space_key()
+
+    async def embed_texts_for_audio(
+        self,
+        texts: list[str],
+        *,
+        prompt_name: str | None = None,
+        task: EmbeddingTask | None = None,
+    ) -> np.ndarray:
+        return await self.embed_texts(texts, prompt_name=prompt_name, task=task)
 
     async def warm(self) -> bool:
         """Best-effort background pre-load (skips cleanly if checkpoint dir is absent)."""
@@ -779,12 +795,28 @@ class HeylookAneEmbeddingAdapter:
             return self._unavailable_reason is None
         return not self._modalities or "audio" in self._modalities
 
+    @property
+    def audio_backend_name(self) -> str:
+        return self.backend_name
+
     def space_key(self) -> EmbeddingSpace:
         return EmbeddingSpace(
             model_id=self._model_id or "embeddinggemma-2-ane",
             runtime=self.backend_name,
             dimensions=self.dimensions,
         )
+
+    def audio_space_key(self) -> EmbeddingSpace:
+        return self.space_key()
+
+    async def embed_texts_for_audio(
+        self,
+        texts: list[str],
+        *,
+        prompt_name: str | None = None,
+        task: EmbeddingTask | None = None,
+    ) -> np.ndarray:
+        return await self.embed_texts(texts, prompt_name=prompt_name, task=task)
 
     async def warm(self) -> bool:
         try:
@@ -1136,6 +1168,17 @@ class FailoverEmbedder:
             getattr(self._secondary, "supports_audio", False)
         )
 
+    @property
+    def audio_backend_name(self) -> str:
+        if getattr(self._primary, "supports_audio", False) and self._should_try_primary():
+            return str(getattr(self._primary, "audio_backend_name", self._primary.backend_name))
+        if getattr(self._secondary, "supports_audio", False):
+            sec_name = str(
+                getattr(self._secondary, "audio_backend_name", self._secondary.backend_name)
+            )
+            return f"{sec_name}:audio"
+        return self.backend_name
+
     def space_key(self) -> EmbeddingSpace:
         active = self._secondary if self._using_secondary else self._primary
         fn = getattr(active, "space_key", None)
@@ -1143,6 +1186,19 @@ class FailoverEmbedder:
             return fn()
         return EmbeddingSpace(
             model_id="embeddinggemma-2", runtime=self.backend_name, dimensions=self.dimensions
+        )
+
+    def audio_space_key(self) -> EmbeddingSpace:
+        target = (
+            self._primary
+            if (getattr(self._primary, "supports_audio", False) and self._should_try_primary())
+            else self._secondary
+        )
+        fn = getattr(target, "audio_space_key", None) or getattr(target, "space_key", None)
+        if fn is not None:
+            return fn()
+        return EmbeddingSpace(
+            model_id="embeddinggemma-2", runtime=self.audio_backend_name, dimensions=self.dimensions
         )
 
     async def warm(self) -> bool:
@@ -1199,6 +1255,33 @@ class FailoverEmbedder:
             return target.embed_texts(texts, prompt_name=prompt_name)
 
         if self._should_try_primary():
+            try:
+                out = await _call(self._primary)
+                self._mark_primary_recovered()
+                return out
+            except Exception as exc:
+                self._mark_primary_failed(exc)
+        return await _call(self._secondary)
+
+    async def embed_texts_for_audio(
+        self,
+        texts: list[str],
+        *,
+        prompt_name: str | None = None,
+        task: EmbeddingTask | None = None,
+    ) -> np.ndarray:
+        """Embed text probes in the exact runtime space that serves `embed_audio()`."""
+
+        def _call(target: Any) -> Any:
+            fn = getattr(target, "embed_texts_for_audio", target.embed_texts)
+            if task is not None:
+                try:
+                    return fn(texts, prompt_name=prompt_name, task=task)
+                except TypeError:
+                    pass
+            return fn(texts, prompt_name=prompt_name)
+
+        if getattr(self._primary, "supports_audio", False) and self._should_try_primary():
             try:
                 out = await _call(self._primary)
                 self._mark_primary_recovered()

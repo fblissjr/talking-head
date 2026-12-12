@@ -57,6 +57,10 @@ from talking_head.logging_setup import configure_logging, normalize_log_level, u
 from talking_head.orchestrator.app_presets import (
     AppPresetRegistry,
 )
+from talking_head.orchestrator.decisions_audio import (
+    DecisionsAudioObserver,
+    load_audio_probe_catalog,
+)
 from talking_head.orchestrator.decisions_vision import (
     DecisionsVisionObserver,
     FailoverVisionEmbedder,
@@ -340,6 +344,7 @@ def create_orchestrator_app(
     shared_vad: dict[str, Any] = {"silero_session": None, "smart_turn": None}
     # Read once at startup: a bad catalog file stops the server here, not mid-call.
     probe_catalog = load_probe_catalog(config.vision.probe_catalog or None)
+    audio_probe_catalog = load_audio_probe_catalog(config.vision.probe_catalog or None)
     # Pin the code version now: worked out on first use, a commit made after startup would be
     # reported as the running code.
     code_version()
@@ -373,6 +378,17 @@ def create_orchestrator_app(
                 dimensions=config.vision.embedding_dimensions,
                 preferred_vision_tokens=config.vision.embedding_vision_tokens,
             )
+    shared_audio_observer: DecisionsAudioObserver | None = None
+    if (
+        shared_vision_embedder is not None
+        and config.vision.live_audio_probes_enabled
+        and getattr(shared_vision_embedder, "supports_audio", False)
+    ):
+        shared_audio_observer = DecisionsAudioObserver(
+            shared_vision_embedder,
+            catalog=audio_probe_catalog,
+            enabled=True,
+        )
     app_presets = AppPresetRegistry(repo=repo)
 
     def _want_system_presets_sync() -> bool:
@@ -650,6 +666,13 @@ def create_orchestrator_app(
                 except Exception as exc:
                     # Not fatal: the first frame warms it instead, at that frame's cost.
                     logger.warning("Background vision embedder warm failed: %s", exc)
+                if shared_audio_observer is not None:
+                    try:
+                        await shared_audio_observer.warm()
+                    except asyncio.CancelledError:
+                        return
+                    except Exception as exc:
+                        logger.debug("Background live audio probe warm skipped: %s", exc)
 
             vision_warm_task = spawn(_warm_vision_bg(), name="vision-embedder-warm")
 
@@ -909,6 +932,7 @@ def create_orchestrator_app(
             vision_enabled=False,
             vision_mode="off",
             vision_observer=vision_observer,
+            audio_observer=shared_audio_observer,
             chunking_enabled=config.orchestrator.chunking_enabled,
             first_chunk_min_chars=config.orchestrator.first_chunk_min_chars,
             chunk_min_chars=config.orchestrator.chunk_min_chars,

@@ -168,7 +168,7 @@ def translate_preset_params_for_stream_turn(
         if "thinking_budget_tokens" in src and src.get("thinking_budget_tokens") is not None:
             validated_budget = _in_int_bounds(
                 src.get("thinking_budget_tokens"),
-                1,
+                0,
                 8192,
                 key="thinking_budget_tokens",
                 label=label,

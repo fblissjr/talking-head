@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from talking_head.audio_utils import resample_pcm16_mono
 from talking_head.vision_geometry import strip_data_url_prefix
@@ -42,7 +42,18 @@ logger = logging.getLogger(__name__)
 _AUDIO_SR = 16000
 _AUDIO_SSCP_PAD_SAMPLES = 640  # 40 ms at 16 kHz (matches Gemma4 SSCP stride & heylook-coreai-worker)
 _LOCAL_AUDIO_MAX_SECONDS = 30.0
+_LOCAL_AUDIO_MAX_SAMPLES = int(_LOCAL_AUDIO_MAX_SECONDS * _AUDIO_SR)  # 480_000 (750 * 640)
+_LOCAL_TEXT_MAX_TOKENS = 8192
+_VISUAL_PATCH_KEYS: tuple[tuple[str, str], ...] = (
+    ("pixel_values", "image_position_ids"),
+    ("pixel_values_videos", "video_position_ids"),
+)
 MIN_AUDIO_PROBE_SECONDS = 0.45  # Clips < ~0.4-0.5 s yield <10 soft tokens at 25 Hz and are noisy
+
+
+def is_embed_cancelled_error(exc: BaseException) -> bool:
+    """True for local task cancellation or heylook cooperative HTTP 409 cancellation."""
+    return isinstance(exc, asyncio.CancelledError) or getattr(exc, "status_code", None) == 409
 
 EmbeddingTask = Literal["query", "document", "similarity", "classification"]
 
@@ -141,17 +152,27 @@ def resolve_prompt_name(
 
 
 def pad_audio_to_sscp_multiple(
-    wav_f32: np.ndarray, *, multiple: int = _AUDIO_SSCP_PAD_SAMPLES
+    wav_f32: np.ndarray,
+    *,
+    multiple: int = _AUDIO_SSCP_PAD_SAMPLES,
+    max_samples: int | None = _LOCAL_AUDIO_MAX_SAMPLES,
 ) -> np.ndarray:
     """Right-pad a 16 kHz mono float32 waveform to a `640`-sample (`40 ms`) multiple.
 
     Prevents ragged clips from dropping the trailing SSCP stride frame on local CUDA,
     matching `heylook-coreai-worker` and preserving BF16 <-> ANE audio parity.
+    Rejects non-finite samples and caps length at `max_samples` (default 30 s = 480,000).
     """
     arr = np.asarray(wav_f32, dtype=np.float32).reshape(-1)
     step = max(1, int(multiple))
     if arr.size == 0:
         return arr
+    if not np.isfinite(arr).all():
+        raise ValueError("Audio waveform contains non-finite samples")
+    if max_samples is not None:
+        cap = max(step, (int(max_samples) // step) * step)
+        if arr.size > cap:
+            arr = arr[:cap]
     rem = arr.size % step
     if rem == 0:
         return arr
@@ -186,7 +207,51 @@ def _decode_pil_rgb(jpeg_b64: str) -> Image.Image:
     if not raw:
         raise ValueError("Empty image payload")
     with Image.open(io.BytesIO(raw)) as opened:
-        return opened.convert("RGB")
+        upright = ImageOps.exif_transpose(opened)
+        return upright.convert("RGB")
+
+
+def trim_visual_padding(
+    inputs: dict[str, Any], *, pooling_kernel_size: int = 3
+) -> dict[str, Any]:
+    """Drop trailing `(-1, -1)` sentinel patches from Gemma 4 image/video processor outputs.
+
+    `Gemma4ImageProcessor` and `EmbeddingGemma2VideoProcessor` pad every frame to the max
+    patch grid (`2520` at 280 soft tokens, `1260` at 140), leaving trailing `(-1, -1)` rows.
+    On PyTorch CUDA, any trailing `False` in the ViT `attention_mask` forces a dense 4D mask
+    that disables unmasked FlashAttention-2 SDPA across all 16 vision layers. Slicing to the
+    longest valid patch count (aligned to `pooling_kernel_size ** 2`) unlocks unmasked SDPA
+    and skips 6–14% wasted patch work with bit-identical pooled output.
+    """
+    if not isinstance(inputs, dict):
+        return inputs
+    try:
+        import torch
+    except Exception:
+        return inputs
+    k_sq = max(1, int(pooling_kernel_size)) ** 2
+    for values_key, pos_key in _VISUAL_PATCH_KEYS:
+        val = inputs.get(values_key)
+        ids = inputs.get(pos_key)
+        if (
+            not isinstance(val, torch.Tensor)
+            or not isinstance(ids, torch.Tensor)
+            or ids.ndim not in (3, 4)
+            or val.ndim != ids.ndim
+            or val.shape[-2] != ids.shape[-2]
+        ):
+            continue
+        valid_counts = (ids != -1).all(dim=-1).sum(dim=-1)
+        n = int(valid_counts.max().item())
+        if n <= 0:
+            continue
+        rem = n % k_sq
+        if rem:
+            n += k_sq - rem
+        if n < ids.shape[-2]:
+            inputs[values_key] = val[..., :n, :].contiguous()
+            inputs[pos_key] = ids[..., :n, :].contiguous()
+    return inputs
 
 
 def _activation_from_name(name: str) -> Any:
@@ -311,6 +376,7 @@ class LocalCudaEmbeddingGemma2:
         device: str = "cuda",
         prompt_name: str = "Retrieval-query",
         dimensions: int = 768,
+        vision_tokens: int | None = None,
         min_free_vram_mb: int = 1300,
         retry_cooldown_s: float = 20.0,
         enable_audio_tower: bool = False,
@@ -319,6 +385,11 @@ class LocalCudaEmbeddingGemma2:
         self.device_spec = (device or "cuda").strip()
         self.prompt_name = (prompt_name or "Retrieval-query").strip()
         self.dimensions = max(128, min(768, int(dimensions)))
+        self.vision_tokens = (
+            int(vision_tokens)
+            if (vision_tokens is not None and not isinstance(vision_tokens, bool) and int(vision_tokens) > 0)
+            else None
+        )
         self.min_free_vram_mb = max(0, int(min_free_vram_mb))
         self.retry_cooldown_s = max(1.0, float(retry_cooldown_s))
         self.enable_audio_tower = bool(enable_audio_tower)
@@ -328,6 +399,7 @@ class LocalCudaEmbeddingGemma2:
         self._infer_lock = asyncio.Lock()
         self._loaded = False
         self._audio_loaded = False
+        self._pooling_kernel_size: int = 3
         self._load_failed_reason: str | None = None
         self._load_permanent_error: bool = False
         self._load_retry_after: float = 0.0
@@ -493,6 +565,8 @@ class LocalCudaEmbeddingGemma2:
         self._processor = processor
         self._model = model
         self._audio_loaded = bool(has_audio_cfg)
+        vis_cfg = getattr(cfg, "vision_config", None)
+        self._pooling_kernel_size = max(1, int(getattr(vis_cfg, "pooling_kernel_size", 3) or 3))
         self._loaded = True
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         logger.info(
@@ -547,13 +621,14 @@ class LocalCudaEmbeddingGemma2:
             mask = attention_mask.to(device=hidden.device, dtype=torch.float32)
 
         pcfg = self._pooling_cfg
-        if pcfg.get("pooling_mode_cls_token"):
+        mode_str = str(pcfg.get("pooling_mode") or "").strip().lower()
+        if pcfg.get("pooling_mode_cls_token") or mode_str == "cls":
             pooled = hidden[:, 0]
-        elif pcfg.get("pooling_mode_lasttoken"):
+        elif pcfg.get("pooling_mode_lasttoken") or mode_str in ("lasttoken", "last_token"):
             lengths = mask.sum(dim=1).long().clamp(min=1) - 1
             batch_idx = torch.arange(hidden.shape[0], device=hidden.device)
             pooled = hidden[batch_idx, lengths]
-        elif pcfg.get("pooling_mode_max_tokens"):
+        elif pcfg.get("pooling_mode_max_tokens") or mode_str == "max":
             expanded = mask.unsqueeze(-1).bool()
             masked = hidden.masked_fill(~expanded, -1e9)
             pooled = masked.max(dim=1).values
@@ -568,14 +643,21 @@ class LocalCudaEmbeddingGemma2:
 
         if self.dimensions < pooled.shape[-1]:
             pooled = pooled[:, : self.dimensions]
+        raw_norms = torch.linalg.vector_norm(pooled, ord=2, dim=-1)
+        if not torch.isfinite(pooled).all() or (raw_norms <= 1e-12).any():
+            raise RuntimeError("LocalCudaEmbeddingGemma2 produced non-finite or zero-norm vectors")
         pooled = torch.nn.functional.normalize(pooled, p=2, dim=-1)
-        return pooled.detach().cpu().numpy().astype(np.float32, copy=False)
+        out = pooled.detach().cpu().numpy().astype(np.float32, copy=False)
+        if not np.isfinite(out).all():
+            raise RuntimeError("LocalCudaEmbeddingGemma2 produced non-finite embeddings")
+        return out
 
     def _forward_batch_sync(self, inputs: dict[str, Any]) -> np.ndarray:
         import torch
 
+        trimmed = trim_visual_padding(dict(inputs), pooling_kernel_size=self._pooling_kernel_size)
         moved: dict[str, Any] = {}
-        for k, v in inputs.items():
+        for k, v in trimmed.items():
             if hasattr(v, "to"):
                 if getattr(v, "is_floating_point", lambda: False)():
                     moved[k] = v.to(device=self._device, dtype=self._dtype)
@@ -584,10 +666,22 @@ class LocalCudaEmbeddingGemma2:
             else:
                 moved[k] = v
 
-        with torch.inference_mode():
-            out = self._model(**moved)
-            last_hidden = getattr(out, "last_hidden_state", out[0])
-            return self._pool_and_project_sync(last_hidden, moved.get("attention_mask"))
+        try:
+            with torch.inference_mode():
+                out = self._model(**moved)
+                last_hidden = (
+                    out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+                )
+                return self._pool_and_project_sync(last_hidden, moved.get("attention_mask"))
+        except RuntimeError as exc:
+            oom_cls = getattr(torch.cuda, "OutOfMemoryError", ())
+            is_oom = (bool(oom_cls) and isinstance(exc, oom_cls)) or "out of memory" in str(exc).lower()
+            if is_oom and torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            raise
 
     def _embed_texts_sync(
         self, texts: list[str], prompt_name: str | None, task: str | None = None
@@ -602,12 +696,67 @@ class LocalCudaEmbeddingGemma2:
         )
         prefix = self._prompts.get(pname, "") if pname else ""
         prefixed = [f"{prefix}{t}" for t in texts]
-        inputs = self._processor(text=prefixed, padding=True, truncation=True, return_tensors="pt")
-        return self._forward_batch_sync(dict(inputs))
+        inputs = dict(
+            self._processor(
+                text=prefixed,
+                padding=True,
+                truncation=True,
+                max_length=_LOCAL_TEXT_MAX_TOKENS,
+                return_tensors="pt",
+            )
+        )
+        attn = inputs.get("attention_mask")
+        ids = inputs.get("input_ids")
+        if (
+            len(prefixed) <= 1
+            or attn is None
+            or ids is None
+            or not hasattr(attn, "sum")
+            or int(ids.shape[0]) != len(prefixed)
+        ):
+            return self._forward_batch_sync(inputs)
+
+        lengths = [int(n) for n in attn.sum(dim=-1).tolist()]
+        max_len = max(lengths, default=0)
+        if len(prefixed) * max_len <= _LOCAL_TEXT_MAX_TOKENS:
+            return self._forward_batch_sync(inputs)
+
+        # Length-sorted token-budgeted chunking prevents quadratic padding VRAM spikes
+        # alongside FlashHead while restoring the caller's exact input row order.
+        tokenizer = getattr(self._processor, "tokenizer", None)
+        pad_left = getattr(tokenizer, "padding_side", "right") == "left"
+        order = sorted(range(len(prefixed)), key=lambda i: lengths[i])
+        out = np.empty((len(prefixed), self.dimensions), dtype=np.float32)
+        start = 0
+        while start < len(order):
+            end = start
+            chunk_longest = 0
+            while (
+                end < len(order)
+                and (end - start + 1) * max(chunk_longest, lengths[order[end]]) <= _LOCAL_TEXT_MAX_TOKENS
+            ):
+                chunk_longest = max(chunk_longest, lengths[order[end]])
+                end += 1
+            end = max(end, start + 1)
+            chunk_idx = order[start:end]
+            chunk_longest = max(1, max(lengths[i] for i in chunk_idx))
+            cols = slice(-chunk_longest, None) if pad_left else slice(0, chunk_longest)
+            sub_inputs = {
+                "input_ids": ids[chunk_idx, cols],
+                "attention_mask": attn[chunk_idx, cols],
+            }
+            sub_vecs = self._forward_batch_sync(sub_inputs)
+            for pos, row_idx in enumerate(chunk_idx):
+                out[row_idx] = sub_vecs[pos]
+            start = end
+        return out
 
     def _embed_image_sync(self, jpeg_b64: str) -> np.ndarray:
         img = _decode_pil_rgb(jpeg_b64)
-        inputs = self._processor(images=[img], return_tensors="pt")
+        proc_kwargs: dict[str, Any] = {"images": [img], "return_tensors": "pt"}
+        if self.vision_tokens is not None:
+            proc_kwargs["images_kwargs"] = {"max_soft_tokens": self.vision_tokens}
+        inputs = self._processor(**proc_kwargs)
         vecs = self._forward_batch_sync(dict(inputs))
         return vecs[0]
 
@@ -616,21 +765,27 @@ class LocalCudaEmbeddingGemma2:
         if not imgs:
             raise ValueError("No frames provided")
         if len(imgs) == 1:
-            inputs = self._processor(images=imgs, return_tensors="pt")
+            proc_kwargs: dict[str, Any] = {"images": imgs, "return_tensors": "pt"}
+            if self.vision_tokens is not None:
+                proc_kwargs["images_kwargs"] = {"max_soft_tokens": self.vision_tokens}
+            inputs = self._processor(**proc_kwargs)
             return self._forward_batch_sync(dict(inputs))[0]
         try:
             inputs = self._processor(
                 videos=[imgs],
                 load_audio_from_video=False,
+                videos_kwargs={"do_sample_frames": False},
                 return_tensors="pt",
             )
             return self._forward_batch_sync(dict(inputs))[0]
         except Exception as exc:
             logger.debug("EmbeddingGemma2 video pass fell back to frame average: %s", exc)
-            vecs = [
-                self._forward_batch_sync(dict(self._processor(images=[im], return_tensors="pt")))[0]
-                for im in imgs
-            ]
+            vecs = []
+            for im in imgs:
+                pk: dict[str, Any] = {"images": [im], "return_tensors": "pt"}
+                if self.vision_tokens is not None:
+                    pk["images_kwargs"] = {"max_soft_tokens": self.vision_tokens}
+                vecs.append(self._forward_batch_sync(dict(self._processor(**pk)))[0])
             return l2_normalize_rows(np.mean(np.stack(vecs, axis=0), axis=0))
 
     def _embed_audio_waveform_sync(self, wav_f32: np.ndarray) -> np.ndarray:
@@ -775,12 +930,17 @@ class HeylookAneEmbeddingAdapter:
         )
         self.timeout_seconds = timeout_seconds
         self.backend_name = "heylook_ane"
+        self._resolve_lock = asyncio.Lock()
         self._model_id: str | None = None
         self._unavailable_reason: str | None = None
+        self._unavailable_retry_after: float = 0.0
+        self._unavailable_cooldown_s: float = 15.0
         self._max_items: int = 16
         self._advertised_prompts: set[str] = set()
         self._modalities: set[str] = set()
+        self._avail_vision_tokens: list[int] = []
         self._resolved_vision_tokens: int | None = None
+        self._effective_dimensions: int = self.dimensions
         self._audio_windows_caps: dict[str, Any] | None = None
         self._video_windows_caps: dict[str, Any] | None = None
 
@@ -792,7 +952,7 @@ class HeylookAneEmbeddingAdapter:
     @property
     def supports_audio(self) -> bool:
         if self._model_id is None:
-            return self._unavailable_reason is None
+            return self._unavailable_reason is None or time.monotonic() >= self._unavailable_retry_after
         return not self._modalities or "audio" in self._modalities
 
     @property
@@ -803,7 +963,7 @@ class HeylookAneEmbeddingAdapter:
         return EmbeddingSpace(
             model_id=self._model_id or "embeddinggemma-2-ane",
             runtime=self.backend_name,
-            dimensions=self.dimensions,
+            dimensions=self._effective_dimensions,
         )
 
     def audio_space_key(self) -> EmbeddingSpace:
@@ -831,39 +991,68 @@ class HeylookAneEmbeddingAdapter:
     async def _resolve_model(self) -> str:
         if self._model_id:
             return self._model_id
-        if self._unavailable_reason:
+        now = time.monotonic()
+        if self._unavailable_reason and now < self._unavailable_retry_after:
             raise RuntimeError(self._unavailable_reason)
-        from talking_head.clients.heylook import select_best_ane_embedding_model
+        async with self._resolve_lock:
+            if self._model_id:
+                return self._model_id
+            now = time.monotonic()
+            if self._unavailable_reason and now < self._unavailable_retry_after:
+                raise RuntimeError(self._unavailable_reason)
+            from talking_head.clients.heylook import select_best_ane_embedding_model
 
-        infos = await self._client.list_model_info()
-        best = select_best_ane_embedding_model(infos)
-        if best is None:
-            self._unavailable_reason = (
-                "No non-evicting coreai-ane embedding model advertised by heylook"
-            )
-            raise RuntimeError(self._unavailable_reason)
-        self._model_id = best.id
-        limits = (best.embedding_engine or {}).get("limits")
-        raw_items = limits.get("items") if isinstance(limits, dict) else None
-        if isinstance(raw_items, int) and not isinstance(raw_items, bool) and raw_items > 0:
-            self._max_items = raw_items
-        self._advertised_prompts = set(best.embedding_prompts)
-        self._modalities = set(best.embedding_modalities)
-        self._audio_windows_caps = best.embedding_audio_windows
-        self._video_windows_caps = best.embedding_video_windows
-
-        # Pin vision_tokens when advertised so ANE compact frames match CUDA/MLX BF16 (0.996-0.999).
-        avail_vt = best.embedding_vision_tokens
-        if avail_vt and self.preferred_vision_tokens:
-            if self.preferred_vision_tokens in avail_vt:
-                self._resolved_vision_tokens = self.preferred_vision_tokens
-            else:
-                self._resolved_vision_tokens = min(
-                    avail_vt, key=lambda v: abs(v - self.preferred_vision_tokens)
+            infos = await self._client.list_model_info()
+            best = select_best_ane_embedding_model(infos)
+            if best is None:
+                self._unavailable_reason = (
+                    "No non-evicting coreai-ane embedding model advertised by heylook"
                 )
-        else:
-            self._resolved_vision_tokens = None
-        return best.id
+                self._unavailable_retry_after = time.monotonic() + self._unavailable_cooldown_s
+                raise RuntimeError(self._unavailable_reason)
+            self._unavailable_reason = None
+            self._unavailable_retry_after = 0.0
+            self._model_id = best.id
+            emb_eng = best.embedding_engine or {}
+            limits = emb_eng.get("limits")
+            raw_items = (
+                limits.get("items") or limits.get("max_batch_size")
+                if isinstance(limits, dict)
+                else None
+            )
+            if isinstance(raw_items, int) and not isinstance(raw_items, bool) and raw_items > 0:
+                self._max_items = raw_items
+            raw_dims = emb_eng.get("dimensions")
+            if isinstance(raw_dims, list):
+                valid_dims = [
+                    int(d) for d in raw_dims if isinstance(d, int) and not isinstance(d, bool) and d > 0
+                ]
+                if valid_dims and self.dimensions not in valid_dims:
+                    self._effective_dimensions = min(
+                        valid_dims, key=lambda d: abs(d - self.dimensions)
+                    )
+                else:
+                    self._effective_dimensions = self.dimensions
+            else:
+                self._effective_dimensions = self.dimensions
+            self._advertised_prompts = set(best.embedding_prompts)
+            self._modalities = set(best.embedding_modalities)
+            self._audio_windows_caps = best.embedding_audio_windows
+            self._video_windows_caps = best.embedding_video_windows
+
+            # Pin vision_tokens when advertised so ANE compact frames match CUDA/MLX BF16 (0.996-0.999).
+            avail_vt = list(best.embedding_vision_tokens)
+            self._avail_vision_tokens = avail_vt
+            if avail_vt and self.preferred_vision_tokens:
+                if self.preferred_vision_tokens in avail_vt:
+                    self._resolved_vision_tokens = self.preferred_vision_tokens
+                else:
+                    self._resolved_vision_tokens = min(
+                        avail_vt, key=lambda v: abs(v - self.preferred_vision_tokens)
+                    )
+            else:
+                self._resolved_vision_tokens = None
+            return best.id
 
     @staticmethod
     def _extract_embeddings(resp: Any, expected: int) -> np.ndarray:
@@ -916,7 +1105,7 @@ class HeylookAneEmbeddingAdapter:
             resp = await self._client.embed(
                 model=model_id,
                 inputs=items,
-                dimensions=self.dimensions,
+                dimensions=self._effective_dimensions,
                 timeout_seconds=self.timeout_seconds,
             )
             chunks.append(self._extract_embeddings(resp, len(batch)))
@@ -939,7 +1128,7 @@ class HeylookAneEmbeddingAdapter:
         embed_kwargs: dict[str, Any] = {
             "model": model_id,
             "inputs": [item],
-            "dimensions": self.dimensions,
+            "dimensions": self._effective_dimensions,
             "request_id": request_id,
             "timeout_seconds": self.timeout_seconds,
         }
@@ -954,8 +1143,51 @@ class HeylookAneEmbeddingAdapter:
         valid = [strip_data_url_prefix(f) for f in frames_b64 if f]
         if not valid:
             raise ValueError("No frames provided")
-        vecs = [await self.embed_image(f, request_id=request_id) for f in valid]
-        return l2_normalize_rows(np.mean(np.stack(vecs, axis=0), axis=0))
+        if len(valid) == 1:
+            return await self.embed_image(valid[0], request_id=request_id)
+        model_id = await self._resolve_model()
+        blocks = [
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": data},
+            }
+            for data in valid
+        ]
+        # Prefer one joint multi-image request (1 RTT, cross-frame attention matching CUDA's
+        # 140-token video frame budget when 140 is advertised).
+        joint_vt = (
+            140 if 140 in self._avail_vision_tokens else self._resolved_vision_tokens
+        )
+        joint_kwargs: dict[str, Any] = {
+            "model": model_id,
+            "inputs": [{"content": blocks}],
+            "dimensions": self._effective_dimensions,
+            "request_id": request_id,
+            "timeout_seconds": self.timeout_seconds,
+        }
+        if joint_vt is not None:
+            joint_kwargs["vision_tokens"] = joint_vt
+        try:
+            resp = await self._client.embed(**joint_kwargs)
+            return self._extract_embeddings(resp, 1)[0]
+        except Exception as exc:
+            if is_embed_cancelled_error(exc) or getattr(exc, "status_code", None) not in (400, 422):
+                raise
+            logger.debug("Joint multi-frame ANE embed fell back to batched frame average: %s", exc)
+        # Fallback: single batched POST (1 RTT, distinct X-Request-ID) and mean-pool.
+        batch_items = [{"content": [blk]} for blk in blocks]
+        batch_kwargs: dict[str, Any] = {
+            "model": model_id,
+            "inputs": batch_items,
+            "dimensions": self._effective_dimensions,
+            "request_id": f"{request_id}-b" if request_id else None,
+            "timeout_seconds": self.timeout_seconds,
+        }
+        if self._resolved_vision_tokens is not None:
+            batch_kwargs["vision_tokens"] = self._resolved_vision_tokens
+        resp = await self._client.embed(**batch_kwargs)
+        vecs = self._extract_embeddings(resp, len(batch_items))
+        return l2_normalize_rows(np.mean(vecs, axis=0))
 
     async def embed_audio(
         self, wav_bytes: bytes, *, request_id: str | None = None
@@ -981,7 +1213,7 @@ class HeylookAneEmbeddingAdapter:
         resp = await self._client.embed(
             model=model_id,
             inputs=[item],
-            dimensions=self.dimensions,
+            dimensions=self._effective_dimensions,
             request_id=request_id,
             timeout_seconds=max(self.timeout_seconds, 20.0),
         )
@@ -1027,7 +1259,7 @@ class HeylookAneEmbeddingAdapter:
         resp = await self._client.embed(
             model=model_id,
             inputs=[item],
-            dimensions=self.dimensions,
+            dimensions=self._effective_dimensions,
             request_id=request_id,
             timeout_seconds=max(self.timeout_seconds, 30.0),
         )
@@ -1092,7 +1324,7 @@ class HeylookAneEmbeddingAdapter:
         resp = await self._client.embed(
             model=model_id,
             inputs=[item],
-            dimensions=self.dimensions,
+            dimensions=self._effective_dimensions,
             request_id=request_id,
             timeout_seconds=max(self.timeout_seconds, 45.0),
         )
@@ -1260,6 +1492,8 @@ class FailoverEmbedder:
                 self._mark_primary_recovered()
                 return out
             except Exception as exc:
+                if is_embed_cancelled_error(exc):
+                    raise
                 self._mark_primary_failed(exc)
         return await _call(self._secondary)
 
@@ -1287,6 +1521,8 @@ class FailoverEmbedder:
                 self._mark_primary_recovered()
                 return out
             except Exception as exc:
+                if is_embed_cancelled_error(exc):
+                    raise
                 self._mark_primary_failed(exc)
         return await _call(self._secondary)
 
@@ -1301,6 +1537,8 @@ class FailoverEmbedder:
                 self._mark_primary_recovered()
                 return out
             except Exception as exc:
+                if is_embed_cancelled_error(exc):
+                    raise
                 self._mark_primary_failed(exc)
             finally:
                 if request_id:
@@ -1324,6 +1562,8 @@ class FailoverEmbedder:
                 self._mark_primary_recovered()
                 return out
             except Exception as exc:
+                if is_embed_cancelled_error(exc):
+                    raise
                 self._mark_primary_failed(exc)
             finally:
                 if request_id:
@@ -1352,6 +1592,8 @@ class FailoverEmbedder:
                 self._mark_primary_recovered()
                 return out
             except Exception as exc:
+                if is_embed_cancelled_error(exc):
+                    raise
                 self._mark_primary_failed(exc)
             finally:
                 if request_id:
@@ -1390,6 +1632,8 @@ class FailoverEmbedder:
                 self._mark_primary_recovered()
                 return out
             except Exception as exc:
+                if is_embed_cancelled_error(exc):
+                    raise
                 self._mark_primary_failed(exc)
             finally:
                 if request_id:

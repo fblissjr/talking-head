@@ -256,6 +256,7 @@ from talking_head.clients.embeddings import (  # noqa: E402
     LocalCudaEmbeddingGemma2,
     MultimodalEmbedder,
     VisionEmbedder,
+    is_embed_cancelled_error as _is_embed_cancelled_error,
     l2_normalize_rows as _l2_normalize_rows,
 )
 
@@ -1021,6 +1022,12 @@ class DecisionsVisionObserver:
             self._last_obs_ts = ts
             return obs
         except Exception as exc:
+            if _is_embed_cancelled_error(exc):
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return self._last_obs or FrameObservation(
+                    snapshot={"ready": False, "backend": self.active_backend}
+                )
             is_permanent = isinstance(exc, FileNotFoundError)
             self._embedder_permanent_error = is_permanent
             self._embedder_disabled_reason = str(exc)

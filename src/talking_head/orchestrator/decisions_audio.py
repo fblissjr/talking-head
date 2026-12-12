@@ -37,6 +37,7 @@ from talking_head.audio_utils import pcm16_to_wav_bytes, resample_pcm16_mono
 from talking_head.background import ThrottledWarning
 from talking_head.clients.embeddings import (
     MIN_AUDIO_PROBE_SECONDS,
+    is_embed_cancelled_error,
     l2_normalize_rows,
 )
 from talking_head.orchestrator.decisions_vision import DEFAULT_PROBE_CATALOG_PATH
@@ -376,6 +377,12 @@ class DecisionsAudioObserver:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if is_embed_cancelled_error(exc):
+                return AudioCueObservation(
+                    backend=self._audio_backend_name(),
+                    embed_ms=round((time.monotonic() - t0) * 1000.0, 1),
+                    skipped_reason="cancelled",
+                )
             self._mark_failed(exc, ts=ts)
             return AudioCueObservation(
                 backend=self._audio_backend_name(),

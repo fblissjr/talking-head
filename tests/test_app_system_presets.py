@@ -642,7 +642,7 @@ def test_reload_respects_sync_system_presets_false_and_clamps_out_of_range_param
                     "presence_penalty": 5.0,
                     "layer_contrast": -1.0,
                     "top_k": -3,
-                    "thinking_budget_tokens": 0,
+                    "thinking_budget_tokens": -1,
                     "enable_thinking": True,
                 },
             }
@@ -681,6 +681,47 @@ def test_reload_respects_sync_system_presets_false_and_clamps_out_of_range_param
         for dropped in ("top_p", "min_p", "presence_penalty", "layer_contrast", "top_k"):
             assert dropped not in wire
         assert "Ignoring out-of-range preset param" in caplog.text
+
+
+def test_system_preset_thinking_budget_zero_uncaps_instead_of_falling_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, state = _make_system_preset_transport(
+        [
+            {
+                "id": "p_uncap",
+                "name": f"{APP_PRESET_PREFIX}Character Draft",
+                "system_prompt": "Uncapped draft prompt.",
+                "params": {
+                    "enable_thinking": True,
+                    "thinking_budget_tokens": 0,
+                },
+            }
+        ]
+    )
+
+    def _fake_create_llm(cfg: HeylookConfig) -> HeylookMessagesClient:
+        c = HeylookMessagesClient(cfg)
+        c._client = httpx.AsyncClient(base_url="http://heylook.test", transport=transport)
+        return c
+
+    monkeypatch.setattr("talking_head.orchestrator.app.create_llm_client", _fake_create_llm)
+
+    cfg = AppConfig().with_mock_mode()
+    cfg.heylook.backend = "heylook_messages"
+    cfg.heylook.base_url = "http://heylook.test"
+    cfg.heylook.model = "Qwen4-test"
+    cfg.heylook.thinking_budget_tokens = 128
+    cfg.heylook.preload_on_start = False
+    cfg.orchestrator.auto_tune_runtime = False
+    cfg.orchestrator.sync_system_presets = False
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "uncap")
+
+    with TestClient(app) as client:
+        assert client.post("/api/heylook/system-presets/reload").status_code == 200
+        assert client.post("/api/workshop/draft", json={"idea": "Baker"}).status_code == 200
+        wire = state["messages_bodies"][-1]
+        assert wire["thinking"] == {"type": "enabled", "budget_tokens": 0}
 
 
 def test_list_heylook_presets_queries_seed_table_once(

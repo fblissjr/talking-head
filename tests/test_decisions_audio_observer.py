@@ -438,3 +438,28 @@ async def test_turn_manager_audio_probe_timeout_whisper_guard_and_barge_in_abort
         assert len(barge_emb.aborted_ids) == 1
     finally:
         await renderer.aclose()
+
+
+@pytest.mark.asyncio
+async def test_audio_observer_http_409_cancellation_does_not_enter_backoff() -> None:
+    from talking_head.clients.heylook import HeylookHTTPStatusError
+
+    class _CancelOnceEmbedder(_FakeAudioEmbedder):
+        def __init__(self) -> None:
+            super().__init__(audio_vec_axes={1: 1.0})
+            self.cancel_next = True
+
+        async def embed_audio(self, wav_bytes: bytes, *, request_id: str | None = None) -> np.ndarray:
+            if self.cancel_next:
+                self.cancel_next = False
+                raise HeylookHTTPStatusError("409 cancelled", status_code=409, path="/v1/embeddings")
+            return await super().embed_audio(wav_bytes, request_id=request_id)
+
+    emb = _CancelOnceEmbedder()
+    obs = DecisionsAudioObserver(emb, retry_cooldown_s=30.0)
+    r_cancel = await obs.observe_pcm16(_pcm_seconds(1.2), now=10.0)
+    assert r_cancel.skipped_reason == "cancelled"
+    # Very next turn 0.5 s later MUST NOT be in 30 s backoff
+    r_next = await obs.observe_pcm16(_pcm_seconds(1.2), now=10.5)
+    assert r_next.skipped_reason == ""
+    assert r_next.fired == ["laughing"]

@@ -1003,7 +1003,18 @@ async def _probe_turn(
     perf: dict[str, Any] = {}
     turn_max_tokens = _PROBE_MAX_TOKENS
     if thinking_enabled:
-        budget = int(getattr(getattr(client, "_cfg", None), "thinking_budget_tokens", 256) or 256)
+        cfg_budget = getattr(getattr(client, "_cfg", None), "thinking_budget_tokens", None)
+        if isinstance(cfg_budget, int) and not isinstance(cfg_budget, bool) and cfg_budget > 0:
+            budget = cfg_budget
+        else:
+            model_default = 0
+            cached_fn = getattr(client, "cached_model_infos", None)
+            if callable(cached_fn):
+                meta = cached_fn().get(model)
+                raw_def = (getattr(meta, "sampler_defaults", None) or {}).get("thinking_budget_tokens")
+                if isinstance(raw_def, int) and not isinstance(raw_def, bool) and raw_def > 0:
+                    model_default = raw_def
+            budget = max(256, model_default)
         turn_max_tokens = max(_PROBE_MAX_TOKENS, budget + _PROBE_MAX_TOKENS)
     t0 = time.perf_counter()
     async for ev in client.stream_turn(

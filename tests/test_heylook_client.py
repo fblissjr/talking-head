@@ -235,3 +235,39 @@ def test_llm_client_protocol_conformance() -> None:
             await real.aclose()
 
     asyncio.run(_run())
+
+
+def test_build_messages_payload_thinking_budget_zero_uncap_vs_none_inherit() -> None:
+    # heylook v2.0.419+: budget_tokens=0 explicitly uncaps thinking (overrides model.heylook.toml)
+    uncapped = build_messages_payload(
+        model="Qwen4-35B-A3B-MLX-8bit-e4bit",
+        system_prompt="Be brief.",
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking_enabled=True,
+        thinking_budget_tokens=0,
+        max_tokens=160,
+    )
+    assert uncapped["thinking"] == {"type": "enabled", "budget_tokens": 0}
+    assert uncapped["max_tokens"] == 160  # no artificial budget headroom added for 0
+
+    # None omits budget_tokens so the model's own default (if any) applies
+    inherited = build_messages_payload(
+        model="Qwen4-35B-A3B-MLX-8bit-e4bit",
+        system_prompt="Be brief.",
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking_enabled=True,
+        thinking_budget_tokens=None,
+        max_tokens=160,
+    )
+    assert inherited["thinking"] == {"type": "enabled"}
+
+    # Disabled thinking never includes budget_tokens
+    disabled = build_messages_payload(
+        model="Qwen4-35B-A3B-MLX-8bit-e4bit",
+        system_prompt="Be brief.",
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking_enabled=False,
+        thinking_budget_tokens=0,
+        max_tokens=160,
+    )
+    assert disabled["thinking"] == {"type": "disabled"}

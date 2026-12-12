@@ -204,6 +204,7 @@ def create_orchestrator_app(
                 device=config.vision.embedding_device,
                 prompt_name=config.vision.embedding_prompt_name,
                 dimensions=config.vision.embedding_dimensions,
+                vision_tokens=config.vision.embedding_vision_tokens,
                 min_free_vram_mb=config.vision.classifier_min_free_vram_mb,
                 enable_audio_tower=config.vision.embedding_enable_audio_tower,
             )

@@ -255,7 +255,11 @@ class HeylookModelInfo:
 
     @property
     def embedding_compute(self) -> str:
-        return str(_fact_value((self.embedding_engine or {}).get("compute")) or "").strip().lower()
+        eng = self.embedding_engine or {}
+        raw = eng.get("compute")
+        if raw is None:
+            raw = eng.get("compute_placement")
+        return str(_fact_value(raw) or "").strip().lower()
 
     @property
     def is_ane_embedding(self) -> bool:
@@ -847,7 +851,7 @@ def build_messages_payload(
     system_prompt: str,
     messages: list[dict[str, Any]],
     thinking_enabled: bool,
-    thinking_budget_tokens: int,
+    thinking_budget_tokens: int | None,
     max_tokens: int | None = None,
     temperature: float | None = None,
     top_p: float | None = None,
@@ -1009,6 +1013,7 @@ def build_messages_payload(
         and include_thinking
         and thinking_enabled
         and include_thinking_budget
+        and thinking_budget_tokens is not None
         and thinking_budget_tokens > 0
         and effective_max_tokens < thinking_budget_tokens + 96
     ):
@@ -1038,8 +1043,15 @@ def build_messages_payload(
         body["layer_contrast"] = layer_contrast
     if include_thinking:
         thinking: dict[str, Any] = {"type": "enabled" if thinking_enabled else "disabled"}
-        if thinking_enabled and include_thinking_budget and thinking_budget_tokens > 0:
-            thinking["budget_tokens"] = thinking_budget_tokens
+        # heylook v2.0.419+: budget_tokens=0 explicitly uncaps thinking (overriding any
+        # model.heylook.toml default), while omitting budget_tokens (None) inherits it.
+        if (
+            thinking_enabled
+            and include_thinking_budget
+            and thinking_budget_tokens is not None
+            and thinking_budget_tokens >= 0
+        ):
+            thinking["budget_tokens"] = int(thinking_budget_tokens)
         body["thinking"] = thinking
     if reasoning_effort and (thinking_enabled or not include_thinking):
         body["reasoning_effort"] = reasoning_effort

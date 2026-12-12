@@ -2,7 +2,7 @@
  "what": "Which detector finds the face a Workshop portrait is cropped around. CPU only, other jobs running on the machine, so times are rough.",
  "cases": "Three stored portraits (one person, one cartoon turtle, one costume puppet), each as stored, shrunk into a 1920x1080 frame at two sizes, tilted and dimmed; two face-free crops. Face boxes marked by eye.",
  "verdict_rule": "ok: top box centre inside the marked face and area within 0.35x-2.5x of it; for face-free crops, no box.",
- "not_covered": "Only three subjects, and the input-size and whole-picture rules were chosen after seeing these cases.",
+ "not_covered": "Only three subjects, and the input-size and whole-picture rules were chosen after seeing these cases. SAM 3.1 was not run; the sam3 row is SAM 3 loaded through transformers.",
  "detectors": {
   "yunet": {
    "model": "OpenCV YuNet 2026may (the previous detector)",

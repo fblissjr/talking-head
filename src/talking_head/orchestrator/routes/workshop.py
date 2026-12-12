@@ -87,6 +87,7 @@ def register(app: FastAPI, s: AppServices) -> None:
     _request_profile = s.access._request_profile
     _align_portrait_for_vlm = s.characters._align_portrait_for_vlm
     voice_catalog = s.voice_catalog
+    active_sessions = s.active_sessions
 
     @app.post("/api/ingest/media")
     async def ingest_media(
@@ -137,12 +138,17 @@ def register(app: FastAPI, s: AppServices) -> None:
                 and config.vision.classifier_backend != "pixel_diff"
             )
 
+            # A reply being produced has first claim on the CPU, so YuNet answers for the
+            # detector then. An open session alone does not count: the page always has one.
+            turn_running = any(sess["manager"].is_busy for sess in active_sessions.values())
+
             def _extract_sync() -> tuple[list[dict[str, Any]], bytes]:
+                finder = None if turn_running else face_finder(config.vision.portrait_detector_path)
                 cands = extract_portrait_candidates(
                     tmp_path,
                     framing=clean_framing,
                     max_candidates=8 if use_semantic_ingest else 4,
-                    face_finder=face_finder(config.vision.portrait_detector_path),
+                    face_finder=finder,
                 )
                 pcm_audio = extract_audio_pcm16(tmp_path, target_sr=target_sr)
                 return cands, pcm_audio

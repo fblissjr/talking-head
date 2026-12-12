@@ -8,9 +8,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 
 from talking_head import ingest, portrait_detector
 from talking_head.config import AppConfig
+from talking_head.orchestrator.app import create_orchestrator_app
+from talking_head.orchestrator.routes import workshop as workshop_routes
+from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.portrait_detector import face_finder, find_model_dir, pick_face
 
 
@@ -90,3 +94,20 @@ def test_yunet_is_used_when_the_detector_sees_nothing_or_fails(
     monkeypatch.setattr(ingest, "detect_primary_face", lambda bgr: (10, 10, 50, 50))
     [cand] = ingest.extract_portrait_candidates(_photo(tmp_path), face_finder=finder)
     assert cand["crop_meta"]["face_box"] == [10, 10, 50, 50]
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_an_upload_during_a_reply_leaves_the_cpu_to_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: bool
+) -> None:
+    asked: list[str] = []
+    monkeypatch.setattr(workshop_routes, "face_finder", lambda path: asked.append(path))
+    monkeypatch.setattr(TurnManager, "is_busy", property(lambda self: busy))
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(), in_process_renderer=True, data_dir=tmp_path / "data"
+    )
+    with TestClient(app) as client, client.websocket_connect("/ws/session") as ws:
+        ws.receive_json()  # the session is registered once it has spoken
+        res = client.post("/api/ingest/media?filename=photo.png", content=_photo(tmp_path).read_bytes())
+    assert res.status_code == 200
+    assert len(asked) == (0 if busy else 1)

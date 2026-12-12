@@ -10,10 +10,19 @@ import numpy as np
 import pytest
 
 from talking_head.clients.embeddings import AudioWindowEmbedding, l2_normalize_rows
+from talking_head.config import OrchestratorConfig, VisionConfig
 from talking_head.ingest import (
     pick_clean_voice_clip_semantic,
     rerank_portrait_candidates,
 )
+
+
+def test_phase1_and_audio_tower_flags_default_off() -> None:
+    vcfg = VisionConfig()
+    ocfg = OrchestratorConfig()
+    assert vcfg.embedding_enable_audio_tower is False
+    assert vcfg.workshop_semantic_ingest is False
+    assert ocfg.memory_dedup_enabled is False
 
 
 class _DeterministicPortraitEmbedder:

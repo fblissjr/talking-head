@@ -3117,7 +3117,8 @@ def create_orchestrator_app(
 
             target_sr = int(config.tts.sample_rate or 24000)
             use_semantic_ingest = (
-                shared_vision_embedder is not None
+                bool(config.vision.workshop_semantic_ingest)
+                and shared_vision_embedder is not None
                 and config.vision.classifier_backend != "pixel_diff"
             )
 

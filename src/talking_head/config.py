@@ -205,12 +205,16 @@ class VisionConfig(BaseModel):
     # Cross-modal text probe prefix from config_sentence_transformers.json ("Retrieval-query" or "Classification").
     embedding_prompt_name: str = "Retrieval-query"
     embedding_dimensions: int = Field(default=768, ge=128, le=768)
-    # Load the gemma4_audio tower on local CUDA EmbeddingGemma 2 (enables local audio embeddings
-    # for Workshop voice-clip scoring and live paralinguistic probes).
-    embedding_enable_audio_tower: bool = True
+    # Load the gemma4_audio tower on local CUDA EmbeddingGemma 2 (off by default to keep 4090
+    # VRAM lean alongside FlashHead until Phase 2A live audio probes need it; FailoverEmbedder
+    # still routes audio calls to heylook CoreAI ANE when available).
+    embedding_enable_audio_tower: bool = False
     # Preferred per-image soft-token budget sent to heylook ANE when advertised in
     # engine.embedding.vision_tokens (pinning 280 keeps CUDA BF16 <-> ANE FP16 parity at ~0.996+).
     embedding_vision_tokens: int = Field(default=280, ge=70, le=1120)
+    # Semantic Workshop media ingest scoring (portrait anchor/reflex-pose rerank + audio_windows
+    # clean-speech clip selection). Ships off until calibrated on real uploads.
+    workshop_semantic_ingest: bool = False
     # Browser low-res classifier poll cadence (ms) and edge cap when webcam vision is active.
     classifier_poll_ms: int = Field(default=400, ge=150, le=5000)
     classifier_max_edge: int = Field(default=384, ge=128, le=1024)

@@ -43,6 +43,11 @@ class OrchestratorConfig(BaseModel):
     vision_max_edge: int = 512
     # Run watermarked free-form Memory Dreaming when an idle session closes.
     auto_dream_on_close: bool = True
+    # Semantic memory deduplication & superseding (EmbeddingGemma 2 cosine similarity).
+    # Ships disabled until thresholds are calibrated against real saved character_memories.
+    memory_dedup_enabled: bool = False
+    memory_dedup_skip_threshold: float = Field(default=0.90, ge=0.5, le=0.995)
+    memory_dedup_supersede_threshold: float = Field(default=0.85, ge=0.5, le=0.99)
     # Soft ceiling on characters spoken per reply. Generation stops at the first sentence end
     # past it, so a character cannot monologue however its prompt is written. 0 disables.
     max_spoken_chars: int = 280
@@ -200,6 +205,12 @@ class VisionConfig(BaseModel):
     # Cross-modal text probe prefix from config_sentence_transformers.json ("Retrieval-query" or "Classification").
     embedding_prompt_name: str = "Retrieval-query"
     embedding_dimensions: int = Field(default=768, ge=128, le=768)
+    # Load the gemma4_audio tower on local CUDA EmbeddingGemma 2 (enables local audio embeddings
+    # for Workshop voice-clip scoring and live paralinguistic probes).
+    embedding_enable_audio_tower: bool = True
+    # Preferred per-image soft-token budget sent to heylook ANE when advertised in
+    # engine.embedding.vision_tokens (pinning 280 keeps CUDA BF16 <-> ANE FP16 parity at ~0.996+).
+    embedding_vision_tokens: int = Field(default=280, ge=70, le=1120)
     # Browser low-res classifier poll cadence (ms) and edge cap when webcam vision is active.
     classifier_poll_ms: int = Field(default=400, ge=150, le=5000)
     classifier_max_edge: int = Field(default=384, ge=128, le=1024)

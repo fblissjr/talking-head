@@ -1189,6 +1189,85 @@ class Repository:
             row = conn.execute("SELECT * FROM character_memories WHERE id = ?", (memory_id,)).fetchone()
         return dict(row) if row is not None else None
 
+    def supersede_memory(
+        self, old_memory_id: str, new_memory_id: str
+    ) -> dict[str, Any] | None:
+        """Mark an unpinned active memory superseded by `new_memory_id` (`active=0`)."""
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                """
+                UPDATE character_memories
+                SET active = 0,
+                    superseded_by_id = ?,
+                    row_version = row_version + 1,
+                    updated_at = ?
+                WHERE id = ? AND active = 1 AND pinned = 0
+                RETURNING *
+                """,
+                (new_memory_id, now, old_memory_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def upsert_memory_embedding(
+        self,
+        memory_id: str,
+        *,
+        model_id: str,
+        runtime: str,
+        dimensions: int,
+        fact_text: str,
+        vector_blob: bytes,
+    ) -> None:
+        """Store an L2-normalized float32 vector for `memory_id` in `(model_id, runtime, dimensions)`."""
+        fact_sha = hashlib.sha256(fact_text.strip().encode("utf-8")).hexdigest()
+        now = utc_now_iso()
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO memory_embeddings(
+                    memory_id, model_id, runtime, dimensions, fact_sha256, vector_blob, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(memory_id, model_id, runtime, dimensions) DO UPDATE SET
+                    fact_sha256 = excluded.fact_sha256,
+                    vector_blob = excluded.vector_blob,
+                    created_at = excluded.created_at
+                """,
+                (memory_id, model_id, runtime, int(dimensions), fact_sha, vector_blob, now),
+            )
+
+    def list_memory_embeddings(
+        self,
+        character_id: str,
+        *,
+        profile_id: str = "family",
+        model_id: str,
+        runtime: str,
+        dimensions: int,
+        active_only: bool = True,
+    ) -> dict[str, tuple[str, bytes]]:
+        """Return `{memory_id: (fact_sha256, vector_blob)}` for a character's memories in one space."""
+        char = self.get_character(character_id)
+        if char is None:
+            return {}
+        where_active = "AND m.active = 1" if active_only else ""
+        with self._db.read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT e.memory_id, e.fact_sha256, e.vector_blob
+                FROM memory_embeddings e
+                JOIN character_memories m ON m.id = e.memory_id
+                WHERE m.character_id = ?
+                  AND m.profile_id = ?
+                  {where_active}
+                  AND e.model_id = ?
+                  AND e.runtime = ?
+                  AND e.dimensions = ?
+                """,
+                (char["id"], profile_id, model_id, runtime, int(dimensions)),
+            ).fetchall()
+        return {str(r["memory_id"]): (str(r["fact_sha256"]), bytes(r["vector_blob"])) for r in rows}
+
     def is_voice_owned_by_other_character(
         self, voice_id: str, *, exclude_character_id: str
     ) -> bool:

@@ -71,6 +71,8 @@ from talking_head.ingest import (
     extract_portrait_candidates,
     parse_cocreator_tags,
     pick_clean_voice_clip,
+    pick_clean_voice_clip_semantic,
+    rerank_portrait_candidates,
 )
 from talking_head.logging_setup import configure_logging, normalize_log_level, uvicorn_log_level
 from talking_head.orchestrator.app_presets import (
@@ -623,12 +625,14 @@ def create_orchestrator_app(
                 prompt_name=config.vision.embedding_prompt_name,
                 dimensions=config.vision.embedding_dimensions,
                 min_free_vram_mb=config.vision.classifier_min_free_vram_mb,
+                enable_audio_tower=config.vision.embedding_enable_audio_tower,
             )
             if isinstance(llm, HeylookMessagesClient):
                 ane_emb = HeylookAneEmbeddingAdapter(
                     llm,
                     prompt_name=config.vision.embedding_prompt_name,
                     dimensions=config.vision.embedding_dimensions,
+                    preferred_vision_tokens=config.vision.embedding_vision_tokens,
                 )
                 shared_vision_embedder = FailoverVisionEmbedder(local_emb, ane_emb)
             else:
@@ -640,6 +644,7 @@ def create_orchestrator_app(
                 llm,
                 prompt_name=config.vision.embedding_prompt_name,
                 dimensions=config.vision.embedding_dimensions,
+                preferred_vision_tokens=config.vision.embedding_vision_tokens,
             )
     app_presets = AppPresetRegistry(repo=repo)
 
@@ -666,6 +671,10 @@ def create_orchestrator_app(
         prompt_getter=lambda: app_presets.get_prompt_and_params("memory_dream"),
         before_dream_sync=_ensure_system_presets_synced,
         default_thinking_budget=int(config.heylook.thinking_budget_tokens or 0),
+        embedder=shared_vision_embedder,
+        semantic_dedup_enabled=config.orchestrator.memory_dedup_enabled,
+        dedup_skip_threshold=config.orchestrator.memory_dedup_skip_threshold,
+        dedup_supersede_threshold=config.orchestrator.memory_dedup_supersede_threshold,
     )
 
     broadcast_failed = ThrottledWarning(logger, "Broadcast to a live session failed")
@@ -3107,14 +3116,33 @@ def create_orchestrator_app(
             params_hash = hashlib.sha256(f"{clean_framing}:{transcribe}".encode("utf-8")).hexdigest()[:16]
 
             target_sr = int(config.tts.sample_rate or 24000)
+            use_semantic_ingest = (
+                shared_vision_embedder is not None
+                and config.vision.classifier_backend != "pixel_diff"
+            )
 
-            def _extract_sync() -> tuple[list[dict[str, Any]], bytes, dict[str, float]]:
-                cands = extract_portrait_candidates(tmp_path, framing=clean_framing, max_candidates=4)
+            def _extract_sync() -> tuple[list[dict[str, Any]], bytes]:
+                cands = extract_portrait_candidates(
+                    tmp_path,
+                    framing=clean_framing,
+                    max_candidates=8 if use_semantic_ingest else 4,
+                )
                 pcm_audio = extract_audio_pcm16(tmp_path, target_sr=target_sr)
-                clip_pcm, clip_meta = pick_clean_voice_clip(pcm_audio, sample_rate=target_sr)
-                return cands, clip_pcm, clip_meta
+                return cands, pcm_audio
 
-            cands, clip_pcm, clip_meta = await asyncio.to_thread(_extract_sync)
+            cands, pcm_audio = await asyncio.to_thread(_extract_sync)
+            if use_semantic_ingest:
+                if cands:
+                    cands = await rerank_portrait_candidates(
+                        cands, shared_vision_embedder, max_keep=4
+                    )
+                clip_pcm, clip_meta = await pick_clean_voice_clip_semantic(
+                    pcm_audio, shared_vision_embedder, sample_rate=target_sr
+                )
+            else:
+                clip_pcm, clip_meta = await asyncio.to_thread(
+                    pick_clean_voice_clip, pcm_audio, sample_rate=target_sr
+                )
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             job_id = repo.record_ingest_job(
                 source_blob_sha256=source_sha,
@@ -3151,6 +3179,11 @@ def create_orchestrator_app(
                     "full_frame_url": f"/api/blobs/{full_sha}",
                     "crop_meta": cand["crop_meta"],
                 }
+                if "anchor_score" in cand:
+                    row["anchor_score"] = cand["anchor_score"]
+                if "suggested_pose" in cand:
+                    row["suggested_pose"] = cand["suggested_pose"]
+                    row["pose_score"] = cand.get("pose_score")
                 portrait_rows.append(row)
                 repo.add_ingest_artifact(
                     job_id, f"portrait_{cand['index']}", blob_sha256=cropped_sha, payload=row

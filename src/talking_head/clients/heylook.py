@@ -286,6 +286,27 @@ class HeylookModelInfo:
         return []
 
     @property
+    def embedding_vision_tokens(self) -> list[int]:
+        raw = (self.embedding_engine or {}).get("vision_tokens")
+        if isinstance(raw, list):
+            out: list[int] = []
+            for x in raw:
+                if isinstance(x, int) and not isinstance(x, bool) and x > 0:
+                    out.append(int(x))
+            return out
+        return []
+
+    @property
+    def embedding_audio_windows(self) -> dict[str, Any] | None:
+        raw = (self.embedding_engine or {}).get("audio_windows")
+        return dict(raw) if isinstance(raw, dict) else None
+
+    @property
+    def embedding_video_windows(self) -> dict[str, Any] | None:
+        raw = (self.embedding_engine or {}).get("video_windows")
+        return dict(raw) if isinstance(raw, dict) else None
+
+    @property
     def supports_thinking(self) -> bool:
         return not self.capabilities or "thinking" in self.capabilities
 
@@ -1487,24 +1508,62 @@ class HeylookMessagesClient:
         model: str,
         inputs: list[dict[str, Any]],
         dimensions: int | None = None,
+        vision_tokens: int | None = None,
         request_id: str | None = None,
         timeout_seconds: float = 15.0,
+        max_attempts: int = 2,
     ) -> dict[str, Any]:
-        """Call POST /v1/embeddings (strict body: model, input, optional dimensions)."""
+        """Call POST /v1/embeddings (strict body: model, input, optional dimensions/vision_tokens).
+
+        Retries transient HTTP 503 (e.g. model_overloaded or Metal/ANE OOM recovery with
+        Retry-After) while failing fast on 503 auth_misconfigured.
+        """
         body: dict[str, Any] = {"model": model, "input": inputs}
         if dimensions is not None:
             body["dimensions"] = int(dimensions)
-        req_id = request_id or f"th-emb-{uuid.uuid4().hex[:10]}"
-        resp = await self._client.post(
-            "/v1/embeddings",
-            json=body,
-            headers={"X-Request-ID": req_id},
-            timeout=float(timeout_seconds),
-        )
-        if resp.status_code >= 400:
-            raise self._format_http_error("/v1/embeddings", resp.status_code, resp.text)
-        data = resp.json()
-        return data if isinstance(data, dict) else {"data": []}
+        if (
+            vision_tokens is not None
+            and not isinstance(vision_tokens, bool)
+            and int(vision_tokens) > 0
+        ):
+            body["vision_tokens"] = int(vision_tokens)
+        attempts = max(1, int(max_attempts))
+        for attempt in range(attempts):
+            req_id = (
+                request_id
+                if (request_id and attempt == 0)
+                else f"th-emb-{uuid.uuid4().hex[:10]}"
+            )
+            resp = await self._client.post(
+                "/v1/embeddings",
+                json=body,
+                headers={"X-Request-ID": req_id},
+                timeout=float(timeout_seconds),
+            )
+            if resp.status_code == 503 and attempt + 1 < attempts:
+                err = self._format_http_error("/v1/embeddings", resp.status_code, resp.text)
+                if "auth_misconfigured" in str(err):
+                    raise err
+                retry_hdr = resp.headers.get("retry-after")
+                try:
+                    delay_s = float(retry_hdr) if retry_hdr else 1.5
+                except ValueError:
+                    delay_s = 1.5
+                delay_s = max(0.25, min(5.0, delay_s))
+                logger.warning(
+                    "heylook /v1/embeddings 503 req=%s attempt=%d/%d retrying_in=%.2fs",
+                    req_id,
+                    attempt + 1,
+                    attempts,
+                    delay_s,
+                )
+                await asyncio.sleep(delay_s)
+                continue
+            if resp.status_code >= 400:
+                raise self._format_http_error("/v1/embeddings", resp.status_code, resp.text)
+            data = resp.json()
+            return data if isinstance(data, dict) else {"data": []}
+        return {"data": []}
 
     async def warm_cache(
         self,

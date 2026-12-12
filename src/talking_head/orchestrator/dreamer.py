@@ -9,10 +9,14 @@ whenever any live voice/text turn is active).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 from typing import Any, Awaitable, Callable
 
+import numpy as np
+
+from talking_head.clients.embeddings import EmbeddingSpace, l2_normalize_rows
 from talking_head.clients.heylook import LLMClient
 from talking_head.db.repository import NotFoundError, Repository
 from talking_head.orchestrator.app_presets import translate_preset_params_for_stream_turn
@@ -106,6 +110,10 @@ class MemoryDreamer:
         before_dream_sync: Callable[[], Awaitable[None]] | None = None,
         default_thinking_budget: int = 0,
         max_unparseable_retries: int = MAX_UNPARSEABLE_DREAM_RETRIES,
+        embedder: Any | None = None,
+        semantic_dedup_enabled: bool = False,
+        dedup_skip_threshold: float = 0.90,
+        dedup_supersede_threshold: float = 0.85,
     ) -> None:
         self._repo = repo
         self._llm = llm
@@ -115,9 +123,92 @@ class MemoryDreamer:
         self._before_dream_sync = before_dream_sync
         self._default_thinking_budget = int(default_thinking_budget or 0)
         self._max_unparseable_retries = max(1, int(max_unparseable_retries or 1))
+        self._embedder = embedder
+        self._semantic_dedup_enabled = bool(semantic_dedup_enabled)
+        self._dedup_skip_threshold = float(dedup_skip_threshold)
+        self._dedup_supersede_threshold = min(
+            float(dedup_supersede_threshold), float(dedup_skip_threshold)
+        )
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_req_ids: set[str] = set()
         self._aborted_req_ids: set[str] = set()
+
+    async def _embed_facts(self, texts: list[str]) -> tuple[EmbeddingSpace, np.ndarray]:
+        """Embed short memory facts in one batch using the `similarity` task prompt."""
+        assert self._embedder is not None
+        try:
+            mat = await self._embedder.embed_texts(texts, task="similarity")
+        except TypeError:
+            mat = await self._embedder.embed_texts(texts)
+        mat = l2_normalize_rows(np.asarray(mat, dtype=np.float32))
+        actual_dim = int(mat.shape[-1]) if mat.ndim == 2 and mat.shape[-1] else 768
+        space_fn = getattr(self._embedder, "space_key", None)
+        if space_fn is not None:
+            raw_space = space_fn()
+            space = EmbeddingSpace(
+                model_id=raw_space.model_id,
+                runtime=raw_space.runtime,
+                dimensions=actual_dim,
+            )
+        else:
+            space = EmbeddingSpace(
+                model_id="embeddinggemma-2",
+                runtime=str(getattr(self._embedder, "backend_name", "unknown")),
+                dimensions=actual_dim,
+            )
+        return space, mat
+
+    async def _prepare_semantic_dedup(
+        self,
+        char_id: str,
+        profile_id: str,
+        existing: list[dict[str, Any]],
+        candidates: list[tuple[str, str]],
+    ) -> tuple[EmbeddingSpace, list[tuple[dict[str, Any], np.ndarray]], np.ndarray] | None:
+        """Load/backfill active memory vectors and embed candidate facts; None on fallback."""
+        if not self._semantic_dedup_enabled or self._embedder is None or not candidates:
+            return None
+        try:
+            space, cand_mat = await self._embed_facts([fact for _, fact in candidates])
+            cached = self._repo.list_memory_embeddings(
+                char_id,
+                profile_id=profile_id,
+                model_id=space.model_id,
+                runtime=space.runtime,
+                dimensions=space.dimensions,
+                active_only=True,
+            )
+            existing_vecs: list[tuple[dict[str, Any], np.ndarray]] = []
+            missing: list[dict[str, Any]] = []
+            for mem in existing:
+                fact = str(mem["fact_text"]).strip()
+                sha = hashlib.sha256(fact.encode("utf-8")).hexdigest()
+                hit = cached.get(str(mem["id"]))
+                if hit is not None and hit[0] == sha and len(hit[1]) == space.dimensions * 4:
+                    vec = l2_normalize_rows(np.frombuffer(hit[1], dtype="<f4").copy())
+                    existing_vecs.append((mem, vec))
+                else:
+                    missing.append(mem)
+            if missing:
+                backfill_space, backfill_mat = await self._embed_facts(
+                    [str(m["fact_text"]).strip() for m in missing]
+                )
+                if backfill_space == space:
+                    for mem, vec in zip(missing, backfill_mat):
+                        vec32 = np.asarray(vec, dtype="<f4")
+                        self._repo.upsert_memory_embedding(
+                            str(mem["id"]),
+                            model_id=space.model_id,
+                            runtime=space.runtime,
+                            dimensions=space.dimensions,
+                            fact_text=str(mem["fact_text"]),
+                            vector_blob=vec32.tobytes(),
+                        )
+                        existing_vecs.append((mem, vec32))
+            return space, existing_vecs, cand_mat
+        except Exception as exc:
+            logger.warning("Semantic memory dedup skipped; falling back to exact match: %s", exc)
+            return None
 
     async def abort_active(self) -> list[str]:
         """Cancel any in-flight background dream requests so live turns never hit B=1 503."""
@@ -382,13 +473,45 @@ class MemoryDreamer:
 
             last_turn = turns[-1]
             added: list[dict[str, Any]] = []
+            superseded: list[str] = []
             skipped_dups = 0
+            exact_candidates: list[tuple[str, str]] = []
             for category, fact_text in parsed:
                 norm = _normalize_fact(fact_text)
                 if not norm or norm in existing_norms:
                     skipped_dups += 1
                     continue
                 existing_norms.add(norm)
+                exact_candidates.append((category, fact_text))
+
+            sem_state = await self._prepare_semantic_dedup(
+                char["id"], profile_id, existing, exact_candidates
+            )
+
+            for idx, (category, fact_text) in enumerate(exact_candidates):
+                supersede_target: dict[str, Any] | None = None
+                cand_vec: np.ndarray | None = None
+                if sem_state is not None:
+                    space, existing_vecs, cand_mat = sem_state
+                    cand_vec = np.asarray(cand_mat[idx], dtype="<f4")
+                    best_sim = -1.0
+                    best_mem: dict[str, Any] | None = None
+                    for mem_row, vec in existing_vecs:
+                        sim = float(np.dot(cand_vec, vec))
+                        if sim > best_sim:
+                            best_sim = sim
+                            best_mem = mem_row
+                    if best_mem is not None and best_sim >= self._dedup_skip_threshold:
+                        skipped_dups += 1
+                        continue
+                    if (
+                        best_mem is not None
+                        and best_sim >= self._dedup_supersede_threshold
+                        and str(best_mem.get("category") or "fact") == category
+                        and not bool(best_mem.get("pinned"))
+                    ):
+                        supersede_target = best_mem
+
                 mem = self._repo.add_memory(
                     char["id"],
                     fact_text=fact_text,
@@ -399,6 +522,25 @@ class MemoryDreamer:
                 )
                 added.append(mem)
 
+                if sem_state is not None and cand_vec is not None:
+                    space, existing_vecs, _ = sem_state
+                    if supersede_target is not None:
+                        old_id = str(supersede_target["id"])
+                        if self._repo.supersede_memory(old_id, str(mem["id"])) is not None:
+                            superseded.append(old_id)
+                            existing_vecs[:] = [
+                                (m, v) for (m, v) in existing_vecs if str(m["id"]) != old_id
+                            ]
+                    self._repo.upsert_memory_embedding(
+                        str(mem["id"]),
+                        model_id=space.model_id,
+                        runtime=space.runtime,
+                        dimensions=space.dimensions,
+                        fact_text=fact_text,
+                        vector_blob=cand_vec.tobytes(),
+                    )
+                    existing_vecs.append((mem, cand_vec))
+
             finished = self._repo.finish_dream_job(
                 job["id"],
                 status="succeeded",
@@ -407,6 +549,7 @@ class MemoryDreamer:
             return {
                 "job": finished,
                 "added": added,
+                "superseded": superseded,
                 "skipped_duplicates": skipped_dups,
                 "turns_scanned": len(turns),
             }

@@ -218,9 +218,6 @@ class VisionConfig(BaseModel):
     #   "pixel_diff": CPU-only 32x32 luminance frame-diff (SmartVisionObserver legacy fallback)
     classifier_backend: Literal["local_cuda", "heylook_ane", "pixel_diff"] = "local_cuda"
     embedding_model_path: str = "models/google_embeddinggemma-2"
-    # Wespeaker ResNet34-LM folder used to keep a second voice out of a Workshop voice clip (CPU,
-    # loaded on first use). Empty, or a folder that is not there, means no second-voice check.
-    voice_speaker_model_path: str = "models/Wespeaker_wespeaker-voxceleb-resnet34-LM"
     embedding_device: str = "cuda"
     # Cross-modal text probe prefix from config_sentence_transformers.json ("Retrieval-query" or "Classification").
     embedding_prompt_name: str = "Retrieval-query"
@@ -361,7 +358,6 @@ class AppConfig(BaseModel):
         copy.tts.backend = "mock"
         copy.renderer.backend = "mock"
         copy.vision.classifier_backend = "pixel_diff"
-        copy.vision.voice_speaker_model_path = ""
         copy.vision.speculative_warm_on_stt = False
         copy.orchestrator.sync_system_presets = False
         copy._explicit_fields = {k: set(v) for k, v in self._explicit_fields.items()}

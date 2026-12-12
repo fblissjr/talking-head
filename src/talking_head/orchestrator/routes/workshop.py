@@ -86,7 +86,6 @@ def register(app: FastAPI, s: AppServices) -> None:
     _request_profile = s.access._request_profile
     _align_portrait_for_vlm = s.characters._align_portrait_for_vlm
     voice_catalog = s.voice_catalog
-    active_sessions = s.active_sessions
 
     @app.post("/api/ingest/media")
     async def ingest_media(
@@ -137,10 +136,6 @@ def register(app: FastAPI, s: AppServices) -> None:
                 and config.vision.classifier_backend != "pixel_diff"
             )
 
-            # A reply being produced has first claim on the CPU, so the second-voice check
-            # waits for a quiet moment. An open session alone does not count: the page always has one.
-            turn_running = any(sess["manager"].is_busy for sess in active_sessions.values())
-
             def _extract_sync() -> tuple[list[dict[str, Any]], bytes]:
                 cands = extract_portrait_candidates(
                     tmp_path,
@@ -163,16 +158,12 @@ def register(app: FastAPI, s: AppServices) -> None:
                     silero_path=config.vad.silero_onnx_path,
                 )
             else:
-                # The second-voice check leaves the CPU to a reply.
                 clip_pcm, clip_meta = await asyncio.to_thread(
                     pick_clean_voice_clip,
                     pcm_audio,
                     sample_rate=target_sr,
                     silero_path=config.vad.silero_onnx_path,
-                    speaker_model_path=None if turn_running else config.vision.voice_speaker_model_path,
                 )
-                if turn_running and config.vision.voice_speaker_model_path:
-                    clip_meta["voice_check"] = "skipped_busy"
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             job_id = repo.record_ingest_job(
                 source_blob_sha256=source_sha,

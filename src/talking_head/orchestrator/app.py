@@ -618,6 +618,9 @@ def create_orchestrator_app(
     shared_vad: dict[str, Any] = {"silero_session": None, "smart_turn": None}
     # Read once at startup: a bad catalog file stops the server here, not mid-call.
     probe_catalog = load_probe_catalog(config.vision.probe_catalog or None)
+    # Pin the code version now: worked out on first use, a commit made after startup would be
+    # reported as the running code.
+    code_version()
     shared_vision_embedder: VisionEmbedder | None = vision_embedder
     if shared_vision_embedder is None:
         if config.vision.classifier_backend == "local_cuda":

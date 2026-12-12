@@ -397,7 +397,10 @@ class TurnManager:
         self._idle_clip_decode_task: asyncio.Task[None] | None = None
         self._idle_clip_gen: int = 0
         self._last_spoken_frame_s: float = 0.0
+        self._last_spoken_turn_id: str | None = None
         self._ws_playback_end_s: float = 0.0
+        self._aborted_turn_ids: OrderedDict[str, None] = OrderedDict()
+        self._persona_dump_cache: dict[str, Any] = self.persona.model_dump()
         self._abort_reason: str | None = None
         self._abort_heard: list[str] = []
         self._tts_failed_key: tuple[str | None, str] | None = None
@@ -474,6 +477,18 @@ class TurnManager:
     def record_client_timing(self, turn_id: str, field: str, after_turn_start_ms: float) -> None:
         """Record a browser-measured time, given as milliseconds after the browser received
         `turn_start`. One-way LAN delay between the two clocks is not included."""
+        # B11: On WS-PTS, the browser's `playback_end_ms` marks the true end of speaker audio
+        # so the echo-tail gate uses real playback end instead of a drifting server estimate.
+        if (
+            field == "client_playback_end_ms"
+            and self._media_bridge is None
+            and turn_id
+            and turn_id == self._last_spoken_turn_id
+            and (turn_id != self._active_turn_id or not self.is_busy)
+        ):
+            now = time.monotonic()
+            self._ws_playback_end_s = now
+            self._last_spoken_frame_s = now
         clock = self._turn_clocks.get(turn_id)
         if clock is None or clock.turn_start_at is None:
             return
@@ -818,6 +833,7 @@ class TurnManager:
         if prompt_changed:
             self.cancel_system_prewarm()
         self.persona = persona.model_copy(deep=True)
+        self._persona_dump_cache = self.persona.model_dump()
         # A new or re-saved character gets a fresh chance at its own voice.
         self._tts_failed_key = None
         self._tts_failures.clear()
@@ -945,13 +961,25 @@ class TurnManager:
             self.vision_observer.reset()
         self.voice_observer.reset()
 
+    def _mark_turn_aborted(self, turn_id: str | None) -> None:
+        if not turn_id:
+            return
+        self._aborted_turn_ids[turn_id] = None
+        self._aborted_turn_ids.move_to_end(turn_id)
+        while len(self._aborted_turn_ids) > 32:
+            self._aborted_turn_ids.popitem(last=False)
+
     async def on_renderer_frame(self, frame: RenderedFrameEvent) -> None:
         """Forward rendered avatar frames (to WebRTC bridge or WS) and record telemetry."""
+        # P7: drop any stale non-idle frame arriving from the renderer after turn_aborted was sent.
+        if not frame.is_idle and frame.turn_id in self._aborted_turn_ids:
+            return
         if frame.is_idle:
             self._last_idle_frame = frame
         elif not frame.is_settle:
             now = time.monotonic()
             self._last_spoken_frame_s = now
+            self._last_spoken_turn_id = frame.turn_id
             dur_s = max(0.0, float(frame.duration_ms)) / 1000.0
             self._ws_playback_end_s = max(self._ws_playback_end_s, now) + dur_s
         if (
@@ -1033,9 +1061,38 @@ class TurnManager:
         if self._active_metrics is not None and task is not None and not task.done():
             self._active_metrics.aborted = True
 
-        # Signal server-side aborts concurrently before task cancellation tears down streams.
-        tts_aborted_ids: list[str] = []
+        # P7: Silence the caller and stop local rendering FIRST (before waiting on heylook
+        # HTTP DELETEs, task teardown, or SQLite persistence). `_mark_turn_aborted` drops any
+        # in-flight frames for `abort_target_id` so the browser queue cannot restart.
+        known_tts_ids = (
+            list(self._active_metrics.heylook_tts_req_ids)
+            if (self._active_metrics is not None and self._active_metrics.turn_id == abort_target_id)
+            else []
+        )
+        if abort_target_id:
+            self._mark_turn_aborted(abort_target_id)
+            async def _emit_aborted() -> None:
+                if notify:
+                    await self._emit(
+                        {
+                            "type": "turn_aborted",
+                            "turn_id": abort_target_id,
+                            "reason": reason,
+                            "heylook_stt_req_id": stt_req_id,
+                            "heylook_request_id": req_id,
+                            "tts_aborted_ids": known_tts_ids,
+                        }
+                    )
 
+            async def _abort_renderer() -> None:
+                try:
+                    await self._renderer.abort(abort_target_id)
+                except Exception as exc:
+                    logger.warning("Renderer abort failed turn=%s: %s", abort_target_id, exc)
+
+            await asyncio.gather(_emit_aborted(), _abort_renderer())
+
+        # Signal server-side aborts concurrently before task cancellation tears down streams.
         async def _abort_tts() -> list[str]:
             if not hasattr(self._tts, "abort_active"):
                 return []
@@ -1079,7 +1136,7 @@ class TurnManager:
                 except Exception as exc:
                     logger.debug("Audio probe abort_request failed turn=%s: %s", turn_id, exc)
 
-        tts_aborted_ids, _, _, _, _ = await asyncio.gather(
+        await asyncio.gather(
             _abort_tts(),
             _abort_stt(),
             _abort_llm(),
@@ -1101,19 +1158,6 @@ class TurnManager:
                 await task
             except asyncio.CancelledError:
                 pass
-        if abort_target_id:
-            await self._renderer.abort(abort_target_id)
-            if notify:
-                await self._emit(
-                    {
-                        "type": "turn_aborted",
-                        "turn_id": abort_target_id,
-                        "reason": reason,
-                        "heylook_stt_req_id": stt_req_id,
-                        "heylook_request_id": req_id,
-                        "tts_aborted_ids": tts_aborted_ids,
-                    }
-                )
 
         self._active_task = None
         self._active_turn_id = None
@@ -1445,7 +1489,7 @@ class TurnManager:
             {
                 "type": "turn_start",
                 "turn_id": turn_id,
-                "persona": self.persona.model_dump(),
+                "persona": dict(self._persona_dump_cache),
                 "trigger_kind": trigger_kind,
                 "thinking_enabled": self.thinking_enabled,
                 "vision_attached": metrics.vision_attached,
@@ -1813,11 +1857,25 @@ class TurnManager:
                 last_sample_rate = 24000
                 audio_ms = 0.0  # audio handed to the renderer so far, on this turn's timeline
                 clause_has_audio = False
+                last_clause_idx = 0
+                last_clause_text = ""
+                # P12: build one AudioDSPProcessor per turn (reused across clauses) instead of
+                # rebuilding and tearing down a PyAV filter graph on every single clause.
+                turn_dsp_cfg = AudioDSPConfig(
+                    speech_speed=self.persona.speech_speed,
+                    speech_pitch_semitones=self.persona.speech_pitch_semitones,
+                    voice_fx_preset=self.persona.voice_fx_preset,
+                )
+                turn_dsp_needed = not turn_dsp_cfg.is_identity()
+                turn_dsp: AudioDSPProcessor | None = None
+                turn_dsp_sr = 0
 
                 async def push_audio(
                     clause_idx: int, clause_text: str, pcm_out: bytes, sr: int
                 ) -> None:
                     nonlocal audio_chunk_seq, audio_ms, clause_has_audio
+                    if self._abort_reason is not None:
+                        return
                     if not clause_has_audio:
                         clause_has_audio = True
                         await self._announce_clause(turn_id, clause_idx, clause_text, audio_ms)
@@ -1847,16 +1905,12 @@ class TurnManager:
                     prosody: dict[str, float] | None = None,
                     attempt: int,
                 ) -> None:
-                    nonlocal last_sample_rate
+                    nonlocal last_sample_rate, turn_dsp, turn_dsp_sr, last_clause_idx, last_clause_text
                     suffix = f"-r{attempt}" if attempt else ""
                     tts_req_id = f"th-{turn_id}-tts-c{clause_idx}{suffix}"
                     metrics.heylook_tts_req_ids.append(tts_req_id)
-                    dsp_cfg = AudioDSPConfig(
-                        speech_speed=self.persona.speech_speed,
-                        speech_pitch_semitones=self.persona.speech_pitch_semitones,
-                        voice_fx_preset=self.persona.voice_fx_preset,
-                    )
-                    dsp: AudioDSPProcessor | None = None
+                    last_clause_idx = clause_idx
+                    last_clause_text = clause_text
                     tts_kwargs: dict[str, Any] = {
                         "voice": voice,
                         "model": model,
@@ -1897,15 +1951,19 @@ class TurnManager:
                                 if vc not in seen:
                                     seen.append(vc)
                                     metrics.notes["tts_voice_caches"] = seen
-                        if dsp is None and not dsp_cfg.is_identity():
-                            dsp = AudioDSPProcessor(audio.sample_rate, dsp_cfg)
-                        pcm_out = dsp.process(audio.pcm16) if dsp is not None else audio.pcm16
+                        if turn_dsp_needed:
+                            if turn_dsp is None or turn_dsp_sr != audio.sample_rate:
+                                if turn_dsp is not None:
+                                    prev_tail = turn_dsp.flush()
+                                    if prev_tail:
+                                        await push_audio(clause_idx, clause_text, prev_tail, turn_dsp_sr)
+                                turn_dsp = AudioDSPProcessor(audio.sample_rate, turn_dsp_cfg)
+                                turn_dsp_sr = audio.sample_rate
+                            pcm_out = turn_dsp.process(audio.pcm16)
+                        else:
+                            pcm_out = audio.pcm16
                         if pcm_out:
                             await push_audio(clause_idx, clause_text, pcm_out, audio.sample_rate)
-                    if dsp is not None:
-                        tail = dsp.flush()
-                        if tail:
-                            await push_audio(clause_idx, clause_text, tail, last_sample_rate)
 
                 while True:
                     item = await tts_queue.get()
@@ -2001,6 +2059,11 @@ class TurnManager:
                                 f"fallback voice {fb_voice!r} also failed: {exc2}"
                             ) from exc2
 
+                if turn_dsp is not None:
+                    tail = turn_dsp.flush()
+                    if tail:
+                        await push_audio(last_clause_idx, last_clause_text, tail, turn_dsp_sr or last_sample_rate)
+
                 # Always send explicit end-of-turn flush so buffered neural renderers
                 # drain their tail frames and resume idle animation.
                 if audio_chunk_seq > 0:
@@ -2086,6 +2149,8 @@ class TurnManager:
 
             async def _handle_stream_text(raw_delta: str, *, flush_parser: bool = False) -> bool:
                 nonlocal turn_mood, turn_mood_announced
+                if self._abort_reason is not None:
+                    return False
                 clean_delta = mood_parser.flush() if flush_parser else mood_parser.push(raw_delta)
                 if mood_parser.resolved and not turn_mood_announced:
                     turn_mood_announced = True
@@ -2648,6 +2713,8 @@ class TurnManager:
         and its offset. Over WebRTC the server owns it (the bridge's audio clock), so a clock
         task sends `caption_show` at the right moment instead.
         """
+        if self._abort_reason is not None:
+            return
         self._turn_cues.append((start_ms, text))
         if self._media_bridge is None:
             await self._emit(

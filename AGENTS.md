@@ -2,9 +2,19 @@
 
 last updated: 2026-12-12
 
-Open todos, then where things live. The engineering backlog (bugs, latency items, refactor
-steps, owner decisions) is in [`docs/FOUNDATION_PLAN.md`](docs/FOUNDATION_PLAN.md); this file
-does not repeat it.
+Open practical todos, then where things live. The engineering backlog (open structural/cleanup
+items, latency invariants, owner decisions) is in [`docs/FOUNDATION_PLAN.md`](docs/FOUNDATION_PLAN.md);
+this file does not repeat it.
+
+## Guardrails
+
+- **No new local side-models** in Workshop uploads or `scripts/setup_4090.sh all` without explicit
+  owner sign-off and a reproduced failure motivating them.
+- **No leaked paths or personal names** in tracked files, tests, bench JSONs, or commit messages
+  (keep paths repo-relative; never commit absolute home-directory paths, tilde shortcuts, or
+  personal full names).
+- **Keep `system_prompt` byte-identical across turns** while settings are unchanged; per-turn
+  visual and vocal cues belong on the user turn only.
 
 ## TODO
 
@@ -24,45 +34,47 @@ does not repeat it.
   `[vision] workshop_semantic_ingest`.
 - [ ] **Listen to the dumb voice** on a character whose style text carries an accent, and
   decide whether losing the accent is worth the stronger dumb voice.
-- [ ] **Owner decisions** listed at the end of `docs/FOUNDATION_PLAN.md` (unused routes).
+- [ ] **Verify phone video rotation on a real iPhone upload** (verified so far on synthetic
+  display-rotation metadata).
 
 ## Where things live
 
 **Docs**
 - [`docs/SYSTEM_MAP.md`](docs/SYSTEM_MAP.md): how the system works today; where each feature's code is.
-- [`docs/FOUNDATION_PLAN.md`](docs/FOUNDATION_PLAN.md): open issues and the order of work.
-- [`README.md`](README.md): setup and running.
-- Older design docs (`docs/ARCHITECTURE.md`, `docs/MASTER_ARCHITECTURE.md`,
-  `docs/NEXT_STEPS.md`, `docs/WEBRTC_DESIGN.md`, `docs/HEYLOOK_*.md`) are history and may not
-  match the code. Where they disagree, `SYSTEM_MAP.md` wins.
+- [`docs/FOUNDATION_PLAN.md`](docs/FOUNDATION_PLAN.md): open engineering items, invariants, and order of work.
+- [`README.md`](README.md): setup, running, configuration, and Caddy/Authelia SSO deployment.
 
 **Running and config**
-- `run.sh`: `start` (renderer and orchestrator), `tune` (probe heylook, write `talking-head.tuned.toml`).
-- `talking-head.toml`: the config. `src/talking_head/config.py`: every setting and its default.
-- `scripts/setup_4090.sh`: renderer setup; `MODEL_STORE` keeps model weights outside the repo.
-- `talking-head-check` (`src/talking_head/doctor.py`): checks the stack is reachable and healthy.
-- `talking-head-cleanup` (`src/talking_head/db/cleanup.py`): lists stored media nothing uses
-  (old upload videos, their audio, unchosen frames); `--delete` removes it.
+- `run.sh`: `start` (renderer and orchestrator), `tune` (probe heylook, write `talking-head.tuned.toml`), `check`.
+- `talking-head.toml`: local config (gitignored); `talking-head.tuned.toml`: empirical overlay (gitignored); `src/talking_head/config.py`: every setting and its default.
+- `scripts/setup_4090.sh`: renderer + YuNet setup; `MODEL_STORE` keeps model weights outside the repo.
+- `talking-head-check` (`src/talking_head/doctor.py`): verifies live stack health and tune sync.
+- `talking-head-cleanup` (`src/talking_head/db/cleanup.py`): lists/prunes unreferenced stored media (`--delete`).
 
 **Measuring**
 - `talking-head-bench` (`src/talking_head/bench.py`): plays recorded utterances through a live
   call; results in `bench/results/`. Compare runs only on the same heylook version.
-- `talking-head-tune` (`src/talking_head/tuner.py`): measures heylook and writes the tuned overlay.
+- `talking-head-tune` (`src/talking_head/tuner.py`): measures heylook/GPU and writes `talking-head.tuned.toml`.
 - `scripts/export_turn_telemetry.py`: per-turn timing out of the database.
 
 **Code** (under `src/talking_head/` unless noted)
-- `orchestrator/app.py`: builds the app; one live call is `ws_session`.
-- `orchestrator/routes/`: HTTP routes, one module per area.
-- `orchestrator/services/`: the shared objects and the helpers routes and calls both use.
-- `orchestrator/turn_manager.py`: one turn, from speech to reply audio.
-- `orchestrator/call_settings.py`: how saved, session and live settings combine.
-- `orchestrator/vad.py`: speech detection, end of turn, barge-in.
-- `orchestrator/decisions_vision.py` and `orchestrator/probes/default.json`: camera probes and cues.
-- `orchestrator/dreamer.py`: memory extraction after a call.
-- `prompts.py`: system prompt assembly.
-- `ingest.py`: Workshop uploads: the portrait crop (YuNet) and the voice clip.
-- `clients/heylook.py`, `clients/stt.py`, `clients/tts.py`, `clients/embeddings.py`: the heylook API and the embedders.
-- `renderer/server.py`, `renderer/flashhead_backend.py`: the face renderer.
-- `transport/webrtc.py`: WebRTC media.
-- `db/repository.py`, `db/migrations/`: the database.
-- `web/js/main.js` (message routing), `web/js/call.js`, `web/js/xray.js`, `web/js/workshop.js`: the browser client.
+- `orchestrator/app.py`: builds the app, lifespan, middleware, and `ws_session` entry.
+- `orchestrator/call_session.py`: one live WebSocket call (`CallSession`), media/VAD/vision/banter/config handlers.
+- `orchestrator/call_registry.py`: typed registry of active live calls (`CallRegistry`, exposed at `app.state.calls`).
+- `orchestrator/conversation.py`: ephemeral RAM vs SQLite conversation boundary and end-of-call dreaming (`Conversation`).
+- `orchestrator/routes/`: HTTP routes, one module per area (`schemas.py` for request models).
+- `orchestrator/services/`: shared objects (`AppServices`, `app.state.services`) and route/call helpers.
+- `orchestrator/turn_manager.py`: one turn, from speech to reply audio and renderer frames.
+- `orchestrator/call_settings.py`: how saved, mode, and live settings combine.
+- `orchestrator/vad.py`: Silero + Smart Turn speech detection, end of turn, adaptive barge-in.
+- `orchestrator/decisions_vision.py` and `orchestrator/probes/default.json`: camera probes, cues, and semantic deixis.
+- `orchestrator/decisions_audio.py`: live EmbeddingGemma 2 audio vocal probes overlapped with STT.
+- `orchestrator/paralinguistic_voice.py`: fast acoustic whisper/pace/energy observer.
+- `orchestrator/dreamer.py`: memory extraction after a call (with semantic skip dedup).
+- `prompts.py`: system prompt assembly and mood-tag parsing.
+- `ingest.py`: Workshop uploads: YuNet portrait crop, video display rotation, Silero speech-trimmed voice clip.
+- `clients/heylook.py`, `clients/stt.py`, `clients/tts.py`, `clients/embeddings.py`: heylook API, audio clients, and local CUDA / ANE embedders.
+- `renderer/server.py`, `renderer/connection.py`, `renderer/flashhead_backend.py`: face renderer and `RenderConnection`.
+- `transport/webrtc.py`: WebRTC media (`h264_nvenc` + Opus AEC).
+- `db/repository.py`, `db/migrations/`: SQLite WAL database and blob store.
+- `web/js/main.js`, `web/js/message_router.js`, `web/js/call.js`, `web/js/xray.js`, `web/js/workshop.js`, `web/js/crop_dialog.js`: browser client (`bun test tests/js/`).

@@ -157,14 +157,3 @@ What the metrics do and do not cover:
   and the WebRTC peer connection.
 - **Per turn** (candidates still open in the foundation plan, section P):
   - full re-serialisation of history and retained media into every request (P11).
-
-## Status of the other docs
-
-| Doc | Status | Main drift from the code |
-|---|---|---|
-| `README.md` | current, with gaps | Doesn't mention `./run.sh`. "Browser AudioWorklet streams PCM16" is only the fallback; with WebRTC the mic goes over Opus. The route list is incomplete. |
-| `docs/MASTER_ARCHITECTURE.md` | mixed | Names plugin interfaces that don't exist (`ConversationEngine`, `CascadeEngine`, `TurnDetector`). The real ones are `interfaces.py::VisionObserver` and `renderer/base.py::AvatarBackend`. Omits the `app_preset_seeds` and `guided_sessions` tables. |
-| `docs/ARCHITECTURE.md` | historical | Describes the orchestrator on the Mac and the renderer over the LAN. Both now run on the GPU box. |
-| `docs/NEXT_STEPS.md` | historical | Assumes a local heylook and the `openai_compat` audio path. Cites `talking-head-tune --probe-tts`, which is a `talking-head-check` flag. |
-| `docs/WEBRTC_DESIGN.md` | historical | Cites `web/app.js`, which no longer exists. Puts the peer connection on the renderer; it terminates in the orchestrator. |
-| `docs/HEYLOOK_AUDIO_SPEC.md`, `docs/HEYLOOK_SESSION_HANDOFF.md` | historical | Plans for heylook audio, which has since landed upstream. |

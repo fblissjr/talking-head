@@ -302,6 +302,7 @@
                         <option value="full_frame">Whole frame</option>
                       </select>
                     </label>
+                    <button type="button" class="btn btn-ghost btn-sm hidden" id="ws-adjust-framing-btn" title="Choose the square yourself">Adjust framing</button>
                   </div>
                   <span class="ws-hint">A new portrait is kept when you press Save. Changing the crop re-crops the last file you uploaded.</span>
                 </div>
@@ -976,6 +977,7 @@
                       <span>Upload photo or video</span>
                       <input type="file" id="gd-media-input" accept="image/*,video/*" hidden />
                     </label>
+                    <button type="button" class="btn btn-ghost btn-sm hidden" id="gd-adjust-framing-btn" title="Choose the square yourself">Adjust framing</button>
                     <button type="button" class="btn btn-ghost btn-sm hidden" id="gd-media-clear-btn">Clear</button>
                   </div>
                   <div class="gd-preview-wrap hidden" id="gd-portrait-wrap">
@@ -1064,6 +1066,19 @@
         <form method="dialog" class="confirm-dialog-actions">
           <button type="submit" value="cancel" class="btn btn-ghost btn-sm" id="confirm-dialog-cancel" autofocus>Cancel</button>
           <button type="submit" value="confirm" class="btn btn-danger btn-sm" id="confirm-dialog-ok">Delete</button>
+        </form>
+      </div>
+    </dialog>
+
+    <dialog id="crop-dialog" class="confirm-dialog crop-dialog" aria-labelledby="crop-dialog-title">
+      <div class="confirm-dialog-body">
+        <h1 id="crop-dialog-title">Adjust framing</h1>
+        <p class="ws-hint">Drag the square over the face. The slider brings you closer or further away.</p>
+        <canvas id="crop-canvas" class="crop-canvas" tabindex="0" aria-label="Picture with a framing square. Arrow keys move the square, plus and minus change its size."></canvas>
+        <label class="crop-zoom"><span>Closer</span><input type="range" id="crop-zoom" min="0" max="1000" step="1" /></label>
+        <form method="dialog" class="confirm-dialog-actions">
+          <button type="submit" value="cancel" class="btn btn-ghost btn-sm">Cancel</button>
+          <button type="submit" value="confirm" class="btn btn-primary btn-sm">Use this framing</button>
         </form>
       </div>
     </dialog>

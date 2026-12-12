@@ -5,6 +5,7 @@ import {
   startGuidedCharacter,
   synthesizeGuidedCharacter,
 } from "./api.js";
+import { openCropDialog } from "./crop_dialog.js";
 
 /**
  * Guided Character Creator modal controller.
@@ -34,6 +35,7 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
     framingSelect: byId("gd-framing-select"),
     mediaInput: byId("gd-media-input"),
     mediaClearBtn: byId("gd-media-clear-btn"),
+    adjustBtn: byId("gd-adjust-framing-btn"),
     portraitWrap: byId("gd-portrait-wrap"),
     portraitPreview: byId("gd-portrait-preview"),
     ingestCandidates: byId("gd-ingest-candidates"),
@@ -74,6 +76,7 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
     question: null,
     answers: [],
     lastLookFile: null,
+    handCropFile: null,
     portraitB64: null,
     portraitSha: null,
     portraitUrl: null,
@@ -157,6 +160,7 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
 
   function clearPortraitState() {
     state.lastLookFile = null;
+    state.handCropFile = null;
     state.portraitB64 = null;
     state.portraitSha = null;
     state.portraitUrl = null;
@@ -185,8 +189,36 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
     if (el.voiceClearBtn) el.voiceClearBtn.classList.add("hidden");
   }
 
+  // What a hand-framed portrait is cut from, best first: the photo just uploaded, the stored
+  // uncut picture, or the portrait itself.
+  function framingSource() {
+    if (state.handCropFile) return { source: state.handCropFile, suggestion: state.portraitCrop };
+    if (state.fullFrameSha) return { source: `/api/blobs/${state.fullFrameSha}`, suggestion: state.portraitCrop };
+    const src = state.portraitUrl || state.portraitB64;
+    return src ? { source: src } : null;
+  }
+
+  async function adjustFraming() {
+    const from = framingSource();
+    if (!from) return;
+    const opened = state;
+    try {
+      const framed = await openCropDialog(from);
+      if (!framed || state !== opened) return;
+      state.portraitB64 = framed.dataUrl;
+      state.portraitSha = null;
+      state.portraitUrl = null;
+      state.portraitCrop = framed.meta;
+      renderPortraitPreview();
+      setStatus("Framing set.", "ok");
+    } catch (err) {
+      setStatus(explain(err), "error");
+    }
+  }
+
   function renderPortraitPreview() {
     const src = state.portraitUrl || state.portraitB64;
+    el.adjustBtn?.classList.toggle("hidden", !src);
     if (!el.portraitWrap || !el.portraitPreview) return;
     if (src) {
       el.portraitPreview.src = src;
@@ -314,6 +346,8 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
           state.portraitUrl = whole ? cand.full_frame_url : cand.portrait_url;
           state.fullFrameSha = cand.full_frame_sha256;
           state.portraitCrop = whole ? null : cand.crop_meta || null;
+          // The stored full frame of a photo is downscaled, so cut from the photo itself.
+          state.handCropFile = isImage ? file : null;
           renderPortraitPreview();
           if (el.ingestCandidates) {
             el.ingestCandidates.querySelectorAll(".ingest-thumb").forEach((node) => node.classList.remove("active"));
@@ -383,6 +417,7 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
           state.portraitUrl = null;
           state.fullFrameSha = null;
           state.portraitCrop = null;
+          state.handCropFile = file;
           renderPortraitPreview();
           setStatus("Image loaded directly (crop unavailable).", "warn");
           return;
@@ -567,6 +602,7 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
       question: null,
       answers: [],
       lastLookFile: null,
+      handCropFile: null,
       portraitB64: (seed && seed.portraitB64) || null,
       portraitSha: (seed && seed.portraitSha) || null,
       portraitUrl: (seed && seed.portraitUrl) || null,
@@ -664,6 +700,8 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
     el.framingSelect?.addEventListener("change", () => {
       if (state.lastLookFile) runIngest(state.lastLookFile, { forVoice: false, recrop: true });
     });
+    el.adjustBtn?.addEventListener("click", adjustFraming);
+
     el.mediaClearBtn?.addEventListener("click", () => {
       clearPortraitState();
       setStatus("");

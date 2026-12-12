@@ -31,6 +31,7 @@ import {
   syncCharacterPreset,
 } from "./api.js";
 import { confirmAction } from "./confirm_dialog.js";
+import { openCropDialog } from "./crop_dialog.js";
 import { createGuidedCreatorController } from "./guided_creator.js";
 
 /*
@@ -235,6 +236,7 @@ export function createWorkshopController({
   let pendingVoiceInfo = ""; // where the pending recording came from, for display
   let pendingVoiceFromLook = false; // found in a video uploaded for the portrait
   let lastLookFile = null; // the last file uploaded under Look, so a crop change can redo it
+  let handCropFile = null; // the photo behind the pending portrait, so it can be cut at full size
   let designSample = null; // { id, description } for the sample currently in the player
   let auditionObjectUrl = null;
   let designObjectUrl = null;
@@ -771,7 +773,47 @@ export function createWorkshopController({
     if (els.wsDeleteBtn) els.wsDeleteBtn.classList.toggle("hidden", !!selectedChar.is_builtin);
   }
 
+  // What a hand-framed portrait is cut from, best first: the photo just uploaded, the stored
+  // uncut picture, or the portrait itself.
+  function framingSource() {
+    const pose = (key) => (selectedChar?.poses || []).find((p) => p.pose_key === key);
+    const uncut = (sha, suggestion) => ({ source: `/api/blobs/${sha}`, suggestion, fullFrameSha: sha });
+    if (handCropFile) return { source: handCropFile, suggestion: pendingPortraitCrop };
+    if (pendingFullFrameSha) return uncut(pendingFullFrameSha, pendingPortraitCrop);
+    if (pendingPortraitB64) return { source: pendingPortraitB64 };
+    if (pendingPortraitSha) return { source: `/api/blobs/${pendingPortraitSha}` };
+    const full = pose("full_frame");
+    if (full) return uncut(full.blob_sha256, pose("default")?.crop);
+    return selectedChar?.portrait_url ? { source: selectedChar.portrait_url } : null;
+  }
+
+  function syncAdjustFraming() {
+    document.getElementById("ws-adjust-framing-btn")?.classList.toggle("hidden", !framingSource());
+  }
+
+  async function adjustFraming() {
+    const from = framingSource();
+    if (!from) return;
+    const charId = selectedChar?.id;
+    try {
+      const framed = await openCropDialog(from);
+      if (!framed || selectedChar?.id !== charId) return;
+      pendingPortraitB64 = framed.dataUrl;
+      pendingPortraitSha = null;
+      pendingPortraitCrop = framed.meta;
+      if (from.fullFrameSha) pendingFullFrameSha = from.fullFrameSha;
+      els.wsPortraitPreview.src = framed.dataUrl;
+      els.wsPortraitPreview.classList.remove("hidden");
+      if (els.wsPortraitEmpty) els.wsPortraitEmpty.classList.add("hidden");
+      markDirty();
+      setStatus("Framing set. Press Save to keep it.", "ok");
+    } catch (err) {
+      setStatus(explain(err), "error");
+    }
+  }
+
   function clearPendingMedia() {
+    handCropFile = null;
     pendingPortraitB64 = null;
     pendingPortraitSha = null;
     pendingFullFrameSha = null;
@@ -862,6 +904,7 @@ export function createWorkshopController({
       els.wsPortraitPreview.removeAttribute("src");
       els.wsPortraitPreview.classList.add("hidden");
     }
+    syncAdjustFraming();
     // Without a portrait the renderer draws its default face, which reads as the wrong
     // character in a call. Say so here, where it can be fixed.
     if (els.wsPortraitEmpty) els.wsPortraitEmpty.classList.toggle("hidden", !!char.portrait_url);
@@ -1142,6 +1185,9 @@ export function createWorkshopController({
         pendingPortraitSha = whole ? cand.full_frame_sha256 : cand.portrait_sha256;
         pendingFullFrameSha = cand.full_frame_sha256;
         pendingPortraitCrop = whole ? null : cand.crop_meta || null;
+        // The stored full frame of a photo is downscaled, so cut from the photo itself.
+        handCropFile = isImage ? file : null;
+        syncAdjustFraming();
         els.wsPortraitPreview.src = whole ? cand.full_frame_url : cand.portrait_url;
         els.wsPortraitPreview.classList.remove("hidden");
         if (els.wsPortraitEmpty) els.wsPortraitEmpty.classList.add("hidden");
@@ -1512,6 +1558,8 @@ export function createWorkshopController({
         pendingPortraitSha = null;
         pendingFullFrameSha = null;
         pendingPortraitCrop = null;
+        handCropFile = file;
+        syncAdjustFraming();
         els.wsPortraitPreview.src = pendingPortraitB64;
         els.wsPortraitPreview.classList.remove("hidden");
         if (els.wsPortraitEmpty) els.wsPortraitEmpty.classList.add("hidden");
@@ -1539,6 +1587,8 @@ export function createWorkshopController({
       lastLookFile = file;
       await importLookFile(file);
     });
+
+    document.getElementById("ws-adjust-framing-btn")?.addEventListener("click", adjustFraming);
 
     if (els.wsFramingSelect) {
       els.wsFramingSelect.addEventListener("change", () => {
@@ -2656,6 +2706,8 @@ export function createWorkshopController({
             pendingPortraitSha = media.portrait_sha256;
             pendingFullFrameSha = media.full_frame_sha256 || null;
             pendingPortraitCrop = media.portrait_crop || null;
+            handCropFile = null;
+            syncAdjustFraming();
             if (els.wsPortraitPreview && media.portrait_url) {
               els.wsPortraitPreview.src = media.portrait_url;
               els.wsPortraitPreview.classList.remove("hidden");

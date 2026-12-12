@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024  # 80 MiB cap for streaming uploads
 MAX_DECODE_SECONDS = 120.0
 FRAMING_MODES: tuple[str, ...] = ("head_shoulders", "upper_body", "full_frame")
+# Longest side of the stored uncut picture. A hand-framed crop of a video frame is cut from it,
+# so it keeps a 1080p frame whole.
+FULL_FRAME_MAX_EDGE = 1920
 
 _TAG_RE_CACHE: dict[str, re.Pattern[str]] = {}
 # Newest first: 2026may is OpenCV Zoo's model for OpenCV 5 (dynamic input size); 2023mar is the
@@ -127,8 +130,8 @@ def crop_portrait_non_destructive(
 
     if mode == "full_frame":
         max_dim = max(w, h)
-        if max_dim > 1024:
-            scale = 1024.0 / float(max_dim)
+        if max_dim > FULL_FRAME_MAX_EDGE:
+            scale = float(FULL_FRAME_MAX_EDGE) / float(max_dim)
             resized = cv2.resize(
                 bgr,
                 (max(64, int(round(w * scale))), max(64, int(round(h * scale)))),

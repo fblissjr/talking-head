@@ -2508,3 +2508,29 @@ dialog.guided-dialog[open] {
     padding: 14px;
   }
 }
+
+/* Hand-framed portrait crop */
+.confirm-dialog.crop-dialog {
+  max-width: min(720px, 94vw);
+  width: 100%;
+}
+
+.crop-canvas {
+  align-self: center;
+  max-width: 100%;
+  max-height: 60vh;
+  border-radius: 8px;
+  cursor: move;
+  touch-action: none; /* a drag moves the square, not the page */
+}
+
+.crop-zoom {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.crop-zoom input {
+  flex: 1;
+}

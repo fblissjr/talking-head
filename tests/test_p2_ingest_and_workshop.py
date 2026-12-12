@@ -180,7 +180,9 @@ def test_p2_ingest_voice_draft_audition_and_full_frame_pose(tmp_path: Path) -> N
 def test_p2_ingest_rejects_oversized_body(tmp_path: Path, monkeypatch) -> None:
     import talking_head.orchestrator.app as app_mod
 
-    monkeypatch.setattr(app_mod, "MAX_UPLOAD_BYTES", 1024)
+    from talking_head.orchestrator.routes import workshop as workshop_routes
+
+    monkeypatch.setattr(workshop_routes, "MAX_UPLOAD_BYTES", 1024)
     app = app_mod.create_orchestrator_app(
         AppConfig().with_mock_mode(), in_process_renderer=True, data_dir=tmp_path / "data"
     )

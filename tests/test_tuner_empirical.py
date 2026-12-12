@@ -744,7 +744,9 @@ def test_api_tune_reports_live_apply_follows_undiverged_sessions_and_refuses_mid
             recommendations=["Thinking delays the first spoken word."],
         )
 
-    monkeypatch.setattr(app_mod, "run_empirical_tune", fake_tune)
+    from talking_head.orchestrator.routes import system as system_routes
+
+    monkeypatch.setattr(system_routes, "run_empirical_tune", fake_tune)
     app = app_mod.create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
 
     with TestClient(app) as client, client.websocket_connect("/ws/session") as ws:

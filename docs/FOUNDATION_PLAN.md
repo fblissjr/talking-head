@@ -112,7 +112,7 @@ does not reconnect, which belongs to step 3's `RenderConnection`. Tests:
 | S3 | The voice has two sources of truth: `manager.tts_voice` if set, otherwise `persona.voice`. | Clearing an override could fall back to a voice the TTS server doesn't offer. | `TurnManager.effective_voice` |
 | S4 | *(Fixed: `renderer/connection.py::RenderConnection` is the one connection; the server and `InProcessRendererClient` both use it, so `--mock` and the tests get the face rule and the keep-going worker. `tests/test_render_connection.py`.)* | | |
 | S5 | *(Fixed at the connection: every render call from a `RenderConnection` names its face, including speech that arrives before any configure, which now takes the startup face. The backends' own current-face fields (`flashhead_backend.py::_active_pose_key`) remain as the record of which face is loaded on the GPU; no connection reads them. Making `pose_key` a required argument in `renderer/base.py` would enforce this in the type and is left for the cleanup step.)* | | `renderer/connection.py::RenderConnection._handle`, `tests/test_render_connection.py` |
-| S6 | The LLM client interface doesn't match what the app calls. `app.py` checks for the concrete heylook class in many places and calls methods the interface doesn't declare. | Mock runs skip real code paths. This accounts for most existing Pyright errors. | `grep -c "isinstance(llm, HeylookMessagesClient)" src/talking_head/orchestrator/app.py` |
+| S6 | The LLM client interface doesn't match what the app calls. The orchestrator checks for the concrete heylook class in many places and calls methods the interface doesn't declare. | Mock runs skip real code paths. This accounts for most existing Pyright errors. | `grep -rc "isinstance(llm, HeylookMessagesClient)" src/talking_head/orchestrator` |
 | S7 | Characters have several identifiers: persona id is the slug, the session uses the database id, built-ins use their dict key. The browser stores the slug as `active_character`. | Every comparison must remember to accept either. No bug found yet. When the database id becomes the only identifier, keep a one-time slug fallback, or browsers that remembered a slug start as the default character. | `app.py::_load_character`, `web/js/main.js` |
 | S8 | `set_config` is one long chain of `if "key" in msg` branches covering samplers, vision, voice, character, audio and debug flags. | Adding a setting means finding the right spot in that chain and remembering its survival rule (S2). | `app.py::ws_session`, `set_config` handler |
 | S9 | The browser dispatches every server message in one large switch, with no tests. | B6-style ordering bugs are invisible. | `web/js/main.js` |
@@ -405,11 +405,12 @@ renderer and `CallSession` moves do.
    Then speed items 3 and 4. This step stays out of `app.py`, so it can run alongside other
    work.
 4. **`CallSession`:** moved out of `app.py` in stages.
-   *(Done 2026-12-12, no behaviour change: the HTTP routes are in `orchestrator/routes/`, the
-   shared helpers in `orchestrator/services/`, and request bodies and upload decoding are out
-   of `app.py`. None of this is on the turn path, so it did not wait for the bench. Helpers are
-   still closures bound by each module's `build`, and `services/__init__.py::AppServices`
-   types the helper namespaces as `Any`.)*
+   *(Done 2026-12-12: the HTTP routes are in `orchestrator/routes/`, the shared helpers in
+   `orchestrator/services/`, and request bodies and upload decoding are out of `app.py`.
+   Function bodies are unchanged, including the helpers a live call uses; moved code logs under
+   its new module's logger name. It did not wait for the bench, and the live stack has not been
+   run on it. Helpers are still closures bound by each module's `build`, and
+   `services/__init__.py::AppServices` types the helper namespaces as `Any`.)*
    Remaining, gated on a bench replay: a typed registry in place of the `active_sessions`
    dicts, then conversation and character handling, then message handlers (S1, S8, B8, the F
    issues). Then speed items 2, 6 and 7. Other agents should stay out of `ws_session` while

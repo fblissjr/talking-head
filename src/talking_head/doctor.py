@@ -273,7 +273,21 @@ async def check_tune_profile(cfg: AppConfig) -> CheckResult:
             "WARN",
             f"no talking-head.tuned.toml found ({hint}); run `talking-head-tune` to auto-tune",
         )
+    tuned_at = cfg.tune_meta.get("tuned_at", "?")
+    stale = overlay_stale_reasons(cfg, profile)
+    if stale:
+        return CheckResult(
+            "Tune profile",
+            "WARN",
+            "overlay stale: " + "; ".join(stale) + " — re-run `talking-head-tune`",
+        )
     if profile.drift_reasons:
+        if profile.selected_model and profile.selected_model not in profile.resident_models:
+            return CheckResult(
+                "Tune profile",
+                "OK",
+                f"in sync (tuned_at={tuned_at}, model={profile.selected_model}, cold — drafter metadata verified once loaded)",
+            )
         return CheckResult(
             "Tune profile",
             "WARN",
@@ -281,7 +295,6 @@ async def check_tune_profile(cfg: AppConfig) -> CheckResult:
             + "; ".join(profile.drift_reasons)
             + " — re-run `talking-head-tune`",
         )
-    tuned_at = cfg.tune_meta.get("tuned_at", "?")
     return CheckResult(
         "Tune profile",
         "OK",

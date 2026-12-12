@@ -319,3 +319,49 @@ def test_apply_tuned_knobs_clamps_chunk_max_and_rewarms_on_reasoning_effort() ->
     assert _Sess.manager.chunk_max_chars >= 40
     assert _Sess.manager.reasoning_effort == "none"
     assert len(rewarms) == 1
+
+
+@pytest.mark.asyncio
+async def test_doctor_check_tune_profile_does_not_false_warn_on_cold_model_fingerprint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from talking_head import doctor
+
+    cfg = AppConfig()
+    cfg.tune_meta = {
+        "schema": tuner.TUNE_SCHEMA,
+        "tuned_at": "2026-12-12T20:31:37+00:00",
+        "fingerprint": "warm-fp-1234",
+        "server_version": "2.0.417",
+        "selected_model": "Qwen4-35B",
+        "stt_model": "cohere",
+        "tts_model": "qwen3-tts",
+        "audio_on_heylook": True,
+        "gpu_name": "RTX 4090",
+    }
+    cfg.set_tuned_fields({"orchestrator": {"vision_max_edge"}})
+
+    cold_prof = tuner.RuntimeProfile(
+        server_version="2.0.417",
+        selected_model="Qwen4-35B",
+        chat_models=["Qwen4-35B"],
+        resident_models=["other-model"],
+        audio_on_heylook=True,
+        audio_stt_models=["cohere"],
+        audio_tts_models=["qwen3-tts"],
+        gpu=tuner.GPUInfo(name="RTX 4090"),
+        fingerprint="cold-fp-5678",
+        drift_reasons=["model capabilities, drafter, or reasoning depth metadata changed"],
+    )
+
+    async def _fake_resolve(_cfg: AppConfig) -> tuner.RuntimeProfile:
+        return cold_prof
+
+    monkeypatch.setattr(doctor, "resolve_runtime_profile", _fake_resolve)
+    res = await doctor.check_tune_profile(cfg)
+    assert res.status == "OK" and "cold" in res.detail
+
+    # Once resident, a genuine fingerprint change still warns.
+    cold_prof.resident_models = ["Qwen4-35B"]
+    res_warm = await doctor.check_tune_profile(cfg)
+    assert res_warm.status == "WARN" and "drifted" in res_warm.detail

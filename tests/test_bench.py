@@ -210,3 +210,47 @@ def test_mic_echo_feeds_the_avatar_back_at_the_given_level() -> None:
     off = bench.Mic(None)
     off.hear_avatar(base64.b64encode(tone).decode(), 24000)
     assert off._mix_echo(silence) == silence
+
+
+def test_a_turn_that_heard_nothing_is_not_taken_as_the_answer() -> None:
+    """An empty transcript (the avatar's own tail, say) must not end the bench's wait."""
+
+    class _Mic:
+        def play(self, _pcm: bytes) -> tuple[Any, Any]:
+            loop = asyncio.get_running_loop()
+            started, ended = loop.create_future(), loop.create_future()
+            started.set_result(time.perf_counter())
+            ended.set_result(time.perf_counter())
+            return started, ended
+
+    class _Ws:
+        def __init__(self) -> None:
+            self.q: asyncio.Queue[str] = asyncio.Queue()
+
+        def __aiter__(self) -> "_Ws":
+            return self
+
+        async def __anext__(self) -> str:
+            return await self.q.get()
+
+    async def _run() -> dict[str, Any]:
+        ws = _Ws()
+        rx = bench.Receiver(ws)
+        reader = asyncio.create_task(rx.run())
+        utt = bench.Utterance("u", b"\x00\x00" * 160, "x")
+        for msg in (
+            {"type": "turn_start", "turn_id": "empty"},
+            {"type": "turn_complete", "turn_id": "empty", "metrics": {}, "heard_nothing": True},
+            {"type": "turn_start", "turn_id": "real"},
+            {"type": "turn_complete", "turn_id": "real", "metrics": {"llm_ttft_ms": 200.0}},
+        ):
+            ws.q.put_nowait(json.dumps(msg))
+        row = await bench.run_trial(_Mic(), rx, utt, timeout_s=2.0, gap_s=0.0)  # type: ignore[arg-type]
+        reader.cancel()
+        return row
+
+    row = asyncio.run(_run())
+    assert row["turn_id"] == "real"
+    assert row["status"] == "completed"
+    assert row["heard_nothing"] == 1
+    assert row["extra_turns"] == 0

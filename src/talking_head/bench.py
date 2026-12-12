@@ -206,6 +206,8 @@ class TurnTrace:
     # Set by turn_aborted, which can arrive after turn_complete: a reply the server finished
     # generating is still aborted while it plays.
     aborted_seen: asyncio.Event = field(default_factory=asyncio.Event)
+    # Speech-to-text found no words (often the avatar's own tail with --echo-db): not an answer.
+    heard_nothing: bool = False
 
 
 class Receiver:
@@ -219,6 +221,8 @@ class Receiver:
         self.utterance_ready_at: list[float] = []
         self.new_turn = asyncio.Event()
         self.errors: list[str] = []
+        # Turns that heard nothing, dropped from `order` so they never stand in for an answer.
+        self.heard_nothing: list[str] = []
 
     async def run(self) -> None:
         async for raw in self._ws:
@@ -253,7 +257,13 @@ class Receiver:
                     continue
                 if trace is None:
                     continue
-                if kind == "turn_complete":
+                if kind == "turn_complete" and msg.get("heard_nothing"):
+                    trace.heard_nothing = True
+                    if trace.turn_id in self.order:
+                        self.order.remove(trace.turn_id)
+                    self.heard_nothing.append(trace.turn_id)
+                    trace.first_frame_seen.set()  # wake anyone waiting for its reply
+                elif kind == "turn_complete":
                     trace.complete = now
                     trace.metrics = dict(msg.get("metrics") or {})
                 elif kind == "turn_aborted":
@@ -276,6 +286,23 @@ class Receiver:
                 raise TimeoutError("no turn started")
             await asyncio.wait_for(self.new_turn.wait(), remaining)
         return self.turns[self.order[after]]
+
+
+async def _answering_turn(
+    rx: Receiver, before: int, timeout_s: float, *, until: str
+) -> TurnTrace:
+    """The turn answering the bench's utterance, skipping turns that heard nothing.
+
+    `until` names the event to wait for on it: "done" or "first_frame_seen".
+    """
+    deadline = time.perf_counter() + timeout_s
+    while True:
+        trace = await rx.next_turn(before, max(0.0, deadline - time.perf_counter()))
+        await asyncio.wait_for(
+            getattr(trace, until).wait(), max(0.0, deadline - time.perf_counter())
+        )
+        if not trace.heard_nothing:
+            return trace
 
 
 def _ms(a: float | None, b: float | None) -> float | None:
@@ -311,9 +338,9 @@ async def run_trial(
     _, ended = mic.play(utt.pcm16)
     speech_end = await ended
     row: dict[str, Any] = {"kind": "turn", "utterance": utt.name, "speech_ms": round(utt.speech_ms, 1)}
+    empties_before = len(rx.heard_nothing)
     try:
-        trace = await rx.next_turn(before, timeout_s)
-        await asyncio.wait_for(trace.done.wait(), timeout_s)
+        trace = await _answering_turn(rx, before, timeout_s, until="done")
     except TimeoutError:
         row["status"] = "timeout"
         return row
@@ -333,6 +360,7 @@ async def run_trial(
     # avatar's own voice (with --echo-db) was taken for the caller's.
     row["self_interrupted"] = trace.aborted is not None
     row["extra_turns"] = max(0, len(rx.order) - before - 1)
+    row["heard_nothing"] = len(rx.heard_nothing) - empties_before
     return row
 
 
@@ -351,8 +379,7 @@ async def run_barge_in(
     mic.play(utt.pcm16)
     row: dict[str, Any] = {"kind": "barge_in", "utterance": utt.name, "interrupt": interrupt.name}
     try:
-        trace = await rx.next_turn(before, timeout_s)
-        await asyncio.wait_for(trace.first_frame_seen.wait(), timeout_s)
+        trace = await _answering_turn(rx, before, timeout_s, until="first_frame_seen")
     except TimeoutError:
         row["status"] = "timeout"
         return row
@@ -580,6 +607,7 @@ async def run_bench(args: argparse.Namespace, cfg: AppConfig | None = None) -> P
         "statuses": _count(r.get("status") for r in rows),
         "self_interrupted": sum(1 for r in rows if r.get("self_interrupted")),
         "extra_turns": sum(int(r.get("extra_turns") or 0) for r in rows),
+        "heard_nothing": sum(int(r.get("heard_nothing") or 0) for r in rows),
         "llm_cache_outcome": _count(r.get("llm_cache_outcome") for r in turn_rows),
     }
     if args.repeat > 1:
@@ -640,6 +668,8 @@ def _progress(row: dict[str, Any]) -> str:
     flags = " SELF-INTERRUPTED" if row.get("self_interrupted") else ""
     if row.get("extra_turns"):
         flags += f" extra_turns={row['extra_turns']}"
+    if row.get("heard_nothing"):
+        flags += f" heard_nothing={row['heard_nothing']}"
     return (
         f"turn {row['utterance']}: {row.get('status')} "
         f"first_frame={row.get('speech_end_to_first_frame_ms')} ms "

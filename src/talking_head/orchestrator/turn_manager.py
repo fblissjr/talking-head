@@ -1615,6 +1615,8 @@ class TurnManager:
                         "type": "turn_complete",
                         "turn_id": turn_id,
                         "metrics": metrics.model_dump(),
+                        # Speech-to-text found no words: no reply follows, and nothing is stored.
+                        "heard_nothing": True,
                     }
                 )
                 return

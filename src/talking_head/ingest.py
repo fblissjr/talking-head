@@ -678,6 +678,8 @@ def _pick_clip_by_speech(
             min_samples=min_samples,
             max_samples=max_samples,
         )
+        t0, t1 = start_i / float(sample_rate), end_i / float(sample_rate)
+        speech = sum(max(0.0, min(e, t1) - max(s, t0)) for s, e in runs)
     final_seg = samples[start_i:end_i]
     final_rms, final_ratio, _, _ = _compute_speech_stats(final_seg, sub_win)
     return pcm16[start_i * 2 : end_i * 2], {

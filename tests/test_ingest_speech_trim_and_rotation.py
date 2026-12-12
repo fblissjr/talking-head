@@ -89,6 +89,22 @@ def test_a_long_pause_splits_the_clip(fake_speech: Any) -> None:
     assert meta["start_s"] == pytest.approx(6.0 - ingest._SPEECH_PAD_S, abs=0.02)
 
 
+def test_unbroken_talking_longer_than_a_clip_is_cut_at_a_quiet_point(fake_speech: Any) -> None:
+    fake_speech([(1.0, 20.0)])
+    pcm = _signal(22.0, [(1.0, 20.0)])
+    clip, meta = ingest.pick_clean_voice_clip(pcm, sample_rate=SR, silero_path="x")
+    assert 6.0 <= meta["duration_s"] <= 10.0
+    # Starts near the speech, give or take the valley search either side of it.
+    assert abs(meta["start_s"] - (1.0 - ingest._SPEECH_PAD_S)) <= 0.65
+    # Speech is counted in the clip actually returned, after the cut.
+    speech_in_clip = min(20.0, meta["start_s"] + meta["duration_s"]) - max(1.0, meta["start_s"])
+    assert meta["speech_s"] == pytest.approx(speech_in_clip, abs=0.02)
+    # The last 50 ms are quieter than the clip as a whole: the cut falls between "words".
+    seg = np.frombuffer(clip, "<i2").astype(np.float32)
+    tail = seg[-int(0.05 * SR) :]
+    assert np.sqrt(np.mean(tail**2)) < 0.8 * np.sqrt(np.mean(seg**2))
+
+
 def test_without_silero_the_old_loudness_picker_runs(fake_speech: Any) -> None:
     calls = fake_speech([(4.0, 8.4)])
     clip, meta = ingest.pick_clean_voice_clip(_signal(9.0, [(4.0, 8.4)]), sample_rate=SR)

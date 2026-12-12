@@ -44,6 +44,8 @@ does not repeat it.
 - `talking-head.toml`: the config. `src/talking_head/config.py`: every setting and its default.
 - `scripts/setup_4090.sh`: renderer setup; `MODEL_STORE` keeps model weights outside the repo.
 - `talking-head-check` (`src/talking_head/doctor.py`): checks the stack is reachable and healthy.
+- `talking-head-cleanup` (`src/talking_head/db/cleanup.py`): lists stored media nothing uses
+  (old upload videos, their audio, unchosen frames); `--delete` removes it.
 
 **Measuring**
 - `talking-head-bench` (`src/talking_head/bench.py`): plays recorded utterances through a live

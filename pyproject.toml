@@ -64,6 +64,7 @@ talking-head-check = "talking_head.doctor:main"
 talking-head-tune = "talking_head.tuner:main"
 talking-head-characters = "talking_head.characters_cli:main"
 talking-head-bench = "talking_head.bench:main"
+talking-head-cleanup = "talking_head.db.cleanup:main"
 
 [tool.setuptools.package-dir]
 "" = "src"

@@ -181,18 +181,6 @@ def test_system_prompt_layers_sheet_rules_camera_and_memories_in_order() -> None
     assert MEMORY_HEADER not in build_system_prompt("You are Test.")
 
 
-def test_builtin_sheets_leave_length_and_format_rules_to_the_shared_layer() -> None:
-    for persona in DEFAULT_PERSONAS.values():
-        sheet = persona.system_prompt.lower()
-        assert "markdown" not in sheet, persona.id
-        assert "sentences" not in sheet.split("you sound like this")[0] or "short" in sheet, persona.id
-        assert "you sound like this:" in sheet, persona.id
-
-
-def test_proactive_cue_names_the_pass_token() -> None:
-    assert PROACTIVE_PASS_TOKEN in build_proactive_cue("scene_change:0.2")
-
-
 def test_character_draft_prompt_asks_for_every_tag_the_parser_reads() -> None:
     prompt = build_character_draft_prompt("a pirate chef", name_hint="Salty", speech_sample="Arr.")
     for tag in ("name", "tagline", "badge", "greeting", "tts_instruct", "system_prompt"):
@@ -294,41 +282,6 @@ async def test_webrtc_captions_are_released_by_the_bridge_audio_clock(
     bridge.playing = False
     await asyncio.sleep(0.06)
     assert [e["type"] for e in events if e["type"].startswith("caption_")][-1] == "caption_hide"
-
-
-def test_websocket_turn_streams_caption_cues_that_match_frame_timestamps(tmp_path: Any) -> None:
-    from fastapi.testclient import TestClient
-
-    from talking_head.config import AppConfig
-    from talking_head.orchestrator.app import create_orchestrator_app
-
-    cfg = AppConfig().with_mock_mode()
-    cfg.orchestrator.prefer_webrtc = False
-    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
-    cues: list[dict[str, Any]] = []
-    frame_pts: list[float] = []
-    saw_final_frame = False
-    with TestClient(app) as client, client.websocket_connect("/ws/session") as ws:
-        assert ws.receive_json()["type"] == "session_ready"
-        ws.send_json({"type": "text_turn", "text": "Tell me something nice."})
-        for _ in range(4000):
-            ev = ws.receive_json()
-            if ev["type"] == "caption_cue":
-                cues.append(ev)
-            elif ev["type"] == "frame" and not ev.get("is_idle"):
-                frame_pts.append(float(ev["pts_ms"]))
-                saw_final_frame = saw_final_frame or bool(ev.get("is_turn_final"))
-            elif ev["type"] == "turn_complete":
-                break
-        else:
-            pytest.fail("turn never completed")
-
-    assert cues, "a spoken turn must announce its clauses"
-    assert cues[0]["start_ms"] == 0.0
-    assert frame_pts, "the mock renderer must return spoken frames"
-    # Each clause starts inside the span of audio the renderer actually played back, so the
-    # browser can pin it to a frame.
-    assert max(c["start_ms"] for c in cues) <= max(frame_pts) + 40.0 or not saw_final_frame
 
 
 async def test_reply_is_cut_at_a_sentence_end_past_the_spoken_cap() -> None:

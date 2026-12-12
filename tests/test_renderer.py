@@ -11,7 +11,9 @@ from talking_head.orchestrator.app import create_orchestrator_app
 from talking_head.renderer.server import create_renderer_app
 
 
-def test_renderer_ws_streams_frames_and_health() -> None:
+def test_renderer_ws_streams_frames_and_health(monkeypatch: Any) -> None:
+    monkeypatch.setattr("talking_head.renderer.server.UNCONFIGURED_GRACE_S", 0.02)
+    monkeypatch.setattr("talking_head.renderer.connection.IDLE_TICK_S", 0.02)
     app = create_renderer_app(RendererConfig(backend="mock", target_fps=15))
     with TestClient(app) as client:
         health = client.get("/health")
@@ -133,10 +135,12 @@ def test_orchestrator_clean_disconnect_mid_turn() -> None:
         with client.websocket_connect("/ws/session") as ws:
             ready = json.loads(ws.receive_text())
             assert ready["type"] == "session_ready"
+            assert len(app.state.calls.all()) == 1
             ws.send_text(json.dumps({"type": "text_turn", "text": "Interrupt by closing tab"}))
-            # Receive just the start of the turn and immediately close the socket
             ev = json.loads(ws.receive_text())
             assert ev["type"] in {"frame", "turn_start", "stt_result"}
+        # Closing the socket mid-turn must cleanly unregister the live call session.
+        assert app.state.calls.all() == []
 
 
 

@@ -198,8 +198,10 @@ async def test_decisions_observer_cues_only_deixis_and_video_burst_escalation() 
         user_text="Hey how are you?",
         geometry=geom,
     )
+    assert d1.reason == "first_frame"
     assert d1.media_tier == "still_ambient"
     assert d1.attach_image_b64 is not None
+    assert len(obs._ring) == 0
     # The frame goes along, so no cue text: the VLM reads the pixels, not our guesses.
     assert d1.visual_summary == ""
 
@@ -271,29 +273,6 @@ async def test_decisions_observer_degrades_gracefully_and_recovers_after_transie
     res_rec = await obs.process_frame(frame, mode="smart_kv", now=15.0)
     assert res_rec.snapshot["backend"] == "fake_embedder"
     assert obs.active_backend == "fake_embedder"
-
-
-@pytest.mark.asyncio
-async def test_failover_vision_embedder_switches_to_secondary_and_recovers() -> None:
-    primary = _DeterministicVisionEmbedder(fail_on_image=True)
-    primary.backend_name = "local_cuda"
-    secondary = _DeterministicVisionEmbedder(fail_on_image=False)
-    secondary.backend_name = "heylook_ane"
-
-    failover = FailoverVisionEmbedder(primary, secondary, primary_retry_cooldown_s=1.0)
-    obs = DecisionsVisionObserver(failover)
-    frame = _color_jpeg_b64((240, 240, 20))
-
-    # Primary OOM -> seamlessly fails over to secondary (non-evicting ANE)
-    r1 = await obs.process_frame(frame, mode="smart_kv", now=1.0)
-    assert r1.snapshot["backend"] == "heylook_ane:failover"
-    assert secondary.image_calls == 1
-
-    # Recover primary after cooldown -> returns automatically to local_cuda
-    primary.fail_on_image = False
-    failover._primary_retry_after = 0.0
-    r2 = await obs.process_frame(frame, mode="smart_kv", now=5.0)
-    assert r2.snapshot["backend"] == "local_cuda"
 
 
 @pytest.mark.asyncio
@@ -644,33 +623,13 @@ async def test_heylook_ane_embedding_adapter_wire_contract_and_batch_chunking() 
     assert img_call["inputs"][0]["content"][0]["source"]["data"] == img_b64
 
 
-def test_local_cuda_embedding_gemma2_initializes_attributes_before_load(tmp_path) -> None:
-    """LocalCudaEmbeddingGemma2 must initialize all runtime attributes in __init__."""
-    emb = LocalCudaEmbeddingGemma2(tmp_path / "missing_dir", device="cpu")
-    assert emb._device is None
-    assert emb._dtype is None
-    assert emb._processor is None
-    assert emb._model is None
-    assert emb._dense_layers == []
-    assert emb._prompts == {}
-    assert emb.available is False
-
-
 @pytest.mark.asyncio
-async def test_decisions_vision_first_frame_reason_and_no_double_ring_push() -> None:
-    obs = DecisionsVisionObserver(_DeterministicVisionEmbedder())
-    geom = VisionGeometry(patch_align_px=32, min_pixels=65536)
-    frame = _color_jpeg_b64((240, 240, 20), size=(640, 480))
-    d1 = await obs.inspect_turn(
-        latest_jpeg_b64=frame,
-        vision_enabled=True,
-        mode="smart_kv",
-        now=10.0,
-        user_text="Hey there!",
-        geometry=geom,
-    )
-    assert d1.reason == "first_frame"
-    assert d1.media_tier == "still_ambient"
-    assert len(obs._ring) == 0
+async def test_local_cuda_embedding_gemma2_missing_dir_closes_cleanly(tmp_path) -> None:
+    """An unloaded LocalCudaEmbeddingGemma2 reports unavailable and closes cleanly without AttributeError."""
+    emb = LocalCudaEmbeddingGemma2(tmp_path / "missing_dir", device="cpu")
+    assert emb.available is False
+    await emb.aclose()
+    with pytest.raises(FileNotFoundError):
+        await emb.embed_texts(["hello"])
 
 

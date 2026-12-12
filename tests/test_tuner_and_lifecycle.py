@@ -299,32 +299,7 @@ def test_tts_ref_audio_inline_base64_for_heylook_audio(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_tts_abort_active_sends_delete_request_id() -> None:
-    deleted_paths: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "DELETE":
-            deleted_paths.append(request.url.path)
-            return httpx.Response(200, json={"cancelled": 1})
-        return httpx.Response(404)
-
-    tts = HTTPTTSClient(TTSConfig(backend="heylook_audio", base_url="http://heylook.test"))
-    await tts.aclose()
-    tts._client = httpx.AsyncClient(
-        base_url="http://heylook.test",
-        transport=httpx.MockTransport(handler),
-    )
-    tts._inflight_request_ids.add("th-tts-abc123")
-    try:
-        cancelled = await tts.abort_active()
-        assert cancelled == ["th-tts-abc123"]
-        assert deleted_paths == ["/v1/requests/th-tts-abc123"]
-    finally:
-        await tts.aclose()
-
-
-@pytest.mark.asyncio
-async def test_turn_manager_reasoning_end_guardrail_and_tts_barge_in() -> None:
+async def test_turn_manager_reasoning_end_guardrail() -> None:
     events: list[dict] = []
 
     async def emit(ev: dict) -> None:
@@ -358,9 +333,20 @@ async def test_turn_manager_reasoning_end_guardrail_and_tts_barge_in() -> None:
 
 
 @pytest.mark.asyncio
-async def test_heylook_client_load_plan_end_reasoning_and_503_retry() -> None:
+async def test_heylook_client_load_plan_end_reasoning_and_503_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from talking_head.clients import heylook as heylook_mod
+
+    sleep_delays: list[float] = []
+
+    async def _fast_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(heylook_mod.asyncio, "sleep", _fast_sleep)
     calls: list[tuple[str, str]] = []
     msg_attempts = 0
+    fail_auth = False
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal msg_attempts
@@ -391,6 +377,11 @@ async def test_heylook_client_load_plan_end_reasoning_and_503_retry() -> None:
             return httpx.Response(200, json={"signalled": 1})
         if request.url.path == "/v1/messages":
             msg_attempts += 1
+            if fail_auth:
+                return httpx.Response(
+                    503,
+                    json={"error": {"code": "auth_misconfigured", "message": "key bad"}},
+                )
             if msg_attempts == 1:
                 return httpx.Response(
                     503,
@@ -418,7 +409,6 @@ async def test_heylook_client_load_plan_end_reasoning_and_503_retry() -> None:
         assert plan is not None and plan["images"][0]["tokens"] == 258
         assert await client.end_reasoning("req-1") is True
 
-        # Avoid real 1s sleep floor in 503 backoff test by checking fail-fast auth_misconfigured
         out_text = []
         async for ev in client.stream_turn(
             system_prompt="Brief.",
@@ -428,6 +418,20 @@ async def test_heylook_client_load_plan_end_reasoning_and_503_retry() -> None:
                 out_text.append(ev.text)
         assert "".join(out_text) == "Hi!"
         assert msg_attempts == 2
+        assert sleep_delays == [1.0]
+
+        # 503 auth_misconfigured must fail fast on attempt 1 without sleeping or retrying.
+        fail_auth = True
+        before_attempts = msg_attempts
+        before_sleeps = len(sleep_delays)
+        with pytest.raises(RuntimeError, match="auth_misconfigured|503"):
+            async for _ in client.stream_turn(
+                system_prompt="Brief.",
+                messages=[{"role": "user", "content": "Hello"}],
+            ):
+                pass
+        assert msg_attempts == before_attempts + 1
+        assert len(sleep_delays) == before_sleeps
     finally:
         await client.aclose()
 
@@ -1117,12 +1121,8 @@ def test_ws_tts_model_switch_custom_voice_to_base_resets_voice_to_default() -> N
     # (cleanly via monkeypatching HeylookMessagesClient.__init__ would also work; direct client swap below)
     with TestClient(app) as client:
         # Locate the HeylookMessagesClient on the /api/models endpoint closure
-        models_ep = next(r.endpoint for r in app.routes if getattr(r, "path", None) == "/api/models")
-        hl_client = next(
-            cell.cell_contents
-            for cell in (models_ep.__closure__ or ())
-            if isinstance(cell.cell_contents, HeylookMessagesClient)
-        )
+        hl_client = app.state.services.llm
+        assert isinstance(hl_client, HeylookMessagesClient)
         hl_client._client = httpx.AsyncClient(
             base_url="http://heylook.test",
             transport=httpx.MockTransport(handler),

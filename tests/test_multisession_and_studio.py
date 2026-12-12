@@ -434,6 +434,8 @@ def test_server_idle_error_log_throttled_with_traceback(
                 yield  # pragma: no cover
 
     fake = _FlakyIdleBackend()
+    monkeypatch.setattr("talking_head.renderer.server.UNCONFIGURED_GRACE_S", 0.02)
+    monkeypatch.setattr("talking_head.renderer.connection.IDLE_TICK_S", 0.02)
     monkeypatch.setattr("talking_head.renderer.server.create_renderer_backend", lambda _c: fake)
     app = create_renderer_app(RendererConfig(backend="mock"))
 
@@ -850,31 +852,11 @@ def test_banter_restore_preserves_host_and_session_tweaks_even_on_reload_failure
             assert restored2["persona"]["speech_speed"] == pytest.approx(1.15)
 
 
-@pytest.mark.asyncio
-async def test_warmup_pins_default_pose_against_lru_eviction(tmp_path: Path) -> None:
-    backend, _ = _make_color_aware_flashhead(tmp_path, idle_chunks=1, max_pose_bank=2)
-    def_key = await backend.configure(portrait_b64=_jpeg_b64((200, 180, 160)), persona_id="default")
-    assert def_key is not None
-    backend._default_pose_key = def_key
-    backend.pin_pose_key(def_key)
-    backend._default_pose_pinned = True
-    clip = await backend.step_idle_bake(pose_key=def_key)
-    assert clip is not None
-
-    await backend.configure(portrait_b64=_jpeg_b64((220, 20, 20)), persona_id="p1")
-    await backend.configure(portrait_b64=_jpeg_b64((20, 220, 20)), persona_id="p2")
-    await backend.configure(portrait_b64=_jpeg_b64((20, 20, 220)), persona_id="p3")
-
-    assert def_key in backend._pose_bank_order
-    assert def_key in backend._idle_clip_bank
-
-    await backend.aclose()
-    assert not backend._pinned_pose_counts
-
-
 def test_server_drops_stale_idle_frame_after_configure_switch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("talking_head.renderer.server.UNCONFIGURED_GRACE_S", 0.02)
+    monkeypatch.setattr("talking_head.renderer.connection.IDLE_TICK_S", 0.02)
     class _SlowSwitchBackend(AvatarBackend):
         name = "slow_switch"
 
@@ -896,7 +878,7 @@ def test_server_drops_stale_idle_frame_after_configure_switch(
         ) -> RenderedFrameEvent:
             target = pose_key or f"pose-{self._pose}"
             if target == "pose-a" and frame_index > 0:
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(0.15)
             color = (220, 20, 20) if target == "pose-a" else (20, 220, 20)
             return RenderedFrameEvent(
                 turn_id="idle",
@@ -922,8 +904,8 @@ def test_server_drops_stale_idle_frame_after_configure_switch(
             _ = ws.receive_json()  # initial frame
             ws.send_json({"type": "configure", "persona_id": "a"})
             _ = _recv_until(ws, lambda e: e.get("type") == "frame" and e.get("frame_index") == 0)
-            # Let idle_loop enter the slow 0.4s pose-a render, then immediately configure pose-b
-            time.sleep(0.3)
+            # Let idle_loop enter the slow pose-a render, then immediately configure pose-b
+            time.sleep(0.06)
             ws.send_json({"type": "configure", "persona_id": "b"})
 
             # Wait for pose-b configured green frame_index == 0

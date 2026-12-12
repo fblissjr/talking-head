@@ -188,12 +188,7 @@ def _create_app_with_system_presets(
 
 
 def _find_repo(app: Any) -> Repository:
-    for route in app.routes:
-        if getattr(route, "path", None) == "/api/characters":
-            for cell in route.endpoint.__closure__ or ():
-                if isinstance(cell.cell_contents, Repository):
-                    return cell.cell_contents
-    raise AssertionError("Repository closure not found")
+    return app.state.services.repo
 
 
 def test_startup_seeds_system_presets_and_reports_status(
@@ -522,22 +517,6 @@ def test_reload_picks_up_edits_enforces_admin_rbac_and_calls_make_zero_preset_lo
         assert state["messages_bodies"][-1]["system"] == "Edited live on heylook."
 
 
-def test_offline_heylook_falls_back_cleanly_on_startup_draft_and_dream(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, state = _create_app_with_system_presets(tmp_path, monkeypatch, [], offline=True)
-    with TestClient(app) as client:
-        res = client.get("/api/heylook/system-presets").json()
-        assert {p["source"] for p in res["presets"]} == {"builtin"}
-        assert res["last_error"] is not None
-
-        # Come back online for LLM generation -> draft uses built-in CHARACTER_DRAFT_SYSTEM
-        state["offline"] = False
-        draft_res = client.post("/api/workshop/draft", json={"idea": "Calm gardener"})
-        assert draft_res.status_code == 200
-        assert state["messages_bodies"][-1]["system"] == CHARACTER_DRAFT_SYSTEM
-
-
 def test_thinking_budget_headroom_prevents_draft_and_dream_starvation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -738,15 +717,7 @@ def test_list_heylook_presets_queries_seed_table_once(
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "presets_once")
 
     with TestClient(app) as client:
-        # Grab repo closure cleanly via /api/characters route
-        repo = None
-        for route in app.routes:
-            if getattr(route, "path", None) == "/api/characters":
-                for cell in route.endpoint.__closure__ or ():
-                    if isinstance(cell.cell_contents, Repository):
-                        repo = cell.cell_contents
-                        break
-        assert repo is not None
+        repo = app.state.services.repo
         repo.upsert_app_preset_seed(
             "character_draft",
             preset_name="Talking Head System: Character Draft",

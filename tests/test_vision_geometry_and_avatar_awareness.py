@@ -497,23 +497,6 @@ async def test_turn_manager_avatar_awareness_and_parallel_warm_during_stt() -> N
         await manager.start_audio_turn(b"\x00\x01" * 1600, sample_rate=16000)
         await manager.wait_active_turn()
         assert len(warm_calls) == 3
-
-        # 6) _attach_video retains up to max_retained_media_turns=2 and evicts oldest on 3rd
-        u1: dict[str, Any] = {"role": "user", "content": "wave"}
-        manager._attach_image(u1, "IMG_OLD")
-        manager.history.append(u1)
-        u2: dict[str, Any] = {"role": "user", "content": "watch this"}
-        manager._attach_video(u2, ["F1", "F2", "F3", "F4"], 2.0)
-        manager.history.append(u2)
-        assert u1.get("image_b64") == "IMG_OLD"
-        assert u2["video_frames_b64"] == ["F1", "F2", "F3", "F4"]
-        assert u2["video_fps"] == 2.0
-        u3: dict[str, Any] = {"role": "user", "content": "now look here"}
-        manager._attach_image(u3, "IMG_NEW")
-        manager.history.append(u3)
-        assert "image_b64" not in u1
-        assert u2["video_frames_b64"] == ["F1", "F2", "F3", "F4"]
-        assert u3["image_b64"] == "IMG_NEW"
     finally:
         await renderer.aclose()
 

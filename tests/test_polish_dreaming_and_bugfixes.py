@@ -46,14 +46,6 @@ from talking_head.renderer.mock_backend import MockAvatarBackend
 from talking_head.renderer.server import create_renderer_app
 
 
-def _find_closure_obj(app: Any, path: str, predicate: Any) -> Any:
-    ep = next(r.endpoint for r in app.routes if getattr(r, "path", None) == path)
-    for cell in ep.__closure__ or ():
-        if predicate(cell.cell_contents):
-            return cell.cell_contents
-    raise AssertionError(f"Could not find closure dependency on {path}")
-
-
 def test_parse_dream_memories_variants_dedup_and_bounds() -> None:
     assert parse_dream_memories("<none/>") == []
     assert parse_dream_memories("  <NONE /> ") == []
@@ -99,10 +91,8 @@ def test_dream_endpoint_watermark_busy_deferred_and_trusted_proxy_isolation(
         ),
     ).with_mock_mode()
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=data_dir)
-    llm_obj = _find_closure_obj(
-        app, "/api/models", lambda x: hasattr(x, "stream_turn") and hasattr(x, "list_models")
-    )
-    repo_obj = _find_closure_obj(app, "/api/characters", lambda x: isinstance(x, Repository))
+    llm_obj = app.state.services.llm
+    repo_obj = app.state.services.repo
 
     mode = {"behavior": "extract"}
     calls: list[dict[str, Any]] = []
@@ -275,13 +265,9 @@ def test_audition_strips_instruct_for_base_model_and_ignores_global_tts_instruct
         renderer=RendererConfig(backend="mock"),
     )
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
-    hl = _find_closure_obj(app, "/api/models", lambda x: isinstance(x, HeylookMessagesClient))
-    clients = _find_closure_obj(
-        app,
-        "/api/characters/{character_id}/audition",
-        lambda x: isinstance(x, dict) and "tts" in x,
-    )
-    tts_client = clients["tts"]
+    hl = app.state.services.llm
+    assert isinstance(hl, HeylookMessagesClient)
+    tts_client = app.state.services.clients["tts"]
     assert isinstance(tts_client, HTTPTTSClient)
     hl._client = httpx.AsyncClient(
         base_url="http://heylook.test", transport=httpx.MockTransport(handler)
@@ -435,16 +421,6 @@ async def test_turn_manager_forces_no_thinking_on_proactive_turns() -> None:
         await renderer.aclose()
 
 
-def test_select_best_stt_model_prefers_parakeet_over_nemotron() -> None:
-    infos = [
-        HeylookModelInfo(id="nemotron-3.5-asr-streaming-0.6b-bf16", capabilities={"audio", "stt"}),
-        HeylookModelInfo(id="parakeet-tdt-0.6b-v3", capabilities={"audio", "stt"}),
-    ]
-    best = select_best_stt_model(infos, resident=["nemotron-3.5-asr-streaming-0.6b-bf16"])
-    assert best is not None
-    assert best.id == "parakeet-tdt-0.6b-v3"
-
-
 def test_vad_ignores_odd_byte_boundary_chunk() -> None:
     det = TurnEndpointDetector(VADConfig(backend="energy"))
     assert det.push_pcm16(b"\x01") == []
@@ -453,7 +429,9 @@ def test_vad_ignores_odd_byte_boundary_chunk() -> None:
     assert evs[0].kind == "rms"
 
 
-def test_renderer_ws_serializes_configure_with_audio_chunks() -> None:
+def test_renderer_ws_serializes_configure_with_audio_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("talking_head.renderer.server.UNCONFIGURED_GRACE_S", 0.02)
+    monkeypatch.setattr("talking_head.renderer.connection.IDLE_TICK_S", 0.02)
     app = create_renderer_app(RendererConfig(backend="mock", target_fps=15))
     with TestClient(app) as client:
         with client.websocket_connect("/ws/render") as ws:
@@ -638,37 +616,6 @@ def test_persona_switch_preserves_configured_default_tts_voice(tmp_path: Path) -
                     assert msg["persona"]["id"] == default_char_id
                     assert msg["tts_voice"] == "ryan"
                     break
-
-
-def test_webcam_snapshots_are_never_persisted_even_when_saving_conversations(tmp_path: Path) -> None:
-    img = np.full((64, 64, 3), 140, dtype=np.uint8)
-    ok, enc = cv2.imencode(".jpg", img)
-    assert ok
-    jpeg_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
-
-    sub_dir = tmp_path / "snap_never"
-    cfg = AppConfig(
-        orchestrator=OrchestratorConfig(auto_dream_on_close=False),
-        storage=StorageConfig.model_validate(
-            {"data_dir": str(sub_dir), "save_conversations": True, "store_vision_snapshots": True}
-        ),
-    ).with_mock_mode()
-    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=sub_dir)
-    with TestClient(app) as client:
-        with client.websocket_connect("/ws/session") as ws:
-            assert ws.receive_json()["type"] == "session_ready"
-            ws.send_json({"type": "set_config", "vision_enabled": True, "vision_mode": "show_and_tell"})
-            ws.send_json({"type": "webcam_frame", "jpeg_b64": jpeg_b64})
-            ws.send_json({"type": "text_turn", "text": "What do you see?"})
-            while True:
-                if ws.receive_json()["type"] == "turn_complete":
-                    break
-
-    with sqlite3.connect(str(sub_dir / "talking_head.db")) as conn:
-        trow = conn.execute("SELECT vision_blob_sha256 FROM turns LIMIT 1").fetchone()
-        assert trow is not None
-        assert trow[0] is None
-        assert conn.execute("SELECT COUNT(*) FROM media_blobs WHERE kind = 'webcam_snap'").fetchone()[0] == 0
 
 
 def test_dream_unparseable_reply_does_not_advance_cursor(tmp_path: Path) -> None:

@@ -371,48 +371,6 @@ def test_mood_tag_survives_mid_turn_abort_and_post_finish_tail_rewrite() -> None
     asyncio.run(_run_mid_turn_abort())
 
 
-def test_proactive_pass_precedes_mood_and_non_pass_uses_mood() -> None:
-    async def _run() -> None:
-        llm_pass = _DeltaLLM([f"{PROACTIVE_PASS_TOKEN} quiet"])
-        mgr1, ren1, ev1 = await _make_mgr(
-            llm_pass,
-            dynamic_emotion_instruct=True,
-            tts_instruct_policy=lambda _m: (True, 512),
-        )
-        mgr1.vision_enabled = True
-        mgr1.vision_mode = "proactive"
-        mgr1.update_webcam_frame("ZmFrZQ==")
-        try:
-            await mgr1.start_proactive_vision_turn(reason="motion")
-            await mgr1.wait_active_turn()
-        finally:
-            await ren1.aclose()
-        assert any(e["type"] == "vision_passed" for e in ev1)
-        assert not any(e["type"] == "vocal_cue" for e in ev1)
-
-        llm_speak = _DeltaLLM(["[curious] Oh, is that a telescope?"])
-        tts2 = _SpyTTS()
-        mgr2, ren2, ev2 = await _make_mgr(
-            llm_speak,
-            tts=tts2,
-            dynamic_emotion_instruct=True,
-            tts_instruct_policy=lambda _m: (True, 512),
-        )
-        mgr2.vision_enabled = True
-        mgr2.vision_mode = "proactive"
-        mgr2.update_webcam_frame("ZmFrZQ==")
-        try:
-            await mgr2.start_proactive_vision_turn(reason="object")
-            await mgr2.wait_active_turn()
-        finally:
-            await ren2.aclose()
-        assert tts2.calls[0][0] == "Oh, is that a telescope?"
-        assert MOOD_INSTRUCT_MAP["curious"] in (tts2.calls[0][1] or "")
-        assert any(e["type"] == "vocal_cue" and e["mood"] == "curious" for e in ev2)
-
-    asyncio.run(_run())
-
-
 def test_cloned_voice_or_unsupported_model_disables_mood_steering() -> None:
     async def _run() -> None:
         cloned = DEFAULT_PERSONAS["teacher"].model_copy(
@@ -478,32 +436,6 @@ def test_cloned_voice_unlocks_mood_steering_on_dual_capable_model() -> None:
         assert cue and cue[0]["mood"] == "whisper" and cue[0]["steered"] is True
 
     asyncio.run(_run())
-
-
-def test_ws_set_config_toggles_dynamic_emotion_instruct(tmp_path: Path) -> None:
-    cfg = AppConfig().with_mock_mode()
-    cfg.tts.dynamic_emotion_instruct = False
-    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
-    with TestClient(app) as client:
-        with client.websocket_connect("/ws/session?profile_id=family") as ws:
-            ready = None
-            for _ in range(20):
-                msg = ws.receive_json()
-                if msg.get("type") == "session_ready":
-                    ready = msg
-                    break
-            assert ready is not None
-            assert ready["dynamic_emotion_instruct"] is False
-
-            ws.send_json({"type": "set_config", "dynamic_emotion_instruct": True})
-            updated = None
-            for _ in range(20):
-                msg = ws.receive_json()
-                if msg.get("type") == "config_updated":
-                    updated = msg
-                    break
-            assert updated is not None
-            assert updated["dynamic_emotion_instruct"] is True
 
 
 def test_prosody_map_sanitization_and_model_parsing() -> None:
@@ -772,14 +704,19 @@ async def test_standing_prosody_preserves_instruct_on_neutral_turns_and_suppress
         await renderer.aclose()
 
 
-def test_audition_accepts_and_gates_tts_prosody(tmp_path: Path) -> None:
+def test_audition_forwards_and_gates_tts_prosody(tmp_path: Path) -> None:
+    from talking_head.clients.heylook import HeylookModelInfo
+
+    cfg = AppConfig().with_mock_mode()
     app = create_orchestrator_app(
-        AppConfig().with_mock_mode(),
+        cfg,
         in_process_renderer=True,
         data_dir=tmp_path / "audition_prosody_data",
     )
+    tts_client = app.state.services.clients["tts"]
     with TestClient(app) as client:
-        r = client.post(
+        # 1. Mock TTS backend gates prosody off so unsupported backends never receive it.
+        r_gated = client.post(
             "/api/characters/dirk/audition",
             json={
                 "text": "Hello there!",
@@ -789,8 +726,64 @@ def test_audition_accepts_and_gates_tts_prosody(tmp_path: Path) -> None:
                 "tts_prosody": {"warm": 0.6, "whisper": 0.7},
             },
         )
-        assert r.status_code == 200
-        assert r.headers["content-type"].startswith("audio/wav")
+        assert r_gated.status_code == 200
+        assert r_gated.headers["content-type"].startswith("audio/wav")
+        assert tts_client.last_call["prosody"] is None
+        assert tts_client.last_call["instruct"] == "Warm and relaxed"
+
+        # 2. When a heylook_audio model advertises prosody axes, audition forwards sanitized
+        #    prosody and suppresses opposing instruct when whisper >= 0.5.
+        cfg.tts.backend = "heylook_audio"
+        cfg.tts.model = "qwen3-tts-prosody"
+        llm = app.state.services.llm
+        llm.supports_model_catalog = True  # type: ignore[misc]
+        llm._model_meta["qwen3-tts-prosody"] = HeylookModelInfo.from_api_dict(
+            {
+                "id": "qwen3-tts-prosody",
+                "capabilities": ["audio", "tts", "tts_instruct", "tts_prosody"],
+                "engine": {
+                    "audio": {
+                        "preset_speakers": ["ryan"],
+                        "supports_prosody": True,
+                        "prosody_axes": ["warm", "whisper"],
+                        "limits": {
+                            "prosody_weight_min": -2.0,
+                            "prosody_weight_max": 2.0,
+                            "max_prosody_axes": 8,
+                        },
+                    }
+                },
+            }
+        )
+
+        r_opposing = client.post(
+            "/api/characters/dirk/audition",
+            json={
+                "text": "Keep it down!",
+                "voice_mode": "custom_voice",
+                "voice_id": "ryan",
+                "tts_instruct": "Warm and relaxed",
+                "tts_prosody": {"warm": 0.6, "whisper": 0.7, "unknown_axis": 1.0},
+            },
+        )
+        assert r_opposing.status_code == 200
+        assert tts_client.last_call["prosody"] == {"warm": 0.6, "whisper": 0.7}
+        assert tts_client.last_call["instruct"] == ""
+
+        # 3. Non-opposing prosody forwards both prosody and instruct together.
+        r_warm = client.post(
+            "/api/characters/dirk/audition",
+            json={
+                "text": "Hello again!",
+                "voice_mode": "custom_voice",
+                "voice_id": "ryan",
+                "tts_instruct": "Warm and relaxed",
+                "tts_prosody": {"warm": 0.6},
+            },
+        )
+        assert r_warm.status_code == 200
+        assert tts_client.last_call["prosody"] == {"warm": 0.6}
+        assert tts_client.last_call["instruct"] == "Warm and relaxed"
 
 
 

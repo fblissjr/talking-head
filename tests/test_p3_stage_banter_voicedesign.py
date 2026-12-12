@@ -412,23 +412,9 @@ def test_voice_design_lazily_discovers_models_when_meta_cache_empty(tmp_path: Pa
         renderer=RendererConfig(backend="mock"),
     )
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
-    models_ep = next(r.endpoint for r in app.routes if getattr(r, "path", None) == "/api/models")
-    hl_client = next(
-        cell.cell_contents
-        for cell in (models_ep.__closure__ or ())
-        if isinstance(cell.cell_contents, HeylookMessagesClient)
-    )
-    vd_ep = next(
-        r.endpoint
-        for r in app.routes
-        if getattr(r, "path", None) == "/api/characters/{character_id}/voice-design"
-    )
-    clients_dict = next(
-        cell.cell_contents
-        for cell in (vd_ep.__closure__ or ())
-        if isinstance(cell.cell_contents, dict) and "tts" in cell.cell_contents
-    )
-    tts_client = clients_dict["tts"]
+    hl_client = app.state.services.llm
+    assert isinstance(hl_client, HeylookMessagesClient)
+    tts_client = app.state.services.clients["tts"]
     assert isinstance(tts_client, HTTPTTSClient)
 
     hl_client._client = httpx.AsyncClient(
@@ -547,16 +533,7 @@ def test_voice_design_preview_expands_short_greeting_and_locks_preview_wav(tmp_p
         in_process_renderer=True,
         data_dir=tmp_path / "data",
     )
-    vd_ep = next(
-        r.endpoint
-        for r in app.routes
-        if getattr(r, "path", None) == "/api/characters/{character_id}/voice-design"
-    )
-    clients = next(
-        cell.cell_contents
-        for cell in (vd_ep.__closure__ or ())
-        if isinstance(cell.cell_contents, dict) and "tts" in cell.cell_contents
-    )
+    clients = app.state.services.clients
     seen_texts: list[str] = []
     orig_synth = clients["tts"].synthesize_wav
 

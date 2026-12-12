@@ -43,12 +43,7 @@ def _sse_reply(text: str) -> bytes:
 
 
 def _find_repo(app: Any) -> Repository:
-    for route in app.routes:
-        if getattr(route, "path", None) == "/api/characters":
-            for cell in route.endpoint.__closure__ or ():
-                if isinstance(cell.cell_contents, Repository):
-                    return cell.cell_contents
-    raise AssertionError("Repository closure not found")
+    return app.state.services.repo
 
 
 def _make_guided_transport(
@@ -592,6 +587,11 @@ def test_guided_creator_works_end_to_end_in_mock_mode_and_enforces_builtin_rbac(
         assert av["llm_temperature"] == pytest.approx(0.95)
         assert av["dynamic_emotion_instruct"] is True
 
+        sess_row = app.state.services.repo.get_guided_session(sid)
+        assert sess_row is not None
+        assert sess_row["model_id"] == "mock-mlx-qwen3-vl-8b"
+        assert sess_row["target_character_id"] == created["id"]
+
         def _recv_until(ws, target_type: str) -> dict[str, Any]:
             for _ in range(40):
                 msg = ws.receive_json()
@@ -641,53 +641,3 @@ def test_guided_derive_badge_skips_synthetic_guided_tag() -> None:
 
     assert _derive_badge("Captain Ember", "sky pirate", ["guided", "pirate"]) == "PIRATE · LIVE"
     assert _derive_badge("Captain Ember", "", ["guided"]) == "CAPTAIN · LIVE"
-
-
-def test_guided_mock_model_seed_overrides_and_fk(tmp_path: Path) -> None:
-    from talking_head.orchestrator.app import create_orchestrator_app
-
-    app = create_orchestrator_app(
-        AppConfig().with_mock_mode(),
-        in_process_renderer=True,
-        data_dir=tmp_path / "guided_fk_data",
-    )
-
-    with TestClient(app) as client:
-        start = client.post(
-            "/api/workshop/guided/start",
-            json={"idea": "An upbeat teapot botanist"},
-        )
-        assert start.status_code == 200
-        sid = start.json()["session_id"]
-
-        syn = client.post(
-            "/api/workshop/guided/synthesize",
-            json={
-                "session_id": sid,
-                "voice_transcript": "Tea brewing at three thousand meters!",
-            },
-        )
-        assert syn.status_code == 200
-        syn_body = syn.json()
-        draft = syn_body["draft"]
-        assert syn_body["media"]["voice_transcript"] == "Tea brewing at three thousand meters!"
-        assert syn_body["used_transcript"] is True
-
-        created = client.post(
-            "/api/characters",
-            json={
-                "name": draft["name"],
-                "tagline": draft["tagline"],
-                "badge": draft["badge"],
-                "greeting": draft["greeting"],
-                "system_prompt": draft["system_prompt"],
-                "guided_session_id": sid,
-            },
-        )
-        assert created.status_code == 200
-        char = created.json()
-
-        sess = app.state.services.repo.get_guided_session(sid)
-        assert sess is not None
-        assert sess["model_id"] == "mock-mlx-qwen3-vl-8b"
-        assert sess["target_character_id"] == char["id"]

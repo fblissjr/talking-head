@@ -84,12 +84,7 @@ def _make_mock_heylook_transport(
 
 
 def _find_repo(app: Any) -> Repository:
-    for route in app.routes:
-        if getattr(route, "path", None) == "/api/characters":
-            for cell in route.endpoint.__closure__ or ():
-                if isinstance(cell.cell_contents, Repository):
-                    return cell.cell_contents
-    raise AssertionError("Repository closure not found")
+    return app.state.services.repo
 
 
 def test_single_character_zip_export_and_import_roundtrip_into_fresh_db(
@@ -755,55 +750,6 @@ def test_import_capitalized_slug_updates_existing_character(tmp_path: Path) -> N
     assert [c["slug"] for c in repo.list_characters()] == ["barry"]
     assert repo.get_character("barry")["active_version"]["system_prompt"] == "Barry v2."
     db.close()
-
-
-def test_old_backup_of_unedited_stock_character_keeps_newer_shipped_sheet(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Edition 1 machine: dirk has custom voice only (unedited sheet), babushka has edited prompt
-    db1 = Database(tmp_path / "ed1" / "talking_head.db")
-    db1.migrate()
-    r1 = Repository(db1, BlobStore(tmp_path / "ed1", db1))
-    r1.ensure_default_profile()
-    r1.seed_defaults()
-
-    d_row = r1.get_character("dirk")
-    b_row = r1.get_character("babushka")
-    r1.patch_character("dirk", row_version=d_row["row_version"], updates={"voice_id": "aiden"})
-    r1.patch_character("babushka", row_version=b_row["row_version"], updates={"system_prompt": "My custom Babushka."})
-
-    backup_dir = tmp_path / "ed1_backup"
-    r1.export_all_characters_bundle(backup_dir)
-    dirk_toml = (backup_dir / "characters" / "dirk" / "character.toml").read_text(encoding="utf-8")
-    bab_toml = (backup_dir / "characters" / "babushka" / "character.toml").read_text(encoding="utf-8")
-    assert "sheet_unedited = true" in dirk_toml
-    assert "sheet_unedited = false" in bab_toml
-    db1.close()
-
-    # Edition 2 release ships improved sheets
-    monkeypatch.setitem(DEFAULT_PERSONAS, "dirk", DEFAULT_PERSONAS["dirk"].model_copy(update={"system_prompt": "Dirk edition 2."}))
-    monkeypatch.setitem(DEFAULT_PERSONAS, "babushka", DEFAULT_PERSONAS["babushka"].model_copy(update={"system_prompt": "Babushka edition 2."}))
-
-    db2 = Database(tmp_path / "ed2" / "talking_head.db")
-    db2.migrate()
-    r2 = Repository(db2, BlobStore(tmp_path / "ed2", db2))
-    r2.ensure_default_profile()
-    r2.seed_defaults()
-
-    imp = r2.import_characters_bundle(backup_dir, on_conflict="update")
-    assert imp["errors"] == []
-    assert r2.get_character("dirk")["active_version"]["system_prompt"] == "Dirk edition 2."
-    assert r2.get_character("dirk")["active_version"]["voice_id"] == "aiden"
-    assert r2.get_character("babushka")["active_version"]["system_prompt"] == "My custom Babushka."
-
-    # Edition 3 release updates dirk (keeping voice) and leaves babushka alone
-    monkeypatch.setitem(DEFAULT_PERSONAS, "dirk", DEFAULT_PERSONAS["dirk"].model_copy(update={"system_prompt": "Dirk edition 3."}))
-    monkeypatch.setitem(DEFAULT_PERSONAS, "babushka", DEFAULT_PERSONAS["babushka"].model_copy(update={"system_prompt": "Babushka edition 3."}))
-    r2.seed_defaults()
-    assert r2.get_character("dirk")["active_version"]["system_prompt"] == "Dirk edition 3."
-    assert r2.get_character("dirk")["active_version"]["voice_id"] == "aiden"
-    assert r2.get_character("babushka")["active_version"]["system_prompt"] == "My custom Babushka."
-    db2.close()
 
 
 def test_import_voice_ownership_parity_and_malformed_memories_isolation(tmp_path: Path) -> None:

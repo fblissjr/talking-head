@@ -35,14 +35,6 @@ DESIGN_MODEL = "Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
 SPEAKERS = ["aiden", "ryan", "serena"]
 
 
-def _find_closure_obj(app: Any, path: str, predicate: Any) -> Any:
-    ep = next(r.endpoint for r in app.routes if getattr(r, "path", None) == path)
-    for cell in ep.__closure__ or ():
-        if predicate(cell.cell_contents):
-            return cell.cell_contents
-    raise AssertionError(f"Could not find closure dependency on {path}")
-
-
 def _wav(seed: int = 1) -> bytes:
     return pcm16_to_wav_bytes(bytes([seed % 251, 3]) * 4800, sample_rate=24000)
 
@@ -137,7 +129,8 @@ def _heylook_app(tmp_path: Path, *, with_base: bool = True, with_design: bool = 
         renderer=RendererConfig(backend="mock"),
     )
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
-    hl = _find_closure_obj(app, "/api/models", lambda x: isinstance(x, HeylookMessagesClient))
+    hl = app.state.services.llm
+    assert isinstance(hl, HeylookMessagesClient)
     hl._client = httpx.AsyncClient(
         base_url="http://heylook.test", transport=httpx.MockTransport(handler)
     )
@@ -158,7 +151,7 @@ def _voice(char: dict[str, Any]) -> tuple[str, str, str | None]:
 
 
 def _put_recording(app: Any, seed: int = 1) -> str:
-    blobs = _find_closure_obj(app, "/api/blobs/{sha256}", lambda x: isinstance(x, BlobStore))
+    blobs = app.state.services.blobs
     return blobs.put_bytes(_wav(seed), kind="audio_isolated", mime_type="audio/wav", ext="wav")
 
 
@@ -427,7 +420,7 @@ def test_switching_back_to_a_recording_on_file_restores_its_registered_name(tmp_
 
 def test_restoring_a_version_with_a_broken_voice_repairs_it(tmp_path: Path) -> None:
     app = _heylook_app(tmp_path)
-    repo = _find_closure_obj(app, "/api/characters", lambda x: isinstance(x, Repository))
+    repo = app.state.services.repo
     with TestClient(app) as client:
         char = _create(client, name="Dirk")
         ref = _put_recording(app)
@@ -500,11 +493,7 @@ def test_voice_catalog_lists_speakers_and_explains_missing_sources(tmp_path: Pat
 
 def test_test_voice_refuses_a_speaker_the_model_does_not_have(tmp_path: Path) -> None:
     app = _heylook_app(tmp_path)
-    clients = _find_closure_obj(
-        app,
-        "/api/characters/{character_id}/audition",
-        lambda x: isinstance(x, dict) and "tts" in x,
-    )
+    clients = app.state.services.clients
     spoken: list[dict[str, Any]] = []
     real_stream = clients["tts"].synthesize_stream
 
@@ -536,11 +525,7 @@ def test_test_voice_refuses_a_speaker_the_model_does_not_have(tmp_path: Path) ->
 
 def test_keeping_a_designed_voice_registers_the_sample_that_was_heard(tmp_path: Path) -> None:
     app = _mock_app(tmp_path)
-    clients = _find_closure_obj(
-        app,
-        "/api/characters/{character_id}/voice-design",
-        lambda x: isinstance(x, dict) and "tts" in x,
-    )
+    clients = app.state.services.clients
     takes: list[bytes] = []
 
     async def _fresh_take(text: str, **kwargs: Any) -> bytes:
@@ -751,7 +736,8 @@ def test_dual_capable_custom_voice_routes_clones_keeps_builtins_clean_and_expose
         renderer=RendererConfig(backend="mock"),
     )
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
-    hl = _find_closure_obj(app, "/api/models", lambda x: isinstance(x, HeylookMessagesClient))
+    hl = app.state.services.llm
+    assert isinstance(hl, HeylookMessagesClient)
     hl._client = httpx.AsyncClient(
         base_url="http://heylook.test", transport=httpx.MockTransport(handler)
     )
@@ -865,7 +851,8 @@ def test_non_instruct_custom_voice_falls_back_to_base_for_cloning(tmp_path: Path
         renderer=RendererConfig(backend="mock"),
     )
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
-    hl = _find_closure_obj(app, "/api/models", lambda x: isinstance(x, HeylookMessagesClient))
+    hl = app.state.services.llm
+    assert isinstance(hl, HeylookMessagesClient)
     hl._client = httpx.AsyncClient(
         base_url="http://heylook.test", transport=httpx.MockTransport(handler)
     )

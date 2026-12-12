@@ -52,15 +52,6 @@ def _sse_reply(text: str) -> bytes:
     return b"".join(f"event: {ev}\ndata: {json.dumps(payload)}\n\n".encode("utf-8") for ev, payload in frames)
 
 
-def _find_repo(app: Any) -> Repository:
-    for route in app.routes:
-        if getattr(route, "path", None) == "/api/characters":
-            for cell in route.endpoint.__closure__ or ():
-                if isinstance(cell.cell_contents, Repository):
-                    return cell.cell_contents
-    raise AssertionError("Repository closure not found")
-
-
 def _make_mock_heylook(
     *,
     speakers: list[str],

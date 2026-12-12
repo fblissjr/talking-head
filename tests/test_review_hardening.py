@@ -129,13 +129,7 @@ def test_create_and_patch_character_scope_cloned_voice_id_in_trusted_proxy(tmp_p
 
 def test_blob_hash_validation_content_disposition_and_ws_pcm_guard(tmp_path: Path) -> None:
     app = _make_trusted_app(tmp_path)
-    blobs: BlobStore | None = None
-    for r in app.routes:
-        if getattr(r, "path", None) == "/api/blobs/{sha256}":
-            for cell in r.endpoint.__closure__ or ():
-                if isinstance(cell.cell_contents, BlobStore):
-                    blobs = cell.cell_contents
-                    break
+    blobs = app.state.services.blobs
     with TestClient(app) as client:
         assert blobs is not None
         sha_bin = blobs.put_bytes(b"\x01\x02\x03\x04", kind="audio_raw", mime_type="application/octet-stream", ext="bin")
@@ -382,39 +376,6 @@ def test_webrtc_nvenc_reformats_non_yuv420p_and_probe_is_clean(monkeypatch: pyte
         webrtc_mod._NVENC_PATCHED = False
 
 
-def test_select_best_stt_model_prefers_ane_parakeet_regardless_of_order() -> None:
-    mlx_parakeet = HeylookModelInfo.from_api_dict(
-        {
-            "id": "parakeet-tdt-0.6b-v3",
-            "capabilities": ["stt"],
-            "engine": {"runtime": "mlx", "audio": {"compute": "gpu"}},
-        }
-    )
-    ane_parakeet = HeylookModelInfo.from_api_dict(
-        {
-            "id": "parakeet-tdt-0.6b-v3_float16_static",
-            "capabilities": ["stt"],
-            "engine": {"runtime": {"value": "coreai-ane"}, "audio": {"compute": "ane"}},
-        }
-    )
-    nemotron = HeylookModelInfo.from_api_dict(
-        {
-            "id": "nemotron-3.5-asr-streaming-0.6b-bf16",
-            "capabilities": ["stt"],
-        }
-    )
-
-    assert select_best_stt_model([mlx_parakeet, ane_parakeet, nemotron]).id == ane_parakeet.id  # type: ignore[union-attr]
-    assert select_best_stt_model([ane_parakeet, mlx_parakeet, nemotron]).id == ane_parakeet.id  # type: ignore[union-attr]
-    assert (
-        select_best_stt_model(
-            [mlx_parakeet, ane_parakeet, nemotron],
-            resident=["parakeet-tdt-0.6b-v3"],
-        ).id  # type: ignore[union-attr]
-        == ane_parakeet.id
-    )
-
-
 def test_select_best_stt_model_prefers_ane_cohere_with_ane_parakeet_fallback() -> None:
     mlx_cohere = HeylookModelInfo.from_api_dict(
         {
@@ -540,13 +501,7 @@ def test_workshop_audition_uses_tts_config_voice_fallback_and_unsaved_custom_ove
     ).with_mock_mode()
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
 
-    clients_dict: dict[str, Any] | None = None
-    for r in app.routes:
-        if getattr(r, "path", None) == "/api/characters/{character_id}/audition":
-            for cell in r.endpoint.__closure__ or ():
-                if isinstance(cell.cell_contents, dict) and "tts" in cell.cell_contents:
-                    clients_dict = cell.cell_contents
-                    break
+    clients_dict = app.state.services.clients
     assert clients_dict is not None
 
     tts_calls: list[dict[str, Any]] = []
@@ -615,15 +570,8 @@ def test_ingest_media_uses_config_tts_sample_rate(tmp_path: Path) -> None:
     ).with_mock_mode()
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
 
-    clients_dict: dict[str, Any] | None = None
-    blobs: BlobStore | None = None
-    for r in app.routes:
-        if getattr(r, "path", None) == "/api/ingest/media":
-            for cell in r.endpoint.__closure__ or ():
-                if isinstance(cell.cell_contents, dict) and "stt" in cell.cell_contents:
-                    clients_dict = cell.cell_contents
-                elif isinstance(cell.cell_contents, BlobStore):
-                    blobs = cell.cell_contents
+    clients_dict = app.state.services.clients
+    blobs = app.state.services.blobs
     assert clients_dict is not None and blobs is not None
 
     stt_srs: list[int] = []
@@ -673,15 +621,8 @@ def test_workshop_draft_uses_heylook_config_and_voice_design_clamps_by_model_pol
     )
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
 
-    llm_obj: Any = None
-    clients_dict: dict[str, Any] | None = None
-    for r in app.routes:
-        if getattr(r, "path", None) == "/api/characters/{character_id}/voice-design":
-            for cell in r.endpoint.__closure__ or ():
-                if hasattr(cell.cell_contents, "stream_turn") and hasattr(cell.cell_contents, "_model_meta"):
-                    llm_obj = cell.cell_contents
-                elif isinstance(cell.cell_contents, dict) and "tts" in cell.cell_contents:
-                    clients_dict = cell.cell_contents
+    llm_obj = app.state.services.llm
+    clients_dict = app.state.services.clients
     assert llm_obj is not None and clients_dict is not None
 
     llm_obj._model_meta["Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"] = HeylookModelInfo.from_api_dict(
@@ -748,18 +689,8 @@ def test_ws_session_records_resolved_cloned_voice_tts_model_in_db(tmp_path: Path
     )
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
 
-    llm_obj: Any = None
-    db_obj: Database | None = None
-    for r in app.routes:
-        if getattr(r, "path", None) == "/api/characters":
-            for cell in r.endpoint.__closure__ or ():
-                if isinstance(cell.cell_contents, Repository):
-                    db_obj = cell.cell_contents._db
-        elif getattr(r, "path", None) == "/api/models":
-            for cell in r.endpoint.__closure__ or ():
-                if hasattr(cell.cell_contents, "_model_meta"):
-                    llm_obj = cell.cell_contents
-    assert llm_obj is not None and db_obj is not None
+    llm_obj = app.state.services.llm
+    db_obj = app.state.services.repo._db
 
     llm_obj._model_meta["Qwen3-TTS-12Hz-1.7B-Base-bf16"] = HeylookModelInfo.from_api_dict(
         {

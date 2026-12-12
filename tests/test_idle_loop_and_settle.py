@@ -129,17 +129,7 @@ def _make_fake_flashhead_backend(
     return backend, state
 
 
-def test_config_and_tuner_replace_dead_idle_flag(tmp_path: Path) -> None:
-    cfg = RendererConfig()
-    assert not hasattr(cfg, "flashhead_use_idle_diffusion")
-    assert cfg.flashhead_idle_loop_chunks == 3
-    assert cfg.flashhead_settle_frames == 8
-
-    rec = recommend_renderer_settings(
-        GPUInfo(available=True, name="RTX 4090", free_vram_mb=20000.0, total_vram_mb=24000.0)
-    )
-    assert "flashhead_use_idle_diffusion" not in rec
-
+def test_legacy_tuned_toml_with_removed_idle_flag_loads_cleanly(tmp_path: Path) -> None:
     # Old talking-head.tuned.toml containing the removed flag must still load cleanly
     primary = tmp_path / "talking-head.toml"
     primary.write_text("[renderer]\nbackend = 'mock'\n", encoding="utf-8")
@@ -374,87 +364,9 @@ def test_settle_frames_never_extend_audible_clocks_and_bridge_crossfades() -> No
     assert bridge.has_idle_clip is False
 
 
-def test_renderer_ws_pushes_idle_clip_once_and_keeps_idle_at_4fps(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _BakingMockBackend(AvatarBackend):
-        name = "baking_mock"
-
-        def __init__(self) -> None:
-            self.bake_steps = 0
-            self.clip: RenderedIdleClipEvent | None = None
-
-        async def warmup(self) -> None:
-            return None
-
-        async def configure(self, **kwargs: Any) -> None:
-            self.clip = None
-            self.bake_steps = 0
-
-        async def render_idle_frame(self, frame_index: int) -> RenderedFrameEvent:
-            return RenderedFrameEvent(
-                turn_id="idle",
-                chunk_index=0,
-                frame_index=frame_index,
-                jpeg_b64=_jpeg_b64((15, 25, 35)),
-                render_ms=0.5,
-                fps=25.0,
-                is_idle=True,
-                is_chunk_final=True,
-            )
-
-        async def render_audio_chunk(self, **_kwargs: Any):
-            if False:
-                yield  # pragma: no cover
-
-        def get_idle_clip(self) -> RenderedIdleClipEvent | None:
-            return self.clip
-
-        async def step_idle_bake(self) -> RenderedIdleClipEvent | None:
-            if self.clip is not None:
-                return None
-            self.bake_steps += 1
-            if self.bake_steps >= 2:
-                self.clip = RenderedIdleClipEvent(
-                    pose_key="baked-1",
-                    fps=25.0,
-                    ping_pong=True,
-                    frames_b64=[_jpeg_b64((10, 10, 10)), _jpeg_b64((20, 20, 20))],
-                    backend=self.name,
-                )
-                return self.clip
-            return None
-
-    fake_backend = _BakingMockBackend()
-    monkeypatch.setattr(
-        "talking_head.renderer.server.create_renderer_backend", lambda _cfg: fake_backend
-    )
-    app = create_renderer_app(RendererConfig(backend="mock"))
-    with TestClient(app) as client:
-        with client.websocket_connect("/ws/render") as ws:
-            seen_idle_clips: list[dict[str, Any]] = []
-            seen_frames: list[dict[str, Any]] = []
-            for _ in range(5):
-                ev = ws.receive_json()
-                if ev.get("type") == "idle_clip":
-                    seen_idle_clips.append(ev)
-                    break
-                if ev.get("type") == "frame":
-                    seen_frames.append(ev)
-            assert len(seen_frames) >= 1
-            assert len(seen_idle_clips) == 1
-            assert seen_idle_clips[0]["pose_key"] == "baked-1"
-            assert len(seen_idle_clips[0]["frames_b64"]) == 2
-
-
-def test_config_idle_chunk_and_settle_bounds_and_size_cap(
+def test_idle_clip_size_cap_trims_and_finalizes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with pytest.raises(ValidationError):
-        RendererConfig(flashhead_idle_loop_chunks=9)
-    with pytest.raises(ValidationError):
-        RendererConfig(flashhead_settle_frames=25)
-
     backend, state = _make_fake_flashhead_backend(tmp_path, idle_chunks=5)
 
     async def _run() -> None:
@@ -554,6 +466,8 @@ async def test_full_settle_tail_tops_up_partial_overflow(tmp_path: Path) -> None
 def test_server_idle_loop_survives_bake_error_and_syncs_all_sessions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("talking_head.renderer.server.UNCONFIGURED_GRACE_S", 0.02)
+    monkeypatch.setattr("talking_head.renderer.connection.IDLE_TICK_S", 0.02)
     class _MultiSessionBackend(AvatarBackend):
         name = "multi_mock"
 

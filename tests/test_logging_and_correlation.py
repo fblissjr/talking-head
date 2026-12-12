@@ -82,12 +82,6 @@ def test_bounded_id_set_evicts_oldest() -> None:
     assert len(seen) == 2
 
 
-def test_mock_heylook_client_get_cached_model_info() -> None:
-    client = MockHeylookClient(token_delay_s=0.002)
-    assert client.get_cached_model_info("mock-qwen") is None
-    assert client.get_cached_model_info(None) is None
-
-
 def test_turn_manager_correlates_request_ids_and_metrics() -> None:
     async def run() -> None:
         recorded_stt_req_ids: list[str | None] = []
@@ -176,14 +170,6 @@ def test_http_tts_eager_chunk1_80ms_and_knobs() -> None:
         total_samples = int(sr * 0.40)
         pcm_all = (np.arange(total_samples, dtype=np.int16) % 500).tobytes()
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal captured_headers, captured_body
-            captured_headers = dict(request.headers)
-            captured_body = json.loads(request.content.decode("utf-8"))
-            # Feed in small TCP pieces (960 bytes = 20ms each) so buffering/flush sizes are tested accurately
-            stream_bytes = [pcm_all[i : i + 960] for i in range(0, len(pcm_all), 960)]
-            return httpx.Response(200, content=b"".join(stream_bytes), headers={"Content-Type": "application/octet-stream"})
-
         cfg = TTSConfig(
             backend="heylook_audio",
             base_url="http://heylook.test:8080",
@@ -193,14 +179,8 @@ def test_http_tts_eager_chunk1_80ms_and_knobs() -> None:
             sample_rate=sr,
         )
         client = HTTPTTSClient(cfg)
-        await client._client.aclose()
-        client._client = httpx.AsyncClient(
-            base_url="http://heylook.test:8080",
-            headers={"x-api-key": "hlk-test"},
-            transport=httpx.MockTransport(handler),
-        )
 
-        # Wait: Response(content=b"".join(...)) delivers in chunks depending on httpx iterator; stream explicitly via AsyncByteStream
+        # Deliver small TCP pieces (960 B = 20 ms each) via AsyncByteStream so buffering/flush sizes are tested
         class PacedStream(httpx.AsyncByteStream):
             async def __aiter__(self):
                 for i in range(0, len(pcm_all), 960):

@@ -279,13 +279,14 @@ def test_dumb_voice_decoupled_sampling_overrides_global_tts_config_and_gates_on_
         "subtalker_temperature": DUMB_VOICE_SUBTALKER_TEMPERATURE,
     }
 
-    # Must override global [tts] config defaults (e.g. talking-head.toml temperature=0.7, top_k=30).
+    # Must override global [tts] config defaults (e.g. talking-head.toml temperature=0.7, top_k=30, subtalker_temperature=0.75).
+    assert DUMB_VOICE_SUBTALKER_TEMPERATURE == 0.50
     http_tts = HTTPTTSClient(
         TTSConfig(
             backend="heylook_audio",
             temperature=0.7,
             top_k=30,
-            subtalker_temperature=0.25,
+            subtalker_temperature=0.75,
         )
     )
     payload: dict[str, Any] = {}

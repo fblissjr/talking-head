@@ -527,7 +527,7 @@ DUMB_CLONE_VOICE_PROSODY: dict[str, float] = {"amused": 0.15}
 DUMB_VOICE_INSTRUCT = "Overeager and cheerful, a little slow and unsure, with a sing-song lilt."
 DUMB_VOICE_TEMPERATURE: float = 1.0
 DUMB_VOICE_TOP_K: int = 50
-DUMB_VOICE_SUBTALKER_TEMPERATURE: float = 0.20
+DUMB_VOICE_SUBTALKER_TEMPERATURE: float = 0.50
 DUMB_VOICE_SPEED_MULTIPLIER: float = 0.94
 DUMB_VOICE_SPEED_FLOOR: float = 0.92
 

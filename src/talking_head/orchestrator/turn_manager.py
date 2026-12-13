@@ -889,7 +889,7 @@ class TurnManager:
         """Per-clause TTS sampling kwargs merged onto `synthesize_stream`.
 
         When `dumb_mode` is active, applies decoupled Talker / Code Predictor defaults
-        (`temperature=1.0`, plus `top_k=50` and `subtalker_temperature=0.20` when the
+        (`temperature=1.0`, plus `top_k=50` and `subtalker_temperature=0.50` when the
         connected heylook server is verified `>= 2.0.425` — fail-closed for `extra='forbid'`).
         Overrides global `[tts]` config defaults and defers only to explicit per-character
         `persona.tts_overrides`.

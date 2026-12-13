@@ -117,14 +117,17 @@ ref_audio_path = ""
 ref_text = ""
 # Optional Qwen3-TTS Talker & Code Predictor sampling controls (heylook v2.0.424+/v2.0.425+).
 # Leave commented to use model defaults (and stay compatible with older heylook servers).
-# Tip for tighter turn-to-turn timbre stability without losing expressive prosody:
-#   keep Talker expressive (temperature = 0.7, top_k = 30) and cool the Code Predictor
-#   (subtalker_temperature = 0.25, or 0.0 for greedy acoustic rendering on codebooks 1..15).
+# Tip for Base ICL vs CustomVoice texture vs timbre lock on codebooks 1..15:
+#   - Base ICL clones (`prefer_base_for_clones = true`): `temperature = 0.7`, `top_k = 30`,
+#     `subtalker_temperature = 0.75` keeps lively, natural acoustic texture (ref_codes + vocoder
+#     priming already lock speaker identity).
+#   - CustomVoice x_vector_only clones: cooler `subtalker_temperature = 0.25` curbs timbre drift
+#     (or `0.0` for greedy A/B rendering).
 # Leave `seed` commented in live conversation so repeated phrases stay natural; set it for A/B tests.
 # temperature = 0.7
 # top_k = 30
 # top_p = 0.9
-# subtalker_temperature = 0.25
+# subtalker_temperature = 0.75
 # subtalker_top_k = 20
 # subtalker_top_p = 0.9
 # repetition_penalty = 1.05

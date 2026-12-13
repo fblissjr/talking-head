@@ -243,6 +243,66 @@ export function filterWorkshopDraftForVoiceSource(draft, { mode = "draft", selec
   return src;
 }
 
+/**
+ * Parse Workshop per-character TTS sampling override inputs into:
+ * - `patch`: 4-key map (with `null` for blank inputs so PATCH clears only those keys
+ *   without touching API-only keys such as `language` or `repetition_penalty`)
+ * - `audition`: non-null subset forwarded to `POST /api/characters/{id}/audition`
+ * - `summaryParts`: compact drawer-summary tokens
+ */
+export function readWorkshopTtsOverrides({
+  subtalkerTemperature = "",
+  temperature = "",
+  topK = "",
+  seed = "",
+} = {}) {
+  const parseFloatOpt = (raw, lo, hi) => {
+    const s = String(raw ?? "").trim();
+    if (!s) return null;
+    const n = parseFloat(s);
+    if (!Number.isFinite(n)) return null;
+    return Math.round(Math.max(lo, Math.min(hi, n)) * 100) / 100;
+  };
+  const parseIntOpt = (raw, lo, hi) => {
+    const s = String(raw ?? "").trim();
+    if (!s) return null;
+    const n = Number(s);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(lo, Math.min(hi, Math.round(n)));
+  };
+
+  const subT = parseFloatOpt(subtalkerTemperature, 0.0, 2.0);
+  const temp = parseFloatOpt(temperature, 0.05, 2.0);
+  const k = parseIntOpt(topK, 0, 2048);
+  const sd = parseIntOpt(seed, 0, 4294967294);
+
+  const patch = {
+    subtalker_temperature: subT,
+    temperature: temp,
+    top_k: k,
+    seed: sd,
+  };
+  const audition = {};
+  const summaryParts = [];
+  if (subT != null) {
+    audition.subtalker_temperature = subT;
+    summaryParts.push(`subT ${subT}`);
+  }
+  if (temp != null) {
+    audition.temperature = temp;
+    summaryParts.push(`ttsT ${temp}`);
+  }
+  if (k != null) {
+    audition.top_k = k;
+    summaryParts.push(`k ${k}`);
+  }
+  if (sd != null) {
+    audition.seed = sd;
+    summaryParts.push(`seed ${sd}`);
+  }
+  return { patch, audition, summaryParts };
+}
+
 export function createWorkshopController({
   els,
   sendJson,
@@ -314,7 +374,6 @@ export function createWorkshopController({
     designHint: byId("ws-design-hint"),
     clipOffer: byId("ws-clip-offer"),
     clipUse: byId("ws-clip-use"),
-    clipOfferText: byId("ws-clip-offer-text"),
     deliverySummary: byId("ws-delivery-summary"),
     presetBox: byId("ws-preset-box"),
     presetSelect: byId("ws-preset-select"),
@@ -344,6 +403,11 @@ export function createWorkshopController({
     ttsProsodyHint: byId("ws-tts-prosody-hint"),
     ttsProsodyResetBtn: byId("ws-tts-prosody-reset-btn"),
     ttsProsodySliders: byId("ws-tts-prosody-sliders"),
+    ttsSubtalkerTemp: byId("ws-tts-subtalker-temp"),
+    ttsTemperature: byId("ws-tts-temperature"),
+    ttsTopK: byId("ws-tts-top-k"),
+    ttsSeed: byId("ws-tts-seed"),
+    ttsOverridesResetBtn: byId("ws-tts-overrides-reset-btn"),
   };
 
   let catalog = [];
@@ -370,6 +434,8 @@ export function createWorkshopController({
   let designObjectUrl = null;
   let pendingTtsProsody = {};
   let pendingProsodyOrder = [];
+  let dynamicMoodTouched = false;
+  let ttsOverridesTouched = false;
   let activateOnNextSave = false;
   let pendingGuidedRebuildSessionId = null;
 
@@ -477,7 +543,7 @@ export function createWorkshopController({
     if (catalog.length === 0) {
       const empty = document.createElement("p");
       empty.className = "ws-hint";
-      empty.textContent = 'No characters yet. Press "New character" to make the first one.';
+      empty.textContent = 'No characters yet. Press "Guided creator" or "Quick new" to make the first one.';
       els.wsGrid.appendChild(empty);
       return;
     }
@@ -592,6 +658,15 @@ export function createWorkshopController({
     });
   }
 
+  function readCurrentTtsOverrides() {
+    return readWorkshopTtsOverrides({
+      subtalkerTemperature: ui.ttsSubtalkerTemp ? ui.ttsSubtalkerTemp.value : "",
+      temperature: ui.ttsTemperature ? ui.ttsTemperature.value : "",
+      topK: ui.ttsTopK ? ui.ttsTopK.value : "",
+      seed: ui.ttsSeed ? ui.ttsSeed.value : "",
+    });
+  }
+
   function renderTuningSummary() {
     if (!ui.tuningSummary) return;
     const caps = activeVoiceCapabilities();
@@ -603,6 +678,8 @@ export function createWorkshopController({
       const pCount = Object.values(pendingTtsProsody || {}).filter((v) => Math.abs(Number(v)) >= 0.01).length;
       if (pCount > 0) parts.push(`prosody (${pCount})`);
     }
+    const ttsOv = readCurrentTtsOverrides();
+    parts.push(...ttsOv.summaryParts);
     ui.tuningSummary.textContent = parts.length ? parts.join(" · ") : "defaults";
   }
 
@@ -988,6 +1065,8 @@ export function createWorkshopController({
     lastPresetSync = char.preset_sync || null;
     selectedChar = char;
     fieldsDirty = false;
+    dynamicMoodTouched = false;
+    ttsOverridesTouched = false;
     activateOnNextSave = false;
     pendingGuidedRebuildSessionId = null;
     clearPendingMedia();
@@ -1034,6 +1113,21 @@ export function createWorkshopController({
       const savedTemp =
         v.engine_overrides && v.engine_overrides.llm && v.engine_overrides.llm.temperature;
       ui.llmTemperature.value = savedTemp != null ? String(savedTemp) : "";
+    }
+    const savedQtts = (v.engine_overrides && v.engine_overrides.qwen3_tts) || {};
+    if (ui.ttsSubtalkerTemp) {
+      ui.ttsSubtalkerTemp.value =
+        savedQtts.subtalker_temperature != null ? String(savedQtts.subtalker_temperature) : "";
+    }
+    if (ui.ttsTemperature) {
+      ui.ttsTemperature.value =
+        savedQtts.temperature != null ? String(savedQtts.temperature) : "";
+    }
+    if (ui.ttsTopK) {
+      ui.ttsTopK.value = savedQtts.top_k != null ? String(savedQtts.top_k) : "";
+    }
+    if (ui.ttsSeed) {
+      ui.ttsSeed.value = savedQtts.seed != null ? String(savedQtts.seed) : "";
     }
     if (els.wsIdeaInput) els.wsIdeaInput.value = "";
     if (ui.voiceDesc) {
@@ -1669,8 +1763,29 @@ export function createWorkshopController({
     }
     if (ui.dynamicMood) {
       ui.dynamicMood.addEventListener("change", () => {
+        dynamicMoodTouched = true;
         markDirty();
         renderTuningSummary();
+      });
+    }
+    [ui.ttsSubtalkerTemp, ui.ttsTemperature, ui.ttsTopK, ui.ttsSeed].forEach((el) => {
+      if (el) {
+        el.addEventListener("input", () => {
+          ttsOverridesTouched = true;
+          markDirty();
+          renderTuningSummary();
+        });
+      }
+    });
+    if (ui.ttsOverridesResetBtn) {
+      ui.ttsOverridesResetBtn.addEventListener("click", () => {
+        if (ui.ttsSubtalkerTemp) ui.ttsSubtalkerTemp.value = "";
+        if (ui.ttsTemperature) ui.ttsTemperature.value = "";
+        if (ui.ttsTopK) ui.ttsTopK.value = "";
+        if (ui.ttsSeed) ui.ttsSeed.value = "";
+        ttsOverridesTouched = true;
+        renderTuningSummary();
+        markDirty();
       });
     }
     if (ui.ttsProsodyResetBtn) {
@@ -2173,6 +2288,7 @@ export function createWorkshopController({
         }
         if (typeof d.dynamic_emotion_instruct === "boolean" && ui.dynamicMood) {
           ui.dynamicMood.checked = d.dynamic_emotion_instruct;
+          dynamicMoodTouched = true;
           applied.push(`mood acting ${d.dynamic_emotion_instruct ? "on" : "off"}`);
         }
         if (typeof d.llm_temperature === "number" && Number.isFinite(d.llm_temperature) && ui.llmTemperature) {
@@ -2279,12 +2395,14 @@ export function createWorkshopController({
     if (els.wsAuditionBtn && els.wsAuditionAudio) {
       els.wsAuditionBtn.addEventListener("click", async () => {
         if (!selectedChar) return;
+        const ttsOv = readCurrentTtsOverrides();
         const payload = {
           text: els.wsGreeting.value.trim(),
           speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
           speech_pitch_semitones: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
           voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
           tts_prosody: Object.keys(pendingTtsProsody || {}).length ? { ...pendingTtsProsody } : undefined,
+          ...(ttsOverridesTouched ? ttsOv.patch : ttsOv.audition),
         };
         // Test what the form shows for a built-in voice (so speakers can be tried before
         // saving); otherwise the saved voice, resolved by the server exactly as a call does.
@@ -2448,7 +2566,7 @@ export function createWorkshopController({
           onCharacterActivated?.(created);
           if (draftError) {
             setStatus(
-              `${name} was created, but the AI draft failed (${draftError}). Write the personality yourself, or try "Draft with AI".`,
+              `${name} was created, but the AI draft failed (${draftError}). Write the personality yourself, or try "Rewrite from scratch".`,
               "warn"
             );
           } else if (draft) {
@@ -2489,12 +2607,18 @@ export function createWorkshopController({
           starter_hooks: parseStarterHooksInput(),
           tts_prosody: { ...pendingTtsProsody },
           llm_temperature: readLlmTemperatureInput(),
-          dynamic_emotion_instruct: ui.dynamicMood ? !!ui.dynamicMood.checked : false,
           speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
           speech_pitch_semitones: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
           voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
           change_note: "Workshop save",
         };
+        const savedDynMood = activeVersion().extras && activeVersion().extras.dynamic_emotion_instruct;
+        if (ui.dynamicMood && (dynamicMoodTouched || typeof savedDynMood === "boolean")) {
+          payload.dynamic_emotion_instruct = !!ui.dynamicMood.checked;
+        }
+        if (ttsOverridesTouched) {
+          payload.tts_overrides = readCurrentTtsOverrides().patch;
+        }
         const plan = plannedVoiceChange();
         if (selectedSource === "builtin") {
           payload.voice_mode = "custom_voice";
@@ -2536,6 +2660,8 @@ export function createWorkshopController({
           updated = await patchCharacter(selectedChar.id, payload);
           savedFields = true;
           fieldsDirty = false;
+          dynamicMoodTouched = false;
+          ttsOverridesTouched = false;
           activateOnNextSave = false;
           pendingGuidedRebuildSessionId = null;
           clearPendingMedia();
@@ -2893,10 +3019,13 @@ export function createWorkshopController({
             ui.starterHooks.value = Array.isArray(draft.starter_hooks) ? draft.starter_hooks.join("\n") : "";
           }
           if (ui.dynamicMood) {
-            ui.dynamicMood.checked =
-              typeof draft.dynamic_emotion_instruct === "boolean"
-                ? draft.dynamic_emotion_instruct
-                : false;
+            if (typeof draft.dynamic_emotion_instruct === "boolean") {
+              ui.dynamicMood.checked = draft.dynamic_emotion_instruct;
+              dynamicMoodTouched = true;
+            } else {
+              ui.dynamicMood.checked = false;
+              dynamicMoodTouched = false;
+            }
           }
           if (ui.llmTemperature) {
             ui.llmTemperature.value =

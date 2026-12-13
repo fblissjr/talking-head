@@ -52,7 +52,6 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
     stageQuestion: byId("gd-stage-question"),
     lead: byId("gd-lead"),
     contextChips: byId("gd-context-chips"),
-    qBox: byId("gd-q-box"),
     questionText: byId("gd-question-text"),
     options: byId("gd-options"),
     customForm: byId("gd-custom-form"),

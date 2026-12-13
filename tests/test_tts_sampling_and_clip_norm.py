@@ -256,6 +256,30 @@ def test_audition_and_voice_design_routes_forward_seed_and_sampling_overrides(
         assert tts_mock.last_call["subtalker_temperature"] == 0.0
         assert tts_mock.last_call["seed"] == 4242
 
+        # Save a per-character override, then verify omitted fields keep it while explicit
+        # JSON null clears it for an unsaved Workshop "Clear + Test voice" preview.
+        row_ver = chars[0]["row_version"]
+        p_resp = client.patch(
+            f"/api/characters/{cid}",
+            json={
+                "row_version": row_ver,
+                "tts_overrides": {"subtalker_temperature": 0.25, "seed": 77},
+            },
+        )
+        assert p_resp.status_code == 200
+        r_keep = client.post(f"/api/characters/{cid}/audition", json={"text": "Keep saved."})
+        assert r_keep.status_code == 200
+        assert tts_mock.last_call["subtalker_temperature"] == 0.25
+        assert tts_mock.last_call["seed"] == 77
+
+        r_clear = client.post(
+            f"/api/characters/{cid}/audition",
+            json={"text": "Preview cleared.", "subtalker_temperature": None, "seed": None},
+        )
+        assert r_clear.status_code == 200
+        assert tts_mock.last_call["subtalker_temperature"] is None
+        assert tts_mock.last_call["seed"] is None
+
         # VoiceDesign preview with explicit seed
         vd = client.post(
             f"/api/characters/{cid}/voice-design",

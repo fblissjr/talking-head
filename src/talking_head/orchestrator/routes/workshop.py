@@ -61,7 +61,6 @@ from talking_head.prompts import (
     build_guided_seed_message,
     build_guided_synthesize_prompt,
 )
-from talking_head.vision_geometry import prepare_aligned_jpeg_b64
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +78,6 @@ def register(app: FastAPI, s: AppServices) -> None:
     _resolve_portrait_bytes = s.characters._resolve_portrait_bytes
     _sync_live_sessions_for_character = s.live_sessions._sync_live_sessions_for_character
     _active_llm_model_id = s.model_info._active_llm_model_id
-    _active_vision_geometry = s.model_info._active_vision_geometry
     _ensure_system_presets_synced = s.ensure_system_presets_synced
     _fallback_prompt_speakers = s.model_info._fallback_prompt_speakers
     _supports_vision_model = s.model_info._supports_vision_model
@@ -352,19 +350,11 @@ def register(app: FastAPI, s: AppServices) -> None:
         active_mid = _active_llm_model_id()
         _p_ok, prosody_axes, p_lo, p_hi, p_cap = _tts_prosody_policy(tts_mid or config.tts.model or None)
         aligned_portrait_b64: str | None = None
-        if (req.portrait_b64 or req.portrait_sha256) and _supports_vision_model(active_mid):
+        if req.portrait_b64 or req.portrait_sha256:
             try:
-                resolved_p = _resolve_portrait_bytes(req.portrait_b64, req.portrait_sha256)
-                if resolved_p is not None:
-                    geom = _active_vision_geometry(active_mid)
-                    aligned_portrait_b64, _pw, _ph, _ptok = prepare_aligned_jpeg_b64(
-                        resolved_p[0],
-                        max_tokens=config.vision.avatar_portrait_max_tokens,
-                        patch_align_px=geom.patch_align_px,
-                        min_pixels=geom.min_pixels,
-                        max_pixels=geom.max_pixels,
-                        quality=85,
-                    )
+                aligned_portrait_b64, _psha, _pbytes = await _align_portrait_for_vlm(
+                    req.portrait_b64, req.portrait_sha256, active_mid
+                )
             except Exception as exc:
                 logger.debug("Workshop draft portrait alignment skipped: %s", exc)
                 aligned_portrait_b64 = None

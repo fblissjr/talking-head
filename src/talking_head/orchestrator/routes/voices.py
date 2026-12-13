@@ -493,6 +493,10 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             req_val = getattr(req, k, None)
             if req_val is not None:
                 tts_kwargs[k] = req_val
+            elif k in req.model_fields_set:
+                # Explicit JSON null in an audition preview clears an unsaved character override
+                # back to the global [tts] default without requiring a Save first.
+                tts_kwargs.pop(k, None)
         async for chunk in clients["tts"].synthesize_stream(sample_text, **tts_kwargs):
             if chunk.pcm16:
                 sr = chunk.sample_rate

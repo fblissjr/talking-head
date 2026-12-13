@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   describeCloneDeliveryOverrides,
   filterWorkshopDraftForVoiceSource,
+  readWorkshopTtsOverrides,
   resolveWorkshopVoiceCapabilities,
 } from "../../web/js/workshop.js";
 
@@ -189,5 +190,83 @@ describe("filterWorkshopDraftForVoiceSource", () => {
     });
     expect(editClone.speech_pitch_semitones).toBe(2.0);
     expect(editClone.voice_fx_preset).toBe("warm");
+  });
+});
+
+describe("readWorkshopTtsOverrides", () => {
+  test("maps blank inputs to null patch keys with empty audition and summary", () => {
+    const res = readWorkshopTtsOverrides({
+      subtalkerTemperature: "",
+      temperature: "   ",
+      topK: "",
+      seed: "",
+    });
+    expect(res.patch).toEqual({
+      subtalker_temperature: null,
+      temperature: null,
+      top_k: null,
+      seed: null,
+    });
+    expect(res.audition).toEqual({});
+    expect(res.summaryParts).toEqual([]);
+  });
+
+  test("parses full valid overrides into patch, audition, and summary", () => {
+    const res = readWorkshopTtsOverrides({
+      subtalkerTemperature: "0.75",
+      temperature: "0.8",
+      topK: "40",
+      seed: "42",
+    });
+    expect(res.patch).toEqual({
+      subtalker_temperature: 0.75,
+      temperature: 0.8,
+      top_k: 40,
+      seed: 42,
+    });
+    expect(res.audition).toEqual({
+      subtalker_temperature: 0.75,
+      temperature: 0.8,
+      top_k: 40,
+      seed: 42,
+    });
+    expect(res.summaryParts).toEqual(["subT 0.75", "ttsT 0.8", "k 40", "seed 42"]);
+  });
+
+  test("preserves 0.0 greedy subtalker_temperature and only includes set keys in audition", () => {
+    const res = readWorkshopTtsOverrides({
+      subtalkerTemperature: "0",
+      temperature: "",
+      topK: "",
+      seed: "0",
+    });
+    expect(res.patch).toEqual({
+      subtalker_temperature: 0,
+      temperature: null,
+      top_k: null,
+      seed: 0,
+    });
+    expect(res.audition).toEqual({ subtalker_temperature: 0, seed: 0 });
+    expect(res.summaryParts).toEqual(["subT 0", "seed 0"]);
+  });
+
+  test("clamps out-of-range numbers and drops non-numeric inputs", () => {
+    const res = readWorkshopTtsOverrides({
+      subtalkerTemperature: "-0.5",
+      temperature: "9.9",
+      topK: "5000",
+      seed: "not-a-number",
+    });
+    expect(res.patch).toEqual({
+      subtalker_temperature: 0,
+      temperature: 2,
+      top_k: 2048,
+      seed: null,
+    });
+    expect(res.audition).toEqual({
+      subtalker_temperature: 0,
+      temperature: 2,
+      top_k: 2048,
+    });
   });
 });

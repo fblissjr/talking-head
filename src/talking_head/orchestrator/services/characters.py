@@ -19,10 +19,6 @@ from talking_head.vision_geometry import prepare_aligned_jpeg_b64
 logger = logging.getLogger(__name__)
 
 
-# Live controls a caller can tweak mid-call; kept as session overrides like prompt and voice.
-# Each name is both the set_config key and the TurnManager attribute.
-
-
 class LoadedCharacter(BaseModel):
     """Everything a call needs to show and voice one character, resolved in one place."""
 

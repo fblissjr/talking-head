@@ -252,14 +252,6 @@ export function createCharacterMemory(characterId, payload) {
   });
 }
 
-export function patchMemory(memoryId, payload) {
-  return reqJson(`/api/memories/${encodeURIComponent(memoryId)}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-}
-
 export function deleteMemory(memoryId) {
   return reqJson(`/api/memories/${encodeURIComponent(memoryId)}`, {
     method: "DELETE",

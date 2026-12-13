@@ -571,52 +571,66 @@ def parse_guided_synthesis(
 
     tts_instruct = _extract_tag(text, "tts_instruct")
     voice_design_description = _extract_tag(text, "voice_design_description")
-    if not tts_instruct and voice_design_description:
-        tts_instruct = voice_design_description
-    if not tts_instruct:
-        hint = KNOWN_TTS_SPEAKER_HINTS.get(voice.lower(), "warm, expressive conversational voice")
-        tts_instruct = f"Speak with a {hint}, clear pacing, and lively character energy."
-    if not voice_design_description:
-        voice_design_description = tts_instruct
+    if voice_source == "clone":
+        # Keep cloned recordings recognizable: preserve a voice description for fallback/reference,
+        # but default delivery overrides (pitch/speed/FX/prosody/style) to neutral so the LLM
+        # cannot silently formant-shift or steer over the real recording.
+        if not voice_design_description:
+            hint = KNOWN_TTS_SPEAKER_HINTS.get(voice.lower(), "warm, expressive conversational voice")
+            voice_design_description = tts_instruct or f"Natural {hint} matching the uploaded recording."
+        tts_instruct = ""
+    else:
+        if not tts_instruct and voice_design_description:
+            tts_instruct = voice_design_description
+        if not tts_instruct:
+            hint = KNOWN_TTS_SPEAKER_HINTS.get(voice.lower(), "warm, expressive conversational voice")
+            tts_instruct = f"Speak with a {hint}, clear pacing, and lively character energy."
+        if not voice_design_description:
+            voice_design_description = tts_instruct
 
     speech_speed = 1.0
-    raw_spd = _extract_tag(text, "speech_speed")
-    if raw_spd:
-        try:
-            spd_f = float(raw_spd)
-            if math.isfinite(spd_f):
-                speech_speed = round(max(0.75, min(1.35, spd_f)), 2)
-        except ValueError:
-            pass
-
     speech_pitch = 0.0
-    raw_pitch = _extract_tag(text, "speech_pitch_semitones")
-    if raw_pitch:
-        try:
-            p_f = float(raw_pitch)
-            if math.isfinite(p_f):
-                speech_pitch = round(max(-6.0, min(6.0, p_f)), 1)
-        except ValueError:
-            pass
+    voice_fx_preset = "none"
+    if voice_source != "clone":
+        raw_spd = _extract_tag(text, "speech_speed")
+        if raw_spd:
+            try:
+                spd_f = float(raw_spd)
+                if math.isfinite(spd_f):
+                    speech_speed = round(max(0.75, min(1.35, spd_f)), 2)
+            except ValueError:
+                pass
 
-    raw_fx = _extract_tag(text, "voice_fx_preset").lower().strip()
-    voice_fx_preset = raw_fx if raw_fx in VALID_VOICE_FX else "none"
+        raw_pitch = _extract_tag(text, "speech_pitch_semitones")
+        if raw_pitch:
+            try:
+                p_f = float(raw_pitch)
+                if math.isfinite(p_f):
+                    speech_pitch = round(max(-6.0, min(6.0, p_f)), 1)
+            except ValueError:
+                pass
+
+        raw_fx = _extract_tag(text, "voice_fx_preset").lower().strip()
+        voice_fx_preset = raw_fx if raw_fx in VALID_VOICE_FX else "none"
 
     clue_all = f"{clue_for_voice}\n{tts_instruct}"
     p_lo, p_hi, p_cap = prosody_bounds
     p_list = [str(a).strip() for a in (prosody_axes or ()) if str(a).strip()]
-    parsed_prosody = _parse_axis_weights(_extract_tag(text, "tts_prosody"))
-    tts_prosody = sanitize_prosody_weights(
-        parsed_prosody,
-        allowed_axes=p_list if p_list else None,
-        weight_min=max(p_lo, -1.0),
-        weight_max=min(p_hi, 1.0),
-        max_axes=p_cap,
-    )
-    if not tts_prosody and p_list:
-        tts_prosody = _infer_prosody_weights(
-            clue_all, p_list, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap
+    if voice_source == "clone":
+        tts_prosody = {}
+    else:
+        parsed_prosody = _parse_axis_weights(_extract_tag(text, "tts_prosody"))
+        tts_prosody = sanitize_prosody_weights(
+            parsed_prosody,
+            allowed_axes=p_list if p_list else None,
+            weight_min=max(p_lo, -1.0),
+            weight_max=min(p_hi, 1.0),
+            max_axes=p_cap,
         )
+        if not tts_prosody and p_list:
+            tts_prosody = _infer_prosody_weights(
+                clue_all, p_list, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap
+            )
 
     llm_temperature: float
     raw_temp = _extract_tag(text, "llm_temperature")

@@ -118,6 +118,59 @@ function referenceKindOf(v) {
   return v.voice_mode === "cloned_voice" ? "clone" : null;
 }
 
+/**
+ * Summarize delivery/style overrides that can pitch-shift, formant-shift, or steer over
+ * a cloned voice recording. Pure helper so Workshop UI and unit tests share one source of truth.
+ */
+export function describeCloneDeliveryOverrides({
+  speed = 1.0,
+  pitch = 0.0,
+  voiceFx = "none",
+  ttsInstruct = "",
+  ttsProsody = null,
+  dumbMode = false,
+  supportsStyle = true,
+  supportsProsody = true,
+} = {}) {
+  const resettable = [];
+  const numPitch = Number(pitch) || 0.0;
+  const numSpeed = Number(speed);
+  const effSpeed = Number.isFinite(numSpeed) && numSpeed > 0 ? numSpeed : 1.0;
+  const fx = String(voiceFx || "none").trim().toLowerCase();
+
+  if (Math.abs(numPitch) >= 0.05) {
+    resettable.push(`pitch ${numPitch > 0 ? "+" : ""}${numPitch} st (shifts vocal formants)`);
+  }
+  if (Math.abs(effSpeed - 1.0) >= 0.01) {
+    resettable.push(`speed ${effSpeed}x`);
+  }
+  if (fx && fx !== "none") {
+    resettable.push(`${fx} effect`);
+  }
+  if (supportsStyle && String(ttsInstruct || "").trim()) {
+    resettable.push("speaking style");
+  }
+  const activeProsody =
+    supportsProsody && ttsProsody && typeof ttsProsody === "object"
+      ? Object.values(ttsProsody).filter((v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.01).length
+      : 0;
+  if (activeProsody > 0) {
+    resettable.push("prosody sliders");
+  }
+
+  const dumbModeActive = Boolean(dumbMode && (supportsStyle || supportsProsody));
+  const all = dumbModeActive ? [...resettable, "Dumb AI mode"] : [...resettable];
+  let message = "";
+  if (resettable.length > 0 && dumbModeActive) {
+    message = `Active delivery settings (${resettable.join(", ")}) and Dumb AI mode will alter or disguise your cloned voice. Reset delivery to neutral to hear the clean clone.`;
+  } else if (resettable.length > 0) {
+    message = `Active delivery settings (${resettable.join(", ")}) will alter or disguise your cloned voice. Reset delivery to neutral to hear the clean clone.`;
+  } else if (dumbModeActive) {
+    message = "Dumb AI mode is on: live calls add comedy voice prosody on top of your cloned voice.";
+  }
+  return { resettable, dumbModeActive, all, message };
+}
+
 export function createWorkshopController({
   els,
   sendJson,
@@ -172,6 +225,9 @@ export function createWorkshopController({
     styleNote: byId("ws-style-note"),
     builtinNote: byId("ws-builtin-note"),
     cloneUnavailable: byId("ws-clone-unavailable"),
+    cloneGuardrail: byId("ws-clone-guardrail"),
+    cloneGuardrailText: byId("ws-clone-guardrail-text"),
+    cloneResetDeliveryBtn: byId("ws-clone-reset-delivery-btn"),
     cloneOnFile: byId("ws-clone-onfile"),
     cloneOnFileText: byId("ws-clone-onfile-text"),
     cloneOnFileAudio: byId("ws-clone-onfile-audio"),
@@ -543,6 +599,7 @@ export function createWorkshopController({
           valSpan.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
           updateWorkshopProsodyHint(maxAxes);
           renderTuningSummary();
+          renderCloneGuardrail();
           markDirty();
         });
         row.append(name, input, valSpan);
@@ -737,6 +794,7 @@ export function createWorkshopController({
         if (!selectedChar) return;
         renderWorkshopProsodySliders();
         renderTuningSummary();
+        renderCloneGuardrail();
       })
       .catch(() => {});
     const data = await fetchCharacters();
@@ -1138,6 +1196,40 @@ export function createWorkshopController({
     if (ui.designHint) ui.designHint.textContent = designSample ? "" : "The sample opens with the greeting, then a line of small talk.";
 
     renderPendingVoice();
+    renderCloneGuardrail();
+  }
+
+  function cloneModelSupportsProsody() {
+    const cloneModel = voiceCatalog.clone && voiceCatalog.clone.model;
+    const rows = Array.isArray(modelsCatalog.tts_models) ? modelsCatalog.tts_models : [];
+    if (cloneModel && rows.length > 0) {
+      const match = rows.find((m) => m.id === cloneModel);
+      if (match) return !!match.supports_prosody;
+    }
+    return !!(voiceCatalog.clone && voiceCatalog.clone.supports_style);
+  }
+
+  function renderCloneGuardrail() {
+    if (!ui.cloneGuardrail) return;
+    if (!selectedChar || selectedSource !== "clone") {
+      ui.cloneGuardrail.classList.add("hidden");
+      return;
+    }
+    const info = describeCloneDeliveryOverrides({
+      speed: parseFloat(els.wsSpeed.value) || 1.0,
+      pitch: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
+      voiceFx: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
+      ttsInstruct: els.wsTtsInstruct ? els.wsTtsInstruct.value : "",
+      ttsProsody: pendingTtsProsody,
+      dumbMode: !!(els.wsDumbMode && els.wsDumbMode.checked),
+      supportsStyle: !!(voiceCatalog.clone && voiceCatalog.clone.supports_style),
+      supportsProsody: cloneModelSupportsProsody(),
+    });
+    ui.cloneGuardrail.classList.toggle("hidden", !info.message);
+    if (ui.cloneGuardrailText) ui.cloneGuardrailText.textContent = info.message;
+    if (ui.cloneResetDeliveryBtn) {
+      ui.cloneResetDeliveryBtn.classList.toggle("hidden", info.resettable.length === 0);
+    }
   }
 
   function renderPendingVoice() {
@@ -1161,6 +1253,7 @@ export function createWorkshopController({
     if (Math.abs(pitch) > 0.001) parts.push(`pitch ${pitch > 0 ? "+" : ""}${pitch}`);
     if (fx && fx !== "none") parts.push(`${fx} effect`);
     ui.deliverySummary.textContent = parts.length ? parts.join(" · ") : "no adjustments";
+    renderCloneGuardrail();
   }
 
   /**
@@ -1454,12 +1547,17 @@ export function createWorkshopController({
       els.wsGreeting,
       els.wsBadge,
       els.wsSystemPrompt,
-      els.wsTtsInstruct,
       els.wsAppearanceSummary,
       ui.voiceDesc,
     ].forEach((el) => {
       if (el) el.addEventListener("input", markDirty);
     });
+    if (els.wsTtsInstruct) {
+      els.wsTtsInstruct.addEventListener("input", () => {
+        markDirty();
+        renderCloneGuardrail();
+      });
+    }
     if (ui.tags) {
       ui.tags.addEventListener("input", () => {
         markDirty();
@@ -1490,10 +1588,33 @@ export function createWorkshopController({
         pendingProsodyOrder = [];
         renderWorkshopProsodySliders();
         renderTuningSummary();
+        renderCloneGuardrail();
         markDirty();
       });
     }
-    if (els.wsDumbMode) els.wsDumbMode.addEventListener("change", markDirty);
+    if (ui.cloneResetDeliveryBtn) {
+      ui.cloneResetDeliveryBtn.addEventListener("click", () => {
+        if (!selectedChar) return;
+        if (els.wsSpeed) els.wsSpeed.value = "1.0";
+        if (els.wsPitch) els.wsPitch.value = "0";
+        if (els.wsVoiceFx) els.wsVoiceFx.value = "none";
+        if (els.wsTtsInstruct) els.wsTtsInstruct.value = "";
+        pendingTtsProsody = {};
+        pendingProsodyOrder = [];
+        renderWorkshopProsodySliders();
+        renderTuningSummary();
+        renderDeliverySummary();
+        renderCloneGuardrail();
+        markDirty();
+        setStatus("Delivery overrides reset to neutral. Press Save to keep.", "ok");
+      });
+    }
+    if (els.wsDumbMode) {
+      els.wsDumbMode.addEventListener("change", () => {
+        markDirty();
+        renderCloneGuardrail();
+      });
+    }
     if (els.wsShowOwnPortrait) els.wsShowOwnPortrait.addEventListener("change", markDirty);
     if (els.wsMirrorBtn) {
       els.wsMirrorBtn.addEventListener("click", async () => {

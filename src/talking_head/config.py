@@ -126,6 +126,11 @@ class TTSConfig(BaseModel):
     # Let the LLM pick a per-reply vocal mood tag (e.g. [laughing], [whisper]) that steers
     # Qwen3-TTS CustomVoice `instruct` for that turn. Off by default until A/B-listened.
     dynamic_emotion_instruct: bool = False
+    # Route `cloned_voice` characters to a Base Qwen3-TTS checkpoint (full ICL with ref_audio
+    # + ref_text) ahead of donor-backed CustomVoice (x_vector_only). Built-in speakers stay on
+    # CustomVoice; heylook v2.0.426+ holds both resident without evicting the LLM. Base does
+    # not support `instruct` or `prosody` steering (auto-gated via /v1/models capabilities).
+    prefer_base_for_clones: bool = False
     ref_audio_path: str = ""
     ref_text: str = ""
     # Optional Qwen3-TTS Talker & Code Predictor sampling controls (heylook v2.0.424+/v2.0.425+).

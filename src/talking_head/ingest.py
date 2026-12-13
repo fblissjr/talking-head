@@ -27,6 +27,17 @@ FRAMING_MODES: tuple[str, ...] = ("head_shoulders", "upper_body", "full_frame")
 # so it keeps a 1080p frame whole.
 FULL_FRAME_MAX_EDGE = 1920
 
+# Default clip window for video uploads (extract one crisp ~8.5 s stretch from a longer clip).
+VOICE_CLIP_MIN_S = 6.0
+VOICE_CLIP_MAX_S = 10.0
+VOICE_CLIP_TARGET_S = 8.5
+# Dedicated audio uploads (voice memos / recordings): keep up to 15 s (targeting ~12 s) so
+# 10-15 s recordings stay above heylook's >8 s multi-segment ECAPA-TDNN averaging threshold
+# instead of getting sliced early at an internal pause.
+AUDIO_UPLOAD_CLIP_MIN_S = 6.0
+AUDIO_UPLOAD_CLIP_MAX_S = 15.0
+AUDIO_UPLOAD_CLIP_TARGET_S = 12.0
+
 # Newest first: 2026may is OpenCV Zoo's model for OpenCV 5 (dynamic input size); 2023mar is the
 # earlier file, still used when it is the one on disk.
 YUNET_FILENAMES = ("face_detection_yunet_2026may.onnx", "face_detection_yunet_2023mar.onnx")
@@ -360,12 +371,14 @@ def extract_audio_pcm16(
         if not astreams:
             return b""
         astream = astreams[0]
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=target_sr)
+        # Resample in float32 and quantize to int16 once after scaling so quiet recordings
+        # avoid double int16 quantization before post-cut clip normalization.
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=target_sr)
 
         for packet in container.demux(astream):
             for frame in packet.decode():
                 for out_fr in resampler.resample(frame):
-                    arr = np.asarray(out_fr.to_ndarray(), dtype=np.int16).reshape(-1)
+                    arr = np.asarray(out_fr.to_ndarray(), dtype=np.float32).reshape(-1)
                     if arr.size == 0:
                         continue
                     rem = max_samples - total_samples
@@ -383,7 +396,7 @@ def extract_audio_pcm16(
         # Flush resampler tail
         if total_samples < max_samples:
             for out_fr in resampler.resample(None):
-                arr = np.asarray(out_fr.to_ndarray(), dtype=np.int16).reshape(-1)
+                arr = np.asarray(out_fr.to_ndarray(), dtype=np.float32).reshape(-1)
                 if arr.size > 0:
                     rem = max_samples - total_samples
                     collected.append(arr[:rem].copy())
@@ -394,10 +407,12 @@ def extract_audio_pcm16(
     pcm = np.concatenate(collected).astype(np.float32)
     peak = float(np.max(np.abs(pcm))) if pcm.size else 0.0
     # Gentle normalization (-3 dBFS ceiling) so quiet clips register cleanly without clipping
-    if 64.0 < peak < 23000.0:
-        gain = min(4.0, 23000.0 / peak)
-        pcm = np.clip(np.round(pcm * gain), -32768.0, 32767.0)
-    return pcm.astype("<i2").tobytes()
+    floor = 64.0 / 32768.0
+    ceil = 23000.0 / 32768.0
+    if floor < peak < ceil:
+        gain = min(4.0, ceil / peak)
+        pcm = pcm * gain
+    return np.clip(np.round(pcm * 32768.0), -32768.0, 32767.0).astype("<i2").tobytes()
 
 
 def _compute_speech_stats(seg: np.ndarray, sub_win: int) -> tuple[float, float, float, float]:
@@ -787,9 +802,9 @@ def pick_clean_voice_clip(
     pcm16: bytes,
     *,
     sample_rate: int = 24000,
-    min_s: float = 6.0,
-    max_s: float = 10.0,
-    target_s: float = 8.5,
+    min_s: float = VOICE_CLIP_MIN_S,
+    max_s: float = VOICE_CLIP_MAX_S,
+    target_s: float = VOICE_CLIP_TARGET_S,
     silero_path: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Select a `~8.5 s` (`[min_s, max_s]`) voice clip from mono PCM16.
@@ -1030,9 +1045,9 @@ async def pick_clean_voice_clip_semantic(
     embedder: Any | None,
     *,
     sample_rate: int = 24000,
-    min_s: float = 6.0,
-    max_s: float = 10.0,
-    target_s: float = 8.5,
+    min_s: float = VOICE_CLIP_MIN_S,
+    max_s: float = VOICE_CLIP_MAX_S,
+    target_s: float = VOICE_CLIP_TARGET_S,
     stride_s: float = 3.0,
     probe_scale: float = 16.0,
     silero_path: str | None = None,

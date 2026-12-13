@@ -88,15 +88,6 @@ class CharacterPatchRequest(BaseModel):
     speech_speed: float | None = None
     speech_pitch_semitones: float | None = None
     voice_fx_preset: str | None = None
-    # Optional per-audition sampling overrides for side-by-side A/B testing (heylook v2.0.424+/v2.0.425+).
-    temperature: float | None = Field(default=None, ge=0.05, le=2.0)
-    top_k: int | None = Field(default=None, ge=0, le=2048)
-    top_p: float | None = Field(default=None, ge=0.05, le=1.0)
-    subtalker_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
-    subtalker_top_k: int | None = Field(default=None, ge=0, le=2048)
-    subtalker_top_p: float | None = Field(default=None, ge=0.05, le=1.0)
-    repetition_penalty: float | None = Field(default=None, ge=1.0, le=3.0)
-    seed: int | None = Field(default=None, ge=0, le=4294967294)
     tts_prosody: dict[str, float] | None = None
     tts_overrides: dict[str, Any] | None = None
     llm_temperature: float | None = None
@@ -117,6 +108,9 @@ class CharacterVoiceRequest(BaseModel):
     wav_b64: str | None = None
     ref_text: str = ""
     register_on_heylook: bool = True
+    # When True, reset non-neutral delivery DSP / style / prosody overrides back to clean defaults
+    # so inherited character tweaks cannot formant-shift or disguise the newly cloned voice.
+    reset_delivery_overrides: bool = False
 
 
 class VoiceDesignRequest(BaseModel):

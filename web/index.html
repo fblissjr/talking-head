@@ -461,11 +461,17 @@
 
               <div class="wire-block ws-voice-panel hidden" id="ws-voice-panel-clone">
                 <p class="ws-hint">
-                  Give the speech model a short recording of one person talking and the character speaks in that
-                  voice. Clear speech with no music or other voices works best. The voice also copies how the
-                  clip is spoken, so use a stretch of lively, natural talking: the clearest few seconds are kept.
+                  Give the speech model a 10–15 s recording of one person talking cleanly and the character speaks in
+                  that voice. Clear speech with no music or other voices works best. The voice also copies how the
+                  clip is spoken, so use a stretch of lively, natural talking.
                 </p>
                 <p class="ws-hint ws-warn hidden" id="ws-clone-unavailable"></p>
+                <div class="ws-clone-guardrail hidden" id="ws-clone-guardrail" role="status">
+                  <span id="ws-clone-guardrail-text"></span>
+                  <button class="btn btn-ghost btn-sm hidden" id="ws-clone-reset-delivery-btn" type="button">
+                    Reset delivery to neutral
+                  </button>
+                </div>
                 <div class="ws-voice-onfile hidden" id="ws-clone-onfile">
                   <span id="ws-clone-onfile-text"></span>
                   <audio id="ws-clone-onfile-audio" controls playsinline preload="none" class="audition-audio"></audio>

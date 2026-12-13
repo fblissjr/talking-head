@@ -92,26 +92,40 @@ def build(s: AppServices) -> SimpleNamespace:
             mt = (info.tts_model_type or "").lower()
             return mt in ("voice_design", "voicedesign") or "voicedesign" in info.id.lower()
 
+        def _is_base(info: Any) -> bool:
+            mt = (info.tts_model_type or "").lower()
+            return mt == "base" or "-base" in info.id.lower() or "base-" in info.id.lower()
+
         if voice_mode == "cloned_voice":
-            # Prefer dual-capable models (voice_cloning + tts_instruct, e.g. CustomVoice v2.0.351+)
-            # so built-in and cloned characters run on one hot TTS model with live style steering.
             dual = [i for i in infos if i.supports_voice_cloning and i.supports_tts_instruct]
-            if dual:
+            base_models = [i for i in infos if _is_base(i)]
+            clonable_base = [i for i in base_models if i.supports_voice_cloning] or base_models
+
+            def _pick_dual() -> str | None:
+                if not dual:
+                    return None
                 if configured is not None and configured in dual:
                     return configured.id
                 custom_dual = [i for i in dual if _is_custom(i)]
                 return (custom_dual or dual)[0].id
-            base_models = [
-                i
-                for i in infos
-                if (i.tts_model_type or "").lower() == "base"
-                or "-base" in i.id.lower()
-                or "base-" in i.id.lower()
-            ]
-            if base_models:
-                if configured is not None and configured in base_models:
+
+            def _pick_base() -> str | None:
+                if not clonable_base:
+                    return None
+                if configured is not None and configured in clonable_base:
                     return configured.id
-                return base_models[0].id
+                return clonable_base[0].id
+
+            if config.tts.prefer_base_for_clones:
+                # Full ICL on Base (ref_audio + ref_text) for closer voice clones; falls back
+                # to dual-capable CustomVoice when no Base model is available on heylook.
+                chosen = _pick_base() or _pick_dual()
+            else:
+                # Prefer dual-capable models (voice_cloning + tts_instruct, e.g. CustomVoice v2.0.351+)
+                # so built-in and cloned characters run on one hot TTS model with live style steering.
+                chosen = _pick_dual() or _pick_base()
+            if chosen:
+                return chosen
             cloners = [i for i in infos if i.supports_voice_cloning]
             if configured is not None and configured in cloners:
                 return configured.id

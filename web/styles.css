@@ -1538,6 +1538,21 @@ dialog::backdrop {
   border: 1px solid rgba(110, 231, 183, 0.45);
 }
 
+.ws-clone-guardrail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: rgba(251, 191, 36, 0.08);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--amber);
+}
+
 .ws-save-bar {
   position: sticky;
   bottom: 0;

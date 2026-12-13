@@ -107,6 +107,11 @@ instruct = ""
 # Let the LLM pick a per-reply vocal mood tag (e.g. [laughing], [whisper]) to steer CustomVoice
 # `instruct` on each turn. Off by default until you have listened with and without it.
 dynamic_emotion_instruct = false
+# Route cloned voices (recordings & locked VoiceDesign takes) to Qwen3-TTS Base (full ICL with
+# ref_audio + ref_text) instead of CustomVoice (x_vector_only), while keeping built-in speakers
+# on CustomVoice. Base drops `instruct` / `prosody` steering (auto-gated); heylook v2.0.426+
+# holds both CustomVoice and Base resident simultaneously without evicting the LLM.
+prefer_base_for_clones = false
 # Optional path to 3-10s reference wav for zero-shot voice cloning (uploaded inline as base64 on heylook_audio)
 ref_audio_path = ""
 ref_text = ""

@@ -24,9 +24,14 @@ def _make_stub_venv(tmp_path: Path) -> tuple[Path, Path]:
         "talking-head-cleanup",
     ):
         script = bin_dir / name
+        # `start` launches renderer + orchestrator under `wait -n` with an EXIT cleanup trap;
+        # a brief pause after logging keeps the first instant-exiting stub from killing its sibling
+        # before both have written to `log_file`.
+        tail = "sleep 0.15\n" if name in ("talking-head", "talking-head-renderer") else ""
         script.write_text(
             "#!/usr/bin/env bash\n"
             f'printf "%s:%s\\n" "{name}" "$*" >> "{log_file}"\n'
+            f"{tail}"
         )
         script.chmod(0o755)
 

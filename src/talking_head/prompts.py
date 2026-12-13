@@ -709,7 +709,9 @@ spoken formatting, or being an AI, because the app supplies those.
 - Optional voice & delivery tags when requested in the user prompt: <voice> picks the best \
 matching speaker from the supplied list (matching gender and overall vibe); only emit \
 <speech_speed>, <speech_pitch_semitones>, or <voice_fx_preset> when the character clearly \
-calls for a non-default delivery adjustment. You may also emit <appearance_summary>, \
+calls for a non-default delivery adjustment (leave pitch at `0.0`, speed at `1.0`, and FX \
+at `none` when drafting around a recorded `<speech_sample>` so a cloned voice is not \
+formant-shifted or disguised). You may also emit <appearance_summary>, \
 <show_own_portrait>, <voice_design_description>, <tags>, <starter_hooks>, <tts_prosody>, \
 <llm_temperature>, and <dynamic_emotion_instruct> when requested.\
 """
@@ -729,6 +731,9 @@ with no reply-length, formatting, or AI disclaimers (the app injects call rules 
 - Respect the character's current `voice_source`:
   - If `voice_source` is `clone` or `design`, do NOT emit <voice> unless the user explicitly \
 asks to switch to a built-in speaker.
+  - If `voice_source` is `clone`, do NOT emit non-neutral <speech_pitch_semitones>, \
+<speech_speed>, <voice_fx_preset>, or heavy <tts_instruct> unless the user explicitly asks \
+to alter delivery (pitch shifts formants and heavy style text disguises a cloned voice).
   - If the user asks to reshape a `design` voice (accent, age, texture, timbre), emit an \
 updated vivid <tts_instruct> and <voice_design_description> describing how the voice should sound.
   - If switching or choosing a built-in speaker, pick strictly from <available_speakers> in \
@@ -1025,11 +1030,12 @@ a valid speaker ID as the built-in choice/fallback, never `default`).
 age, accent, pitch, texture, pacing) suitable for VoiceDesign—always populated even if \
 `voice_source` is `builtin` or `clone`.
 - <tts_instruct>: One sentence telling a voice actor how to deliver lines (pace, energy, \
-warmth, cadence, mood)—always populated.
-- <speech_speed>: Number between `0.75` and `1.35` (`1.0` if neutral pace fits best).
-- <speech_pitch_semitones>: Number between `-6.0` and `6.0` (`0.0` if neutral pitch fits best).
-- <voice_fx_preset>: One of `none`, `warm`, `radio`, `robot`, `phone`, `whisper`.
-- <tts_prosody>: Comma-separated `axis=weight` pairs from `<available_prosody_axes>` setting a subtle standing vocal baseline in `-0.6..0.6` (e.g. `warm=0.3, energetic=0.3`), or `none` if no axes are listed. Keep correlated pairs (`warm+amused`, `warm+tender`, `whisper+tender`) combined `<= 0.65`.
+warmth, cadence, mood)—leave blank or subtle when `voice_source` is `clone` so the cloned \
+recording stays recognizable; always populate for `builtin` and `design`.
+- <speech_speed>: Number between `0.75` and `1.35` (`1.0` if neutral pace fits best; keep `1.0` when `voice_source` is `clone`).
+- <speech_pitch_semitones>: Number between `-6.0` and `6.0` (`0.0` if neutral pitch fits best; always `0.0` when `voice_source` is `clone` because pitch shift alters vocal formants).
+- <voice_fx_preset>: One of `none`, `warm`, `radio`, `robot`, `phone`, `whisper` (keep `none` when `voice_source` is `clone` unless explicitly asked).
+- <tts_prosody>: Comma-separated `axis=weight` pairs from `<available_prosody_axes>` setting a subtle standing vocal baseline in `-0.6..0.6` (e.g. `warm=0.3, energetic=0.3`), or `none` if no axes are listed or when `voice_source` is `clone`. Keep correlated pairs (`warm+amused`, `warm+tender`, `whisper+tender`) combined `<= 0.65`.
 - <llm_temperature>: Sampling temperature in `0.4..1.2` tailored to this character (`0.7` grounded/serious, `0.85..0.95` lively/conversational, `1.0..1.1` quirky/chaotic).
 - <dynamic_emotion_instruct>: `true` or `false` (`true` for expressive characters that benefit from per-reply vocal mood acting; `false` for deadpan/monotone characters).
 - <tags>: Comma-separated 2-4 concise lowercase tags (e.g. `pirate, space, bedtime, storytelling`).
@@ -1145,6 +1151,13 @@ def build_guided_synthesize_prompt(
             f"<voice_clip_uploaded>true</voice_clip_uploaded>\n"
             f"<use_voice_clip>{'true' if use_voice_clip else 'false'}</use_voice_clip>"
         )
+        if use_voice_clip:
+            parts.append(
+                "Because the creator is cloning a real voice recording, keep "
+                "<speech_speed>1.0</speech_speed>, <speech_pitch_semitones>0.0</speech_pitch_semitones>, "
+                "<voice_fx_preset>none</voice_fx_preset>, and <tts_prosody>none</tts_prosody> so the "
+                "cloned voice is not formant-shifted or disguised."
+            )
     if speech_sample.strip():
         parts.append(f"<speech_sample>{speech_sample.strip()}</speech_sample>")
 

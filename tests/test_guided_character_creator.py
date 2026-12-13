@@ -332,10 +332,11 @@ def test_guided_skip_zero_nulls_and_full_character_roundtrip(
         assert draft["voice_source"] == "clone"
         assert draft["voice"] in ("ryan", "serena", "vivian", "aiden")
         assert draft["voice_design_description"]
-        assert draft["tts_instruct"]
-        assert 0.75 <= draft["speech_speed"] <= 1.35
-        assert -6.0 <= draft["speech_pitch_semitones"] <= 6.0
+        assert draft["tts_instruct"] == ""
+        assert draft["speech_speed"] == 1.0
+        assert draft["speech_pitch_semitones"] == 0.0
         assert draft["voice_fx_preset"] == "none"
+        assert draft["tts_prosody"] == {}
         assert "guided" in draft["tags"]
         assert len(draft["starter_hooks"]) == 3
         assert draft["summary"]
@@ -641,3 +642,50 @@ def test_guided_derive_badge_skips_synthetic_guided_tag() -> None:
 
     assert _derive_badge("Captain Ember", "sky pirate", ["guided", "pirate"]) == "PIRATE · LIVE"
     assert _derive_badge("Captain Ember", "", ["guided"]) == "CAPTAIN · LIVE"
+
+
+def test_guided_synthesis_neutralizes_delivery_overrides_for_cloned_voices() -> None:
+    raw = (
+        "<name>Captain Clueless</name>"
+        "<system_prompt>You are Captain Clueless, an overconfident guide.</system_prompt>"
+        "<voice_source>clone</voice_source>"
+        "<voice>eric</voice>"
+        "<voice_design_description>Playful mid-range male voice.</voice_design_description>"
+        "<tts_instruct>Deliver lines with rapid theatrical energy.</tts_instruct>"
+        "<speech_speed>1.15</speech_speed>"
+        "<speech_pitch_semitones>2.0</speech_pitch_semitones>"
+        "<voice_fx_preset>warm</voice_fx_preset>"
+        "<tts_prosody>amused=0.5, energetic=0.4</tts_prosody>"
+    )
+    clone_draft = parse_guided_synthesis(
+        raw,
+        idea="Confident bumbling guide",
+        available_speakers=["eric", "ryan"],
+        voice_clone_available=True,
+        has_voice_clip=True,
+        use_voice_clip=True,
+        prosody_axes=["warm", "amused", "energetic"],
+    )
+    assert clone_draft["voice_source"] == "clone"
+    assert clone_draft["speech_speed"] == 1.0
+    assert clone_draft["speech_pitch_semitones"] == 0.0
+    assert clone_draft["voice_fx_preset"] == "none"
+    assert clone_draft["tts_instruct"] == ""
+    assert clone_draft["tts_prosody"] == {}
+    assert clone_draft["voice_design_description"] == "Playful mid-range male voice."
+
+    builtin_draft = parse_guided_synthesis(
+        raw,
+        idea="Confident bumbling guide",
+        available_speakers=["eric", "ryan"],
+        voice_clone_available=True,
+        has_voice_clip=False,
+        use_voice_clip=False,
+        prosody_axes=["warm", "amused", "energetic"],
+    )
+    assert builtin_draft["voice_source"] == "builtin"
+    assert builtin_draft["speech_speed"] == 1.15
+    assert builtin_draft["speech_pitch_semitones"] == 2.0
+    assert builtin_draft["voice_fx_preset"] == "warm"
+    assert builtin_draft["tts_instruct"] == "Deliver lines with rapid theatrical energy."
+    assert builtin_draft["tts_prosody"] == {"amused": 0.5, "energetic": 0.4}

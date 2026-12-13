@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from talking_head.audio_utils import pcm16_to_wav_bytes
 from talking_head.clients.heylook import HeylookMessagesClient
+from talking_head.clients.tts import MockTTSClient
 from talking_head.config import (
     AppConfig,
     HeylookConfig,
@@ -861,4 +862,237 @@ def test_non_instruct_custom_voice_falls_back_to_base_for_cloning(tmp_path: Path
         vc = client.get("/api/voices").json()
         assert vc["clone"]["model"] == small_base
         assert vc["clone"]["supports_style"] is False
+
+
+def test_prefer_base_for_clones_routes_clones_to_base_icl_and_keeps_builtins_on_custom_voice(
+    tmp_path: Path,
+) -> None:
+    """With `[tts] prefer_base_for_clones = true`, cloned voices route to Base (full ICL) while built-ins stay on CustomVoice."""
+    registered_by_model: list[tuple[str, str, str]] = []
+    base_registered: list[str] = []
+
+    def _build_app(sub: str, *, with_base: bool = True) -> Any:
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/v1/models":
+                rows: list[dict[str, Any]] = [
+                    {"id": "Qwen4-test", "provider": "mlx", "capabilities": ["chat"]},
+                    {
+                        "id": CUSTOM_MODEL,
+                        "provider": "mlx",
+                        "capabilities": ["tts", "tts_streaming", "voice_cloning", "tts_instruct", "tts_prosody"],
+                        "engine": {
+                            "audio": {
+                                "kind": "tts",
+                                "tts_model_type": "custom_voice",
+                                "supports_ref_audio": True,
+                                "supports_instruct": True,
+                                "supports_prosody": True,
+                                "prosody_axes": ["warm", "amused", "energetic"],
+                                "voices": list(SPEAKERS),
+                                "builtin_voices": list(SPEAKERS),
+                                "registered_voices": [],
+                            }
+                        },
+                    },
+                ]
+                if with_base:
+                    rows.append(
+                        {
+                            "id": BASE_MODEL,
+                            "provider": "mlx",
+                            "capabilities": ["tts", "tts_streaming", "voice_cloning"],
+                            "engine": {
+                                "audio": {
+                                    "kind": "tts",
+                                    "tts_model_type": "base",
+                                    "supports_ref_audio": True,
+                                    "supports_instruct": False,
+                                    "supports_prosody": False,
+                                    "voices": list(base_registered),
+                                    "builtin_voices": [],
+                                    "registered_voices": list(base_registered),
+                                }
+                            },
+                        }
+                    )
+                return httpx.Response(200, json={"data": rows})
+            if path == "/v1/audio/voices" and request.method == "POST":
+                body = request.content.decode("latin-1")
+                model_m = body.split('name="model"\r\n\r\n', 1)[1].split("\r\n", 1)[0]
+                name_m = body.split('name="name"\r\n\r\n', 1)[1].split("\r\n", 1)[0]
+                ref_text_m = (
+                    body.split('name="ref_text"\r\n\r\n', 1)[1].split("\r\n", 1)[0]
+                    if 'name="ref_text"' in body
+                    else ""
+                )
+                registered_by_model.append((model_m, name_m, ref_text_m))
+                if model_m == BASE_MODEL and name_m not in base_registered:
+                    base_registered.append(name_m)
+                return httpx.Response(200, json={"ok": True})
+            if path == "/v1/system/metrics":
+                return httpx.Response(200, json={"models": {}})
+            return httpx.Response(404)
+
+        cfg = AppConfig(
+            orchestrator=OrchestratorConfig(auto_tune_runtime=False, auto_dream_on_close=False),
+            heylook=HeylookConfig(
+                backend="heylook_messages",
+                base_url="http://heylook.test",
+                model="Qwen4-test",
+                preload_on_start=False,
+            ),
+            stt=STTConfig(backend="mock"),
+            tts=TTSConfig(
+                backend="heylook_audio",
+                model=CUSTOM_MODEL,
+                voice="ryan",
+                prefer_base_for_clones=True,
+            ),
+            renderer=RendererConfig(backend="mock"),
+        )
+        app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / sub)
+        hl = app.state.services.llm
+        assert isinstance(hl, HeylookMessagesClient)
+        hl._client = httpx.AsyncClient(
+            base_url="http://heylook.test", transport=httpx.MockTransport(handler)
+        )
+        return app
+
+    app = _build_app("with_base", with_base=True)
+    spoken: list[dict[str, Any]] = []
+    mock_tts = MockTTSClient()
+
+    async def _recording_stream(text: str, **kwargs: Any):
+        spoken.append({"text": text, **kwargs})
+        async for ch in mock_tts.synthesize_stream(text, **kwargs):
+            yield ch
+
+    app.state.services.clients["tts"].synthesize_stream = _recording_stream
+
+    with TestClient(app) as client:
+        vc = client.get("/api/voices").json()
+        assert vc["builtin"]["model"] == CUSTOM_MODEL
+        assert vc["builtin"]["supports_style"] is True
+        assert vc["clone"]["available"] is True
+        assert vc["clone"]["model"] == BASE_MODEL
+        assert vc["clone"]["supports_style"] is False
+
+        char = _create(client, name="CloneBase")
+        cloned = client.post(
+            f"/api/characters/{char['id']}/voice",
+            json={
+                "row_version": char["row_version"],
+                "voice_name": "clonebase_icl",
+                "wav_b64": _wav_b64(3),
+                "ref_text": "Clean reference line for ICL.",
+            },
+        )
+        assert cloned.status_code == 200, cloned.text
+        c_body = cloned.json()
+        assert c_body["registered_model"] == BASE_MODEL
+        assert c_body["voice_notice"] is None
+        assert registered_by_model == [(BASE_MODEL, "clonebase_icl", "Clean reference line for ICL.")]
+
+        # Audition routes to Base and gates off instruct & prosody automatically.
+        aud = client.post(
+            f"/api/characters/{char['id']}/audition",
+            json={
+                "text": "Testing Base ICL.",
+                "tts_instruct": "Should be gated off on Base",
+                "tts_prosody": {"warm": 0.6},
+            },
+        )
+        assert aud.status_code == 200, aud.text
+        assert spoken[-1]["model"] == BASE_MODEL
+        assert spoken[-1]["voice"] == "clonebase_icl"
+        assert spoken[-1]["instruct"] == ""
+        assert "prosody" not in spoken[-1]
+
+    # Graceful fallback when prefer_base_for_clones=True but only CustomVoice is installed.
+    fallback_app = _build_app("no_base", with_base=False)
+    with TestClient(fallback_app) as client:
+        vc_fb = client.get("/api/voices").json()
+        assert vc_fb["clone"]["available"] is True
+        assert vc_fb["clone"]["model"] == CUSTOM_MODEL
+        assert vc_fb["clone"]["supports_style"] is True
+
+
+def test_register_character_voice_warns_and_resets_inherited_delivery_overrides(
+    tmp_path: Path,
+) -> None:
+    """Cloning onto a character with pitch/speed/FX/style warns by default and can reset cleanly."""
+    app = _mock_app(tmp_path)
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/characters",
+            json={
+                "name": "Clueless",
+                "system_prompt": "You are Clueless.",
+                "speech_speed": 1.15,
+                "speech_pitch_semitones": 2.0,
+                "voice_fx_preset": "warm",
+                "tts_instruct": "Rapid enthusiastic theatrical energy.",
+                "tts_overrides": {"seed": 77},
+                "dumb_mode": True,
+            },
+        )
+        assert created.status_code == 200, created.text
+        char = created.json()
+
+        # 1) Default register_character_voice warns about every active disguise/override.
+        warned = client.post(
+            f"/api/characters/{char['id']}/voice",
+            json={
+                "row_version": char["row_version"],
+                "wav_b64": _wav_b64(4),
+                "ref_text": "Clean test recording.",
+                "register_on_heylook": False,
+            },
+        )
+        assert warned.status_code == 200, warned.text
+        w_body = warned.json()
+        notice = w_body["voice_notice"] or ""
+        assert "pitch +2.0 st" in notice
+        assert "speed 1.15x" in notice
+        assert "warm effect" in notice
+        assert "speaking style" in notice
+        assert "Dumb AI voice" in notice
+
+        # 2) Explicit reset_delivery_overrides=True resets DSP/style/prosody while preserving sampling overrides.
+        cleaned = client.post(
+            f"/api/characters/{char['id']}/voice",
+            json={
+                "row_version": w_body["row_version"],
+                "wav_b64": _wav_b64(5),
+                "ref_text": "Clean test recording two.",
+                "register_on_heylook": False,
+                "reset_delivery_overrides": True,
+            },
+        )
+        assert cleaned.status_code == 200, cleaned.text
+        cl_body = cleaned.json()
+        av = cl_body["active_version"]
+        assert av["speech_speed"] == 1.0
+        assert av["speech_pitch_semitones"] == 0.0
+        assert av["voice_fx_preset"] == "none"
+        assert av["tts_instruct"] == ""
+        qtts = (av.get("engine_overrides") or {}).get("qwen3_tts") or {}
+        assert qtts.get("seed") == 77
+        # Only dumb_mode remains noted (reset never mutates character personality).
+        assert "Dumb AI voice" in (cl_body["voice_notice"] or "")
+        assert "pitch" not in (cl_body["voice_notice"] or "")
+
+        # 3) Neutral character gets voice_notice = None.
+        neutral = _create(client, name="NeutralClone")
+        ok = client.post(
+            f"/api/characters/{neutral['id']}/voice",
+            json={
+                "row_version": neutral["row_version"],
+                "wav_b64": _wav_b64(6),
+                "register_on_heylook": False,
+            },
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["voice_notice"] is None
 

@@ -106,6 +106,41 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             },
         }
 
+    def _active_clone_delivery_overrides(
+        version: dict[str, Any],
+        *,
+        supports_style: bool,
+        supports_prosody: bool,
+    ) -> list[str]:
+        """Plain-language labels for saved delivery settings that can disguise a cloned voice."""
+        active: list[str] = []
+        pitch = float(version.get("speech_pitch_semitones") or 0.0)
+        speed = float(version.get("speech_speed") or 1.0)
+        fx = str(version.get("voice_fx_preset") or "none").strip().lower()
+        if abs(pitch) >= 0.05:
+            active.append(f"pitch {pitch:+.1f} st")
+        if abs(speed - 1.0) >= 0.01:
+            active.append(f"speed {speed:g}x")
+        if fx and fx != "none":
+            active.append(f"{fx} effect")
+        if supports_style and str(version.get("tts_instruct") or "").strip():
+            active.append("speaking style")
+        overrides = version.get("engine_overrides") or {}
+        raw_prosody = overrides.get("tts_prosody") if isinstance(overrides, dict) else None
+        if (
+            supports_prosody
+            and isinstance(raw_prosody, dict)
+            and any(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and abs(float(v)) >= 0.01
+                for v in raw_prosody.values()
+            )
+        ):
+            active.append("prosody sliders")
+        extras = version.get("extras") or {}
+        if (supports_prosody or supports_style) and bool(extras.get("dumb_mode")):
+            active.append("Dumb AI voice")
+        return active
+
     @app.post("/api/characters/{character_id}/voice")
     async def register_character_voice(
         character_id: str, request: Request, req: CharacterVoiceRequest
@@ -161,23 +196,54 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                 meta={"voice_name": safe_name, "ref_text": req.ref_text.strip()},
             )
 
+        updates: dict[str, Any] = {
+            "voice_mode": "cloned_voice",
+            "voice_id": safe_name,
+            "voice_ref_sha256": voice_sha,
+            "voice_ref_text": req.ref_text.strip(),
+            "extras": {"voice_source": "recording"},
+        }
+        if req.reset_delivery_overrides:
+            updates["speech_speed"] = 1.0
+            updates["speech_pitch_semitones"] = 0.0
+            updates["voice_fx_preset"] = "none"
+            updates["tts_instruct"] = ""
+            updates["engine_overrides"] = {"tts_prosody": {}}
+
         try:
             updated = repo.patch_character(
                 char["id"],
                 row_version=req.row_version,
-                updates={
-                    "voice_mode": "cloned_voice",
-                    "voice_id": safe_name,
-                    "voice_ref_sha256": voice_sha,
-                    "voice_ref_text": req.ref_text.strip(),
-                    "extras": {"voice_source": "recording"},
-                },
+                updates=updates,
                 change_note=f"Voice cloned from a recording ({safe_name})",
             )
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         updated["registered_model"] = reg_model
-        updated["voice_notice"] = None
+
+        eff_clone_model = reg_model or (
+            await _resolve_tts_model_for_mode("cloned_voice")
+            if llm.supports_model_catalog
+            else (config.tts.model or None)
+        )
+        if eff_clone_model and llm.supports_model_catalog:
+            await _ensure_model_info(eff_clone_model)
+        clone_supports_style, _ = _tts_instruct_policy(eff_clone_model)
+        clone_supports_prosody, *_ = _tts_prosody_policy(eff_clone_model)
+        active_overrides = _active_clone_delivery_overrides(
+            updated.get("active_version") or {},
+            supports_style=clone_supports_style,
+            supports_prosody=clone_supports_prosody,
+        )
+        if active_overrides:
+            updated["voice_notice"] = (
+                "Voice cloned, but this character still has delivery overrides active ("
+                + ", ".join(active_overrides)
+                + ") that can alter or disguise the cloned voice. Reset them under Voice / "
+                "Fine-tune delivery to hear the clean clone."
+            )
+        else:
+            updated["voice_notice"] = None
         await _sync_live_sessions_for_character(char["id"])
         return updated
 

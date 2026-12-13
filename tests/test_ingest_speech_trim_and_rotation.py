@@ -155,7 +155,9 @@ def test_ingest_route_says_no_speech_instead_of_failing(tmp_path: Path, monkeypa
     from talking_head.orchestrator import app as app_module
     from talking_head.orchestrator.routes import workshop
 
-    def no_speech_picker(pcm16: bytes, *, sample_rate: int, silero_path: str | None = None):
+    def no_speech_picker(
+        pcm16: bytes, *, sample_rate: int, silero_path: str | None = None, **_kwargs: Any
+    ):
         # Like the real picker: "no speech" is only said about sound that is there.
         return b"", {"duration_s": 0.0, "rms": 0.0, "speech_ratio": 0.0, "no_speech": len(pcm16) >= 200}
 
@@ -228,3 +230,58 @@ def test_phone_video_with_a_rotation_tag_comes_out_upright(tmp_path: Path) -> No
     assert h > w  # portrait again
     assert frame[: h // 10].mean() > 200  # the bright block is back at the top
     assert frame[h // 2 :].mean() < 40
+
+
+def test_dedicated_audio_upload_uses_wider_clip_window_and_keeps_12s_memo(
+    tmp_path: Path, fake_speech: Any, monkeypatch: Any
+) -> None:
+    """Dedicated audio uploads keep up to 15 s (target 12 s) instead of cutting a 12.5 s memo at 7 s."""
+    import io
+    import wave
+
+    from talking_head.orchestrator import app as app_module
+    from talking_head.orchestrator.routes import workshop
+
+    # Two stretches separated by a 0.8 s pause (total speech span ~12.2 s):
+    # - With default 10 s cap, the second stretch is dropped (~7.1 s clip, under 8 s).
+    # - With dedicated audio 15 s / 12 s bounds, both stretches stay together (~12.2 s).
+    runs = [(0.5, 7.1), (7.9, 12.3)]
+    fake_speech(runs)
+    pcm = _signal(12.6, runs)
+
+    _, video_meta = ingest.pick_clean_voice_clip(pcm, sample_rate=SR, silero_path="x")
+    assert video_meta["duration_s"] <= 10.0
+
+    _, audio_meta = ingest.pick_clean_voice_clip(
+        pcm,
+        sample_rate=SR,
+        min_s=ingest.AUDIO_UPLOAD_CLIP_MIN_S,
+        max_s=ingest.AUDIO_UPLOAD_CLIP_MAX_S,
+        target_s=ingest.AUDIO_UPLOAD_CLIP_TARGET_S,
+        silero_path="x",
+    )
+    assert 11.5 <= audio_meta["duration_s"] <= 15.0
+
+    # Verify /api/ingest/media passes the wider bounds for audio_raw uploads (and not for non-audio).
+    recorded_calls: list[dict[str, Any]] = []
+
+    def spy_picker(pcm16: bytes, **kwargs: Any):
+        recorded_calls.append(dict(kwargs))
+        return ingest.pick_clean_voice_clip(pcm16, **kwargs)
+
+    monkeypatch.setattr(workshop, "pick_clean_voice_clip", spy_picker)
+    cfg = AppConfig().with_mock_mode()
+    cfg.vad.silero_onnx_path = "x"
+    app = app_module.create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SR)
+        wf.writeframes(pcm)
+    with TestClient(app) as client:
+        res = client.post("/api/ingest/media?filename=memo.wav&transcribe=false", content=buf.getvalue())
+    assert res.status_code == 200, res.text
+    assert recorded_calls[-1]["max_s"] == ingest.AUDIO_UPLOAD_CLIP_MAX_S
+    assert recorded_calls[-1]["target_s"] == ingest.AUDIO_UPLOAD_CLIP_TARGET_S
+    assert res.json()["voice_clip"]["duration_s"] > 10.0

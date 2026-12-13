@@ -22,6 +22,9 @@ from talking_head.clients.heylook import HeylookHTTPStatusError
 from talking_head.clients.tts import sanitize_prosody_weights
 from talking_head.db import ConflictError
 from talking_head.ingest import (
+    AUDIO_UPLOAD_CLIP_MAX_S,
+    AUDIO_UPLOAD_CLIP_MIN_S,
+    AUDIO_UPLOAD_CLIP_TARGET_S,
     FRAMING_MODES,
     MAX_UPLOAD_BYTES,
     extract_audio_pcm16,
@@ -118,7 +121,9 @@ def register(app: FastAPI, s: AppServices) -> None:
                 raise HTTPException(status_code=400, detail="Empty media upload")
 
             src_kind = "video_mp4" if safe_ext in (".mp4", ".mov", ".webm", ".mkv", ".avi") else (
-                "audio_raw" if safe_ext in (".wav", ".m4a", ".mp3", ".aac", ".flac") else "portrait"
+                "audio_raw"
+                if safe_ext in (".wav", ".m4a", ".mp3", ".aac", ".flac", ".ogg", ".opus", ".oga", ".caf")
+                else "portrait"
             )
             source_sha = blobs.put_file(
                 tmp_path,
@@ -134,6 +139,17 @@ def register(app: FastAPI, s: AppServices) -> None:
                 bool(config.vision.workshop_semantic_ingest)
                 and shared_vision_embedder is not None
                 and config.vision.classifier_backend != "pixel_diff"
+            )
+            # Dedicated audio uploads get a wider clip window (up to 15 s / target 12 s)
+            # so 10-15 s recordings aren't sliced below heylook's >8 s ECAPA-TDNN threshold.
+            audio_clip_kwargs: dict[str, Any] = (
+                {
+                    "min_s": AUDIO_UPLOAD_CLIP_MIN_S,
+                    "max_s": AUDIO_UPLOAD_CLIP_MAX_S,
+                    "target_s": AUDIO_UPLOAD_CLIP_TARGET_S,
+                }
+                if src_kind == "audio_raw"
+                else {}
             )
 
             def _extract_sync() -> tuple[list[dict[str, Any]], bytes]:
@@ -156,6 +172,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                     shared_vision_embedder,
                     sample_rate=target_sr,
                     silero_path=config.vad.silero_onnx_path,
+                    **audio_clip_kwargs,
                 )
             else:
                 clip_pcm, clip_meta = await asyncio.to_thread(
@@ -163,6 +180,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                     pcm_audio,
                     sample_rate=target_sr,
                     silero_path=config.vad.silero_onnx_path,
+                    **audio_clip_kwargs,
                 )
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             job_id = repo.record_ingest_job(

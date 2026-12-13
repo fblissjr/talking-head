@@ -512,15 +512,24 @@ Comedy rhythm examples:
 "Wait, you invented gravity yesterday? Incredible—we love a self-starter around here!"
 "Hold on, let me count on my fingers... yep, seven definitely comes right after Tuesday!\""""
 
-# Dumb mode's voice layer ("overeager goofball": bright, bouncy, a bit unsure). On TTS models
-# with prosody it is a standing prosody nudge, added under the caller's sliders and the
-# per-turn mood, and the character's style text is blanked while it is on, because heylook
-# caps prosody lower when style text is stacked on it. On models with style text but no
-# prosody, DUMB_VOICE_INSTRUCT is appended to the character's style text instead. Weights are
-# reasoned, on the scale of MOOD_PROSODY_MAP: clearly audible on their own, and still inside
-# the axis bounds when a mood adds to the same axis.
-DUMB_VOICE_PROSODY: dict[str, float] = {"amused": 0.5, "energetic": 0.4}
+# Dumb mode's voice layer ("looser, slightly dopey cadence" without changing who is speaking):
+# - On CustomVoice models with prosody, drop `energetic` (which raises pitch/brightness and
+#   pulls clones off their speaker embedding) and apply only a light `amused` nudge — gentler on
+#   cloned voices (0.15) than built-in speakers (0.25) — while keeping `tts_instruct` intact so
+#   accented presets preserve their accent.
+# - Across every voice mode (including Base ICL, which has no prosody or instruct), pair that
+#   with decoupled Qwen3-TTS Talker vs. Code Predictor sampling (looser Talker cadence + cool
+#   subtalker timbre lock, with top_k / subtalker_temperature gated on heylook >= 2.0.425) and a
+#   subtle formant-preserving pure `atempo` slowdown (0.94x, floored at 0.92x, pitch untouched).
+# - On instruct-only models without prosody, DUMB_VOICE_INSTRUCT is appended as before.
+DUMB_VOICE_PROSODY: dict[str, float] = {"amused": 0.25}
+DUMB_CLONE_VOICE_PROSODY: dict[str, float] = {"amused": 0.15}
 DUMB_VOICE_INSTRUCT = "Overeager and cheerful, a little slow and unsure, with a sing-song lilt."
+DUMB_VOICE_TEMPERATURE: float = 1.0
+DUMB_VOICE_TOP_K: int = 50
+DUMB_VOICE_SUBTALKER_TEMPERATURE: float = 0.20
+DUMB_VOICE_SPEED_MULTIPLIER: float = 0.94
+DUMB_VOICE_SPEED_FLOOR: float = 0.92
 
 
 # ── Built-in character sheets ────────────────────────────────────────────────

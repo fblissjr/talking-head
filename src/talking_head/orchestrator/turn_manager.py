@@ -47,8 +47,14 @@ from talking_head.orchestrator.paralinguistic_voice import (
 )
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
 from talking_head.prompts import (
+    DUMB_CLONE_VOICE_PROSODY,
     DUMB_VOICE_INSTRUCT,
     DUMB_VOICE_PROSODY,
+    DUMB_VOICE_SPEED_FLOOR,
+    DUMB_VOICE_SPEED_MULTIPLIER,
+    DUMB_VOICE_SUBTALKER_TEMPERATURE,
+    DUMB_VOICE_TEMPERATURE,
+    DUMB_VOICE_TOP_K,
     PROACTIVE_PASS_TOKEN,
     MoodPrefixParser,
     build_avatar_portrait_label,
@@ -266,6 +272,7 @@ class TurnManager:
         tts_voice: str | None = None,
         tts_instruct_policy: Callable[[str | None], tuple[bool, int]] | None = None,
         tts_prosody_policy: Callable[[str | None], tuple[bool, list[str], float, float, int]] | None = None,
+        tts_decoupled_sampling_policy: Callable[[], bool] | None = None,
         tts_prosody: dict[str, float] | None = None,
         max_tokens: int | None = UNSET,
         temperature: float | None = UNSET,
@@ -332,6 +339,7 @@ class TurnManager:
         self.tts_voice = tts_voice
         self._tts_instruct_policy = tts_instruct_policy
         self._tts_prosody_policy = tts_prosody_policy
+        self._tts_decoupled_sampling_policy = tts_decoupled_sampling_policy
         self.tts_prosody: dict[str, float] = sanitize_prosody_weights(tts_prosody) if tts_prosody else {}
         self.max_tokens = max_tokens
         self.temperature = temperature
@@ -856,6 +864,55 @@ class TurnManager:
         supported, axes, _lo, _hi, _cap = self._tts_prosody_policy(tts_model or self.tts_model)
         return bool(supported and axes)
 
+    def _active_voice_is_clone(self) -> bool:
+        """True when the active voice is this character's cloned voice (not an X-Ray speaker override)."""
+        if self.persona.voice_mode != "cloned_voice":
+            return False
+        return not self.tts_voice or self.tts_voice == self.persona.voice
+
+    def effective_speech_speed(self) -> float:
+        """Effective formant-preserving `atempo` speed for TTS playback.
+
+        When `dumb_mode` is active, nudges speed slightly slower (`* 0.94`, floored at
+        `0.92x` so FFmpeg `atempo` avoids metallic artifacts) without touching pitch.
+        Characters already saved at or below `0.92x` keep their saved speed unchanged.
+        """
+        speed = float(self.persona.speech_speed)
+        if self.dumb_mode and speed > DUMB_VOICE_SPEED_FLOOR:
+            return round(
+                min(speed, max(DUMB_VOICE_SPEED_FLOOR, speed * DUMB_VOICE_SPEED_MULTIPLIER)),
+                4,
+            )
+        return speed
+
+    def effective_tts_sampling_overrides(self) -> dict[str, Any]:
+        """Per-clause TTS sampling kwargs merged onto `synthesize_stream`.
+
+        When `dumb_mode` is active, applies decoupled Talker / Code Predictor defaults
+        (`temperature=1.0`, plus `top_k=50` and `subtalker_temperature=0.20` when the
+        connected heylook server is verified `>= 2.0.425` — fail-closed for `extra='forbid'`).
+        Overrides global `[tts]` config defaults and defers only to explicit per-character
+        `persona.tts_overrides`.
+        """
+        overrides: dict[str, Any] = {}
+        if self.dumb_mode:
+            overrides["temperature"] = DUMB_VOICE_TEMPERATURE
+            decoupled_ok = (
+                bool(self._tts_decoupled_sampling_policy())
+                if self._tts_decoupled_sampling_policy is not None
+                else False
+            )
+            if decoupled_ok:
+                overrides["top_k"] = DUMB_VOICE_TOP_K
+                overrides["subtalker_temperature"] = DUMB_VOICE_SUBTALKER_TEMPERATURE
+        for opt_key in TTS_OVERRIDE_KEYS:
+            if (
+                opt_key in self.persona.tts_overrides
+                and self.persona.tts_overrides[opt_key] is not None
+            ):
+                overrides[opt_key] = self.persona.tts_overrides[opt_key]
+        return overrides
+
     def effective_tts_prosody(
         self, tts_model: str | None = None, *, mood: str | None = None
     ) -> dict[str, float]:
@@ -867,7 +924,10 @@ class TurnManager:
             return {}
         standing = dict(self.tts_prosody)
         if self.dumb_mode:
-            for axis, weight in DUMB_VOICE_PROSODY.items():
+            dumb_layer = (
+                DUMB_CLONE_VOICE_PROSODY if self._active_voice_is_clone() else DUMB_VOICE_PROSODY
+            )
+            for axis, weight in dumb_layer.items():
                 standing[axis] = standing.get(axis, 0.0) + weight
         return compose_tts_prosody(
             mood if self.supports_dynamic_emotion(tts_model) else None,
@@ -898,10 +958,9 @@ class TurnManager:
         - Suppress `instruct` (return `""`) when `effective_tts_prosody(tts_model, mood=mood)`
           is non-empty AND either a non-neutral per-turn mood is steering delivery or an opposing
           delivery axis (`whisper`, `stern`, `sigh`) is strongly active (>= 0.5).
-        - On neutral turns with only standing baseline prosody, keep `persona.tts_instruct` so
-          accent and character voice direction remain intact.
-        - Dumb mode counts as an active mood: its prosody layer would be capped lower under
-          stacked style text, so the style text is blanked while it is on.
+        - On neutral turns (including `dumb_mode`, which uses a light `amused` prosody nudge
+          plus decoupled Talker sampling + `atempo`), keep `persona.tts_instruct` intact so
+          accent and character voice direction remain preserved.
         Falls back to `compose_tts_instruct` when `tts_prosody` is unavailable; there, dumb
         mode appends `DUMB_VOICE_INSTRUCT` to the character's style text instead.
         """
@@ -913,7 +972,7 @@ class TurnManager:
             opposing_axis = any(
                 float(eff_prosody.get(ax, 0.0)) >= 0.5 for ax in ("whisper", "stern", "sigh")
             )
-            if active_mood or opposing_axis or self.dumb_mode:
+            if active_mood or opposing_axis:
                 return ""
         raw = (self.persona.tts_instruct or "").strip()
         if self.dumb_mode and not self.supports_tts_prosody(tts_model):
@@ -1864,7 +1923,7 @@ class TurnManager:
                 # P12: build one AudioDSPProcessor per turn (reused across clauses) instead of
                 # rebuilding and tearing down a PyAV filter graph on every single clause.
                 turn_dsp_cfg = AudioDSPConfig(
-                    speech_speed=self.persona.speech_speed,
+                    speech_speed=self.effective_speech_speed(),
                     speech_pitch_semitones=self.persona.speech_pitch_semitones,
                     voice_fx_preset=self.persona.voice_fx_preset,
                 )
@@ -1933,9 +1992,7 @@ class TurnManager:
                             if _p_ok:
                                 tts_kwargs["prosody_bounds"] = (p_lo, p_hi)
                                 tts_kwargs["max_prosody_axes"] = p_cap
-                    for opt_key in TTS_OVERRIDE_KEYS:
-                        if opt_key in self.persona.tts_overrides and self.persona.tts_overrides[opt_key] is not None:
-                            tts_kwargs[opt_key] = self.persona.tts_overrides[opt_key]
+                    tts_kwargs.update(self.effective_tts_sampling_overrides())
                     async for audio in self._tts.synthesize_stream(clause_text, **tts_kwargs):
                         last_sample_rate = audio.sample_rate
                         vc = getattr(audio, "voice_cache", None)

@@ -2138,6 +2138,8 @@ class Repository:
             toml_lines.append(
                 f"dynamic_emotion_instruct = {'true' if v['dynamic_emotion_instruct'] else 'false'}"
             )
+        from talking_head.clients.tts import TTS_OVERRIDE_KEYS
+
         tts_prosody = v.get("tts_prosody") or {}
         if isinstance(tts_prosody, dict) and tts_prosody:
             toml_lines += ["", "[voice.prosody]"]
@@ -2145,6 +2147,27 @@ class Repository:
                 val = tts_prosody[ax]
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
                     toml_lines.append(f"{ax} = {float(val)}")
+        qtts = (v.get("engine_overrides") or {}).get("qwen3_tts") or {}
+        if isinstance(qtts, dict):
+            export_qtts = {
+                k: qtts[k]
+                for k in TTS_OVERRIDE_KEYS
+                if k in qtts and qtts[k] is not None
+            }
+            if export_qtts:
+                toml_lines += ["", "[voice.overrides]"]
+                for k in TTS_OVERRIDE_KEYS:
+                    if k not in export_qtts:
+                        continue
+                    val = export_qtts[k]
+                    if isinstance(val, str):
+                        toml_lines.append(f"{k} = {_toml_escape(val)}")
+                    elif isinstance(val, bool):
+                        continue
+                    elif isinstance(val, int):
+                        toml_lines.append(f"{k} = {int(val)}")
+                    elif isinstance(val, float) and math.isfinite(val):
+                        toml_lines.append(f"{k} = {val}")
         llm_temp = v.get("llm_temperature")
         if isinstance(llm_temp, (int, float)) and not isinstance(llm_temp, bool) and math.isfinite(float(llm_temp)):
             toml_lines += ["", "[llm]", f"temperature = {float(llm_temp)}"]
@@ -2352,8 +2375,8 @@ class Repository:
             extras["voice_design_description"] = clean_dd or None
         if isinstance(voice_sec.get("dynamic_emotion_instruct"), bool):
             extras["dynamic_emotion_instruct"] = bool(voice_sec["dynamic_emotion_instruct"])
-        elif "dynamic_emotion_instruct" in raw or "voice" in raw:
-            pass
+
+        from talking_head.clients.tts import TTS_OVERRIDE_KEYS, sanitize_tts_overrides
 
         imported_overrides: dict[str, Any] = {}
         raw_prosody_sec = voice_sec.get("prosody")
@@ -2366,6 +2389,11 @@ class Repository:
                     if abs(clamped) >= 1e-3:
                         imported_prosody[clean_ax] = clamped
         imported_overrides["tts_prosody"] = imported_prosody or None
+        raw_voice_ov = voice_sec.get("overrides")
+        imported_tts_overrides: dict[str, Any] = {}
+        if isinstance(raw_voice_ov, dict) and raw_voice_ov:
+            imported_tts_overrides = sanitize_tts_overrides(raw_voice_ov)
+        imported_overrides["qwen3_tts"] = dict(imported_tts_overrides) if imported_tts_overrides else None
         # Ignore legacy [llm.steering] sections in older bundles cleanly.
 
         imported_temp: float | None = None
@@ -2577,6 +2605,27 @@ class Repository:
                 if str(h).strip()
             ]
             existing_prosody = dict(existing_ver.get("tts_prosody") or {})
+            existing_qtts = (existing_ver.get("engine_overrides") or {}).get("qwen3_tts") or {}
+            existing_tts_overrides = (
+                {
+                    k: existing_qtts[k]
+                    for k in TTS_OVERRIDE_KEYS
+                    if k in existing_qtts and existing_qtts[k] is not None
+                }
+                if isinstance(existing_qtts, dict)
+                else {}
+            )
+            tts_overrides_match = set(imported_tts_overrides.keys()) == set(
+                existing_tts_overrides.keys()
+            ) and all(
+                (
+                    abs(float(imported_tts_overrides[k]) - float(existing_tts_overrides[k])) <= 1e-6
+                    if isinstance(imported_tts_overrides[k], float)
+                    or isinstance(existing_tts_overrides[k], float)
+                    else imported_tts_overrides[k] == existing_tts_overrides[k]
+                )
+                for k in imported_tts_overrides
+            )
             existing_temp = existing_ver.get("llm_temperature")
             temp_matches = (
                 (imported_temp is None and existing_temp is None)
@@ -2614,6 +2663,7 @@ class Repository:
                 and tags == list(active_existing.get("tags") or [])
                 and hooks_match
                 and imported_prosody == existing_prosody
+                and tts_overrides_match
                 and temp_matches
                 and bool(memory_enabled) == bool(active_existing.get("memory_enabled", True))
                 and raw_preset_id == active_existing.get("heylook_preset_id")

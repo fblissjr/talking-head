@@ -689,3 +689,68 @@ def test_guided_synthesis_neutralizes_delivery_overrides_for_cloned_voices() -> 
     assert builtin_draft["voice_fx_preset"] == "warm"
     assert builtin_draft["tts_instruct"] == "Deliver lines with rapid theatrical energy."
     assert builtin_draft["tts_prosody"] == {"amused": 0.5, "energetic": 0.4}
+
+
+def test_guided_rebuild_patch_completes_session_so_cleanup_reclaims_scratch_blobs(
+    tmp_path: Path,
+) -> None:
+    """PATCH /api/characters/{id} with guided_session_id marks the rebuild session completed."""
+    from talking_head.db.cleanup import plan_cleanup
+
+    cfg = AppConfig().with_mock_mode()
+    data_dir = tmp_path / "guided_rebuild_cleanup"
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=data_dir)
+    with TestClient(app) as client:
+        services = app.state.services
+        repo = services.repo
+        blobs = services.blobs
+        db = repo._db
+
+        created = client.post(
+            "/api/characters",
+            json={"name": "Rebuild Target", "system_prompt": "Initial prompt."},
+        )
+        assert created.status_code == 200, created.text
+        char = created.json()
+
+        scratch_sha = blobs.put_bytes(b"unused-rebuild-preview", kind="portrait", mime_type="image/png", ext="png")
+        gs = repo.create_guided_session(
+            seed_idea="Rebuild Target v2",
+            target_character_id=char["id"],
+            portrait_sha256=scratch_sha,
+        )
+        repo.update_guided_session(gs["id"], status="synthesized")
+
+        # Age the session and blob past the cleanup grace window: while still "synthesized",
+        # cleanup must NOT prune either one.
+        old_iso = "2020-01-01T00:00:00+00:00"
+        with db.write_tx() as conn:
+            conn.execute("UPDATE guided_sessions SET created_at = ?, updated_at = ?", (old_iso, old_iso))
+            conn.execute("UPDATE media_blobs SET created_at = ?", (old_iso,))
+        with db.read_conn() as conn:
+            before = plan_cleanup(conn, blobs.blobs_dir)
+        assert gs["id"] not in before.studio_sessions
+        assert scratch_sha not in {b[0] for b in before.blobs}
+
+        # Saving the Guided Rebuild via PATCH marks the guided_session completed.
+        patched = client.patch(
+            f"/api/characters/{char['id']}",
+            json={
+                "row_version": char["row_version"],
+                "system_prompt": "Rebuilt prompt.",
+                "guided_session_id": gs["id"],
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        updated_gs = repo.get_guided_session(gs["id"])
+        assert updated_gs is not None
+        assert updated_gs["status"] == "completed"
+        assert updated_gs["target_character_id"] == char["id"]
+
+        # Once aged, cleanup now reclaims both the completed session and its unreferenced blob.
+        with db.write_tx() as conn:
+            conn.execute("UPDATE guided_sessions SET updated_at = ?", (old_iso,))
+        with db.read_conn() as conn:
+            after = plan_cleanup(conn, blobs.blobs_dir)
+        assert gs["id"] in after.studio_sessions
+        assert scratch_sha in {b[0] for b in after.blobs}

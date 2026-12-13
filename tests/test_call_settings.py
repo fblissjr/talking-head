@@ -10,8 +10,8 @@ from fastapi.testclient import TestClient
 
 from talking_head.clients.renderer_client import InProcessRendererClient
 from talking_head.clients.stt import MockSTTClient
-from talking_head.clients.tts import MockTTSClient
-from talking_head.config import AppConfig
+from talking_head.clients.tts import HTTPTTSClient, MockTTSClient
+from talking_head.config import AppConfig, TTSConfig
 from talking_head.orchestrator.app import create_orchestrator_app
 from talking_head.orchestrator.call_settings import (
     CallModes,
@@ -19,10 +19,20 @@ from talking_head.orchestrator.call_settings import (
     ResolvedSettings,
     resolve_call_settings,
 )
+from talking_head.orchestrator.services import model_info as model_info_mod
 from talking_head.orchestrator.turn_manager import TurnManager
-from talking_head.prompts import DUMB_VOICE_INSTRUCT, DUMB_VOICE_PROSODY
+from talking_head.prompts import (
+    DUMB_CLONE_VOICE_PROSODY,
+    DUMB_VOICE_INSTRUCT,
+    DUMB_VOICE_PROSODY,
+    DUMB_VOICE_SPEED_FLOOR,
+    DUMB_VOICE_SUBTALKER_TEMPERATURE,
+    DUMB_VOICE_TEMPERATURE,
+    DUMB_VOICE_TOP_K,
+)
 from talking_head.protocol import DEFAULT_PERSONAS, Persona
 from talking_head.renderer.mock_backend import MockAvatarBackend
+from talking_head.tuner import RuntimeProfile
 
 # Two TTS models: "full" has every prosody axis, "narrow" only `warm`.
 _AXES = ["warm", "whisper", "energetic", "urgent", "amused", "tender", "sigh", "stern"]
@@ -144,7 +154,14 @@ def test_tts_model_falls_back_to_the_configured_one() -> None:
     assert _resolve(_persona(), tts_model=None).tts_model == "config-tts"
 
 
-def _manager(*, prosody: bool, instruct: bool) -> TurnManager:
+def _manager(
+    *,
+    prosody: bool,
+    instruct: bool,
+    persona: Persona | None = None,
+    tts_voice: str | None = None,
+    decoupled_sampling: bool | None = None,
+) -> TurnManager:
     async def _noop(_ev: dict[str, Any]) -> None:
         return None
 
@@ -154,23 +171,221 @@ def _manager(*, prosody: bool, instruct: bool) -> TurnManager:
         tts=MockTTSClient(),
         renderer=InProcessRendererClient(MockAvatarBackend()),
         emit=_noop,
-        persona=_persona(tts_instruct="Thick Russian accent."),
+        persona=persona or _persona(tts_instruct="Thick Russian accent."),
         tts_model="tts",
+        tts_voice=tts_voice,
         tts_prosody_policy=lambda _m: (prosody, list(_AXES) if prosody else [], -2.0, 2.0, 16),
         tts_instruct_policy=lambda _m: (instruct, 512),
+        tts_decoupled_sampling_policy=(
+            (lambda: bool(decoupled_sampling)) if decoupled_sampling is not None else None
+        ),
     )
 
 
-def test_dumb_voice_uses_prosody_and_blanks_the_style_text() -> None:
+def test_dumb_voice_keeps_style_text_and_scales_light_amused_for_builtins_vs_clones() -> None:
+    assert DUMB_VOICE_PROSODY == {"amused": 0.25}
+    assert "energetic" not in DUMB_VOICE_PROSODY
+    assert DUMB_CLONE_VOICE_PROSODY == {"amused": 0.15}
+    assert "energetic" not in DUMB_CLONE_VOICE_PROSODY
+
+    # Built-in accented preset: light amused prosody AND preserves tts_instruct accent.
     mgr = _manager(prosody=True, instruct=True)
     assert mgr.effective_tts_instruct() == "Thick Russian accent."
     mgr.dumb_mode = True
-    prosody = mgr.effective_tts_prosody()
-    for axis, weight in DUMB_VOICE_PROSODY.items():
-        assert prosody[axis] == weight
-    assert mgr.effective_tts_instruct() == "", "stacked style text would cap the dumb prosody"
+    assert mgr.effective_tts_prosody() == {"amused": 0.25}
+    assert mgr.effective_tts_instruct() == "Thick Russian accent."
     mgr.tts_prosody = {"amused": 0.2}
-    assert mgr.effective_tts_prosody()["amused"] == DUMB_VOICE_PROSODY["amused"] + 0.2
+    assert mgr.effective_tts_prosody()["amused"] == round(DUMB_VOICE_PROSODY["amused"] + 0.2, 3)
+
+    # CustomVoice clone: lighter amused weight (0.15) to stay locked to speaker embedding.
+    clone_p = _persona(voice_mode="cloned_voice", voice="my_clone_abc", tts_instruct="")
+    clone_mgr = _manager(prosody=True, instruct=True, persona=clone_p, tts_voice="my_clone_abc")
+    clone_mgr.dumb_mode = True
+    assert clone_mgr.effective_tts_prosody() == {"amused": 0.15}
+    # If caller overrides to a built-in speaker in X-Ray, uses built-in weight (0.25).
+    clone_mgr.tts_voice = "ryan"
+    assert clone_mgr.effective_tts_prosody() == {"amused": 0.25}
+
+    # Base ICL model (no prosody, no instruct): both stay empty/blank cleanly.
+    base_mgr = _manager(prosody=False, instruct=False, persona=clone_p, tts_voice="my_clone_abc")
+    base_mgr.dumb_mode = True
+    assert base_mgr.effective_tts_prosody() == {}
+    assert base_mgr.effective_tts_instruct() == ""
+
+
+def test_dumb_voice_atempo_slowdown_floors_at_092_and_preserves_pitch() -> None:
+    for saved_speed, expected in (
+        (1.0, 0.94),
+        (1.2, 1.128),
+        (0.95, DUMB_VOICE_SPEED_FLOOR),
+        (0.92, 0.92),
+        (0.90, 0.90),
+    ):
+        mgr = _manager(
+            prosody=False,
+            instruct=False,
+            persona=_persona(speech_speed=saved_speed, speech_pitch_semitones=0.0),
+        )
+        assert mgr.effective_speech_speed() == saved_speed
+        mgr.dumb_mode = True
+        assert mgr.effective_speech_speed() == expected
+        assert mgr.persona.speech_pitch_semitones == 0.0
+
+
+def test_dumb_voice_decoupled_sampling_overrides_global_tts_config_and_gates_on_server_version() -> None:
+    assert model_info_mod.parse_server_version("2.0.425") == (2, 0, 425)
+    assert model_info_mod.parse_server_version("v2.0.427-rc1") == (2, 0, 427)
+    assert model_info_mod.parse_server_version("mock") is None
+    assert model_info_mod.parse_server_version("") is None
+    assert model_info_mod.parse_server_version(None) is None
+
+    # Verify fail-closed server_version policy via model_info.build.
+    from types import SimpleNamespace
+
+    def _decoupled_ok(backend: str, server_version: str | None) -> bool:
+        cfg = AppConfig()
+        cfg.tts.backend = backend
+        runtime_state: dict[str, Any] = {
+            "profile": RuntimeProfile(server_version=server_version) if server_version is not None else None
+        }
+        fake_services = SimpleNamespace(
+            config=cfg,
+            llm=SimpleNamespace(supports_model_catalog=False, cached_model_infos=lambda: []),
+            runtime_state=runtime_state,
+        )
+        return bool(model_info_mod.build(fake_services)._tts_decoupled_sampling_policy())  # type: ignore[arg-type]
+
+    assert _decoupled_ok("heylook_audio", None) is False
+    assert _decoupled_ok("heylook_audio", "") is False
+    assert _decoupled_ok("heylook_audio", "mock") is False
+    assert _decoupled_ok("heylook_audio", "2.0.424") is False
+    assert _decoupled_ok("heylook_audio", "2.0.425") is True
+    assert _decoupled_ok("heylook_audio", "2.0.427") is True
+    assert _decoupled_ok("mock", "2.0.427") is False
+
+    # Fail-closed when decoupled policy is False or omitted: only temperature is injected.
+    old_mgr = _manager(prosody=False, instruct=False, decoupled_sampling=False)
+    old_mgr.dumb_mode = True
+    assert old_mgr.effective_tts_sampling_overrides() == {"temperature": DUMB_VOICE_TEMPERATURE}
+
+    # On heylook >= 2.0.425: injects full decoupled Talker/Code Predictor defaults.
+    new_mgr = _manager(prosody=False, instruct=False, decoupled_sampling=True)
+    assert new_mgr.effective_tts_sampling_overrides() == {}
+    new_mgr.dumb_mode = True
+    dumb_ov = new_mgr.effective_tts_sampling_overrides()
+    assert dumb_ov == {
+        "temperature": DUMB_VOICE_TEMPERATURE,
+        "top_k": DUMB_VOICE_TOP_K,
+        "subtalker_temperature": DUMB_VOICE_SUBTALKER_TEMPERATURE,
+    }
+
+    # Must override global [tts] config defaults (e.g. talking-head.toml temperature=0.7, top_k=30).
+    http_tts = HTTPTTSClient(
+        TTSConfig(
+            backend="heylook_audio",
+            temperature=0.7,
+            top_k=30,
+            subtalker_temperature=0.25,
+        )
+    )
+    payload: dict[str, Any] = {}
+    http_tts._apply_heylook_sampling_fields(
+        payload,
+        temperature=dumb_ov.get("temperature"),
+        top_k=dumb_ov.get("top_k"),
+        top_p=dumb_ov.get("top_p"),
+        subtalker_temperature=dumb_ov.get("subtalker_temperature"),
+        subtalker_top_k=dumb_ov.get("subtalker_top_k"),
+        subtalker_top_p=dumb_ov.get("subtalker_top_p"),
+        repetition_penalty=dumb_ov.get("repetition_penalty"),
+        streaming_interval=dumb_ov.get("streaming_interval"),
+        seed=dumb_ov.get("seed"),
+    )
+    assert payload["temperature"] == DUMB_VOICE_TEMPERATURE
+    assert payload["top_k"] == DUMB_VOICE_TOP_K
+    assert payload["subtalker_temperature"] == DUMB_VOICE_SUBTALKER_TEMPERATURE
+
+    # Explicit per-character persona.tts_overrides always win over dumb-mode defaults.
+    ov_persona = _persona(tts_overrides={"temperature": 0.85, "seed": 42})
+    ov_mgr = _manager(prosody=False, instruct=False, persona=ov_persona, decoupled_sampling=True)
+    ov_mgr.dumb_mode = True
+    assert ov_mgr.effective_tts_sampling_overrides() == {
+        "temperature": 0.85,
+        "top_k": DUMB_VOICE_TOP_K,
+        "subtalker_temperature": DUMB_VOICE_SUBTALKER_TEMPERATURE,
+        "seed": 42,
+    }
+
+
+def test_dumb_voice_base_icl_turn_sends_decoupled_sampling_and_atempo_slowdown() -> None:
+    tts_calls: list[dict[str, Any]] = []
+    raw_bytes = 0
+    rendered_bytes = 0
+
+    class _SpyLLM:
+        async def stream_turn(self, **_kwargs: Any) -> Any:
+            from talking_head.clients.heylook import LLMStreamEvent
+
+            yield LLMStreamEvent(kind="text", text="Wait, seven comes right after Tuesday!")
+            yield LLMStreamEvent(kind="usage", usage={})
+
+        async def abort_request(self, _req_id: str) -> None:
+            return None
+
+    class _SpyTTS(MockTTSClient):
+        async def synthesize_stream(self, text: str, **kwargs: Any) -> Any:  # type: ignore[override]
+            nonlocal raw_bytes
+            tts_calls.append({"text": text, **kwargs})
+            async for ch in super().synthesize_stream(text, **kwargs):
+                raw_bytes += len(ch.pcm16)
+                yield ch
+
+    class _SpyRenderer(InProcessRendererClient):
+        async def send_audio_chunk(self, *, pcm16: bytes, **kwargs: Any) -> None:  # type: ignore[override]
+            nonlocal rendered_bytes
+            rendered_bytes += len(pcm16)
+            await super().send_audio_chunk(pcm16=pcm16, **kwargs)
+
+    async def _run() -> None:
+        renderer = _SpyRenderer(MockAvatarBackend())
+        await renderer.connect(lambda _ev: asyncio.sleep(0))
+        clone_p = _persona(
+            voice_mode="cloned_voice",
+            voice="base_clone_1",
+            tts_instruct="Ignored on Base",
+            speech_speed=1.0,
+            speech_pitch_semitones=0.0,
+        )
+        mgr = TurnManager(
+            llm=_SpyLLM(),  # type: ignore[arg-type]
+            stt=MockSTTClient(),
+            tts=_SpyTTS(),
+            renderer=renderer,
+            emit=lambda _ev: asyncio.sleep(0),
+            persona=clone_p,
+            tts_model="Qwen3-TTS-12Hz-1.7B-Base-bf16",
+            tts_voice="base_clone_1",
+            tts_prosody_policy=lambda _m: (False, [], -2.0, 2.0, 16),
+            tts_instruct_policy=lambda _m: (False, 512),
+            tts_decoupled_sampling_policy=lambda: True,
+            dumb_mode=True,
+        )
+        await mgr.start_text_turn("Hi")
+        await mgr.wait_active_turn()
+        await renderer.aclose()
+
+    asyncio.run(_run())
+    assert tts_calls, "expected at least one synthesized clause"
+    first = tts_calls[0]
+    assert first["voice"] == "base_clone_1"
+    assert first["instruct"] == ""
+    assert "prosody" not in first
+    assert first["temperature"] == DUMB_VOICE_TEMPERATURE
+    assert first["top_k"] == DUMB_VOICE_TOP_K
+    assert first["subtalker_temperature"] == DUMB_VOICE_SUBTALKER_TEMPERATURE
+    # 0.94x pure atempo stretches the PCM duration by ~1/0.94 (~6.4% longer than raw TTS output).
+    assert raw_bytes > 0
+    assert rendered_bytes > int(raw_bytes * 1.03)
 
 
 def test_dumb_voice_falls_back_to_style_text_without_prosody() -> None:

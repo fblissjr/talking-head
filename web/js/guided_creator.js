@@ -172,6 +172,7 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
       el.ingestCandidates.innerHTML = "";
       el.ingestCandidates.classList.add("hidden");
     }
+    if (el.adjustBtn) el.adjustBtn.classList.add("hidden");
     if (el.mediaClearBtn) el.mediaClearBtn.classList.add("hidden");
   }
 

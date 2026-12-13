@@ -1103,6 +1103,13 @@ def test_bundle_roundtrip_preserves_extended_studio_and_illusion_fields(tmp_path
                 "voice_design_description": "Young theatrical sky captain voice.",
                 "dynamic_emotion_instruct": True,
                 "tts_prosody": {"warm": 0.4, "energetic": 0.5},
+                "tts_overrides": {
+                    "language": "English",
+                    "temperature": 0.82,
+                    "top_k": 40,
+                    "subtalker_temperature": 0.25,
+                    "seed": 1234,
+                },
                 "llm_temperature": 0.92,
                 "tags": ["skyship", "navigator"],
             },
@@ -1137,8 +1144,49 @@ def test_bundle_roundtrip_preserves_extended_studio_and_illusion_fields(tmp_path
         assert ver["extras"]["voice_design_description"] == "Young theatrical sky captain voice."
         assert ver["extras"]["dynamic_emotion_instruct"] is True
         assert ver["engine_overrides"]["tts_prosody"] == {"warm": 0.4, "energetic": 0.5}
+        assert ver["engine_overrides"]["qwen3_tts"]["instruct"] == "Crisp upbeat navigator tone."
+        assert ver["engine_overrides"]["qwen3_tts"]["language"] == "English"
+        assert ver["engine_overrides"]["qwen3_tts"]["temperature"] == pytest.approx(0.82)
+        assert ver["engine_overrides"]["qwen3_tts"]["top_k"] == 40
+        assert ver["engine_overrides"]["qwen3_tts"]["subtalker_temperature"] == pytest.approx(0.25)
+        assert ver["engine_overrides"]["qwen3_tts"]["seed"] == 1234
         assert ver["engine_overrides"]["llm"]["temperature"] == pytest.approx(0.92)
         assert loaded["tags"] == ["skyship", "navigator"]
+
+        # Re-importing the exact same bundle skips as unchanged (verifying tts_overrides equality).
+        reimp = dst_client.post(
+            "/api/characters/import?on_conflict=update",
+            content=zip_bytes,
+            headers={"Content-Type": "application/zip"},
+        )
+        assert reimp.status_code == 200
+        assert reimp.json()["skipped"] == 1
+        assert reimp.json()["updated"] == 0
+
+        # Mutating tts_overrides in character.toml triggers an update and applies the new value.
+        mut_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zin, zipfile.ZipFile(
+            mut_buf, "w", compression=zipfile.ZIP_DEFLATED
+        ) as zout:
+            for item in zin.infolist():
+                raw_bytes = zin.read(item.filename)
+                if item.filename.endswith("character.toml"):
+                    toml_text = raw_bytes.decode("utf-8")
+                    assert "[voice.overrides]" in toml_text
+                    raw_bytes = toml_text.replace("seed = 1234", "seed = 5678").encode("utf-8")
+                zout.writestr(item, raw_bytes)
+        upd = dst_client.post(
+            "/api/characters/import?on_conflict=update",
+            content=mut_buf.getvalue(),
+            headers={"Content-Type": "application/zip"},
+        )
+        assert upd.status_code == 200
+        assert upd.json()["updated"] == 1
+        refreshed = dst_repo.get_character(created["slug"])
+        assert refreshed is not None
+        qtts_after = refreshed["active_version"]["engine_overrides"]["qwen3_tts"]
+        assert qtts_after["seed"] == 5678
+        assert qtts_after["instruct"] == "Crisp upbeat navigator tone."
 
 
 def test_safe_extract_zip_enforces_max_files_max_bytes_backslash_and_finder_wrapper(

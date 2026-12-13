@@ -299,6 +299,7 @@ export function createWorkshopController({
   let pendingTtsProsody = {};
   let pendingProsodyOrder = [];
   let activateOnNextSave = false;
+  let pendingGuidedRebuildSessionId = null;
 
   // ── Status ────────────────────────────────────────────────────────────
 
@@ -899,6 +900,7 @@ export function createWorkshopController({
     selectedChar = char;
     fieldsDirty = false;
     activateOnNextSave = false;
+    pendingGuidedRebuildSessionId = null;
     clearPendingMedia();
     clearPendingVoice();
     if (ui.presetCreateRow) ui.presetCreateRow.classList.add("hidden");
@@ -2419,6 +2421,7 @@ export function createWorkshopController({
         if (pendingPortraitSha) payload.primary_portrait_sha256 = pendingPortraitSha;
         if (pendingFullFrameSha) payload.full_frame_sha256 = pendingFullFrameSha;
         if (pendingPortraitCrop) payload.portrait_crop = pendingPortraitCrop;
+        if (pendingGuidedRebuildSessionId) payload.guided_session_id = pendingGuidedRebuildSessionId;
 
         // Cloning and keeping a designed sample register audio with the speech server, so
         // each is its own request after the form is saved. When only the voice changed, the
@@ -2433,6 +2436,7 @@ export function createWorkshopController({
           savedFields = true;
           fieldsDirty = false;
           activateOnNextSave = false;
+          pendingGuidedRebuildSessionId = null;
           clearPendingMedia();
           lastLookFile = null;
           logEvent(`Saved ${updated.display_name} v${updated.active_version?.version_num}`);
@@ -2774,6 +2778,7 @@ export function createWorkshopController({
             draft.tts_prosody && typeof draft.tts_prosody === "object" ? { ...draft.tts_prosody } : {};
           pendingProsodyOrder = Object.keys(pendingTtsProsody);
           activateOnNextSave = true;
+          pendingGuidedRebuildSessionId = sessionId || null;
 
           els.wsName.value = draft.name || "";
           els.wsTagline.value = draft.tagline || "";

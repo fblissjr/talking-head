@@ -571,6 +571,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                 "tts_overrides",
                 "llm_temperature",
                 "dynamic_emotion_instruct",
+                "guided_session_id",
             },
         )
         extras_patch: dict[str, Any] = {}
@@ -651,6 +652,12 @@ def register(app: FastAPI, s: AppServices) -> None:
                 updates=updates,
                 change_note=req.change_note,
             )
+            if req.guided_session_id and req.guided_session_id.strip():
+                repo.update_guided_session(
+                    req.guided_session_id.strip(),
+                    status="completed",
+                    target_character_id=updated["id"],
+                )
             ver_id = updated.get("active_version_id")
             if ver_id:
                 p_sha = (updated.get("active_version") or {}).get("primary_portrait_sha256")

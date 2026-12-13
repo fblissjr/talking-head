@@ -12,6 +12,31 @@ from talking_head.vision_geometry import VisionGeometry
 
 logger = logging.getLogger(__name__)
 
+# `top_k` and `subtalker_temperature` on POST /v1/audio/speech were added in heylook v2.0.425
+# (the endpoint uses extra="forbid", so older servers would answer 422 if auto-injected).
+DECOUPLED_TTS_SAMPLING_MIN_VERSION: tuple[int, int, int] = (2, 0, 425)
+
+
+def parse_server_version(raw: str | None) -> tuple[int, ...] | None:
+    """Parse a numeric semver prefix like `'2.0.427'` or `'v2.0.425-rc1'` into ints."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.startswith(("v", "V")):
+        text = text[1:]
+    parts: list[int] = []
+    for chunk in text.split("."):
+        digits: list[str] = []
+        for ch in chunk:
+            if ch.isdigit():
+                digits.append(ch)
+            else:
+                break
+        if not digits:
+            break
+        parts.append(int("".join(digits)))
+    return tuple(parts) if len(parts) >= 2 else None
+
 
 def build(s: AppServices) -> SimpleNamespace:
     """The helpers, bound to one app's services."""
@@ -188,6 +213,19 @@ def build(s: AppServices) -> SimpleNamespace:
             return True, list(info.tts_prosody_axes), lo, hi, cap
         return False, [], -2.0, 2.0, 16
 
+    def _tts_decoupled_sampling_policy() -> bool:
+        """Fail-closed check for heylook >= 2.0.425 (`top_k` & `subtalker_temperature`)."""
+        if config.tts.backend != "heylook_audio":
+            return False
+        prof_now: RuntimeProfile | None = runtime_state.get("profile")
+        if prof_now is None:
+            return False
+        ver = parse_server_version(getattr(prof_now, "server_version", None))
+        if ver is None:
+            return False
+        padded = ver + (0,) * max(0, 3 - len(ver))
+        return padded[:3] >= DECOUPLED_TTS_SAMPLING_MIN_VERSION
+
     return SimpleNamespace(
         _ensure_model_info=_ensure_model_info,
         _supports_vision_model=_supports_vision_model,
@@ -198,4 +236,5 @@ def build(s: AppServices) -> SimpleNamespace:
         _resolve_tts_model_for_mode=_resolve_tts_model_for_mode,
         _tts_instruct_policy=_tts_instruct_policy,
         _tts_prosody_policy=_tts_prosody_policy,
+        _tts_decoupled_sampling_policy=_tts_decoupled_sampling_policy,
     )

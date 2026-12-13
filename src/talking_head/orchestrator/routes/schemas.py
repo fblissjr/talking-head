@@ -98,6 +98,7 @@ class CharacterPatchRequest(BaseModel):
     dumb_mode: bool | None = None
     appearance_summary: str | None = None
     show_own_portrait: bool | None = None
+    guided_session_id: str | None = None
     change_note: str = "Updated in Workshop"
 
 

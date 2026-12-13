@@ -46,7 +46,7 @@ this file does not repeat it.
 - [`README.md`](README.md): setup, running, configuration, and Caddy/Authelia SSO deployment.
 
 **Running and config**
-- `run.sh`: `start` (renderer and orchestrator), `tune` (probe heylook, write `talking-head.tuned.toml`), `check`.
+- `run.example.sh` (tracked template) -> copy to `run.sh` (gitignored): `start [--host IP] [--port N] [--debug]` (renderer + orchestrator), `tune` (probe heylook, write `talking-head.tuned.toml`), `check`, `bench`, `cleanup`, `mock`. Keep `run.example.sh` and `talking-head.example.toml` in sync whenever CLI flags, subcommands, config fields, or `talking-head-tune` options change.
 - `talking-head.toml`: local config (gitignored); `talking-head.tuned.toml`: empirical overlay (gitignored); `src/talking_head/config.py`: every setting and its default.
 - `scripts/setup_4090.sh`: renderer + YuNet setup; `MODEL_STORE` keeps model weights outside the repo.
 - `talking-head-check` (`src/talking_head/doctor.py`): verifies live stack health and tune sync.

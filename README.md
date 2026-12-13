@@ -23,15 +23,18 @@ You only run `talking-head` code on **one machine** (your CUDA GPU box).
 Make sure `heylookitsanllm` is running on your Mac and the 4090 has ~8 GiB free VRAM (FlashHead Lite + local CUDA EmbeddingGemma 2; if VRAM is tight, EmbeddingGemma 2 automatically fails over to `heylook`'s non-evicting CoreAI ANE endpoint):
 
 ```bash
-# Recommended: launch renderer + orchestrator together
+# Recommended: copy run.example.sh -> run.sh once, then launch renderer + orchestrator together
+cp run.example.sh run.sh && chmod +x run.sh
 ./run.sh start
+# Override bind address/port without editing talking-head.toml:
+# ./run.sh start --host 0.0.0.0 --port 8765   (or HOST=... PORT=... ./run.sh start)
 
 # Or start each process in its own terminal
 TORCHINDUCTOR_FX_GRAPH_CACHE=1 .venv/bin/talking-head-renderer --config talking-head.toml
 .venv/bin/talking-head --config talking-head.toml
 
 # Optional rotating debug logs:
-# --log-level DEBUG --log-file logs/orchestrator.log   (or TALKING_HEAD_LOG_LEVEL / TALKING_HEAD_LOG_FILE)
+# ./run.sh start --debug   (or --log-level DEBUG --log-file logs/orchestrator.log)
 ```
 
 Open the UI (`http://127.0.0.1:8765` locally, or `https://<your-subdomain>` over LAN):
@@ -105,8 +108,9 @@ Copy [`talking-head.example.toml`](talking-head.example.toml) to `talking-head.t
 ### 4. Tune & Verify
 
 ```bash
-.venv/bin/talking-head-tune --config talking-head.toml
-.venv/bin/talking-head-check --config talking-head.toml --probe-tts
+cp run.example.sh run.sh && chmod +x run.sh
+./run.sh tune
+./run.sh check
 ./run.sh start
 ```
 

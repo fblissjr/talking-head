@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { describeCloneDeliveryOverrides } from "../../web/js/workshop.js";
+import {
+  describeCloneDeliveryOverrides,
+  filterWorkshopDraftForVoiceSource,
+  resolveWorkshopVoiceCapabilities,
+} from "../../web/js/workshop.js";
 
 describe("describeCloneDeliveryOverrides", () => {
   test("returns empty message when delivery is completely neutral", () => {
@@ -75,5 +79,115 @@ describe("describeCloneDeliveryOverrides", () => {
     expect(res.message).toContain("Dumb AI mode is on");
     expect(res.message).toContain("preserving your voice identity");
     expect(res.message).not.toContain("disguise");
+  });
+});
+
+describe("resolveWorkshopVoiceCapabilities", () => {
+  const voiceCatalog = {
+    builtin: { available: true, model: "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", supports_style: true },
+    clone: { available: true, model: "Qwen3-TTS-12Hz-1.7B-Base-bf16", supports_style: false },
+  };
+  const modelsCatalog = {
+    tts_models: [
+      {
+        id: "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+        resident: true,
+        supports_prosody: true,
+        prosody_axes: ["warm", "amused", "energetic"],
+      },
+      {
+        id: "Qwen3-TTS-12Hz-1.7B-Base-bf16",
+        resident: true,
+        supports_prosody: false,
+        prosody_axes: [],
+      },
+    ],
+  };
+
+  test("enables style, prosody, and mood for built-in speakers on CustomVoice", () => {
+    const caps = resolveWorkshopVoiceCapabilities({
+      selectedSource: "builtin",
+      voiceCatalog,
+      modelsCatalog,
+    });
+    expect(caps.supportsStyle).toBe(true);
+    expect(caps.supportsProsody).toBe(true);
+    expect(caps.supportsMood).toBe(true);
+    expect(caps.prosodyModel?.id).toBe("Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16");
+  });
+
+  test("hides prosody sliders and disables dynamic mood for Clone and Design routed to Base ICL", () => {
+    for (const source of ["clone", "design"]) {
+      const caps = resolveWorkshopVoiceCapabilities({
+        selectedSource: source,
+        voiceCatalog,
+        modelsCatalog,
+      });
+      expect(caps.supportsStyle).toBe(false);
+      expect(caps.supportsProsody).toBe(false);
+      expect(caps.supportsMood).toBe(false);
+      expect(caps.prosodyModel).toBeNull();
+    }
+  });
+
+  test("keeps prosody and mood enabled for Clone when routed to CustomVoice", () => {
+    const customOnlyCatalog = {
+      ...voiceCatalog,
+      clone: { available: true, model: "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", supports_style: true },
+    };
+    const caps = resolveWorkshopVoiceCapabilities({
+      selectedSource: "clone",
+      voiceCatalog: customOnlyCatalog,
+      modelsCatalog,
+    });
+    expect(caps.supportsStyle).toBe(true);
+    expect(caps.supportsProsody).toBe(true);
+    expect(caps.supportsMood).toBe(true);
+    expect(caps.prosodyModel?.id).toBe("Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16");
+  });
+});
+
+describe("filterWorkshopDraftForVoiceSource", () => {
+  const sampleDraft = {
+    name: "Captain Clueless",
+    voice: "eric",
+    tts_instruct: "Theatrical booming energy",
+    voice_design_description: "Playful mid-range voice",
+    speech_speed: 1.15,
+    speech_pitch_semitones: 2.0,
+    voice_fx_preset: "warm",
+    tts_prosody: { amused: 0.5, energetic: 0.4 },
+    llm_temperature: 0.95,
+  };
+
+  test("neutralizes delivery overrides on Rewrite from scratch (draft) for cloned characters", () => {
+    const out = filterWorkshopDraftForVoiceSource(sampleDraft, {
+      mode: "draft",
+      selectedSource: "clone",
+    });
+    expect(out.speech_speed).toBe(1.0);
+    expect(out.speech_pitch_semitones).toBe(0.0);
+    expect(out.voice_fx_preset).toBe("none");
+    expect(out.tts_prosody).toEqual({});
+    expect(out.tts_instruct).toBeUndefined();
+    expect(out.voice).toBeUndefined();
+    expect(out.voice_design_description).toBe("Playful mid-range voice");
+    expect(out.llm_temperature).toBe(0.95);
+  });
+
+  test("preserves drafted delivery overrides for built-in characters and Edit with AI requests", () => {
+    const builtinDraft = filterWorkshopDraftForVoiceSource(sampleDraft, {
+      mode: "draft",
+      selectedSource: "builtin",
+    });
+    expect(builtinDraft.speech_pitch_semitones).toBe(2.0);
+    expect(builtinDraft.tts_instruct).toBe("Theatrical booming energy");
+
+    const editClone = filterWorkshopDraftForVoiceSource(sampleDraft, {
+      mode: "edit",
+      selectedSource: "clone",
+    });
+    expect(editClone.speech_pitch_semitones).toBe(2.0);
+    expect(editClone.voice_fx_preset).toBe("warm");
   });
 });

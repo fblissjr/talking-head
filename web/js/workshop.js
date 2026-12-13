@@ -172,6 +172,77 @@ export function describeCloneDeliveryOverrides({
   return { resettable, dumbModeActive, all, message };
 }
 
+/**
+ * Resolve effective TTS style / prosody / dynamic-mood capabilities for the currently
+ * selected Workshop voice source (`builtin`, `clone`, or `design`).
+ */
+export function resolveWorkshopVoiceCapabilities({
+  selectedSource = "builtin",
+  voiceCatalog = FALLBACK_CATALOG,
+  modelsCatalog = { tts_models: [] },
+} = {}) {
+  const isCloneSource = selectedSource === "clone" || selectedSource === "design";
+  const rows = Array.isArray(modelsCatalog && modelsCatalog.tts_models)
+    ? modelsCatalog.tts_models
+    : [];
+  const targetModelId = isCloneSource
+    ? voiceCatalog && voiceCatalog.clone && voiceCatalog.clone.model
+    : voiceCatalog && voiceCatalog.builtin && voiceCatalog.builtin.model;
+  const matchedModel = targetModelId ? rows.find((m) => m.id === targetModelId) || null : null;
+
+  const supportsStyle = isCloneSource
+    ? !!(voiceCatalog && voiceCatalog.clone && voiceCatalog.clone.supports_style)
+    : !(voiceCatalog && voiceCatalog.builtin && voiceCatalog.builtin.supports_style === false);
+
+  let prosodyModel = null;
+  if (matchedModel) {
+    const hasAxes =
+      !!matchedModel.supports_prosody &&
+      Array.isArray(matchedModel.prosody_axes) &&
+      matchedModel.prosody_axes.length > 0;
+    prosodyModel = hasAxes ? matchedModel : null;
+  } else if (!isCloneSource || supportsStyle) {
+    prosodyModel =
+      rows.find(
+        (m) => m.resident && m.supports_prosody && Array.isArray(m.prosody_axes) && m.prosody_axes.length > 0
+      ) ||
+      rows.find(
+        (m) => m.supports_prosody && Array.isArray(m.prosody_axes) && m.prosody_axes.length > 0
+      ) ||
+      null;
+  }
+
+  const supportsProsody = Boolean(prosodyModel);
+  const supportsMood = Boolean(supportsStyle || supportsProsody);
+  return {
+    isCloneSource,
+    targetModelId: targetModelId || null,
+    prosodyModel,
+    supportsStyle,
+    supportsProsody,
+    supportsMood,
+  };
+}
+
+/**
+ * Guard "Rewrite from scratch" (`mode === "draft"`) on a cloned-voice character so
+ * drafted DSP/style/prosody tags cannot formant-shift or disguise the clone.
+ * (`mode === "edit"` receives `voice_source: "clone"` in `current_character` and
+ * still honors explicit user requests to tweak delivery.)
+ */
+export function filterWorkshopDraftForVoiceSource(draft, { mode = "draft", selectedSource = "builtin" } = {}) {
+  const src = draft && typeof draft === "object" ? { ...draft } : {};
+  if (mode === "draft" && selectedSource === "clone") {
+    src.speech_speed = 1.0;
+    src.speech_pitch_semitones = 0.0;
+    src.voice_fx_preset = "none";
+    src.tts_prosody = {};
+    delete src.tts_instruct;
+    delete src.voice;
+  }
+  return src;
+}
+
 export function createWorkshopController({
   els,
   sendJson,
@@ -513,24 +584,30 @@ export function createWorkshopController({
     return active.map(([k, v]) => `${k} ${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(1)}`).join(" · ");
   }
 
+  function activeVoiceCapabilities() {
+    return resolveWorkshopVoiceCapabilities({
+      selectedSource,
+      voiceCatalog,
+      modelsCatalog,
+    });
+  }
+
   function renderTuningSummary() {
     if (!ui.tuningSummary) return;
+    const caps = activeVoiceCapabilities();
     const parts = [];
-    if (ui.dynamicMood && ui.dynamicMood.checked) parts.push("mood on");
+    if (caps.supportsMood && ui.dynamicMood && ui.dynamicMood.checked) parts.push("mood on");
     const temp = readLlmTemperatureInput();
     if (temp != null) parts.push(`T ${temp}`);
-    const pCount = Object.values(pendingTtsProsody || {}).filter((v) => Math.abs(Number(v)) >= 0.01).length;
-    if (pCount > 0) parts.push(`prosody (${pCount})`);
+    if (caps.supportsProsody) {
+      const pCount = Object.values(pendingTtsProsody || {}).filter((v) => Math.abs(Number(v)) >= 0.01).length;
+      if (pCount > 0) parts.push(`prosody (${pCount})`);
+    }
     ui.tuningSummary.textContent = parts.length ? parts.join(" · ") : "defaults";
   }
 
   function activeProsodyTtsModel() {
-    const rows = Array.isArray(modelsCatalog.tts_models) ? modelsCatalog.tts_models : [];
-    return (
-      rows.find((m) => m.resident && m.supports_prosody) ||
-      rows.find((m) => m.supports_prosody) ||
-      null
-    );
+    return activeVoiceCapabilities().prosodyModel;
   }
 
   function updateWorkshopProsodyHint(maxAxes = null) {
@@ -542,8 +619,19 @@ export function createWorkshopController({
   }
 
   function renderWorkshopProsodySliders() {
+    const caps = activeVoiceCapabilities();
+    if (ui.dynamicMood) {
+      ui.dynamicMood.disabled = !caps.supportsMood;
+      const toggleLabel = ui.dynamicMood.closest(".toggle");
+      if (toggleLabel) {
+        toggleLabel.classList.toggle("is-disabled", !caps.supportsMood);
+        toggleLabel.title = caps.supportsMood
+          ? "Lets compatible voices pick a per-reply vocal mood (laughing, excited, whispered, etc.)"
+          : "Unsupported on the active voice model (e.g. Base ICL)";
+      }
+    }
     if (!ui.ttsProsodyBlock || !ui.ttsProsodySliders) return;
-    const ttsInfo = activeProsodyTtsModel();
+    const ttsInfo = caps.prosodyModel;
     const axes =
       ttsInfo && ttsInfo.supports_prosody && Array.isArray(ttsInfo.prosody_axes)
         ? ttsInfo.prosody_axes
@@ -1199,17 +1287,17 @@ export function createWorkshopController({
     if (ui.designHint) ui.designHint.textContent = designSample ? "" : "The sample opens with the greeting, then a line of small talk.";
 
     renderPendingVoice();
+    renderWorkshopProsodySliders();
+    renderTuningSummary();
     renderCloneGuardrail();
   }
 
   function cloneModelSupportsProsody() {
-    const cloneModel = voiceCatalog.clone && voiceCatalog.clone.model;
-    const rows = Array.isArray(modelsCatalog.tts_models) ? modelsCatalog.tts_models : [];
-    if (cloneModel && rows.length > 0) {
-      const match = rows.find((m) => m.id === cloneModel);
-      if (match) return !!match.supports_prosody;
-    }
-    return !!(voiceCatalog.clone && voiceCatalog.clone.supports_style);
+    return resolveWorkshopVoiceCapabilities({
+      selectedSource: "clone",
+      voiceCatalog,
+      modelsCatalog,
+    }).supportsProsody;
   }
 
   function renderCloneGuardrail() {
@@ -2027,16 +2115,19 @@ export function createWorkshopController({
       try {
         const curVer = activeVersion();
         const portraitSha = pendingPortraitSha || curVer.primary_portrait_sha256 || undefined;
+        const effectiveTranscript =
+          pendingVoiceTranscript ||
+          (selectedSource === "clone" ? String(curVer.voice_ref_text || "").trim() : "");
         const res = await draftCharacterIdea({
           idea,
-          transcript: pendingVoiceTranscript,
+          transcript: effectiveTranscript,
           current_name: els.wsName.value.trim(),
           mode,
           current_character: mode === "edit" ? collectCurrentCharacterSnapshot() : undefined,
           portrait_b64: pendingPortraitB64 || undefined,
           portrait_sha256: !pendingPortraitB64 ? portraitSha : undefined,
         });
-        const d = res.draft || {};
+        const d = filterWorkshopDraftForVoiceSource(res.draft || {}, { mode, selectedSource });
         const applied = [];
         let touchedDesignDesc = false;
 
@@ -2093,7 +2184,9 @@ export function createWorkshopController({
           pendingProsodyOrder = Object.keys(pendingTtsProsody);
           if (Object.keys(pendingTtsProsody).length) applied.push("prosody");
         }
-        if (d.tts_instruct) {
+        if (mode === "draft" && selectedSource === "clone") {
+          els.wsTtsInstruct.value = "";
+        } else if (d.tts_instruct) {
           els.wsTtsInstruct.value = d.tts_instruct;
           // Never overwrite the VoiceDesign description while an unsaved generated take
           // is in the player, otherwise Save would lock an unrelated voice sample.
@@ -2105,7 +2198,7 @@ export function createWorkshopController({
         }
         if (d.voice_design_description && ui.voiceDesc && !designSample) {
           ui.voiceDesc.value = d.voice_design_description;
-          if (d.voice_source === "design" || selectedSource === "design") touchedDesignDesc = true;
+          if (selectedSource === "design") touchedDesignDesc = true;
           applied.push("voice description");
         }
         if (d.voice) {
@@ -2118,9 +2211,12 @@ export function createWorkshopController({
             applied.push(`speaker (${speakerLabel(d.voice)})`);
           }
         }
+        const suppressNeutralDeliveryLog = mode === "draft" && selectedSource === "clone";
         if (typeof d.speech_speed === "number" && Number.isFinite(d.speech_speed)) {
           els.wsSpeed.value = d.speech_speed;
-          applied.push(`speed ${d.speech_speed}x`);
+          if (!suppressNeutralDeliveryLog || Math.abs(d.speech_speed - 1.0) >= 0.01) {
+            applied.push(`speed ${d.speech_speed}x`);
+          }
         }
         if (
           typeof d.speech_pitch_semitones === "number" &&
@@ -2128,11 +2224,15 @@ export function createWorkshopController({
           els.wsPitch
         ) {
           els.wsPitch.value = d.speech_pitch_semitones;
-          applied.push(`pitch ${d.speech_pitch_semitones}`);
+          if (!suppressNeutralDeliveryLog || Math.abs(d.speech_pitch_semitones) >= 0.05) {
+            applied.push(`pitch ${d.speech_pitch_semitones}`);
+          }
         }
         if (d.voice_fx_preset && els.wsVoiceFx) {
           els.wsVoiceFx.value = d.voice_fx_preset;
-          applied.push(`fx (${d.voice_fx_preset})`);
+          if (!suppressNeutralDeliveryLog || d.voice_fx_preset !== "none") {
+            applied.push(`fx (${d.voice_fx_preset})`);
+          }
         }
 
         renderVoice();

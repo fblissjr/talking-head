@@ -1742,7 +1742,10 @@ class TurnManager:
                 audio_obs: AudioCueObservation | None = None
                 if audio_probe_task is not None:
                     try:
-                        if self._abort_reason is not None or not user_text or voice_obs.is_whisper:
+                        # Await audio probes even when STT returned empty text so X-Ray still
+                        # logs calibration margins and wordless laughter/sighs/applause can
+                        # trigger a natural reaction turn. Whisper turns stay acoustic-only.
+                        if self._abort_reason is not None or voice_obs.is_whisper:
                             if not audio_probe_task.done():
                                 audio_probe_task.cancel()
                                 if audio_probe_req_id and self.audio_observer is not None:
@@ -1790,11 +1793,21 @@ class TurnManager:
                     metrics.notes["caller_voice_cues"] = list(caller_voice_cues)
                 if audio_obs is not None and (audio_obs.margins or audio_obs.skipped_reason):
                     metrics.notes["caller_audio_probes"] = audio_obs.snapshot
+                is_non_speech_reaction = False
                 if carry_text:
                     # The caller kept talking after an earlier pause had already started a
                     # reply. That reply was dropped; answer both halves as one message.
                     user_text = f"{carry_text} {user_text}".strip() if user_text else carry_text
                     metrics.notes["merged_interrupted_utterance"] = True
+                elif not user_text and audio_obs is not None and audio_obs.non_speech_reaction:
+                    # Wordless laughter, sighs, or applause: promote the reaction cue into
+                    # the user turn so the avatar responds naturally instead of going silent.
+                    user_text = audio_obs.non_speech_reaction
+                    is_non_speech_reaction = True
+                    metrics.notes["non_speech_reaction"] = audio_obs.non_speech_reaction
+                    # Avoid duplicating `[Caller voice: laughing or chuckling]\n[Caller laughed]`.
+                    if len(caller_voice_cues) <= 1:
+                        caller_voice_summary = ""
                 if self._abort_reason is not None:
                     raise asyncio.CancelledError()
                 # If the caller used visual or motion deixis ("does my hair look messy?",
@@ -1802,6 +1815,7 @@ class TurnManager:
                 # attachment to a detail still or motion video burst via EmbeddingGemma 2.
                 if (
                     user_text
+                    and not is_non_speech_reaction
                     and self.vision_enabled
                     and self.vision_mode != "off"
                     and self._last_webcam_b64

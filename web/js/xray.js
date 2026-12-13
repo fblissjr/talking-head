@@ -99,7 +99,11 @@ export function createXrayController({
     const cues = Array.isArray(msg.voice_cues) ? msg.voice_cues : [];
     const ac = msg.acoustics && typeof msg.acoustics === "object" ? msg.acoustics : null;
     const deltas = msg.voice_deltas && typeof msg.voice_deltas === "object" ? msg.voice_deltas : null;
-    if (!ac && cues.length === 0) {
+    const probes = msg.audio_probes && typeof msg.audio_probes === "object" ? msg.audio_probes : null;
+    const probeMargins =
+      probes && probes.margins && typeof probes.margins === "object" ? probes.margins : null;
+    const hasProbes = !!(probeMargins && Object.keys(probeMargins).length > 0);
+    if (!ac && cues.length === 0 && !hasProbes) {
       if (msg.backend === "text_input") {
         els.chipCallerVoice.textContent = "--";
         els.chipCallerVoice.title = "";
@@ -113,9 +117,11 @@ export function createXrayController({
       const wps = ac.words_per_sec != null ? `${Number(ac.words_per_sec).toFixed(1)}wps` : "";
       const bits = [f0, wps].filter(Boolean).join(" · ");
       els.chipCallerVoice.textContent = bits ? `neutral (${bits})` : "neutral";
+    } else if (hasProbes) {
+      els.chipCallerVoice.textContent = "neutral (probes)";
     }
+    const parts = [];
     if (ac) {
-      const parts = [];
       if (ac.voiced_ratio != null) parts.push(`voiced=${Math.round(ac.voiced_ratio * 100)}%`);
       if (ac.hf_lf_db != null) parts.push(`hf/lf=${Number(ac.hf_lf_db).toFixed(1)}dB`);
       if (ac.rms_db != null) parts.push(`rms=${Number(ac.rms_db).toFixed(1)}dB`);
@@ -127,10 +133,25 @@ export function createXrayController({
         const s = deltas.f0_delta_st >= 0 ? "+" : "";
         parts.push(`Δf0=${s}${Number(deltas.f0_delta_st).toFixed(1)}st`);
       }
-      els.chipCallerVoice.title = parts.join(" · ");
-    } else {
-      els.chipCallerVoice.title = "";
     }
+    if (hasProbes) {
+      const firedSet = new Set(Array.isArray(probes.fired) ? probes.fired : []);
+      const ranked = Object.entries(probeMargins)
+        .filter(([, v]) => Number.isFinite(Number(v)))
+        .sort((a, b) => Number(b[1]) - Number(a[1]))
+        .map(([k, v]) => {
+          const num = Number(v);
+          const sign = num >= 0 ? "+" : "";
+          return `${k}=${sign}${num.toFixed(3)}${firedSet.has(k) ? "*" : ""}`;
+        });
+      if (ranked.length > 0) {
+        const meta = [probes.backend, probes.embed_ms != null ? `${Math.round(probes.embed_ms)}ms` : ""]
+          .filter(Boolean)
+          .join(" ");
+        parts.push(`probes${meta ? `(${meta})` : ""}: ${ranked.join(", ")}`);
+      }
+    }
+    els.chipCallerVoice.title = parts.join(" · ");
   }
 
   function updateVisionGeometry(msg) {

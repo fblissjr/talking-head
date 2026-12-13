@@ -284,7 +284,8 @@
       "cue_phrase": "laughing or chuckling",
       "suppresses": [
         "excited"
-      ]
+      ],
+      "non_speech_cue": "[Caller laughed]"
     },
     {
       "name": "angry_frustrated",
@@ -328,6 +329,69 @@
       ],
       "threshold": 0.085,
       "cue_phrase": "sounding excited and upbeat",
+      "suppresses": []
+    },
+    {
+      "name": "sigh_yawn",
+      "positive_prompts": [
+        "a person letting out an audible sigh, tired exhale, or sleepy yawn",
+        "heavy human sigh or yawn"
+      ],
+      "negative_prompts": [
+        "crisp neutral talking without sighing or yawning",
+        "bright energetic speech"
+      ],
+      "threshold": 0.075,
+      "cue_phrase": "sighing or yawning",
+      "suppresses": [
+        "excited"
+      ],
+      "non_speech_cue": "[Caller sighed]"
+    },
+    {
+      "name": "cough_sneeze",
+      "positive_prompts": [
+        "a person coughing, clearing their throat, or sneezing",
+        "a sharp cough or sneeze"
+      ],
+      "negative_prompts": [
+        "smooth clear speaking voice with no coughing or sneezing",
+        "quiet calm speaking voice"
+      ],
+      "threshold": 0.08,
+      "cue_phrase": "coughing or sneezing",
+      "suppresses": [
+        "angry_frustrated",
+        "excited"
+      ]
+    },
+    {
+      "name": "applause",
+      "positive_prompts": [
+        "a person clapping hands or applauding enthusiastically",
+        "hand clapping and applause"
+      ],
+      "negative_prompts": [
+        "plain talking with no clapping or applause",
+        "quiet calm speech"
+      ],
+      "threshold": 0.08,
+      "cue_phrase": "clapping or applauding",
+      "suppresses": [],
+      "non_speech_cue": "[Caller clapped]"
+    },
+    {
+      "name": "music_background",
+      "positive_prompts": [
+        "singing, humming, or music playing in the background",
+        "musical melody and instruments playing"
+      ],
+      "negative_prompts": [
+        "plain dry speech in a quiet room with no music",
+        "spoken conversation without music"
+      ],
+      "threshold": 0.085,
+      "cue_phrase": "with music or humming in the background",
       "suppresses": []
     }
   ]

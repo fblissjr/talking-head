@@ -69,6 +69,9 @@ class AudioProbe:
     threshold: float
     cue_phrase: str
     suppresses: tuple[str, ...] = ()
+    # Optional standalone cue injected when STT returns empty text (e.g. "[Caller laughed]")
+    # so the avatar still reacts naturally to wordless laughter, sighs, or applause.
+    non_speech_cue: str = ""
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,7 @@ class AudioCueObservation:
     backend: str = ""
     embed_ms: float = 0.0
     skipped_reason: str = ""
+    non_speech_reaction: str = ""
 
     @property
     def snapshot(self) -> dict[str, Any]:
@@ -98,6 +102,8 @@ class AudioCueObservation:
             "cues": list(self.cues),
             "margins": dict(self.margins),
         }
+        if self.non_speech_reaction:
+            out["non_speech_reaction"] = self.non_speech_reaction
         if self.skipped_reason:
             out["skipped_reason"] = self.skipped_reason
         return out
@@ -112,6 +118,7 @@ def _parse_audio_probes(raw_list: Any) -> AudioProbeCatalog:
             threshold=float(p["threshold"]),
             cue_phrase=str(p["cue_phrase"]),
             suppresses=tuple(str(s) for s in (p.get("suppresses") or ())),
+            non_speech_cue=str(p.get("non_speech_cue") or "").strip(),
         )
         for p in (raw_list or ())
     )
@@ -306,12 +313,15 @@ class DecisionsAudioObserver:
         suppressed: set[str] = set()
         fired: list[str] = []
         cues: list[str] = []
+        non_speech_reaction = ""
         for _excess, probe in passing:
             if probe.name in suppressed:
                 continue
             fired.append(probe.name)
             if probe.cue_phrase:
                 cues.append(probe.cue_phrase)
+            if not non_speech_reaction and probe.non_speech_cue:
+                non_speech_reaction = probe.non_speech_cue
             suppressed.update(probe.suppresses)
             if len(cues) >= self.max_cues:
                 break
@@ -322,6 +332,7 @@ class DecisionsAudioObserver:
             margins=margins,
             backend=backend,
             embed_ms=round(embed_ms, 1),
+            non_speech_reaction=non_speech_reaction,
         )
 
     async def observe_pcm16(

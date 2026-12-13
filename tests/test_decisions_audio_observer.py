@@ -71,10 +71,27 @@ class _FakeAudioEmbedder:
             return self._axis_vec({0: 1.0})
         t = raw.lower()
         # Local subspace axes (relative to offset):
-        # 0: neutral/negative, 1: laughing, 2: angry, 3: sad, 4: excited
-        if "no laughter" in t or "without laughing" in t or "friendly, relaxed" in t or "warm neutral" in t or "matter-of-fact" in t or "monotone calm" in t or "low-energy speech" in t:
-            return self._axis_vec({0: 1.0})
-        if "happy, excited, laughing, or energetic" in t:
+        # 0: neutral/negative, 1: laughing, 2: angry, 3: sad, 4: excited,
+        # 5: sigh_yawn, 6: cough_sneeze, 7: applause, 8: music_background
+        neg_markers = (
+            "no laughter",
+            "without laughing",
+            "friendly, relaxed",
+            "warm neutral",
+            "matter-of-fact",
+            "monotone calm",
+            "low-energy speech",
+            "happy, excited, laughing, or energetic",
+            "without sighing",
+            "bright energetic speech",
+            "no coughing",
+            "quiet calm speaking",
+            "no clapping",
+            "quiet calm speech",
+            "no music",
+            "without music",
+        )
+        if any(m in t for m in neg_markers):
             return self._axis_vec({0: 1.0})
         if "laughing" in t or "giggling" in t or "laughter" in t:
             return self._axis_vec({1: 1.0})
@@ -84,6 +101,14 @@ class _FakeAudioEmbedder:
             return self._axis_vec({3: 1.0})
         if "excited" in t or "thrilled" in t or "animated" in t:
             return self._axis_vec({4: 1.0})
+        if "sigh" in t or "yawn" in t:
+            return self._axis_vec({5: 1.0})
+        if "cough" in t or "sneeze" in t or "clearing their throat" in t:
+            return self._axis_vec({6: 1.0})
+        if "clapping" in t or "applauding" in t or "applause" in t:
+            return self._axis_vec({7: 1.0})
+        if "singing" in t or "humming" in t or "music" in t or "melody" in t:
+            return self._axis_vec({8: 1.0})
         return self._axis_vec({0: 1.0})
 
     async def embed_texts(
@@ -131,7 +156,22 @@ def _pcm_seconds(seconds: float, sr: int = 16000) -> bytes:
 
 def test_audio_probe_catalog_loading_and_override(tmp_path: Path) -> None:
     names = [p.name for p in DEFAULT_AUDIO_PROBES.probes]
-    assert names == ["laughing", "angry_frustrated", "sad_downcast", "excited"]
+    assert names == [
+        "laughing",
+        "angry_frustrated",
+        "sad_downcast",
+        "excited",
+        "sigh_yawn",
+        "cough_sneeze",
+        "applause",
+        "music_background",
+    ]
+    non_speech = {p.name: p.non_speech_cue for p in DEFAULT_AUDIO_PROBES.probes if p.non_speech_cue}
+    assert non_speech == {
+        "laughing": "[Caller laughed]",
+        "sigh_yawn": "[Caller sighed]",
+        "applause": "[Caller clapped]",
+    }
 
     # Camera-only catalog omitting audio_probes inherits DEFAULT_AUDIO_PROBES
     cam_only = tmp_path / "cam.json"
@@ -463,3 +503,120 @@ async def test_audio_observer_http_409_cancellation_does_not_enter_backoff() -> 
     r_next = await obs.observe_pcm16(_pcm_seconds(1.2), now=10.5)
     assert r_next.skipped_reason == ""
     assert r_next.fired == ["laughing"]
+
+
+@pytest.mark.asyncio
+async def test_non_speech_audio_probes_and_suppression() -> None:
+    emb = _FakeAudioEmbedder(audio_vec_axes={5: 0.9, 4: 0.6})
+    obs = DecisionsAudioObserver(emb)
+
+    # 1) Sigh/yawn fires, sets non_speech_reaction, and suppresses excited
+    r_sigh = await obs.observe_pcm16(_pcm_seconds(1.2), now=1.0)
+    assert r_sigh.fired == ["sigh_yawn"]
+    assert r_sigh.cues == ["sighing or yawning"]
+    assert r_sigh.non_speech_reaction == "[Caller sighed]"
+    assert r_sigh.snapshot["non_speech_reaction"] == "[Caller sighed]"
+    assert len(r_sigh.margins) == 8
+
+    # 2) Cough/sneeze fires with no non_speech_reaction and suppresses angry/excited
+    emb.audio_vec_axes = {6: 0.9, 2: 0.5, 4: 0.5}
+    r_cough = await obs.observe_pcm16(_pcm_seconds(1.2), now=2.0)
+    assert r_cough.fired == ["cough_sneeze"]
+    assert r_cough.cues == ["coughing or sneezing"]
+    assert r_cough.non_speech_reaction == ""
+    assert "non_speech_reaction" not in r_cough.snapshot
+
+    # 3) Applause fires with "[Caller clapped]"
+    emb.audio_vec_axes = {7: 1.0}
+    r_clap = await obs.observe_pcm16(_pcm_seconds(1.2), now=3.0)
+    assert r_clap.fired == ["applause"]
+    assert r_clap.cues == ["clapping or applauding"]
+    assert r_clap.non_speech_reaction == "[Caller clapped]"
+
+    # 4) Music background fires as observe-only cue (no non_speech_reaction)
+    emb.audio_vec_axes = {8: 1.0}
+    r_music = await obs.observe_pcm16(_pcm_seconds(1.2), now=4.0)
+    assert r_music.fired == ["music_background"]
+    assert r_music.cues == ["with music or humming in the background"]
+    assert r_music.non_speech_reaction == ""
+
+
+@pytest.mark.asyncio
+async def test_turn_manager_empty_stt_non_speech_reactions_and_observe_only_cues() -> None:
+    emb = _FakeAudioEmbedder(audio_vec_axes={1: 1.0})
+    audio_obs = DecisionsAudioObserver(emb)
+    stt = _DelayedSTT("")
+    llm = _RecordingLLM()
+    events: list[dict[str, Any]] = []
+    finished: list[dict[str, Any]] = []
+
+    async def _emit(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    renderer = InProcessRendererClient(MockAvatarBackend())
+    manager = TurnManager(
+        llm=llm,
+        stt=stt,
+        tts=MockTTSClient(),
+        renderer=renderer,
+        emit=_emit,
+        audio_observer=audio_obs,
+        audio_probe_max_wait_s=0.3,
+        on_turn_finished=lambda rec: asyncio.sleep(0, result=finished.append(rec)),
+    )
+    await renderer.connect(manager.on_renderer_frame)
+    try:
+        # 1) Empty-STT laugh promotes to "[Caller laughed]" without duplicate [Caller voice:]
+        await manager.start_audio_turn(_pcm_seconds(1.2), sample_rate=16000)
+        await manager.wait_active_turn()
+        assert len(llm.calls) == 1
+        assert llm.calls[0]["messages"][-1]["content"] == "[Caller laughed]"
+        assert finished[0]["user_text"] == "[Caller laughed]"
+        assert finished[0]["metrics"].notes["non_speech_reaction"] == "[Caller laughed]"
+        stt_ev1 = [e for e in events if e.get("type") == "stt_result"][-1]
+        assert stt_ev1["text"] == "[Caller laughed]"
+        assert stt_ev1["audio_probes"]["non_speech_reaction"] == "[Caller laughed]"
+        assert len(stt_ev1["audio_probes"]["margins"]) == 8
+        tc_ev1 = [e for e in events if e.get("type") == "turn_complete"][-1]
+        assert not tc_ev1.get("heard_nothing")
+
+        # 2) Empty-STT sigh and applause promote cleanly and preserve byte-identical system_prompt
+        emb.audio_vec_axes = {5: 1.0}
+        await manager.start_audio_turn(_pcm_seconds(1.2), sample_rate=16000)
+        await manager.wait_active_turn()
+        assert len(llm.calls) == 2
+        assert llm.calls[1]["messages"][-1]["content"] == "[Caller sighed]"
+        assert llm.calls[1]["system_prompt"] == llm.calls[0]["system_prompt"]
+
+        emb.audio_vec_axes = {7: 1.0}
+        await manager.start_audio_turn(_pcm_seconds(1.2), sample_rate=16000)
+        await manager.wait_active_turn()
+        assert len(llm.calls) == 3
+        assert llm.calls[2]["messages"][-1]["content"] == "[Caller clapped]"
+
+        # 3) Empty-STT cough (no non_speech_cue) does NOT invoke LLM, but STILL emits audio_probes
+        #    margins for X-Ray calibration and returns heard_nothing=True
+        events.clear()
+        emb.audio_vec_axes = {6: 1.0}
+        await manager.start_audio_turn(_pcm_seconds(1.2), sample_rate=16000)
+        await manager.wait_active_turn()
+        assert len(llm.calls) == 3
+        stt_cough = next(e for e in events if e.get("type") == "stt_result")
+        assert stt_cough["text"] == ""
+        assert stt_cough["audio_probes"]["fired"] == ["cough_sneeze"]
+        assert len(stt_cough["audio_probes"]["margins"]) == 8
+        tc_cough = next(e for e in events if e.get("type") == "turn_complete")
+        assert tc_cough["heard_nothing"] is True
+        assert tc_cough["metrics"]["notes"]["caller_audio_probes"]["fired"] == ["cough_sneeze"]
+
+        # 4) Transcribed speech with cough_sneeze or music_background is NEVER dropped
+        stt.text = "Excuse me, sorry about that."
+        emb.audio_vec_axes = {6: 1.0}
+        await manager.start_audio_turn(_pcm_seconds(1.2), sample_rate=16000)
+        await manager.wait_active_turn()
+        assert len(llm.calls) == 4
+        assert "[Caller voice: coughing or sneezing]" in llm.calls[3]["messages"][-1]["content"]
+        assert "Excuse me, sorry about that." in llm.calls[3]["messages"][-1]["content"]
+        assert llm.calls[3]["system_prompt"] == llm.calls[0]["system_prompt"]
+    finally:
+        await renderer.aclose()

@@ -35,6 +35,7 @@ class CharacterCreateRequest(BaseModel):
     speech_pitch_semitones: float = 0.0
     voice_fx_preset: str = "none"
     tts_prosody: dict[str, float] | None = None
+    tts_overrides: dict[str, Any] | None = None
     llm_temperature: float | None = None
     dynamic_emotion_instruct: bool | None = None
     starter_hooks: list[str] = Field(default_factory=list)
@@ -97,6 +98,7 @@ class CharacterPatchRequest(BaseModel):
     repetition_penalty: float | None = Field(default=None, ge=1.0, le=3.0)
     seed: int | None = Field(default=None, ge=0, le=4294967294)
     tts_prosody: dict[str, float] | None = None
+    tts_overrides: dict[str, Any] | None = None
     llm_temperature: float | None = None
     dynamic_emotion_instruct: bool | None = None
     tags: list[str] | None = None

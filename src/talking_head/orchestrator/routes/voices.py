@@ -18,6 +18,7 @@ from talking_head.clients.tts import (
     sanitize_prosody_weights,
 )
 from talking_head.db import ConflictError
+from talking_head.ingest import normalize_voice_wav_bytes
 from talking_head.orchestrator.routes.schemas import (
     AuditionRequest,
     CharacterVoiceRequest,
@@ -119,7 +120,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
         wav_bytes: bytes | None = None
         if req.wav_b64:
             try:
-                wav_bytes = _decode_wav_b64(req.wav_b64)
+                wav_bytes = normalize_voice_wav_bytes(_decode_wav_b64(req.wav_b64))
             except ValueError as exc:
                 status = 413 if "exceeds maximum" in str(exc) else 400
                 raise HTTPException(status_code=status, detail=str(exc)) from exc

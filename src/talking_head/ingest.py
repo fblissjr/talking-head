@@ -726,6 +726,47 @@ def normalize_voice_clip_pcm16(
     return scaled.tobytes()
 
 
+def normalize_voice_wav_bytes(wav_bytes: bytes) -> bytes:
+    """Level active speech in a PCM16 WAV upload/recording for cleaner voice cloning.
+
+    Folds stereo PCM16 to mono and applies `normalize_voice_clip_pcm16`. Non-PCM16
+    or unreadable WAV payloads are returned unchanged rather than failing uploads.
+    """
+    import io
+    import wave
+
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        return wav_bytes
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sr = wf.getframerate()
+            raw_frames = wf.readframes(wf.getnframes())
+    except (wave.Error, EOFError, ValueError):
+        return wav_bytes
+
+    if sampwidth != 2 or n_channels not in (1, 2) or sr <= 0 or len(raw_frames) < 4:
+        return wav_bytes
+
+    if n_channels == 2:
+        n_even = len(raw_frames) - (len(raw_frames) % 4)
+        if n_even < 4:
+            return wav_bytes
+        stereo = np.frombuffer(raw_frames[:n_even], dtype="<i2").reshape(-1, 2).astype(np.float32)
+        mono_pcm = np.clip(np.round(stereo.mean(axis=1)), -32768.0, 32767.0).astype("<i2").tobytes()
+    else:
+        mono_pcm = raw_frames
+
+    norm_pcm = normalize_voice_clip_pcm16(mono_pcm, sample_rate=sr)
+    if n_channels == 1 and norm_pcm is mono_pcm:
+        return wav_bytes
+
+    from talking_head.audio_utils import pcm16_to_wav_bytes
+
+    return pcm16_to_wav_bytes(norm_pcm, sample_rate=sr, channels=1)
+
+
 def _finalize_voice_clip(
     clip: bytes,
     meta: dict[str, Any],

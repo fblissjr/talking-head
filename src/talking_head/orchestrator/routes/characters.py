@@ -14,7 +14,11 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from talking_head.clients.heylook import HeylookHTTPStatusError
-from talking_head.clients.tts import sanitize_prosody_weights
+from talking_head.clients.tts import (
+    TTS_OVERRIDE_KEYS,
+    sanitize_prosody_weights,
+    sanitize_tts_overrides,
+)
 from talking_head.db import ConflictError, NotFoundError
 from talking_head.db.bundles import (
     MAX_IMPORT_ZIP_BYTES,
@@ -114,6 +118,13 @@ def register(app: FastAPI, s: AppServices) -> None:
             clean_p = sanitize_prosody_weights(req.tts_prosody)
             if clean_p:
                 init_engine_overrides["tts_prosody"] = clean_p
+        if req.tts_overrides:
+            try:
+                clean_qtts = sanitize_tts_overrides(req.tts_overrides)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if clean_qtts:
+                init_engine_overrides["qwen3_tts"] = clean_qtts
         if req.llm_temperature is not None and math.isfinite(float(req.llm_temperature)):
             init_engine_overrides["llm"] = {
                 "temperature": round(max(0.0, min(2.0, float(req.llm_temperature))), 2)
@@ -557,6 +568,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                 "show_own_portrait",
                 "voice_design_description",
                 "tts_prosody",
+                "tts_overrides",
                 "llm_temperature",
                 "dynamic_emotion_instruct",
             },
@@ -578,6 +590,21 @@ def register(app: FastAPI, s: AppServices) -> None:
         engine_ov_patch: dict[str, Any] = {}
         if req.tts_prosody is not None:
             engine_ov_patch["tts_prosody"] = sanitize_prosody_weights(req.tts_prosody)
+        if "tts_overrides" in req.model_fields_set:
+            prev_qtts = dict((existing_ver.get("engine_overrides") or {}).get("qwen3_tts") or {})
+            if not req.tts_overrides:
+                for k in TTS_OVERRIDE_KEYS:
+                    prev_qtts.pop(k, None)
+            else:
+                try:
+                    clean_qtts = sanitize_tts_overrides(req.tts_overrides)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                for k, v in req.tts_overrides.items():
+                    if v is None:
+                        prev_qtts.pop(str(k), None)
+                prev_qtts.update(clean_qtts)
+            engine_ov_patch["qwen3_tts"] = prev_qtts if prev_qtts else None
         if req.llm_temperature is not None and math.isfinite(float(req.llm_temperature)):
             prev_llm_ov = dict((existing_ver.get("engine_overrides") or {}).get("llm") or {})
             prev_llm_ov["temperature"] = round(max(0.0, min(2.0, float(req.llm_temperature))), 2)

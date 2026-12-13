@@ -59,6 +59,65 @@ TTS_SAMPLING_CONFIG_KEYS: tuple[str, ...] = (
     "seed",
 )
 
+_TTS_OVERRIDE_FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
+    "temperature": (0.05, 2.0),
+    "top_p": (0.05, 1.0),
+    "subtalker_temperature": (0.0, 2.0),
+    "subtalker_top_p": (0.05, 1.0),
+    "repetition_penalty": (1.0, 3.0),
+    "streaming_interval": (0.08, 2.0),
+}
+_TTS_OVERRIDE_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "top_k": (0, 2048),
+    "subtalker_top_k": (0, 2048),
+    "seed": (0, 4294967294),
+}
+
+
+def sanitize_tts_overrides(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Validate and coerce per-character `qwen3_tts` overrides against heylook bounds.
+
+    Raises `ValueError` on unknown keys, booleans, non-finite numbers, or out-of-range
+    values. Keys mapped to `None` are omitted (callers merging patches handle removal).
+    """
+    if not raw:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("tts_overrides must be a mapping")
+    cleaned: dict[str, Any] = {}
+    for k, val in raw.items():
+        key = str(k)
+        if key not in TTS_OVERRIDE_KEYS:
+            raise ValueError(f"Unknown tts_overrides key: {key}")
+        if val is None:
+            continue
+        if key == "language":
+            if not isinstance(val, str):
+                raise ValueError("tts_overrides.language must be a string")
+            s = val.strip()
+            if len(s) > 64:
+                raise ValueError("tts_overrides.language must be <= 64 characters")
+            if s:
+                cleaned[key] = s
+            continue
+        if key in _TTS_OVERRIDE_INT_BOUNDS:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"tts_overrides.{key} must be an integer")
+            lo, hi = _TTS_OVERRIDE_INT_BOUNDS[key]
+            if not (lo <= val <= hi):
+                raise ValueError(f"tts_overrides.{key} must be in [{lo}, {hi}]")
+            cleaned[key] = int(val)
+            continue
+        if key in _TTS_OVERRIDE_FLOAT_BOUNDS:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"tts_overrides.{key} must be a number")
+            fval = float(val)
+            lo_f, hi_f = _TTS_OVERRIDE_FLOAT_BOUNDS[key]
+            if not math.isfinite(fval) or not (lo_f <= fval <= hi_f):
+                raise ValueError(f"tts_overrides.{key} must be in [{lo_f}, {hi_f}]")
+            cleaned[key] = fval
+    return cleaned
+
 
 @dataclass
 class TTSAudioChunk:

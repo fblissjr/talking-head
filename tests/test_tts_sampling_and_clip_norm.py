@@ -294,3 +294,110 @@ def test_post_cut_voice_clip_normalization_handles_off_window_loud_transient() -
     silent = np.full(int(2.0 * sr), 2, dtype="<i2").tobytes()
     norm_silent = normalize_voice_clip_pcm16(silent, sample_rate=sr)
     assert norm_silent == silent
+
+
+def test_character_create_patch_tts_overrides_and_voice_upload_normalization(tmp_path: Path) -> None:
+    import base64
+    import io
+    import wave
+
+    from talking_head.audio_utils import pcm16_to_wav_bytes
+
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=tmp_path / "data",
+    )
+    with TestClient(app) as client:
+        # 1. Create with valid tts_overrides + instruct
+        created = client.post(
+            "/api/characters",
+            json={
+                "name": "VoiceLab",
+                "system_prompt": "You are VoiceLab.",
+                "tts_instruct": "Warm calm narrator",
+                "tts_overrides": {
+                    "temperature": 0.7,
+                    "top_k": 30,
+                    "subtalker_temperature": 0.25,
+                    "seed": 42,
+                },
+            },
+        )
+        assert created.status_code == 200
+        ch = created.json()
+        cid = ch["id"]
+        qtts = (ch["active_version"].get("engine_overrides") or {}).get("qwen3_tts") or {}
+        assert qtts["instruct"] == "Warm calm narrator"
+        assert qtts["temperature"] == 0.7
+        assert qtts["top_k"] == 30
+        assert qtts["subtalker_temperature"] == 0.25
+        assert qtts["seed"] == 42
+
+        # 2. Invalid tts_overrides value -> 422
+        bad = client.patch(
+            f"/api/characters/{cid}",
+            json={
+                "row_version": ch["row_version"],
+                "tts_overrides": {"subtalker_temperature": -0.5},
+            },
+        )
+        assert bad.status_code == 422
+
+        # 3. Patch: update subtalker_temperature to greedy 0.0 and clear seed
+        patched = client.patch(
+            f"/api/characters/{cid}",
+            json={
+                "row_version": ch["row_version"],
+                "tts_overrides": {"subtalker_temperature": 0.0, "seed": None},
+            },
+        )
+        assert patched.status_code == 200
+        ch2 = patched.json()
+        qtts2 = (ch2["active_version"].get("engine_overrides") or {}).get("qwen3_tts") or {}
+        assert qtts2["instruct"] == "Warm calm narrator"
+        assert qtts2["top_k"] == 30
+        assert qtts2["subtalker_temperature"] == 0.0
+        assert "seed" not in qtts2
+
+        # 4. Clear all tts_overrides with {} while preserving instruct
+        cleared = client.patch(
+            f"/api/characters/{cid}",
+            json={"row_version": ch2["row_version"], "tts_overrides": {}},
+        )
+        assert cleared.status_code == 200
+        ch3 = cleared.json()
+        qtts3 = (ch3["active_version"].get("engine_overrides") or {}).get("qwen3_tts") or {}
+        assert qtts3["instruct"] == "Warm calm narrator"
+        assert "top_k" not in qtts3
+        assert "subtalker_temperature" not in qtts3
+
+        # 5. Direct quiet stereo WAV upload on /voice -> folded to mono and normalized to ~-18 dBFS
+        sr = 24000
+        t = np.arange(int(3.0 * sr), dtype=np.float32) / sr
+        mono = 0.03 * np.sin(2.0 * np.pi * 220.0 * t)
+        stereo = np.stack([mono, mono], axis=1)
+        stereo_pcm = np.clip(np.round(stereo * 32767.0), -32768.0, 32767.0).astype("<i2").tobytes()
+        stereo_wav = pcm16_to_wav_bytes(stereo_pcm, sample_rate=sr, channels=2)
+        up = client.post(
+            f"/api/characters/{cid}/voice",
+            json={
+                "row_version": ch3["row_version"],
+                "wav_b64": base64.b64encode(stereo_wav).decode("ascii"),
+                "ref_text": "Direct recording sample.",
+                "register_on_heylook": False,
+            },
+        )
+        assert up.status_code == 200
+        sha = up.json()["active_version"]["voice_ref_sha256"]
+        assert sha
+        # Read saved WAV from blob store and verify mono + normalized RMS
+        saved_paths = list((tmp_path / "data" / "blobs").rglob(f"{sha}*.wav"))
+        assert saved_paths
+        with wave.open(io.BytesIO(saved_paths[0].read_bytes()), "rb") as wf:
+            assert wf.getnchannels() == 1
+            assert wf.getframerate() == sr
+            arr = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+        rms = float(np.sqrt(np.mean(arr * arr)))
+        assert 0.09 <= rms <= 0.14
+

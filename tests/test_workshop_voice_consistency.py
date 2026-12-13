@@ -1057,7 +1057,8 @@ def test_register_character_voice_warns_and_resets_inherited_delivery_overrides(
         assert "speed 1.15x" in notice
         assert "warm effect" in notice
         assert "speaking style" in notice
-        assert "Dumb AI voice" in notice
+        assert "Dumb AI mode" in notice
+        assert "preserving voice identity" in notice
 
         # 2) Explicit reset_delivery_overrides=True resets DSP/style/prosody while preserving sampling overrides.
         cleaned = client.post(
@@ -1079,9 +1080,12 @@ def test_register_character_voice_warns_and_resets_inherited_delivery_overrides(
         assert av["tts_instruct"] == ""
         qtts = (av.get("engine_overrides") or {}).get("qwen3_tts") or {}
         assert qtts.get("seed") == 77
-        # Only dumb_mode remains noted (reset never mutates character personality).
-        assert "Dumb AI voice" in (cl_body["voice_notice"] or "")
-        assert "pitch" not in (cl_body["voice_notice"] or "")
+        # Only an informational Dumb AI cadence note remains (not flagged as disguising the clone).
+        clean_notice = cl_body["voice_notice"] or ""
+        assert "Dumb AI mode is on" in clean_notice
+        assert "preserving your voice identity" in clean_notice
+        assert "disguise" not in clean_notice
+        assert "pitch" not in clean_notice
 
         # 3) Neutral character gets voice_notice = None.
         neutral = _create(client, name="NeutralClone")

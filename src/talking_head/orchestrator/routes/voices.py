@@ -136,9 +136,6 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             )
         ):
             active.append("prosody sliders")
-        extras = version.get("extras") or {}
-        if (supports_prosody or supports_style) and bool(extras.get("dumb_mode")):
-            active.append("Dumb AI voice")
         return active
 
     @app.post("/api/characters/{character_id}/voice")
@@ -230,17 +227,30 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             await _ensure_model_info(eff_clone_model)
         clone_supports_style, _ = _tts_instruct_policy(eff_clone_model)
         clone_supports_prosody, *_ = _tts_prosody_policy(eff_clone_model)
+        active_ver = updated.get("active_version") or {}
         active_overrides = _active_clone_delivery_overrides(
-            updated.get("active_version") or {},
+            active_ver,
             supports_style=clone_supports_style,
             supports_prosody=clone_supports_prosody,
         )
+        dumb_active = bool((active_ver.get("extras") or {}).get("dumb_mode"))
         if active_overrides:
-            updated["voice_notice"] = (
+            notice = (
                 "Voice cloned, but this character still has delivery overrides active ("
                 + ", ".join(active_overrides)
                 + ") that can alter or disguise the cloned voice. Reset them under Voice / "
                 "Fine-tune delivery to hear the clean clone."
+            )
+            if dumb_active:
+                notice += (
+                    " Dumb AI mode is also on (live calls apply looser comedy cadence while "
+                    "preserving voice identity)."
+                )
+            updated["voice_notice"] = notice
+        elif dumb_active:
+            updated["voice_notice"] = (
+                "Voice cloned cleanly. Dumb AI mode is on: live calls apply looser comedy "
+                "cadence and slightly slower pacing while preserving your voice identity."
             )
         else:
             updated["voice_notice"] = None

@@ -158,15 +158,16 @@ export function describeCloneDeliveryOverrides({
     resettable.push("prosody sliders");
   }
 
-  const dumbModeActive = Boolean(dumbMode && (supportsStyle || supportsProsody));
+  const dumbModeActive = Boolean(dumbMode);
   const all = dumbModeActive ? [...resettable, "Dumb AI mode"] : [...resettable];
   let message = "";
   if (resettable.length > 0 && dumbModeActive) {
-    message = `Active delivery settings (${resettable.join(", ")}) and Dumb AI mode will alter or disguise your cloned voice. Reset delivery to neutral to hear the clean clone.`;
+    message = `Active delivery settings (${resettable.join(", ")}) will alter or disguise your cloned voice. Reset delivery to neutral to hear the clean clone. Dumb AI mode is also on (live calls apply looser comedy cadence while preserving voice identity).`;
   } else if (resettable.length > 0) {
     message = `Active delivery settings (${resettable.join(", ")}) will alter or disguise your cloned voice. Reset delivery to neutral to hear the clean clone.`;
   } else if (dumbModeActive) {
-    message = "Dumb AI mode is on: live calls add comedy voice prosody on top of your cloned voice.";
+    message =
+      "Dumb AI mode is on: live calls apply looser comedy cadence and slightly slower pacing while preserving your voice identity.";
   }
   return { resettable, dumbModeActive, all, message };
 }

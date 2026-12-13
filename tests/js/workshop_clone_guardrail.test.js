@@ -38,10 +38,11 @@ describe("describeCloneDeliveryOverrides", () => {
     ]);
     expect(res.dumbModeActive).toBe(true);
     expect(res.message).toContain("pitch +2 st");
-    expect(res.message).toContain("Dumb AI mode");
+    expect(res.message).toContain("Dumb AI mode is also on");
+    expect(res.message).toContain("preserving voice identity");
   });
 
-  test("omits style/prosody/Dumb AI warnings when clone model is Base (no style or prosody)", () => {
+  test("omits style/prosody warnings on Base ICL while still noting Dumb AI cadence layer", () => {
     const res = describeCloneDeliveryOverrides({
       speed: 1.0,
       pitch: 2.0,
@@ -53,12 +54,12 @@ describe("describeCloneDeliveryOverrides", () => {
       supportsProsody: false,
     });
     expect(res.resettable).toEqual(["pitch +2 st (shifts vocal formants)"]);
-    expect(res.dumbModeActive).toBe(false);
+    expect(res.dumbModeActive).toBe(true);
     expect(res.message).not.toContain("speaking style");
-    expect(res.message).not.toContain("Dumb AI");
+    expect(res.message).toContain("Dumb AI mode is also on");
   });
 
-  test("warns about Dumb AI mode alone without offering resettable delivery list", () => {
+  test("notes voice-preserving Dumb AI cadence alone without offering resettable delivery list", () => {
     const res = describeCloneDeliveryOverrides({
       speed: 1.0,
       pitch: 0.0,
@@ -72,5 +73,7 @@ describe("describeCloneDeliveryOverrides", () => {
     expect(res.resettable).toEqual([]);
     expect(res.dumbModeActive).toBe(true);
     expect(res.message).toContain("Dumb AI mode is on");
+    expect(res.message).toContain("preserving your voice identity");
+    expect(res.message).not.toContain("disguise");
   });
 });

@@ -158,6 +158,7 @@ describe("filterWorkshopDraftForVoiceSource", () => {
     speech_pitch_semitones: 2.0,
     voice_fx_preset: "warm",
     tts_prosody: { amused: 0.5, energetic: 0.4 },
+    dynamic_emotion_instruct: true,
     llm_temperature: 0.95,
   };
 
@@ -172,6 +173,7 @@ describe("filterWorkshopDraftForVoiceSource", () => {
     expect(out.tts_prosody).toEqual({});
     expect(out.tts_instruct).toBeUndefined();
     expect(out.voice).toBeUndefined();
+    expect(out.dynamic_emotion_instruct).toBeUndefined();
     expect(out.voice_design_description).toBe("Playful mid-range voice");
     expect(out.llm_temperature).toBe(0.95);
   });
@@ -183,6 +185,7 @@ describe("filterWorkshopDraftForVoiceSource", () => {
     });
     expect(builtinDraft.speech_pitch_semitones).toBe(2.0);
     expect(builtinDraft.tts_instruct).toBe("Theatrical booming energy");
+    expect(builtinDraft.dynamic_emotion_instruct).toBe(true);
 
     const editClone = filterWorkshopDraftForVoiceSource(sampleDraft, {
       mode: "edit",
@@ -190,6 +193,7 @@ describe("filterWorkshopDraftForVoiceSource", () => {
     });
     expect(editClone.speech_pitch_semitones).toBe(2.0);
     expect(editClone.voice_fx_preset).toBe("warm");
+    expect(editClone.dynamic_emotion_instruct).toBe(true);
   });
 });
 

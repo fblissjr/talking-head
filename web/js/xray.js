@@ -103,7 +103,8 @@ export function createXrayController({
     const probeMargins =
       probes && probes.margins && typeof probes.margins === "object" ? probes.margins : null;
     const hasProbes = !!(probeMargins && Object.keys(probeMargins).length > 0);
-    if (!ac && cues.length === 0 && !hasProbes) {
+    const probeSkipped = probes && typeof probes.skipped_reason === "string" ? probes.skipped_reason : "";
+    if (!ac && cues.length === 0 && !hasProbes && !probeSkipped) {
       if (msg.backend === "text_input") {
         els.chipCallerVoice.textContent = "--";
         els.chipCallerVoice.title = "";
@@ -119,6 +120,8 @@ export function createXrayController({
       els.chipCallerVoice.textContent = bits ? `neutral (${bits})` : "neutral";
     } else if (hasProbes) {
       els.chipCallerVoice.textContent = "neutral (probes)";
+    } else if (probeSkipped) {
+      els.chipCallerVoice.textContent = `neutral (${probeSkipped})`;
     }
     const parts = [];
     if (ac) {
@@ -150,6 +153,8 @@ export function createXrayController({
           .join(" ");
         parts.push(`probes${meta ? `(${meta})` : ""}: ${ranked.join(", ")}`);
       }
+    } else if (probeSkipped) {
+      parts.push(`probes: skipped (${probeSkipped})`);
     }
     els.chipCallerVoice.title = parts.join(" · ");
   }

@@ -50,6 +50,34 @@ _audio_probe_failed = ThrottledWarning(
 
 _AUDIO_SR = 16000
 _MAX_LIVE_AUDIO_SECONDS = 15.0
+_ACTIVE_RMS_WINDOW_S = 0.1
+
+
+def pcm16_active_rms(pcm16: bytes, sample_rate: int = _AUDIO_SR) -> float:
+    """Return peak 100 ms window RMS in `[0.0, 1.0]` for mono little-endian PCM16 bytes.
+
+    Using the peak short window avoids penalizing crisp laughs, sighs, or claps surrounded
+    by VAD pre-roll and trailing silence while still rejecting quiet room hiss or faint breath.
+    """
+    n_even = len(pcm16) - (len(pcm16) % 2)
+    if n_even <= 0:
+        return 0.0
+    samples = np.frombuffer(pcm16[:n_even], dtype="<i2").astype(np.float32) / 32768.0
+    if samples.size == 0:
+        return 0.0
+    sr = max(1, int(sample_rate))
+    win = max(1, int(round(sr * _ACTIVE_RMS_WINDOW_S)))
+    if samples.size <= win:
+        return float(np.sqrt(np.mean(samples * samples)))
+    n_full = samples.size // win
+    frames = samples[: n_full * win].reshape(n_full, win)
+    peak_rms = float(np.max(np.sqrt(np.mean(frames * frames, axis=1))))
+    tail = samples[n_full * win :]
+    if tail.size >= max(1, win // 4):
+        tail_rms = float(np.sqrt(np.mean(tail * tail)))
+        if tail_rms > peak_rms:
+            peak_rms = tail_rms
+    return peak_rms
 
 # Generic acoustic phrases suppressed when a more specific semantic audio probe fires.
 _REDUNDANT_ACOUSTIC_CUES: dict[str, frozenset[str]] = {
@@ -72,6 +100,11 @@ class AudioProbe:
     # Optional standalone cue injected when STT returns empty text (e.g. "[Caller laughed]")
     # so the avatar still reacts naturally to wordless laughter, sighs, or applause.
     non_speech_cue: str = ""
+    # Optional per-session cooldown (seconds) between repeated injections for steady-state
+    # background probes (e.g. room music).
+    cooldown_s: float = 0.0
+    # When True, yield cue slots to vocal affect and ParalinguisticVoiceObserver cues first.
+    low_priority: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,6 +125,9 @@ class AudioCueObservation:
     embed_ms: float = 0.0
     skipped_reason: str = ""
     non_speech_reaction: str = ""
+    probe_cues: dict[str, str] = field(default_factory=dict)
+    low_priority_cues: list[str] = field(default_factory=list)
+    probe_cooldowns_s: dict[str, float] = field(default_factory=dict)
 
     @property
     def snapshot(self) -> dict[str, Any]:
@@ -119,6 +155,8 @@ def _parse_audio_probes(raw_list: Any) -> AudioProbeCatalog:
             cue_phrase=str(p["cue_phrase"]),
             suppresses=tuple(str(s) for s in (p.get("suppresses") or ())),
             non_speech_cue=str(p.get("non_speech_cue") or "").strip(),
+            cooldown_s=max(0.0, float(p.get("cooldown_s") or 0.0)),
+            low_priority=bool(p.get("low_priority", False)),
         )
         for p in (raw_list or ())
     )
@@ -308,11 +346,15 @@ class DecisionsAudioObserver:
             if margin >= probe.threshold:
                 passing.append((margin - probe.threshold, probe))
 
-        # Strongest excess over threshold wins first and suppresses lower-priority overlapping cues.
-        passing.sort(key=lambda item: item[0], reverse=True)
+        # Primary probes outrank low-priority background probes; within each tier, strongest
+        # excess over threshold wins first and suppresses lower-priority overlapping cues.
+        passing.sort(key=lambda item: (item[1].low_priority, -item[0]))
         suppressed: set[str] = set()
         fired: list[str] = []
         cues: list[str] = []
+        probe_cues: dict[str, str] = {}
+        low_priority_cues: list[str] = []
+        probe_cooldowns_s: dict[str, float] = {}
         non_speech_reaction = ""
         for _excess, probe in passing:
             if probe.name in suppressed:
@@ -320,6 +362,11 @@ class DecisionsAudioObserver:
             fired.append(probe.name)
             if probe.cue_phrase:
                 cues.append(probe.cue_phrase)
+                probe_cues[probe.name] = probe.cue_phrase
+                if probe.low_priority:
+                    low_priority_cues.append(probe.cue_phrase)
+            if probe.cooldown_s > 0.0:
+                probe_cooldowns_s[probe.name] = probe.cooldown_s
             if not non_speech_reaction and probe.non_speech_cue:
                 non_speech_reaction = probe.non_speech_cue
             suppressed.update(probe.suppresses)
@@ -333,6 +380,9 @@ class DecisionsAudioObserver:
             backend=backend,
             embed_ms=round(embed_ms, 1),
             non_speech_reaction=non_speech_reaction,
+            probe_cues=probe_cues,
+            low_priority_cues=low_priority_cues,
+            probe_cooldowns_s=probe_cooldowns_s,
         )
 
     async def observe_pcm16(
@@ -411,28 +461,46 @@ def merge_caller_voice_cues(
     audio_obs: AudioCueObservation | None,
     *,
     max_cues: int = 2,
+    suppressed_probes: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[str], str]:
     """Merge STT acoustic cues and EmbeddingGemma 2 audio cues into one `[Caller voice: ...]` tag.
 
     - Whisper-first guard: when `voice_obs.is_whisper` is True, acoustic whisper wins alone.
-    - Otherwise, semantic audio cues (laughter, frustration, downcast, excitement) take priority
-      and suppress overlapping generic acoustic energy labels while preserving pace/volume cues.
+    - Primary semantic audio cues (laughter, frustration, downcast, excitement, sigh, cough,
+      applause) take priority and suppress overlapping generic acoustic energy labels while
+      preserving pace/volume cues.
+    - Low-priority background cues (e.g. `music_background`) yield to both primary audio cues
+      and `ParalinguisticVoiceObserver` cues so steady room noise never crowds out speech cues.
     """
     if voice_obs.is_whisper:
         return list(voice_obs.cues), voice_obs.summary
     if audio_obs is None or not audio_obs.cues:
         return list(voice_obs.cues), voice_obs.summary
 
+    suppressed_cues = {
+        audio_obs.probe_cues[p]
+        for p in suppressed_probes
+        if p in audio_obs.probe_cues
+    }
+    low_priority_set = set(audio_obs.low_priority_cues)
+
     suppress_acoustic: set[str] = set()
     for probe_name in audio_obs.fired:
-        suppress_acoustic.update(_REDUNDANT_ACOUSTIC_CUES.get(probe_name, ()))
+        if probe_name not in suppressed_probes:
+            suppress_acoustic.update(_REDUNDANT_ACOUSTIC_CUES.get(probe_name, ()))
 
     merged: list[str] = []
+    # 1) Primary (non-background) audio cues first
     for cue in audio_obs.cues:
-        if cue and cue not in merged:
+        if cue and cue not in suppressed_cues and cue not in low_priority_set and cue not in merged:
             merged.append(cue)
+    # 2) Acoustic speech cues next (never crowded out by low-priority background cues)
     for cue in voice_obs.cues:
         if cue and cue not in suppress_acoustic and cue not in merged:
+            merged.append(cue)
+    # 3) Low-priority background cues only if a slot remains
+    for cue in audio_obs.cues:
+        if cue and cue not in suppressed_cues and cue in low_priority_set and cue not in merged:
             merged.append(cue)
     merged = merged[: max(1, int(max_cues))]
     summary = f"[Caller voice: {', '.join(merged)}]" if merged else ""

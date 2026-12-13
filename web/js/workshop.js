@@ -239,6 +239,7 @@ export function filterWorkshopDraftForVoiceSource(draft, { mode = "draft", selec
     src.tts_prosody = {};
     delete src.tts_instruct;
     delete src.voice;
+    delete src.dynamic_emotion_instruct;
   }
   return src;
 }
@@ -2401,7 +2402,7 @@ export function createWorkshopController({
           speech_speed: parseFloat(els.wsSpeed.value) || 1.0,
           speech_pitch_semitones: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
           voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
-          tts_prosody: Object.keys(pendingTtsProsody || {}).length ? { ...pendingTtsProsody } : undefined,
+          tts_prosody: { ...(pendingTtsProsody || {}) },
           ...(ttsOverridesTouched ? ttsOv.patch : ttsOv.audition),
         };
         // Test what the form shows for a built-in voice (so speakers can be tried before

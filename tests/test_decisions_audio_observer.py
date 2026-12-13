@@ -22,6 +22,7 @@ from talking_head.orchestrator.decisions_audio import (
     DecisionsAudioObserver,
     load_audio_probe_catalog,
     merge_caller_voice_cues,
+    pcm16_active_rms,
 )
 from talking_head.orchestrator.paralinguistic_voice import VoiceCueObservation
 from talking_head.orchestrator.turn_manager import TurnManager
@@ -154,6 +155,13 @@ def _pcm_seconds(seconds: float, sr: int = 16000) -> bytes:
     return np.zeros(int(round(seconds * sr)), dtype=np.int16).tobytes()
 
 
+def _pcm_tone(seconds: float, *, amplitude: float = 0.06, sr: int = 16000, freq_hz: float = 220.0) -> bytes:
+    n = int(round(seconds * sr))
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    wave = np.clip(np.round(amplitude * np.sin(2.0 * np.pi * freq_hz * t) * 32767.0), -32768.0, 32767.0)
+    return wave.astype("<i2").tobytes()
+
+
 def test_audio_probe_catalog_loading_and_override(tmp_path: Path) -> None:
     names = [p.name for p in DEFAULT_AUDIO_PROBES.probes]
     assert names == [
@@ -172,6 +180,10 @@ def test_audio_probe_catalog_loading_and_override(tmp_path: Path) -> None:
         "sigh_yawn": "[Caller sighed]",
         "applause": "[Caller clapped]",
     }
+    by_name = {p.name: p for p in DEFAULT_AUDIO_PROBES.probes}
+    assert by_name["sigh_yawn"].threshold == pytest.approx(0.095)
+    assert by_name["music_background"].low_priority is True
+    assert by_name["music_background"].cooldown_s == pytest.approx(60.0)
 
     # Camera-only catalog omitting audio_probes inherits DEFAULT_AUDIO_PROBES
     cam_only = tmp_path / "cam.json"
@@ -533,12 +545,42 @@ async def test_non_speech_audio_probes_and_suppression() -> None:
     assert r_clap.cues == ["clapping or applauding"]
     assert r_clap.non_speech_reaction == "[Caller clapped]"
 
-    # 4) Music background fires as observe-only cue (no non_speech_reaction)
+    # 4) Music background fires as low-priority observe cue with 60 s cooldown
     emb.audio_vec_axes = {8: 1.0}
     r_music = await obs.observe_pcm16(_pcm_seconds(1.2), now=4.0)
     assert r_music.fired == ["music_background"]
     assert r_music.cues == ["with music or humming in the background"]
+    assert r_music.low_priority_cues == ["with music or humming in the background"]
+    assert r_music.probe_cooldowns_s == {"music_background": 60.0}
     assert r_music.non_speech_reaction == ""
+
+    # 5) Music background yields to ParalinguisticVoiceObserver cues when max_cues=2 is full
+    busy_v = VoiceCueObservation(
+        cues=["bright and animated", "speaking quickly"],
+        summary="[Caller voice: bright and animated, speaking quickly]",
+        is_whisper=False,
+    )
+    merged_busy, _ = merge_caller_voice_cues(busy_v, r_music)
+    assert merged_busy == ["bright and animated", "speaking quickly"]
+
+    # When a slot is open, music background takes the trailing slot unless suppressed by cooldown
+    one_v = VoiceCueObservation(
+        cues=["speaking quickly"],
+        summary="[Caller voice: speaking quickly]",
+        is_whisper=False,
+    )
+    merged_room, _ = merge_caller_voice_cues(one_v, r_music)
+    assert merged_room == ["speaking quickly", "with music or humming in the background"]
+    merged_cool, _ = merge_caller_voice_cues(
+        one_v, r_music, suppressed_probes=frozenset({"music_background"})
+    )
+    assert merged_cool == ["speaking quickly"]
+
+    # 6) pcm16_active_rms rejects silence/quiet breath and preserves short loud bursts
+    assert pcm16_active_rms(_pcm_seconds(1.0)) == 0.0
+    assert pcm16_active_rms(_pcm_tone(1.0, amplitude=0.008)) < 0.015
+    burst_clip = _pcm_seconds(0.4) + _pcm_tone(0.25, amplitude=0.06) + _pcm_seconds(0.6)
+    assert pcm16_active_rms(burst_clip) > 0.035
 
 
 @pytest.mark.asyncio
@@ -566,13 +608,22 @@ async def test_turn_manager_empty_stt_non_speech_reactions_and_observe_only_cues
     )
     await renderer.connect(manager.on_renderer_frame)
     try:
-        # 1) Empty-STT laugh promotes to "[Caller laughed]" without duplicate [Caller voice:]
+        # 0) Quiet/silent clip below RMS floor is suppressed (no unprompted turn on mic rustle)
         await manager.start_audio_turn(_pcm_seconds(1.2), sample_rate=16000)
+        await manager.wait_active_turn()
+        assert len(llm.calls) == 0
+        tc_quiet = [e for e in events if e.get("type") == "turn_complete"][-1]
+        assert tc_quiet["heard_nothing"] is True
+        assert tc_quiet["metrics"]["notes"]["non_speech_reaction_suppressed"] == "low_rms"
+
+        # 1) Audible empty-STT laugh promotes to "[Caller laughed]" without duplicate [Caller voice:]
+        events.clear()
+        await manager.start_audio_turn(_pcm_tone(1.2, amplitude=0.06), sample_rate=16000)
         await manager.wait_active_turn()
         assert len(llm.calls) == 1
         assert llm.calls[0]["messages"][-1]["content"] == "[Caller laughed]"
-        assert finished[0]["user_text"] == "[Caller laughed]"
-        assert finished[0]["metrics"].notes["non_speech_reaction"] == "[Caller laughed]"
+        assert finished[-1]["user_text"] == "[Caller laughed]"
+        assert finished[-1]["metrics"].notes["non_speech_reaction"] == "[Caller laughed]"
         stt_ev1 = [e for e in events if e.get("type") == "stt_result"][-1]
         assert stt_ev1["text"] == "[Caller laughed]"
         assert stt_ev1["audio_probes"]["non_speech_reaction"] == "[Caller laughed]"
@@ -580,25 +631,39 @@ async def test_turn_manager_empty_stt_non_speech_reactions_and_observe_only_cues
         tc_ev1 = [e for e in events if e.get("type") == "turn_complete"][-1]
         assert not tc_ev1.get("heard_nothing")
 
-        # 2) Empty-STT sigh and applause promote cleanly and preserve byte-identical system_prompt
+        # 2) Immediate second empty-STT reaction within 12 s cooldown is suppressed
+        events.clear()
         emb.audio_vec_axes = {5: 1.0}
-        await manager.start_audio_turn(_pcm_seconds(1.2), sample_rate=16000)
+        await manager.start_audio_turn(_pcm_tone(1.2, amplitude=0.06), sample_rate=16000)
+        await manager.wait_active_turn()
+        assert len(llm.calls) == 1
+        tc_cool = [e for e in events if e.get("type") == "turn_complete"][-1]
+        assert tc_cool["heard_nothing"] is True
+        assert tc_cool["metrics"]["notes"]["non_speech_reaction_suppressed"] == "cooldown"
+        stt_cool = [e for e in events if e.get("type") == "stt_result"][-1]
+        assert len(stt_cool["audio_probes"]["margins"]) == 8
+
+        # 3) After resetting session cooldown, sigh and applause promote cleanly with identical system_prompt
+        manager.clear_history()
+        emb.audio_vec_axes = {5: 1.0}
+        await manager.start_audio_turn(_pcm_tone(1.2, amplitude=0.06), sample_rate=16000)
         await manager.wait_active_turn()
         assert len(llm.calls) == 2
         assert llm.calls[1]["messages"][-1]["content"] == "[Caller sighed]"
         assert llm.calls[1]["system_prompt"] == llm.calls[0]["system_prompt"]
 
+        manager.clear_history()
         emb.audio_vec_axes = {7: 1.0}
-        await manager.start_audio_turn(_pcm_seconds(1.2), sample_rate=16000)
+        await manager.start_audio_turn(_pcm_tone(1.2, amplitude=0.06), sample_rate=16000)
         await manager.wait_active_turn()
         assert len(llm.calls) == 3
         assert llm.calls[2]["messages"][-1]["content"] == "[Caller clapped]"
 
-        # 3) Empty-STT cough (no non_speech_cue) does NOT invoke LLM, but STILL emits audio_probes
+        # 4) Empty-STT cough (no non_speech_cue) does NOT invoke LLM, but STILL emits audio_probes
         #    margins for X-Ray calibration and returns heard_nothing=True
         events.clear()
         emb.audio_vec_axes = {6: 1.0}
-        await manager.start_audio_turn(_pcm_seconds(1.2), sample_rate=16000)
+        await manager.start_audio_turn(_pcm_tone(1.2, amplitude=0.06), sample_rate=16000)
         await manager.wait_active_turn()
         assert len(llm.calls) == 3
         stt_cough = next(e for e in events if e.get("type") == "stt_result")
@@ -609,14 +674,33 @@ async def test_turn_manager_empty_stt_non_speech_reactions_and_observe_only_cues
         assert tc_cough["heard_nothing"] is True
         assert tc_cough["metrics"]["notes"]["caller_audio_probes"]["fired"] == ["cough_sneeze"]
 
-        # 4) Transcribed speech with cough_sneeze or music_background is NEVER dropped
+        # 5) Transcribed speech with cough_sneeze is NEVER dropped
         stt.text = "Excuse me, sorry about that."
         emb.audio_vec_axes = {6: 1.0}
-        await manager.start_audio_turn(_pcm_seconds(1.2), sample_rate=16000)
+        await manager.start_audio_turn(_pcm_tone(1.2, amplitude=0.06), sample_rate=16000)
         await manager.wait_active_turn()
         assert len(llm.calls) == 4
         assert "[Caller voice: coughing or sneezing]" in llm.calls[3]["messages"][-1]["content"]
         assert "Excuse me, sorry about that." in llm.calls[3]["messages"][-1]["content"]
         assert llm.calls[3]["system_prompt"] == llm.calls[0]["system_prompt"]
+
+        # 6) music_background injects once, then stays on 60 s per-session cooldown while still
+        #    reporting raw probe margins to X-Ray
+        events.clear()
+        stt.text = "What song is playing right now?"
+        emb.audio_vec_axes = {8: 1.0}
+        await manager.start_audio_turn(_pcm_tone(1.2, amplitude=0.06), sample_rate=16000)
+        await manager.wait_active_turn()
+        assert len(llm.calls) == 5
+        assert "[Caller voice: with music or humming in the background]" in llm.calls[4]["messages"][-1]["content"]
+
+        events.clear()
+        stt.text = "Tell me a quick joke."
+        await manager.start_audio_turn(_pcm_tone(1.2, amplitude=0.06), sample_rate=16000)
+        await manager.wait_active_turn()
+        assert len(llm.calls) == 6
+        assert "[Caller voice:" not in llm.calls[5]["messages"][-1]["content"]
+        stt_music2 = next(e for e in events if e.get("type") == "stt_result")
+        assert stt_music2["audio_probes"]["fired"] == ["music_background"]
     finally:
         await renderer.aclose()

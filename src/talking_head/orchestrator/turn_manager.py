@@ -36,6 +36,7 @@ from talking_head.orchestrator.decisions_audio import (
     AudioCueObservation,
     DecisionsAudioObserver,
     merge_caller_voice_cues,
+    pcm16_active_rms,
 )
 from talking_head.orchestrator.decisions_vision import (
     DecisionsVisionObserver,
@@ -262,6 +263,8 @@ class TurnManager:
         vision_observer: VisionObserver | None = None,
         audio_observer: DecisionsAudioObserver | None = None,
         audio_probe_max_wait_s: float = 0.25,
+        non_speech_reaction_cooldown_s: float = 12.0,
+        non_speech_reaction_min_rms: float = 0.018,
         chunking_enabled: bool = True,
         first_chunk_min_chars: int = 24,
         chunk_min_chars: int = 40,
@@ -329,6 +332,10 @@ class TurnManager:
         self.voice_observer: ParalinguisticVoiceObserver = ParalinguisticVoiceObserver()
         self.audio_observer: DecisionsAudioObserver | None = audio_observer
         self.audio_probe_max_wait_s: float = max(0.05, float(audio_probe_max_wait_s))
+        self.non_speech_reaction_cooldown_s: float = max(0.0, float(non_speech_reaction_cooldown_s))
+        self.non_speech_reaction_min_rms: float = max(0.0, float(non_speech_reaction_min_rms))
+        self._last_non_speech_reaction_at: float | None = None
+        self._audio_probe_last_injected: dict[str, float] = {}
         self.chunking_enabled = chunking_enabled
         self.first_chunk_min_chars = first_chunk_min_chars
         self.chunk_min_chars = chunk_min_chars
@@ -1024,6 +1031,8 @@ class TurnManager:
         if hasattr(self.vision_observer, "reset"):
             self.vision_observer.reset()
         self.voice_observer.reset()
+        self._last_non_speech_reaction_at = None
+        self._audio_probe_last_injected.clear()
 
     def _mark_turn_aborted(self, turn_id: str | None) -> None:
         if not turn_id:
@@ -1786,9 +1795,24 @@ class TurnManager:
                         if self._active_audio_probe_req_id == audio_probe_req_id:
                             self._active_audio_probe_req_id = None
 
+                now_audio = time.monotonic()
+                suppressed_audio_probes: set[str] = set()
+                if audio_obs is not None and audio_obs.probe_cooldowns_s:
+                    for probe_name, cooldown_s in audio_obs.probe_cooldowns_s.items():
+                        last_at = self._audio_probe_last_injected.get(probe_name)
+                        if last_at is not None and (now_audio - last_at) < cooldown_s:
+                            suppressed_audio_probes.add(probe_name)
+
                 caller_voice_cues, caller_voice_summary = merge_caller_voice_cues(
-                    voice_obs, audio_obs
+                    voice_obs,
+                    audio_obs,
+                    suppressed_probes=suppressed_audio_probes,
                 )
+                if audio_obs is not None and audio_obs.probe_cooldowns_s:
+                    for probe_name in audio_obs.probe_cooldowns_s:
+                        cue_text = audio_obs.probe_cues.get(probe_name, "")
+                        if cue_text and cue_text in caller_voice_cues:
+                            self._audio_probe_last_injected[probe_name] = now_audio
                 if caller_voice_cues:
                     metrics.notes["caller_voice_cues"] = list(caller_voice_cues)
                 if audio_obs is not None and (audio_obs.margins or audio_obs.skipped_reason):
@@ -1801,13 +1825,28 @@ class TurnManager:
                     metrics.notes["merged_interrupted_utterance"] = True
                 elif not user_text and audio_obs is not None and audio_obs.non_speech_reaction:
                     # Wordless laughter, sighs, or applause: promote the reaction cue into
-                    # the user turn so the avatar responds naturally instead of going silent.
-                    user_text = audio_obs.non_speech_reaction
-                    is_non_speech_reaction = True
-                    metrics.notes["non_speech_reaction"] = audio_obs.non_speech_reaction
-                    # Avoid duplicating `[Caller voice: laughing or chuckling]\n[Caller laughed]`.
-                    if len(caller_voice_cues) <= 1:
-                        caller_voice_summary = ""
+                    # the user turn so the avatar responds naturally instead of going silent,
+                    # guarded by an active-RMS floor and per-session cooldown so quiet breaths
+                    # or mic rustle cannot trigger repeated unprompted turns.
+                    active_rms = pcm16_active_rms(pcm16 or b"", sample_rate=sample_rate)
+                    if self.non_speech_reaction_min_rms > 0.0 and active_rms < self.non_speech_reaction_min_rms:
+                        metrics.notes["non_speech_reaction_suppressed"] = "low_rms"
+                        metrics.notes["non_speech_reaction_rms"] = round(active_rms, 4)
+                    elif (
+                        self._last_non_speech_reaction_at is not None
+                        and self.non_speech_reaction_cooldown_s > 0.0
+                        and (now_audio - self._last_non_speech_reaction_at)
+                        < self.non_speech_reaction_cooldown_s
+                    ):
+                        metrics.notes["non_speech_reaction_suppressed"] = "cooldown"
+                    else:
+                        self._last_non_speech_reaction_at = now_audio
+                        user_text = audio_obs.non_speech_reaction
+                        is_non_speech_reaction = True
+                        metrics.notes["non_speech_reaction"] = audio_obs.non_speech_reaction
+                        # Avoid duplicating `[Caller voice: laughing or chuckling]\n[Caller laughed]`.
+                        if len(caller_voice_cues) <= 1:
+                            caller_voice_summary = ""
                 if self._abort_reason is not None:
                     raise asyncio.CancelledError()
                 # If the caller used visual or motion deixis ("does my hair look messy?",
@@ -1867,7 +1906,7 @@ class TurnManager:
                     stt_ev["voice_summary"] = caller_voice_summary
                 if voice_obs.deltas:
                     stt_ev["voice_deltas"] = dict(voice_obs.deltas)
-                if audio_obs is not None and audio_obs.margins:
+                if audio_obs is not None and (audio_obs.margins or audio_obs.skipped_reason):
                     stt_ev["audio_probes"] = audio_obs.snapshot
                 await self._emit(stt_ev)
             else:

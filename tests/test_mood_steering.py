@@ -785,5 +785,24 @@ def test_audition_forwards_and_gates_tts_prosody(tmp_path: Path) -> None:
         assert tts_client.last_call["prosody"] == {"warm": 0.6}
         assert tts_client.last_call["instruct"] == "Warm and relaxed"
 
+        # 4. Explicit empty dict `{}` overrides a saved persona.tts_prosody on unsaved audition.
+        cur = client.get("/api/characters/dirk").json()
+        p_save = client.patch(
+            "/api/characters/dirk",
+            json={"row_version": cur["row_version"], "tts_prosody": {"warm": 0.6}},
+        )
+        assert p_save.status_code == 200
+        r_cleared = client.post(
+            "/api/characters/dirk/audition",
+            json={
+                "text": "Preview reset prosody.",
+                "voice_mode": "custom_voice",
+                "voice_id": "ryan",
+                "tts_prosody": {},
+            },
+        )
+        assert r_cleared.status_code == 200
+        assert not tts_client.last_call["prosody"]
+
 
 

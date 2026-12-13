@@ -55,6 +55,21 @@ describe("xray updateCallerAcoustics audio probe margins", () => {
     );
   });
 
+  test("shows skipped_reason when audio probes were skipped without margins", () => {
+    const { ctrl, chipCallerVoice } = makeXray();
+    ctrl.updateCallerAcoustics({
+      text: "",
+      backend: "heylook_audio",
+      audio_probes: {
+        backend: "local_cuda",
+        skipped_reason: "too_short",
+        margins: {},
+      },
+    });
+    expect(chipCallerVoice.textContent).toBe("neutral (too_short)");
+    expect(chipCallerVoice.title).toBe("probes: skipped (too_short)");
+  });
+
   test("resets caller voice chip on text_input turns", () => {
     const { ctrl, chipCallerVoice } = makeXray();
     chipCallerVoice.textContent = "laughing or chuckling";

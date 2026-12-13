@@ -128,6 +128,17 @@ class TTSConfig(BaseModel):
     dynamic_emotion_instruct: bool = False
     ref_audio_path: str = ""
     ref_text: str = ""
+    # Optional Qwen3-TTS Talker & Code Predictor sampling controls (heylook v2.0.424+/v2.0.425+).
+    # Left None by default so unset knobs stay omitted from wire payloads and use the model's
+    # checkpoint defaults. Per-character `engine_overrides.qwen3_tts` overrides take precedence.
+    temperature: float | None = Field(default=None, ge=0.05, le=2.0)
+    top_k: int | None = Field(default=None, ge=0, le=2048)
+    top_p: float | None = Field(default=None, ge=0.05, le=1.0)
+    subtalker_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    subtalker_top_k: int | None = Field(default=None, ge=0, le=2048)
+    subtalker_top_p: float | None = Field(default=None, ge=0.05, le=1.0)
+    repetition_penalty: float | None = Field(default=None, ge=1.0, le=3.0)
+    seed: int | None = Field(default=None, ge=0, le=4294967294)
     sample_rate: int = 24000
     timeout_seconds: float = 30.0
 

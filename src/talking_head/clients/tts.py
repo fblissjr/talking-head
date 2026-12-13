@@ -32,6 +32,33 @@ from talking_head.config import TTSConfig
 
 logger = logging.getLogger(__name__)
 
+# Single source of truth for per-character `engine_overrides.qwen3_tts` / `Persona.tts_overrides`
+# keys forwarded into `TTSClient.{synthesize_stream,synthesize_wav}`.
+TTS_OVERRIDE_KEYS: tuple[str, ...] = (
+    "language",
+    "temperature",
+    "top_k",
+    "top_p",
+    "subtalker_temperature",
+    "subtalker_top_k",
+    "subtalker_top_p",
+    "repetition_penalty",
+    "streaming_interval",
+    "seed",
+)
+
+# Subset of sampling controls that also have optional `[tts]` config defaults.
+TTS_SAMPLING_CONFIG_KEYS: tuple[str, ...] = (
+    "temperature",
+    "top_k",
+    "top_p",
+    "subtalker_temperature",
+    "subtalker_top_k",
+    "subtalker_top_p",
+    "repetition_penalty",
+    "seed",
+)
+
 
 @dataclass
 class TTSAudioChunk:
@@ -53,9 +80,14 @@ class TTSClient(Protocol):
         request_id: str | None = None,
         language: str | None = None,
         temperature: float | None = None,
+        top_k: int | None = None,
         top_p: float | None = None,
+        subtalker_temperature: float | None = None,
+        subtalker_top_k: int | None = None,
+        subtalker_top_p: float | None = None,
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
+        seed: int | None = None,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -77,9 +109,14 @@ class TTSClient(Protocol):
         request_id: str | None = None,
         include_ref_audio: bool = False,
         temperature: float | None = None,
+        top_k: int | None = None,
         top_p: float | None = None,
+        subtalker_temperature: float | None = None,
+        subtalker_top_k: int | None = None,
+        subtalker_top_p: float | None = None,
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
+        seed: int | None = None,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -215,6 +252,37 @@ class HTTPTTSClient:
             self._cached_ref_audio_src = src
         return self._cached_ref_audio
 
+    def _apply_heylook_sampling_fields(
+        self,
+        payload: dict[str, Any],
+        *,
+        temperature: float | None,
+        top_k: int | None,
+        top_p: float | None,
+        subtalker_temperature: float | None,
+        subtalker_top_k: int | None,
+        subtalker_top_p: float | None,
+        repetition_penalty: float | None,
+        streaming_interval: float | None,
+        seed: int | None,
+    ) -> None:
+        explicit = {
+            "temperature": temperature,
+            "top_k": top_k,
+            "top_p": top_p,
+            "subtalker_temperature": subtalker_temperature,
+            "subtalker_top_k": subtalker_top_k,
+            "subtalker_top_p": subtalker_top_p,
+            "repetition_penalty": repetition_penalty,
+            "seed": seed,
+        }
+        for key in TTS_SAMPLING_CONFIG_KEYS:
+            val = explicit[key] if explicit[key] is not None else getattr(self._cfg, key, None)
+            if val is not None:
+                payload[key] = val
+        if streaming_interval is not None:
+            payload["streaming_interval"] = streaming_interval
+
     async def synthesize_stream(
         self,
         text: str,
@@ -226,9 +294,14 @@ class HTTPTTSClient:
         request_id: str | None = None,
         language: str | None = None,
         temperature: float | None = None,
+        top_k: int | None = None,
         top_p: float | None = None,
+        subtalker_temperature: float | None = None,
+        subtalker_top_k: int | None = None,
+        subtalker_top_p: float | None = None,
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
+        seed: int | None = None,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -261,14 +334,18 @@ class HTTPTTSClient:
                 payload["prosody"] = clean_prosody
             if clean_lang:
                 payload["language"] = clean_lang
-            if temperature is not None:
-                payload["temperature"] = temperature
-            if top_p is not None:
-                payload["top_p"] = top_p
-            if repetition_penalty is not None:
-                payload["repetition_penalty"] = repetition_penalty
-            if streaming_interval is not None:
-                payload["streaming_interval"] = streaming_interval
+            self._apply_heylook_sampling_fields(
+                payload,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                subtalker_temperature=subtalker_temperature,
+                subtalker_top_k=subtalker_top_k,
+                subtalker_top_p=subtalker_top_p,
+                repetition_penalty=repetition_penalty,
+                streaming_interval=streaming_interval,
+                seed=seed,
+            )
             if eff_voice == "default":
                 ref_audio = self._get_ref_audio()
                 if ref_audio is not None:
@@ -412,9 +489,14 @@ class HTTPTTSClient:
         request_id: str | None = None,
         include_ref_audio: bool = False,
         temperature: float | None = None,
+        top_k: int | None = None,
         top_p: float | None = None,
+        subtalker_temperature: float | None = None,
+        subtalker_top_k: int | None = None,
+        subtalker_top_p: float | None = None,
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
+        seed: int | None = None,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -446,14 +528,18 @@ class HTTPTTSClient:
                 payload["prosody"] = clean_prosody
             if clean_lang:
                 payload["language"] = clean_lang
-            if temperature is not None:
-                payload["temperature"] = temperature
-            if top_p is not None:
-                payload["top_p"] = top_p
-            if repetition_penalty is not None:
-                payload["repetition_penalty"] = repetition_penalty
-            if streaming_interval is not None:
-                payload["streaming_interval"] = streaming_interval
+            self._apply_heylook_sampling_fields(
+                payload,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                subtalker_temperature=subtalker_temperature,
+                subtalker_top_k=subtalker_top_k,
+                subtalker_top_p=subtalker_top_p,
+                repetition_penalty=repetition_penalty,
+                streaming_interval=streaming_interval,
+                seed=seed,
+            )
             if include_ref_audio:
                 ref_audio = self._get_ref_audio()
                 if ref_audio is not None:
@@ -521,9 +607,14 @@ class MockTTSClient:
         request_id: str | None = None,
         language: str | None = None,
         temperature: float | None = None,
+        top_k: int | None = None,
         top_p: float | None = None,
+        subtalker_temperature: float | None = None,
+        subtalker_top_k: int | None = None,
+        subtalker_top_p: float | None = None,
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
+        seed: int | None = None,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -537,9 +628,14 @@ class MockTTSClient:
             "request_id": request_id,
             "language": language,
             "temperature": temperature,
+            "top_k": top_k,
             "top_p": top_p,
+            "subtalker_temperature": subtalker_temperature,
+            "subtalker_top_k": subtalker_top_k,
+            "subtalker_top_p": subtalker_top_p,
             "repetition_penalty": repetition_penalty,
             "streaming_interval": streaming_interval,
+            "seed": seed,
         }
         req_id = request_id or f"mock-tts-{uuid.uuid4().hex[:8]}"
         self._inflight_ids.add(req_id)
@@ -604,9 +700,14 @@ class MockTTSClient:
         request_id: str | None = None,
         include_ref_audio: bool = False,
         temperature: float | None = None,
+        top_k: int | None = None,
         top_p: float | None = None,
+        subtalker_temperature: float | None = None,
+        subtalker_top_k: int | None = None,
+        subtalker_top_p: float | None = None,
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
+        seed: int | None = None,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -621,9 +722,14 @@ class MockTTSClient:
             "request_id": request_id,
             "include_ref_audio": include_ref_audio,
             "temperature": temperature,
+            "top_k": top_k,
             "top_p": top_p,
+            "subtalker_temperature": subtalker_temperature,
+            "subtalker_top_k": subtalker_top_k,
+            "subtalker_top_p": subtalker_top_p,
             "repetition_penalty": repetition_penalty,
             "streaming_interval": streaming_interval,
+            "seed": seed,
         }
         parts: list[bytes] = []
         async for ch in self.synthesize_stream(
@@ -635,9 +741,14 @@ class MockTTSClient:
             language=language,
             request_id=request_id,
             temperature=temperature,
+            top_k=top_k,
             top_p=top_p,
+            subtalker_temperature=subtalker_temperature,
+            subtalker_top_k=subtalker_top_k,
+            subtalker_top_p=subtalker_top_p,
             repetition_penalty=repetition_penalty,
             streaming_interval=streaming_interval,
+            seed=seed,
         ):
             if ch.pcm16:
                 parts.append(ch.pcm16)

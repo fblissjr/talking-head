@@ -25,7 +25,12 @@ from talking_head.chunking import SpeechChunker, clean_for_speech, ends_sentence
 from talking_head.clients.heylook import UNSET, LLMClient
 from talking_head.clients.renderer_client import RendererClient
 from talking_head.clients.stt import STTClient
-from talking_head.clients.tts import HTTPTTSClient, TTSClient, sanitize_prosody_weights
+from talking_head.clients.tts import (
+    TTS_OVERRIDE_KEYS,
+    HTTPTTSClient,
+    TTSClient,
+    sanitize_prosody_weights,
+)
 from talking_head.interfaces import VisionDecision, VisionObserver
 from talking_head.orchestrator.decisions_audio import (
     AudioCueObservation,
@@ -1928,13 +1933,7 @@ class TurnManager:
                             if _p_ok:
                                 tts_kwargs["prosody_bounds"] = (p_lo, p_hi)
                                 tts_kwargs["max_prosody_axes"] = p_cap
-                    for opt_key in (
-                        "language",
-                        "temperature",
-                        "top_p",
-                        "repetition_penalty",
-                        "streaming_interval",
-                    ):
+                    for opt_key in TTS_OVERRIDE_KEYS:
                         if opt_key in self.persona.tts_overrides and self.persona.tts_overrides[opt_key] is not None:
                             tts_kwargs[opt_key] = self.persona.tts_overrides[opt_key]
                     async for audio in self._tts.synthesize_stream(clause_text, **tts_kwargs):

@@ -672,6 +672,76 @@ def _pick_clip_by_speech(
     }
 
 
+def normalize_voice_clip_pcm16(
+    pcm16: bytes,
+    *,
+    sample_rate: int = 24000,
+    target_rms: float = 0.125,
+    peak_ceiling: float = 0.89,
+    max_gain: float = 10.0,
+) -> bytes:
+    """Normalize active speech in an extracted mono PCM16 voice clip.
+
+    Runs *after* window cutting so a loud transient elsewhere in a long source
+    video cannot prevent normalization of the chosen 6-10 s reference clip.
+    Removes DC offset, measures active-speech RMS on 25 ms frames, and scales
+    toward ~-18 dBFS under a -1 dBFS peak ceiling with a +20 dB gain cap so
+    near-silent clips are never boosted into loud hiss.
+    """
+    n_even = len(pcm16) - (len(pcm16) % 2)
+    if n_even < 4 or sample_rate <= 0:
+        return pcm16[:n_even] if n_even else b""
+
+    arr = np.frombuffer(pcm16[:n_even], dtype="<i2").astype(np.float32) / 32768.0
+    arr = arr - float(np.mean(arr))
+
+    frame_len = max(1, int(round(sample_rate * 0.025)))
+    n_frames = arr.size // frame_len
+    if n_frames >= 4:
+        frames = arr[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_ac = frames - np.mean(frames, axis=1, keepdims=True)
+        frame_rms = np.sqrt(np.mean(frame_ac * frame_ac, axis=1) + 1e-12)
+        peak_rms = float(np.max(frame_rms))
+        if peak_rms < 1e-4:
+            return pcm16[:n_even]
+        noise_floor = float(np.percentile(frame_rms, 15))
+        active_thresh = min(peak_rms * 0.5, max(noise_floor * 2.5, peak_rms * 0.12))
+        active_mask = frame_rms >= active_thresh
+        if np.any(active_mask):
+            active_rms = float(np.sqrt(np.mean(frame_rms[active_mask] ** 2) + 1e-12))
+        else:
+            active_rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
+    else:
+        active_rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
+
+    peak = float(np.max(np.abs(arr)))
+    if active_rms < 0.002 or peak <= 0.0:
+        return pcm16[:n_even]
+
+    gain = min(target_rms / active_rms, max_gain, peak_ceiling / peak)
+    if 0.95 <= gain <= 1.05:
+        return pcm16[:n_even]
+
+    scaled = np.clip(np.round(arr * gain * 32768.0), -32768.0, 32767.0).astype("<i2")
+    return scaled.tobytes()
+
+
+def _finalize_voice_clip(
+    clip: bytes,
+    meta: dict[str, Any],
+    *,
+    sample_rate: int,
+) -> tuple[bytes, dict[str, Any]]:
+    if not clip:
+        return clip, meta
+    norm = normalize_voice_clip_pcm16(clip, sample_rate=sample_rate)
+    if norm is clip or not norm:
+        return norm, meta
+    arr = np.frombuffer(norm, dtype="<i2").astype(np.float32) / 32768.0
+    out_rms = float(np.sqrt(np.mean(arr * arr))) if arr.size > 0 else 0.0
+    return norm, {**meta, "rms": round(out_rms, 4)}
+
+
 def pick_clean_voice_clip(
     pcm16: bytes,
     *,
@@ -693,7 +763,7 @@ def pick_clean_voice_clip(
         runs = find_speech_runs(pcm16[:n_even], sample_rate=sample_rate, silero_path=silero_path)
         if runs is not None:
             samples = np.frombuffer(pcm16[:n_even], dtype="<i2").astype(np.float32) / 32768.0
-            return _pick_clip_by_speech(
+            clip, meta = _pick_clip_by_speech(
                 pcm16[:n_even],
                 samples,
                 runs,
@@ -702,10 +772,11 @@ def pick_clean_voice_clip(
                 max_s=max_s,
                 target_s=target_s,
             )
+            return _finalize_voice_clip(clip, meta, sample_rate=sample_rate)
     clip, meta = _pick_clip_by_energy(
         pcm16, sample_rate=sample_rate, min_s=min_s, max_s=max_s, target_s=target_s
     )
-    return clip, {**meta, "speech_check": "off"}
+    return _finalize_voice_clip(clip, {**meta, "speech_check": "off"}, sample_rate=sample_rate)
 
 
 def _pick_clip_by_energy(
@@ -1048,15 +1119,19 @@ async def pick_clean_voice_clip_semantic(
     final_seg = samples[snapped_start:snapped_end]
     final_rms, final_ratio, _, _ = _compute_speech_stats(final_seg, sub_win)
     chosen = pcm16[snapped_start * 2 : snapped_end * 2]
-    return chosen, {
-        "start_s": round(snapped_start / float(sample_rate), 2),
-        "duration_s": round((snapped_end - snapped_start) / float(sample_rate), 2),
-        "rms": round(final_rms, 4),
-        "speech_ratio": round(final_ratio, 3),
-        "semantic_clean_score": round(best_sem_score, 3),
-        "selector": "embedding_audio_windows",
-        "speech_check": speech_check,
-    }
+    return _finalize_voice_clip(
+        chosen,
+        {
+            "start_s": round(snapped_start / float(sample_rate), 2),
+            "duration_s": round((snapped_end - snapped_start) / float(sample_rate), 2),
+            "rms": round(final_rms, 4),
+            "speech_ratio": round(final_ratio, 3),
+            "semantic_clean_score": round(best_sem_score, 3),
+            "selector": "embedding_audio_windows",
+            "speech_check": speech_check,
+        },
+        sample_rate=sample_rate,
+    )
 
 
 def parse_cocreator_tags(raw_text: str, *, partial: bool = False) -> dict[str, str]:

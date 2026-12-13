@@ -87,6 +87,15 @@ class CharacterPatchRequest(BaseModel):
     speech_speed: float | None = None
     speech_pitch_semitones: float | None = None
     voice_fx_preset: str | None = None
+    # Optional per-audition sampling overrides for side-by-side A/B testing (heylook v2.0.424+/v2.0.425+).
+    temperature: float | None = Field(default=None, ge=0.05, le=2.0)
+    top_k: int | None = Field(default=None, ge=0, le=2048)
+    top_p: float | None = Field(default=None, ge=0.05, le=1.0)
+    subtalker_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    subtalker_top_k: int | None = Field(default=None, ge=0, le=2048)
+    subtalker_top_p: float | None = Field(default=None, ge=0.05, le=1.0)
+    repetition_penalty: float | None = Field(default=None, ge=1.0, le=3.0)
+    seed: int | None = Field(default=None, ge=0, le=4294967294)
     tts_prosody: dict[str, float] | None = None
     llm_temperature: float | None = None
     dynamic_emotion_instruct: bool | None = None
@@ -120,6 +129,8 @@ class VoiceDesignRequest(BaseModel):
     # When True (Studio UI previews), short greetings are extended into an ~8-10 s lively
     # conversational sample so Base voice cloning inherits rich prosody instead of stiff pacing.
     expand_short_sample: bool = False
+    # Optional deterministic seed for reproducible VoiceDesign previews (heylook v2.0.424+).
+    seed: int | None = Field(default=None, ge=0, le=4294967294)
 
 
 class WorkshopDraftRequest(BaseModel):
@@ -184,6 +195,15 @@ class AuditionRequest(BaseModel):
     speech_speed: float | None = None
     speech_pitch_semitones: float | None = None
     voice_fx_preset: str | None = None
+    # Optional per-audition sampling overrides for side-by-side A/B testing (heylook v2.0.424+/v2.0.425+).
+    temperature: float | None = Field(default=None, ge=0.05, le=2.0)
+    top_k: int | None = Field(default=None, ge=0, le=2048)
+    top_p: float | None = Field(default=None, ge=0.05, le=1.0)
+    subtalker_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    subtalker_top_k: int | None = Field(default=None, ge=0, le=2048)
+    subtalker_top_p: float | None = Field(default=None, ge=0.05, le=1.0)
+    repetition_penalty: float | None = Field(default=None, ge=1.0, le=3.0)
+    seed: int | None = Field(default=None, ge=0, le=4294967294)
 
 
 class ActivateVersionRequest(BaseModel):

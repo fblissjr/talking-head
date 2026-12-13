@@ -952,11 +952,13 @@ class Repository:
         if char is None or not char.get("active_version"):
             return None
         v = char["active_version"]
+        from talking_head.clients.tts import TTS_OVERRIDE_KEYS
+
         overrides = v.get("engine_overrides") or {}
         qtts = overrides.get("qwen3_tts") or {}
         tts_overrides = {
             k: qtts[k]
-            for k in ("language", "temperature", "top_p", "repetition_penalty", "streaming_interval")
+            for k in TTS_OVERRIDE_KEYS
             if k in qtts and qtts[k] is not None
         }
         raw_prosody = overrides.get("tts_prosody")

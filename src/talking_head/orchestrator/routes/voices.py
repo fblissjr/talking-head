@@ -11,7 +11,12 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 from talking_head.audio_dsp import AudioDSPConfig, apply_audio_dsp
 from talking_head.audio_utils import pcm16_to_wav_bytes
-from talking_head.clients.tts import HTTPTTSClient, sanitize_prosody_weights
+from talking_head.clients.tts import (
+    TTS_OVERRIDE_KEYS,
+    TTS_SAMPLING_CONFIG_KEYS,
+    HTTPTTSClient,
+    sanitize_prosody_weights,
+)
 from talking_head.db import ConflictError
 from talking_head.orchestrator.routes.schemas import (
     AuditionRequest,
@@ -243,6 +248,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                 instruct=clean_instruct,
                 request_id=f"th-vd-{uuid.uuid4().hex[:8]}",
                 include_ref_audio=False,
+                seed=req.seed,
             )
         if not req.lock_to_base:
             sample_id = hashlib.sha256(wav_bytes).hexdigest()[:16]
@@ -403,9 +409,13 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             if p_ok:
                 tts_kwargs["prosody_bounds"] = (p_lo, p_hi)
                 tts_kwargs["max_prosody_axes"] = p_cap
-        for k in ("language", "temperature", "top_p", "repetition_penalty", "streaming_interval"):
+        for k in TTS_OVERRIDE_KEYS:
             if k in persona.tts_overrides and persona.tts_overrides[k] is not None:
                 tts_kwargs[k] = persona.tts_overrides[k]
+        for k in TTS_SAMPLING_CONFIG_KEYS:
+            req_val = getattr(req, k, None)
+            if req_val is not None:
+                tts_kwargs[k] = req_val
         async for chunk in clients["tts"].synthesize_stream(sample_text, **tts_kwargs):
             if chunk.pcm16:
                 sr = chunk.sample_rate

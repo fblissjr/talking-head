@@ -110,6 +110,20 @@ dynamic_emotion_instruct = false
 # Optional path to 3-10s reference wav for zero-shot voice cloning (uploaded inline as base64 on heylook_audio)
 ref_audio_path = ""
 ref_text = ""
+# Optional Qwen3-TTS Talker & Code Predictor sampling controls (heylook v2.0.424+/v2.0.425+).
+# Leave commented to use model defaults (and stay compatible with older heylook servers).
+# Tip for tighter turn-to-turn timbre stability without losing expressive prosody:
+#   keep Talker expressive (temperature = 0.7, top_k = 30) and cool the Code Predictor
+#   (subtalker_temperature = 0.25, or 0.0 for greedy acoustic rendering on codebooks 1..15).
+# Leave `seed` commented in live conversation so repeated phrases stay natural; set it for A/B tests.
+# temperature = 0.7
+# top_k = 30
+# top_p = 0.9
+# subtalker_temperature = 0.25
+# subtalker_top_k = 20
+# subtalker_top_p = 0.9
+# repetition_penalty = 1.05
+# seed = 42
 # Leave sample_rate commented so Layer 1 / `talking-head-tune` follows the active TTS model's rate.
 # sample_rate = 24000
 timeout_seconds = 30.0

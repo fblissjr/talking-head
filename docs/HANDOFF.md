@@ -1,6 +1,6 @@
 # Session Handoff
 
-last updated: 2026-12-12
+last updated: 2026-12-13
 
 Onboarding brief for the next session working on `talking-head`. For system architecture and code
 locations see [`SYSTEM_MAP.md`](SYSTEM_MAP.md); for invariants and deferred items see
@@ -12,7 +12,9 @@ locations see [`SYSTEM_MAP.md`](SYSTEM_MAP.md); for invariants and deferred item
 ## 1. Current Verified State (`main`)
 
 All planned structural foundation work (Steps 1–6), EmbeddingGemma 2 Phases 2A/2B, Speed Wave 1,
-and the tuner/overlay audit are **complete and committed on `main`**.
+voice-cloning / Base ICL routing, Dumb AI voice-layer rework, audio awareness Phase 1a, bandlimited
+resampling, and Workshop/X-Ray transparency receipts are **complete, tested, and pushed on `main`**
+(`95edf0b`).
 
 ### Recent Commit Arc (Oldest → Newest)
 - `882da5e`, `1467294`: Reverted Grounding DINO portrait detector and Wespeaker second-voice
@@ -61,23 +63,42 @@ and the tuner/overlay audit are **complete and committed on `main`**.
   `HeylookMessagesClient` imports, hardened `WebSocketRendererClient` cancel-safety, fixed doc
   pointers) + stripped endpoint URLs from `bench.py` output (`_sanitize_backends`) and scrubbed
   all 7 tracked `bench/results/*.json` files.
-- `3c38d32`: Local CUDA `LocalCudaEmbeddingGemma2` & `heylook v2.0.419–v2.0.422` parity —
-  ported `trim_visual_padding` to PyTorch CUDA (unlocks unmasked FlashAttention-2 SDPA: `+7.2%`
-  to `+8.9%` faster on RTX 4090, `0.99996+` cosine), wired `embedding_vision_tokens`, fixed
-  silent `truncation=True` no-op with `max_length=8192` + length-sorted text chunking, added
-  CUDA OOM cache recovery, EXIF orientation transpose, ST v6 `"pooling_mode"` string support,
-  fixed cooperative HTTP `409` barge-in cancellations tripping 30 s cooldowns/failover, added
-  `HeylookAneEmbeddingAdapter` cooldown recovery + joint multi-frame embed + native Swift
-  schema keys, and aligned `thinking_budget_tokens: 0` explicit uncap sentinel across
-  `app_presets.py`, `clients/heylook.py`, and `tuner.py`.
+- `75052ef`, `fb481c1`: Local CUDA `LocalCudaEmbeddingGemma2` & `heylook v2.0.419–v2.0.422` parity —
+  ported `trim_visual_padding` to PyTorch CUDA, wired `embedding_vision_tokens`, fixed silent
+  `truncation=True` no-op with `max_length=8192`, added CUDA OOM cache recovery, EXIF orientation
+  transpose, ST v6 `"pooling_mode"` string support, fixed cooperative HTTP `409` barge-in
+  cancellations tripping 30 s cooldowns/failover, and aligned `thinking_budget_tokens: 0` uncap sentinel.
+- `87d6397`, `23bf706`, `aced4eb`: Decoupled Qwen3-TTS Talker/Code-Predictor sampling + `seed`
+  controls, post-cut active-speech voice-clip normalization, per-character `tts_overrides` API +
+  direct WAV upload normalization, and tracked `run.example.sh` with `--host`/`--port` overrides.
+- `e919596`, `76a431c`, `cb759fa`, `2e90746`, `c0deda6`, `d371621`: Widened audio-only ingest cap
+  (`6–15 s`, target `12 s`, single-pass float32 resample), added opt-in `[tts] prefer_base_for_clones`
+  (Base ICL full cloning alongside CustomVoice built-ins), Workshop clone delivery guardrails &
+  Base ICL prosody/mood gating + Rewrite clone neutrality, Dumb AI voice-preserving cadence layer
+  (decoupled `T=1.0, top_k=50, subtalker_temperature=0.50` gated on heylook `>= 2.0.425`, `0.94x`
+  pure `atempo` floored at `0.92x`, light `amused` without blanking `tts_instruct`), bundle
+  `tts_overrides` round-trip, Guided Rebuild session completion on `PATCH`, and ignored local
+  `bench/results/`.
+- `7195b84`, `6404225`, `023c87c`: Expanded `audio_probes` to 8 probes (`sigh_yawn`, `cough_sneeze`,
+  `applause`, `music_background` alongside the 4 affect probes), empty-STT non-speech reaction turns
+  (`[Caller laughed]`, `[Caller sighed]`, `[Caller clapped]`) with 100 ms peak active-RMS floor
+  (`0.018`) and `12 s` per-session cooldown, `60 s` cooldown + `low_priority` on `music_background`,
+  X-Ray audio probe margin & `skipped_reason` tooltip, Workshop **TTS Sampling Overrides** UI
+  (`subtalker_temperature`, `temperature`, `top_k`, `seed`, `Clear` with live unsaved audition
+  preview, explicit `{}` prosody clear), `dynamic_emotion_instruct` inherit semantics, Studio audit
+  cleanups, and `docs/SYSTEM_MAP.md` sync.
+- `95edf0b`: Bandlimited polyphase resampling in `audio_utils.py` (`scipy.signal.resample_poly`
+  with `padtype="line"`, `soxr` / linear fallback), Pillow EXIF + neutral-gray alpha compositing and
+  face-box sharpness scoring in `ingest.py`, skipping redundant audio/video demux by `src_kind`,
+  Workshop Clone 1-line ingest receipt (`kept X s of Y s · gain +Z dB`), and X-Ray wire-vision
+  receipt (`W×H · N tok · passthrough/resized`).
 
-### Verified Test Suite (at `3c38d32`)
-- **Python (`pytest`)**: `520/520` core tests passing in **29.3 s** (down from 7m 37s; `0` failed,
-  `0` skipped), plus `30/30` real-time bench / real-Silero / real-YuNet tests (`550/550` total;
-  `tests/test_bench.py` verified at `2300461`, Silero/YuNet verified at `c7307e6`).
-- **Browser JS (`bun test tests/js/`)**: `29/29` passing across 6 files (100 `expect()` calls,
-  ~20 ms, including `tests/js/audio.test.js`).
-- **Total**: `579/579` passing.
+### Verified Test Suite (at `95edf0b`)
+- **Python (`pytest`)**: `540/540` core sandbox tests (~30 s) + `33/33` CUDA/NVENC/Silero/YuNet/bench
+  tests (**`573/573`** total, `0` failed, `0` skipped).
+- **Browser JS (`bun test tests/js/`)**: **`49/49`** passing across 8 files (`177 expect()` calls,
+  ~44 ms).
+- **Total**: **`622/622`** passing.
 
 ### Verified Paired Live Benchmark (`heylook 2.0.417`, 3 repeats + barge-in, `dirk`)
 Comparing `bench/results/2026-12-12-cb093cf-bench-before-app-split.json` (pre-split `app.py`)
@@ -103,16 +124,18 @@ regression.)*
   VRAM) + `talking-head` orchestrator (local CUDA `embeddinggemma-2` vision + audio tower with
   ample VRAM headroom, ~16 GiB free when ComfyUI is unloaded). Local daemons are currently
   **stopped** (4090 idle, `23.7 GiB` free).
-- **Mac box (`heylook 2.0.422`, Apple M2 Ultra)**: serves LLM (fused-MoE MTP drafter + zero-sort
-  `top_k`/`top_p`/`min_p` + mid-prefill abort cache retention), STT, TTS, and 10-bucket VisionANE
-  embedding failover (`embeddinggemma-2-ane`).
-- **Latest `talking-head.tuned.toml` (gitignored, generated on `heylook 2.0.422`)**:
-  - LLM: `Qwen4-35B-A3B-MLX-8bit-e4bit` with `Qwen4-35B-A3B-MLX-8bit-mtp` (`warm_ttft_ms = 97.2 ms`,
-    **`77.0 tok/s`**, `vision_ttft_ms = 477.3 ms`, `vision_followup_ttft_ms = 537.3 ms` with
-    `1/2` cached images, `text_after_vision_ttft_ms = 119.8 ms` with `2/2` cached images,
-    `thinking_penalty_ms = 436.8 ms`).
+- **Mac box (`heylook v2.0.428`, Apple M2 Ultra)**: serves LLM (`Qwen4-35B-A3B-MLX-8bit-e4bit` +
+  fused-MoE MTP drafter), ANE STT (`cohere-transcribe-2.0-nano_q8_ane`), Qwen3-TTS (`CustomVoice` +
+  `Base` ICL with `v2.0.428` conditioned speaker embeddings held resident simultaneously without
+  LLM eviction + `VoiceDesign`), and non-evicting Vision/Audio ANE failover (`embeddinggemma-2-ane`).
+- **Latest `talking-head.tuned.toml` (gitignored, generated on `heylook v2.0.428`, `fp=05a293c82bc68296`)**:
+  - LLM: `Qwen4-35B-A3B-MLX-8bit-e4bit` with `Qwen4-35B-A3B-MLX-8bit-mtp` (`warm_ttft_ms = 96.9 ms`,
+    `69.5 tok/s`, `vision_ttft_ms = 463.5 ms`, `vision_followup_ttft_ms = 511.0 ms` with `1/2`
+    cached images, `text_after_vision_ttft_ms = 123.2 ms` with `2/2` cached images,
+    `thinking_penalty_ms = 200.6 ms`).
   - STT: `cohere-transcribe-2.0-nano_q8_ane`.
-  - TTS: `Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16` (`tts_ttfa_ms = 141.5 ms`, `prefix_hit`, 8 prosody axes).
+  - TTS: `Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16` (`tts_ttfa_ms = 140.5 ms`, `prefix_hit`, 8 prosody axes);
+    local `talking-head.toml` sets `prefer_base_for_clones = true` and `subtalker_temperature = 0.75`.
   - Measured overrides: `[orchestrator] first_chunk_min_chars = 40`, `vision_max_edge = 672`.
   - Explicit keys in local `talking-head.toml` always take precedence over `talking-head.tuned.toml`
     and are never overwritten by `talking-head-tune`.
@@ -134,14 +157,10 @@ regression.)*
 
 ---
 
-## 4. Next Priorities (Immediate Verification + Hands-On Calibration)
-
-All foundation refactoring, EmbeddingGemma 2 Phase 2A/2B + CUDA padding trim, Speed Wave 1,
-tuner/overlay audit (`heylook 2.0.422`), doc cleanup, and test-suite speedup/hardening are done.
+## 4. Next Priorities (Live Listening + Hands-On Calibration)
 
 1. **Immediate next step (when ready to bring the stack back up):**
-   - Start the live stack on `3c38d32` (`./run.sh start`), run `.venv/bin/talking-head-check --config talking-head.toml --probe-tts` to verify `6/6 [OK]`, and run a `heylook 2.0.422` live benchmark (`talking-head-bench --config talking-head.toml --character dirk --repeat 3 --barge-in --label v20422-fused-moe`) to measure the end-to-end voice speedup from `77 tok/s` fused-MoE MTP.
-   - Optional ear-test on `heylook 2.0.422`: all sampler regimes (`top_k=40` vs `0`, `top_p=0.92` vs `1.0`, `min_p=0.05`) are now zero-sort fast on 248K Qwen4, so any A/B is purely for spoken phrasing quality.
+   - Start `./run.sh start` (already verified `6/6 [OK]` on `95edf0b` + `heylook v2.0.428`) and run a live call on **Clone** (`Base` ICL + Workshop `subtalker_temperature`), **Dumb AI**, and X-Ray to check the 8 audio probe margins (`sigh_yawn = 0.095`, `cough_sneeze = 0.08`, `music_background = 0.085`) and the new VLM `passthrough`/`resized` receipt.
 2. **Multimodal & Workshop hands-on calibrations** (see [`AGENTS.md`](../AGENTS.md) and
    [`FOUNDATION_PLAN.md`](FOUNDATION_PLAN.md)):
    - Collect labeled webcam photos and run `talking_head.orchestrator.probe_calibration` to
@@ -150,10 +169,10 @@ tuner/overlay audit (`heylook 2.0.422`), doc cleanup, and test-suite speedup/har
    - Calibrate Workshop semantic portrait/voice ingest on real uploads before enabling
      `[vision] workshop_semantic_ingest`.
    - Verify phone video display-rotation handling on a real iPhone video upload.
-   - Listen to dumb mode on an accented character and decide whether blanking style text is
-     worth losing the accent.
 3. **Optional later / deferred items:**
-   - Optional `app_presets.py` simplification using `heylook v2.0.419+` `POST /v1/presets/sync` + `external_key` (non-urgent; current CRUD sync works cleanly).
+   - Zero-prompt per-clause `embed_text()` → `prosody` / `prosody_end` on `CustomVoice` built-ins.
+   - Surface the saved blob `clip_meta` receipt in Workshop `"In use"` view and Guided Creator voice uploads; add timestamp-seeking for long 4K video portrait extraction and optional `.heic` support.
+   - Optional `app_presets.py` simplification using `heylook v2.0.419+` `POST /v1/presets/sync` + `external_key`.
    - Deferred perf candidates (`P5`, `P6`, `P8`, `P10`, `P11`): leave untouched unless live calls
      or traces show an actual bottleneck (see `FOUNDATION_PLAN.md`).
 

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-last updated: 2026-12-12
+last updated: 2026-12-13
 
 Open practical todos, then where things live. The engineering backlog (open structural/cleanup
 items, latency invariants, owner decisions) is in [`docs/FOUNDATION_PLAN.md`](docs/FOUNDATION_PLAN.md);
@@ -32,8 +32,8 @@ this file does not repeat it.
 - [x] **Calibrate memory dedup on real memory pairs** — calibrated on real saved memories (`8085216`); skip-only dedup is on by default at `memory_dedup_skip_threshold = 0.95` with `memory_dedup_supersede_enabled = False`.
 - [ ] **Calibrate Workshop semantic ingest on real uploads** before turning on
   `[vision] workshop_semantic_ingest`.
-- [ ] **Listen to the dumb voice** on a character whose style text carries an accent, and
-  decide whether losing the accent is worth the stronger dumb voice.
+- [x] **Preserve accents in Dumb AI mode** — `76a431c` stopped blanking `tts_instruct` and replaced heavy `energetic` prosody with voice-preserving decoupled sampling (`temperature = 1.0`, `top_k = 50`, `subtalker_temperature = 0.50` in `c0deda6`), `0.94x` pure `atempo` (floored at `0.92x`), and light `amused` (`0.15` clones / `0.25` built-ins).
+- [ ] **Ear-test `Clone` (`Base` ICL on `heylook v2.0.428`), Dumb AI, and X-Ray audio probe margins** on a live call; adjust `sigh_yawn` (`0.095`), `cough_sneeze` (`0.08`), `applause` (`0.08`), or `music_background` (`0.085`) in `src/talking_head/orchestrator/probes/default.json` if real-room margins show false fires.
 - [ ] **Verify phone video rotation on a real iPhone upload** (verified so far on synthetic
   display-rotation metadata).
 

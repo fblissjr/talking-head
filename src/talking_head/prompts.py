@@ -45,8 +45,7 @@ import re
 from collections.abc import Mapping
 from typing import Any, Iterable
 
-# Upper bound on remembered facts appended to the system prompt.
-MAX_MEMORY_FACTS = 12
+# All active remembered facts are kept in the system prompt unless empty.
 
 APP_PRESET_PREFIX = "Talking Head System: "
 APP_PRESET_EXTERNAL_KEY_PREFIX = "talking-head/system/"
@@ -491,7 +490,7 @@ def build_system_prompt(
     parts.append(build_voice_call_rules(expressive_voice=expressive_voice))
     if camera_on:
         parts.append(CAMERA_RULES)
-    facts = [str(f).strip() for f in memories if str(f).strip()][:MAX_MEMORY_FACTS]
+    facts = [str(f).strip() for f in memories if str(f).strip()]
     if facts:
         parts.append(MEMORY_HEADER + "\n" + "\n".join(f"- {f}" for f in facts))
     return "\n\n".join(p for p in parts if p)
@@ -746,11 +745,11 @@ with no reply-length, formatting, or AI disclaimers (the app injects call rules 
 - Respect the character's current `voice_source`:
   - If `voice_source` is `clone` or `design`, do NOT emit <voice> unless the user explicitly \
 asks to switch to a built-in speaker.
-  - If `voice_source` is `clone`, do NOT emit non-neutral <speech_pitch_semitones>, \
+  - If `voice_source` is `clone` or `design`, do NOT emit non-neutral <speech_pitch_semitones>, \
 <speech_speed>, <voice_fx_preset>, or heavy <tts_instruct> unless the user explicitly asks \
-to alter delivery (pitch shifts formants and heavy style text disguises a cloned voice).
+to alter delivery (pitch shifts formants and heavy style text disguises a locked voice).
   - If the user asks to reshape a `design` voice (accent, age, texture, timbre), emit an \
-updated vivid <tts_instruct> and <voice_design_description> describing how the voice should sound.
+updated vivid <voice_design_description> describing how the next VoiceDesign sample should sound.
   - If switching or choosing a built-in speaker, pick strictly from <available_speakers> in \
 <voice>...</voice>, matching gender and vibe.\
 """

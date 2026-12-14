@@ -466,12 +466,6 @@
                   clip is spoken, so use a stretch of lively, natural talking.
                 </p>
                 <p class="ws-hint ws-warn hidden" id="ws-clone-unavailable"></p>
-                <div class="ws-clone-guardrail hidden" id="ws-clone-guardrail" role="status">
-                  <span id="ws-clone-guardrail-text"></span>
-                  <button class="btn btn-ghost btn-sm hidden" id="ws-clone-reset-delivery-btn" type="button">
-                    Reset delivery to neutral
-                  </button>
-                </div>
                 <div class="ws-voice-onfile hidden" id="ws-clone-onfile">
                   <span id="ws-clone-onfile-text"></span>
                   <audio id="ws-clone-onfile-audio" controls playsinline preload="none" class="audition-audio"></audio>
@@ -510,6 +504,13 @@
                   <span id="ws-design-onfile-text"></span>
                   <audio id="ws-design-onfile-audio" controls playsinline preload="none" class="audition-audio"></audio>
                 </div>
+              </div>
+
+              <div class="ws-clone-guardrail hidden" id="ws-clone-guardrail" role="status">
+                <span id="ws-clone-guardrail-text"></span>
+                <button class="btn btn-ghost btn-sm hidden" id="ws-clone-reset-delivery-btn" type="button">
+                  Reset delivery to neutral
+                </button>
               </div>
 
               <div class="wire-block" id="ws-style-block">
@@ -566,11 +567,13 @@
                 </summary>
                 <div class="drawer-body">
                   <div class="ws-tuning-top">
-                    <label class="toggle" title="Lets compatible voices pick a per-reply vocal mood (laughing, excited, whispered, etc.)">
-                      <input type="checkbox" id="ws-dynamic-mood" />
-                      <span>Dynamic mood acting</span>
-                    </label>
-                    <small class="field-hint hidden" id="ws-dynamic-mood-hint"></small>
+                    <div class="ws-mood-col">
+                      <label class="toggle" title="Lets compatible voices pick a per-reply vocal mood (laughing, excited, whispered, etc.)">
+                        <input type="checkbox" id="ws-dynamic-mood" />
+                        <span>Dynamic mood acting</span>
+                      </label>
+                      <small class="field-hint hidden" id="ws-dynamic-mood-hint"></small>
+                    </div>
                     <label class="field ws-temp-field">
                       <span>LLM temperature <small class="field-hint">blank = server auto</small></span>
                       <input type="number" id="ws-llm-temperature" min="0" max="2" step="0.05" placeholder="auto" />

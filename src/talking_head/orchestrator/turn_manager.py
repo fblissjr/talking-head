@@ -13,6 +13,7 @@ Key properties:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 import uuid
@@ -26,6 +27,7 @@ from talking_head.clients.heylook import UNSET, LLMClient
 from talking_head.clients.renderer_client import RendererClient
 from talking_head.clients.stt import STTClient
 from talking_head.clients.tts import (
+    DECOUPLED_TTS_SAMPLING_KEYS,
     TTS_OVERRIDE_KEYS,
     HTTPTTSClient,
     TTSClient,
@@ -125,11 +127,6 @@ VOICE_ONLY_PERSONA_FIELDS: frozenset[str] = frozenset(
 
 logger = logging.getLogger(__name__)
 
-# Conversation window. It is trimmed in blocks rather than one message per turn: a window that
-# slides every turn changes the first message of every request, which throws away the LLM's
-# prompt-prefix cache for the rest of the call.
-HISTORY_MAX_MESSAGES = 24
-HISTORY_TRIM_TO = 12
 # A reply is cut at the first sentence end past `max_spoken_chars`. Past this multiple of it,
 # the reply is cut at the next clause even without a sentence end.
 SPOKEN_HARD_CAP_FACTOR = 1.5
@@ -1249,6 +1246,29 @@ class TurnManager:
             return
         if len(heard) >= len(self._turn_cues):
             return
+        if not heard:
+            # Caller cut in before hearing any clause: drop both reply and unanswered caller turn
+            # rather than rewriting assistant content to "" or a bare mood prefix.
+            self.history.pop()
+            if self.history and self.history[-1].get("role") == "user":
+                self._drop_unanswered(self.history[-1])
+            self._last_reply_entry = None
+            prev_reply = ""
+            for msg in reversed(self.history):
+                if msg.get("role") == "assistant":
+                    c = msg.get("content")
+                    if isinstance(c, list):
+                        raw = "".join(
+                            str(b.get("text") or "")
+                            for b in c
+                            if isinstance(b, dict) and b.get("type") == "text"
+                        ).strip()
+                    else:
+                        raw = str(c or "").strip()
+                    prev_reply = text_after_mood_tag(raw)[0].strip() if raw else ""
+                    break
+            self.last_assistant_reply = prev_reply
+            return
         text = self._last_reply_prefix + self._interrupted_text(heard, complete=False)
         if isinstance(entry["content"], list):
             for block in entry["content"]:
@@ -1257,6 +1277,66 @@ class TurnManager:
         else:
             entry["content"] = text
         self._last_reply_entry = None
+
+    def restore_history(self, turns: list[dict[str, Any]]) -> int:
+        """Rehydrate uncapped multi-turn LLM context and sequence counter from SQLite `turns`."""
+        self.history.clear()
+        self._last_reply_entry = None
+        max_seq = 0
+        restored = 0
+        last_reply = ""
+        use_mood = self.supports_dynamic_emotion()
+        for t in turns:
+            seq = int(t.get("seq_num") or 0)
+            if seq > max_seq:
+                max_seq = seq
+            status = str(t.get("status") or "").strip()
+            reply = str(t.get("assistant_text") or "").strip()
+            if status == "passed" or not reply:
+                continue
+            trig = str(t.get("trigger_kind") or "").strip()
+            user_txt = str(t.get("user_text") or "").strip()
+            if not user_txt and trig == "proactive_vision":
+                user_txt = "[Camera view changed]"
+            if not user_txt:
+                continue
+
+            hist_reply = reply
+            if use_mood and trig != "banter":
+                vc_raw = t.get("vocal_cues_json")
+                vc: dict[str, Any] = {}
+                if isinstance(vc_raw, str) and vc_raw.strip():
+                    try:
+                        parsed = json.loads(vc_raw)
+                        if isinstance(parsed, dict):
+                            vc = parsed
+                    except Exception:
+                        vc = {}
+                elif isinstance(vc_raw, dict):
+                    vc = vc_raw
+                mood_val = str(vc.get("mood") or "neutral").strip().lower() or "neutral"
+                if not hist_reply.startswith(f"[{mood_val}]"):
+                    hist_reply = f"[{mood_val}] {hist_reply}"
+
+            self.history.append({"role": "user", "content": user_txt})
+            thinking = str(t.get("thinking_text") or "").strip()
+            if thinking:
+                reply_entry: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": thinking},
+                        {"type": "text", "text": hist_reply},
+                    ],
+                }
+            else:
+                reply_entry = {"role": "assistant", "content": hist_reply}
+            self.history.append(reply_entry)
+            last_reply = reply
+            restored += 1
+
+        self._turn_seq = max_seq
+        self.last_assistant_reply = last_reply
+        return restored
 
     async def start_audio_turn(
         self,
@@ -1963,7 +2043,6 @@ class TurnManager:
                 elif video_frames_b64:
                     self._attach_video(user_entry, video_frames_b64, video_fps)
                 self.history.append(user_entry)
-                self._trim_history()
                 llm_messages = list(self.history)
 
             # ── Stage 2+3+4 overlapped: LLM -> SpeechChunker -> TTS -> 4090 ──
@@ -2046,6 +2125,11 @@ class TurnManager:
                             if _p_ok:
                                 tts_kwargs["prosody_bounds"] = (p_lo, p_hi)
                                 tts_kwargs["max_prosody_axes"] = p_cap
+                        if (
+                            self._tts_strip_decoupled_overrides_policy is not None
+                            and self._tts_strip_decoupled_overrides_policy()
+                        ):
+                            tts_kwargs["exclude_sampling_keys"] = DECOUPLED_TTS_SAMPLING_KEYS
                     tts_kwargs.update(delivery.sampling)
                     async for audio in self._tts.synthesize_stream(clause_text, **tts_kwargs):
                         last_sample_rate = audio.sample_rate
@@ -2257,17 +2341,17 @@ class TurnManager:
                 nonlocal turn_mood, turn_mood_announced, raw_text_chars
                 if self._abort_reason is not None:
                     return False
+                raw_text_chars += len(raw_delta)
                 clean_delta = mood_parser.flush() if flush_parser else mood_parser.push(raw_delta)
                 if mood_parser.resolved and not turn_mood_announced:
                     turn_mood_announced = True
                     turn_mood = mood_parser.mood if use_mood_steering else "neutral"
-                    mood_instruct = self.effective_tts_instruct(
+                    cue_delivery = self._tts_target(
                         mood=turn_mood if use_mood_steering else None
                     )
-                    mood_prosody = self.effective_tts_prosody(
-                        mood=turn_mood if use_mood_steering else None
-                    )
-                    use_prosody = self.supports_tts_prosody()
+                    mood_instruct = cue_delivery.instruct
+                    mood_prosody = cue_delivery.prosody
+                    use_prosody = self.supports_tts_prosody(cue_delivery.tts_model)
                     if use_mood_steering or mood_parser.tag_present or mood_prosody:
                         steered = bool(
                             (use_mood_steering and turn_mood != "neutral") or mood_prosody
@@ -2294,16 +2378,20 @@ class TurnManager:
                                 **cue_payload,
                             }
                         )
+                runaway_cap = max(self.max_spoken_chars * 4, 1600) if self.max_spoken_chars > 0 else 0
                 if not clean_delta:
+                    if runaway_cap > 0 and raw_text_chars >= runaway_cap:
+                        trailing = chunker.flush()
+                        if trailing:
+                            await accept_clauses([trailing])
+                        return True
                     return False
-                raw_text_chars += len(clean_delta)
                 assistant_chunks.append(clean_delta)
                 await self._emit(
                     {"type": "llm_text", "turn_id": turn_id, "delta": clean_delta}
                 )
                 if await accept_clauses(chunker.push(clean_delta)):
                     return True
-                runaway_cap = max(self.max_spoken_chars * 4, 1600) if self.max_spoken_chars > 0 else 0
                 if runaway_cap > 0 and raw_text_chars >= runaway_cap:
                     trailing = chunker.flush()
                     if trailing:
@@ -2552,7 +2640,6 @@ class TurnManager:
                 self.history.append(reply_entry)
                 self._last_reply_entry = reply_entry
                 self._last_reply_prefix = hist_prefix
-                self._trim_history()
             else:
                 self._drop_unanswered(user_entry)
 
@@ -2591,6 +2678,11 @@ class TurnManager:
             if self._last_reply_entry is not None:
                 # Cancelled after the reply was recorded: trim that entry instead of adding one.
                 self._rewrite_interrupted_tail(heard)
+                if not heard:
+                    full_reply = ""
+                    full_thinking = ""
+                elif len(heard) < len(self._turn_cues):
+                    full_reply = self._interrupted_text(heard, complete=False)
             elif heard:
                 # The caller interrupted mid-reply: remember only what they actually heard.
                 full_reply = self._interrupted_text(heard, complete=False)
@@ -2603,6 +2695,8 @@ class TurnManager:
                     {"role": "assistant", "content": f"{_history_prefix()}{full_reply}"}
                 )
             else:
+                full_reply = ""
+                full_thinking = ""
                 self._drop_unanswered(user_entry)
                 if trigger_kind == "voice" and self._abort_reason in _CARRY_ABORT_REASONS:
                     # Nothing was said yet and the caller is still talking: keep their words
@@ -2739,22 +2833,6 @@ class TurnManager:
         self._prune_history_media(self._prior_media_budget())
         entry["video_frames_b64"] = list(video_frames_b64)
         entry["video_fps"] = float(video_fps)
-
-    def _trim_history(self) -> None:
-        if len(self.history) <= HISTORY_MAX_MESSAGES:
-            return
-        keep_from = len(self.history) - HISTORY_TRIM_TO
-        while keep_from < len(self.history) and self.history[keep_from]["role"] != "user":
-            keep_from += 1
-        dropped = self.history[:keep_from]
-        self.history = self.history[keep_from:]
-        if (
-            any(self._msg_has_media(m) for m in dropped)
-            and not any(self._msg_has_media(m) for m in self.history)
-            and hasattr(self.vision_observer, "reset")
-        ):
-            # All camera media just left the window: send a fresh frame next turn.
-            self.vision_observer.reset()
 
     def _drop_unanswered(self, user_entry: dict[str, Any] | None) -> None:
         """Remove this turn's caller message when no reply followed it."""

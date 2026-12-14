@@ -11,10 +11,18 @@ function triggerWsAuthReload() {
   }
 }
 
-export function createWsClient({ onOpen, onClose, onMessage, getProfileId, getCharacterId }) {
+export function createWsClient({
+  onOpen,
+  onClose,
+  onMessage,
+  getProfileId,
+  getCharacterId,
+  getResumeSessionId,
+}) {
   let ws = null;
   let reconnectTimer = null;
   let manualClose = false;
+  let skipResumeOnNextConnect = false;
 
   async function handleClose() {
     onClose?.();
@@ -41,10 +49,16 @@ export function createWsClient({ onOpen, onClose, onMessage, getProfileId, getCh
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const pid = typeof getProfileId === "function" ? getProfileId() : "";
     const cid = typeof getCharacterId === "function" ? getCharacterId() : "";
+    const rid =
+      !skipResumeOnNextConnect && typeof getResumeSessionId === "function"
+        ? getResumeSessionId()
+        : "";
+    skipResumeOnNextConnect = false;
     const params = new URLSearchParams();
     if (pid) params.set("profile_id", pid);
     // The server starts the session as this character instead of its configured default.
     if (cid) params.set("character_id", cid);
+    if (rid) params.set("resume_session_id", rid);
     const qs = params.toString() ? `?${params}` : "";
     ws = new WebSocket(`${proto}://${location.host}/ws/session${qs}`);
 
@@ -60,7 +74,8 @@ export function createWsClient({ onOpen, onClose, onMessage, getProfileId, getCh
     };
   }
 
-  function reconnect() {
+  function reconnect({ clearResume = false } = {}) {
+    skipResumeOnNextConnect = !!clearResume;
     clearTimeout(reconnectTimer);
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       manualClose = true;

@@ -23,15 +23,21 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
     );
   }
 
+  function closePeer(peer) {
+    if (!peer) return;
+    try {
+      peer.onicegatheringstatechange = null;
+      peer.onconnectionstatechange = null;
+      peer.oniceconnectionstatechange = null;
+      peer.ontrack = null;
+      peer.close();
+    } catch (_) {}
+  }
+
   async function stopWebRTC({ notifyServer = false } = {}) {
     webrtcActive = false;
     if (pc) {
-      try {
-        pc.onconnectionstatechange = null;
-        pc.oniceconnectionstatechange = null;
-        pc.ontrack = null;
-        pc.close();
-      } catch (_) {}
+      closePeer(pc);
       pc = null;
     }
     avatarVideoEl.onloadeddata = null;
@@ -76,7 +82,15 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
 
     try {
       const offer = await peer.createOffer();
+      if (pc !== peer) {
+        closePeer(peer);
+        return false;
+      }
       await peer.setLocalDescription(offer);
+      if (pc !== peer) {
+        closePeer(peer);
+        return false;
+      }
 
       await new Promise((resolve) => {
         if (peer.iceGatheringState === "complete") return resolve();
@@ -88,6 +102,10 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
           }
         };
       });
+      if (pc !== peer) {
+        closePeer(peer);
+        return false;
+      }
 
       const resp = await fetch("/api/webrtc/offer", {
         method: "POST",
@@ -99,7 +117,13 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
           type: peer.localDescription.type,
         }),
       });
+      if (pc !== peer) {
+        closePeer(peer);
+        return false;
+      }
       if (resp.type === "opaqueredirect" || resp.status === 401 || resp.status === 403) {
+        if (pc === peer) pc = null;
+        closePeer(peer);
         triggerAuthReload();
         return false;
       }
@@ -108,8 +132,15 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
         throw new Error(`HTTP ${resp.status}: ${msg.slice(0, 160)}`);
       }
       const answer = await resp.json();
-      if (pc !== peer) return false;
+      if (pc !== peer) {
+        closePeer(peer);
+        return false;
+      }
       await peer.setRemoteDescription(answer);
+      if (pc !== peer) {
+        closePeer(peer);
+        return false;
+      }
 
       const connected = await new Promise((resolve) => {
         if (isPeerConnected(peer)) return resolve(true);
@@ -132,7 +163,11 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
         peer.oniceconnectionstatechange = onState;
       });
 
-      if (!connected || pc !== peer) {
+      if (pc !== peer) {
+        closePeer(peer);
+        return false;
+      }
+      if (!connected) {
         throw new Error(`ICE did not connect (conn=${peer.connectionState}, ice=${peer.iceConnectionState})`);
       }
 
@@ -151,10 +186,17 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
       avatarVideoEl.onloadeddata = revealVideoIfReady;
       avatarVideoEl.onplaying = revealVideoIfReady;
       await avatarVideoEl.play().catch(async () => {
+        if (pc !== peer) return;
         avatarVideoEl.muted = true;
         await avatarVideoEl.play().catch(() => {});
-        logEvent("Tap anywhere or turn the mic on to unmute WebRTC speaker audio");
+        if (pc === peer) {
+          logEvent("Tap anywhere or turn the mic on to unmute WebRTC speaker audio");
+        }
       });
+      if (pc !== peer) {
+        closePeer(peer);
+        return false;
+      }
       revealVideoIfReady();
 
       setTimeout(() => {
@@ -177,6 +219,10 @@ export function createWebRTCController({ avatarVideoEl, audioCtrl, logEvent, onS
       logEvent("WebRTC media connected (browser <video> AEC enabled)");
       return true;
     } catch (err) {
+      if (pc !== peer) {
+        closePeer(peer);
+        return false;
+      }
       webrtcFailedOnce = true;
       logEvent(`WebRTC unavailable (${err.message}); using WS-PTS AudioWorklet`);
       await stopWebRTC({ notifyServer: true });

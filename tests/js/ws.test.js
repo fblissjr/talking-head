@@ -130,4 +130,28 @@ describe("web/js/ws.js", () => {
     await Promise.resolve();
     expect(globalThis.window.location.reloadCalls).toBe(1);
   });
+
+  test("includes resume_session_id on reconnect unless clearResume is set", () => {
+    let resumeId = "conv-42";
+    const client = createWsClient({
+      getProfileId: () => "family",
+      getCharacterId: () => "dirk",
+      getResumeSessionId: () => resumeId,
+    });
+
+    client.connect();
+    expect(sockets[0].url).toBe(
+      "wss://head.local:8765/ws/session?profile_id=family&character_id=dirk&resume_session_id=conv-42"
+    );
+
+    sockets[0].readyState = FakeWebSocket.OPEN;
+    client.reconnect({ clearResume: true });
+    expect(sockets[1].url).toBe("wss://head.local:8765/ws/session?profile_id=family&character_id=dirk");
+
+    // Next normal connect picks resume_session_id back up if set.
+    client.connect();
+    expect(sockets[2].url).toBe(
+      "wss://head.local:8765/ws/session?profile_id=family&character_id=dirk&resume_session_id=conv-42"
+    );
+  });
 });

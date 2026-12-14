@@ -1411,14 +1411,6 @@ export function createWorkshopController({
     renderCloneGuardrail();
   }
 
-  function cloneModelSupportsProsody() {
-    return resolveWorkshopVoiceCapabilities({
-      selectedSource: "clone",
-      voiceCatalog,
-      modelsCatalog,
-    }).supportsProsody;
-  }
-
   function renderCloneGuardrail() {
     if (!ui.cloneGuardrail) return;
     if (!selectedChar || (selectedSource !== "clone" && selectedSource !== "design")) {
@@ -2327,7 +2319,9 @@ export function createWorkshopController({
           pendingProsodyOrder = Object.keys(pendingTtsProsody);
           if (Object.keys(pendingTtsProsody).length) applied.push("prosody");
         }
-        if (mode === "draft" && selectedSource === "clone") {
+        const isLockedVoiceDraft =
+          mode === "draft" && (selectedSource === "clone" || selectedSource === "design");
+        if (isLockedVoiceDraft) {
           els.wsTtsInstruct.value = "";
         } else if (d.tts_instruct) {
           els.wsTtsInstruct.value = d.tts_instruct;
@@ -2354,7 +2348,7 @@ export function createWorkshopController({
             applied.push(`speaker (${speakerLabel(d.voice)})`);
           }
         }
-        const suppressNeutralDeliveryLog = mode === "draft" && selectedSource === "clone";
+        const suppressNeutralDeliveryLog = isLockedVoiceDraft;
         if (typeof d.speech_speed === "number" && Number.isFinite(d.speech_speed)) {
           els.wsSpeed.value = d.speech_speed;
           if (!suppressNeutralDeliveryLog || Math.abs(d.speech_speed - 1.0) >= 0.01) {

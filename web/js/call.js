@@ -476,6 +476,60 @@ export function createCallController({
     if (wasMuted && micActive) setMicMuted(true);
   }
 
+  async function attachWsMicNodes() {
+    if (!micStream || micNode) return;
+    const audioCtx = audioCtrl.ensureAudioContext();
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    const src = audioCtx.createMediaStreamSource(micStream);
+    const zeroGain = audioCtx.createGain();
+    zeroGain.gain.value = 0.0;
+    zeroGain.connect(audioCtx.destination);
+    micSink = zeroGain;
+
+    const handlePcmBuffer = (buf) => {
+      if (!micActive) return;
+      if (!calibrating) {
+        if (!pttRecording && audioEnv === "ptt") return;
+        // Fix WS headphone barge-in: only half-duplex gate when NOT wearing headphones
+        if (!pttRecording && audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
+          return;
+        }
+      }
+      sendJson({ type: "audio_pcm", pcm16_b64: int16BufferToBase64(buf) });
+    };
+
+    if (audioCtx.audioWorklet) {
+      if (!micWorkletLoaded) {
+        await audioCtx.audioWorklet.addModule("/static/pcm-worklet.js");
+        micWorkletLoaded = true;
+      }
+      const worklet = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
+      worklet.port.onmessage = (ev) => handlePcmBuffer(ev.data);
+      src.connect(worklet);
+      worklet.connect(zeroGain);
+      micNode = worklet;
+      logEvent(`Mic started via AudioWorklet (env=${audioEnv})`);
+    } else {
+      const proc = audioCtx.createScriptProcessor(4096, 1, 1);
+      proc.onaudioprocess = (e) => {
+        if (!micActive) return;
+        if (!calibrating) {
+          if (!pttRecording && audioEnv === "ptt") return;
+          if (!pttRecording && audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
+            return;
+          }
+        }
+        const input = e.inputBuffer.getChannelData(0);
+        const pcm16_b64 = downsampleTo16kPcm16(input, audioCtx.sampleRate);
+        sendJson({ type: "audio_pcm", pcm16_b64 });
+      };
+      src.connect(proc);
+      proc.connect(zeroGain);
+      micNode = proc;
+      logEvent(`Mic started via ScriptProcessor (env=${audioEnv})`);
+    }
+  }
+
   async function startMic() {
     if (micActive) return;
     try {
@@ -514,56 +568,7 @@ export function createCallController({
         }
       }
 
-      const audioCtx = audioCtrl.ensureAudioContext();
-      if (audioCtx.state === "suspended") await audioCtx.resume();
-      const src = audioCtx.createMediaStreamSource(micStream);
-      const zeroGain = audioCtx.createGain();
-      zeroGain.gain.value = 0.0;
-      zeroGain.connect(audioCtx.destination);
-      micSink = zeroGain;
-
-      const handlePcmBuffer = (buf) => {
-        if (!micActive) return;
-        if (!calibrating) {
-          if (!pttRecording && audioEnv === "ptt") return;
-          // Fix WS headphone barge-in: only half-duplex gate when NOT wearing headphones
-          if (!pttRecording && audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
-            return;
-          }
-        }
-        sendJson({ type: "audio_pcm", pcm16_b64: int16BufferToBase64(buf) });
-      };
-
-      if (audioCtx.audioWorklet) {
-        if (!micWorkletLoaded) {
-          await audioCtx.audioWorklet.addModule("/static/pcm-worklet.js");
-          micWorkletLoaded = true;
-        }
-        const worklet = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
-        worklet.port.onmessage = (ev) => handlePcmBuffer(ev.data);
-        src.connect(worklet);
-        worklet.connect(zeroGain);
-        micNode = worklet;
-        logEvent(`Mic started via AudioWorklet (env=${audioEnv})`);
-      } else {
-        const proc = audioCtx.createScriptProcessor(4096, 1, 1);
-        proc.onaudioprocess = (e) => {
-          if (!micActive) return;
-          if (!calibrating) {
-            if (!pttRecording && audioEnv === "ptt") return;
-            if (!pttRecording && audioEnv !== "headphones" && !audioCtrl.isMuted() && audioCtrl.isAvatarPlayingWsAudio()) {
-              return;
-            }
-          }
-          const input = e.inputBuffer.getChannelData(0);
-          const pcm16_b64 = downsampleTo16kPcm16(input, audioCtx.sampleRate);
-          sendJson({ type: "audio_pcm", pcm16_b64 });
-        };
-        src.connect(proc);
-        proc.connect(zeroGain);
-        micNode = proc;
-        logEvent(`Mic started via ScriptProcessor (env=${audioEnv})`);
-      }
+      await attachWsMicNodes();
       micActive = true;
       micMuted = false;
       setMicUi();
@@ -921,7 +926,7 @@ export function createCallController({
         updateHint(
           next
             ? "Saving this conversation. Turn off anytime or delete it from Workshop."
-            : "Not saving new turns (memories still extract automatically).",
+            : "Not saving this conversation (memories still extract automatically).",
           { holdMs: 5000 }
         );
       });
@@ -1216,6 +1221,18 @@ export function createCallController({
     applyAudioEnvUi,
     applyDumbModeUi,
     hasMicNode: () => !!micNode,
+    getActiveMicMedia: () => {
+      if (!micActive || !micStream) return { micTrack: null, micMediaStream: null };
+      const track = micStream.getAudioTracks().find((t) => t.readyState === "live") || null;
+      return track
+        ? { micTrack: track, micMediaStream: micStream }
+        : { micTrack: null, micMediaStream: null };
+    },
+    ensureMicTransportFallback: async () => {
+      if (!micActive || micNode || !micStream) return false;
+      await attachWsMicNodes();
+      return !!micNode;
+    },
     onMicLevel,
     refreshCallHint: () => updateHint(),
     renderPersonaWelcome,

@@ -141,12 +141,13 @@ def test_conversation_ephemeral_flush_rotate_and_dream(tmp_path: Path) -> None:
 
         async def _exercise() -> None:
             await conv.record_turn(_make_turn_record("t1", 1, user_text="My dog is Pixel."))
-            assert conv.db_session_created is False
+            assert conv.db_session_created is True
             assert conv.completed_turns == 1
             assert len(conv.peek_ephemeral_turns("dirk")) == 1
             assert conv.peek_ephemeral_turns("teacher") == []
+            assert repo.list_sessions(profile_id="family") == []
 
-            # End ephemeral conversation -> dreams from RAM turns without creating a DB row.
+            # End ephemeral conversation -> closes row (still ephemeral) and dreams from SQLite.
             conv.end()
             if dream_tasks:
                 await asyncio.gather(*list(dream_tasks))
@@ -155,20 +156,23 @@ def test_conversation_ephemeral_flush_rotate_and_dream(tmp_path: Path) -> None:
             assert dream_calls[0]["character_id"] == "dirk"
             assert dream_calls[0]["turns_override"][0]["user_text"] == "My dog is Pixel."
 
-            # Rotate to a new conversation, buffer one turn, then opt in to saving mid-call.
+            # Rotate to a new conversation, record one ephemeral turn, then promote mid-call.
             conv.begin(new_db_session_id="sess-saved-2")
             assert new_row_count == 1
             assert conv.db_session_id == "sess-saved-2"
             await conv.record_turn(_make_turn_record("t2", 1, user_text="Remember coffee."))
-            assert conv.db_session_created is False
-            conv.set_save_conversations(True)
             assert conv.db_session_created is True
-            assert conv.ephemeral_records == []
+            assert repo.list_sessions(profile_id="family") == []
+            conv.set_save_conversations(True)
             sessions = repo.list_sessions(profile_id="family")
             assert len(sessions) == 1 and sessions[0]["id"] == "sess-saved-2"
             turns = repo.list_recent_turns(session_id="sess-saved-2")
             assert len(turns) == 1 and turns[0]["user_text"] == "Remember coffee."
-            assert turns[0].get("vision_blob_sha256") is None
+
+            # Purging removes only remaining ephemeral sessions while keeping saved sessions.
+            purged = repo.purge_ephemeral_sessions()
+            assert purged["purged_sessions"] == 1
+            assert len(repo.list_sessions(profile_id="family")) == 1
 
         asyncio.run(_exercise())
     finally:

@@ -2174,6 +2174,24 @@ class Repository:
                 ),
             )
 
+    def reopen_session(self, session_id: str) -> bool:
+        """Clear `ended_at` when a live call reconnects and resumes an already-closed session."""
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                "UPDATE sessions SET ended_at = NULL WHERE id = ? AND ended_at IS NOT NULL RETURNING id",
+                (session_id,),
+            ).fetchone()
+        return row is not None
+
+    def close_orphaned_sessions(self) -> int:
+        """Stamp `ended_at` on any saved sessions left open across a crash/SIGKILL."""
+        with self._db.write_tx() as conn:
+            cur = conn.execute(
+                "UPDATE sessions SET ended_at = ? WHERE ended_at IS NULL",
+                (utc_now_iso(),),
+            )
+        return int(cur.rowcount or 0)
+
     def end_session(self, session_id: str) -> None:
         with self._db.write_tx() as conn:
             conn.execute(
@@ -2218,17 +2236,98 @@ class Repository:
             )
         return row is not None
 
+    def demote_session_to_ephemeral(self, session_id: str) -> bool:
+        """Convert a saved session + its turns back to ephemeral (and compact FTS5 tombstones)."""
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                "UPDATE sessions SET ephemeral = 1 WHERE id = ? AND ephemeral = 0 RETURNING id",
+                (session_id,),
+            ).fetchone()
+            conn.execute(
+                "UPDATE turns SET ephemeral = 1 WHERE session_id = ? AND ephemeral = 0",
+                (session_id,),
+            )
+            conn.execute(
+                "UPDATE turn_metrics SET session_ephemeral = 1 WHERE session_id = ? AND session_ephemeral = 0",
+                (session_id,),
+            )
+            if row is not None:
+                conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('optimize');")
+        return row is not None
+
+    def list_session_turns(
+        self, session_id: str, *, completed_only: bool = False
+    ) -> list[dict[str, Any]]:
+        """Ordered turns for one session (both saved and ephemeral)."""
+        clauses = ["session_id = ?"]
+        if completed_only:
+            clauses.extend(
+                [
+                    "status = 'completed'",
+                    "trigger_kind IN ('voice', 'text', 'ptt')",
+                    "trim(user_text) != ''",
+                ]
+            )
+        sql = f"""
+            SELECT id, session_id, seq_num, ephemeral, character_version_id, trigger_kind,
+                   user_text, assistant_text, thinking_text, status, abort_reason,
+                   vocal_cues_json, created_at
+            FROM turns
+            WHERE {' AND '.join(clauses)}
+            ORDER BY seq_num ASC, rowid ASC
+        """
+        with self._db.read_conn() as conn:
+            rows = conn.execute(sql, (session_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_ephemeral_session(self, session_id: str) -> list[str]:
+        """Delete one unresumable `ephemeral = 1` session + its turns; returns deleted turn IDs."""
+        clean_id = str(session_id or "").strip()
+        if not clean_id:
+            return []
+        with self._db.write_tx() as conn:
+            turn_rows = conn.execute(
+                "SELECT id FROM turns WHERE session_id = ? AND ephemeral = 1",
+                (clean_id,),
+            ).fetchall()
+            turn_ids = [str(r["id"]) for r in turn_rows]
+            conn.execute(
+                "DELETE FROM sessions WHERE id = ? AND ephemeral = 1",
+                (clean_id,),
+            )
+        return turn_ids
+
     def purge_ephemeral_sessions(
-        self, *, exclude_session_ids: set[str] | None = None
+        self,
+        *,
+        exclude_session_ids: set[str] | None = None,
+        older_than_iso: str | None = None,
+        only_session_ids: set[str] | None = None,
     ) -> dict[str, int]:
-        """Delete all `ephemeral = 1` sessions/turns while keeping anonymous `turn_metrics`, then TRUNCATE WAL."""
+        """Delete matching `ephemeral = 1` sessions/turns while keeping anonymous `turn_metrics`, then TRUNCATE WAL."""
         clauses = ["ephemeral = 1"]
         params: list[Any] = []
+        if only_session_ids is not None:
+            clean_only = sorted(s for s in only_session_ids if s)
+            if not clean_only:
+                return {
+                    "purged_sessions": 0,
+                    "purged_turns": 0,
+                    "wal_busy": 0,
+                    "wal_log_frames": 0,
+                    "wal_checkpointed": 0,
+                }
+            marks = ", ".join("?" for _ in clean_only)
+            clauses.append(f"id IN ({marks})")
+            params.extend(clean_only)
         clean_excl = sorted(s for s in (exclude_session_ids or set()) if s)
         if clean_excl:
             marks = ", ".join("?" for _ in clean_excl)
             clauses.append(f"id NOT IN ({marks})")
             params.extend(clean_excl)
+        if older_than_iso is not None:
+            clauses.append("ended_at IS NOT NULL AND ended_at < ?")
+            params.append(older_than_iso)
         where = " AND ".join(clauses)
 
         deleted_sessions = 0
@@ -2335,8 +2434,9 @@ class Repository:
         session_ids: list[str] | None = None,
         profile_id: str | None = None,
         character_id: str | None = None,
+        include_ephemeral: bool = False,
     ) -> dict[str, Any]:
-        """Permanently delete matching conversations (cascades turns, rebuilds turns_fts, preserves anonymous turn_metrics)."""
+        """Permanently delete matching conversations (cascades turns, optimizes turns_fts without touching ephemeral rows, preserves anonymous turn_metrics)."""
         if session_ids is None and profile_id is None and character_id is None:
             raise ValueError("delete_sessions requires session_ids, profile_id, or character_id")
 
@@ -2354,6 +2454,8 @@ class Repository:
             placeholders = ", ".join("?" for _ in clean_ids)
             clauses.append(f"id IN ({placeholders})")
             params.extend(clean_ids)
+        elif not include_ephemeral:
+            clauses.append("ephemeral = 0")
         if profile_id is not None:
             clauses.append("profile_id = ?")
             params.append(profile_id)
@@ -2385,7 +2487,8 @@ class Repository:
                 ).fetchone()[0]
             )
             conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", target_ids)
-            conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('rebuild');")
+            # Use 'optimize' (never 'rebuild') so external content='turns' does not index ephemeral=1 rows.
+            conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('optimize');")
 
         return {
             "deleted_sessions": len(target_ids),
@@ -4066,7 +4169,7 @@ class Repository:
         profile_id: str,
         *,
         after_turn_id: str | None = None,
-        limit: int = 30,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
         char = self.get_character(character_id)
         if char is None:
@@ -4089,16 +4192,18 @@ class Repository:
                 if row_ref is not None:
                     clauses.append("t.rowid > ?")
                     params.append(int(row_ref["rowid"]))
+            limit_sql = "\n                LIMIT ?" if limit is not None else ""
+            if limit is not None:
+                params.append(int(limit))
             sql = f"""
                 SELECT t.id, t.session_id, t.seq_num, t.user_text, t.assistant_text, t.created_at
                 FROM turns t
                 JOIN sessions s ON s.id = t.session_id
                 LEFT JOIN character_versions cv ON cv.id = t.character_version_id
                 WHERE {' AND '.join(clauses)}
-                ORDER BY t.rowid ASC
-                LIMIT ?
+                ORDER BY t.rowid ASC{limit_sql}
             """
-            rows = conn.execute(sql, (*params, int(limit))).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
     def create_dream_job(

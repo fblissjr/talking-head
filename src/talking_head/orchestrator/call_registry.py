@@ -6,8 +6,9 @@ preloads, tuning, WebRTC signalling, and tests interact with live calls through 
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from talking_head.background import ThrottledWarning
@@ -23,6 +24,8 @@ class CallRegistry:
     def __init__(self) -> None:
         self._sessions: dict[str, Any] = {}
         self.broadcast_failed = ThrottledWarning(logger, "Broadcast to a live session failed")
+        self.dreamed_ephemeral_turn_ids: set[str] = set()
+        self._closing_db_sessions: dict[str, asyncio.Event] = {}
 
     def register(self, session_id: str, session: Any) -> None:
         self._sessions[session_id] = session
@@ -44,6 +47,85 @@ class CallRegistry:
 
     def __contains__(self, session_id: object) -> bool:
         return session_id in self._sessions
+
+    def mark_db_session_closing(self, db_session_id: str) -> None:
+        """Block reconnect resume on `db_session_id` until `_cleanup()` finishes `conversation.end()`."""
+        clean = str(db_session_id or "").strip()
+        if clean and clean not in self._closing_db_sessions:
+            self._closing_db_sessions[clean] = asyncio.Event()
+
+    def unmark_db_session_closing(self, db_session_id: str) -> None:
+        clean = str(db_session_id or "").strip()
+        ev = self._closing_db_sessions.pop(clean, None)
+        if ev is not None:
+            ev.set()
+
+    async def wait_db_session_closed(self, db_session_id: str, *, timeout: float = 2.0) -> bool:
+        """Wait briefly for an in-flight disconnect cleanup on `db_session_id` before resuming."""
+        clean = str(db_session_id or "").strip()
+        ev = self._closing_db_sessions.get(clean)
+        if ev is None:
+            return True
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=timeout)
+            return True
+        except TimeoutError:
+            return clean not in self._closing_db_sessions
+
+    async def wait_all_closed(self, *, timeout: float = 1.5) -> None:
+        """Await any in-flight CallSession cleanups before DB shutdown purge/close."""
+        events = list(self._closing_db_sessions.values())
+        if not events:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(ev.wait() for ev in events), return_exceptions=True),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            pass
+
+    def active_and_closing_db_session_ids(self) -> set[str]:
+        """All DB session IDs currently owned by active calls or finishing disconnect cleanup."""
+        ids = set(self._closing_db_sessions.keys())
+        for sess in self._sessions.values():
+            conv = getattr(sess, "conversation", None)
+            if conv is not None and conv.db_session_created and conv.db_session_id:
+                ids.add(str(conv.db_session_id))
+            elif getattr(sess, "db_session_id", None):
+                ids.add(str(sess.db_session_id))
+        return ids
+
+    def prune_dreamed_ephemeral_ids(
+        self, turn_ids: Iterable[str] = (), *, max_size: int = 4096
+    ) -> None:
+        """Discard deleted turn IDs and cap long-lived process set size."""
+        for tid in turn_ids:
+            self.dreamed_ephemeral_turn_ids.discard(str(tid))
+        while len(self.dreamed_ephemeral_turn_ids) > max_size:
+            self.dreamed_ephemeral_turn_ids.pop()
+
+    def has_active_db_session(self, db_session_id: str) -> bool:
+        """True when any connected or closing call currently owns `db_session_id`."""
+        clean = str(db_session_id or "").strip()
+        if not clean:
+            return False
+        if clean in self._closing_db_sessions:
+            return True
+        return any(
+            str(getattr(sess, "db_session_id", "") or "") == clean
+            for sess in self._sessions.values()
+        )
+
+    async def close_all(self, *, code: int = 1012, reason: str = "server_shutdown") -> None:
+        """Close every active call WebSocket concurrently before lifespan teardown."""
+        coros = []
+        for sess in list(self._sessions.values()):
+            close_fn = getattr(sess, "close_ws", None)
+            if callable(close_fn):
+                coros.append(close_fn(code=code, reason=reason))
+        if coros:
+            await asyncio.gather(*coros, return_exceptions=True)
 
     def any_busy(self) -> bool:
         """True if any live call currently has a turn in progress."""
@@ -170,7 +252,7 @@ class CallRegistry:
             if character_id is not None and str(getattr(sess, "character_id", "") or "") != character_id:
                 continue
             conv = getattr(sess, "conversation", None)
-            if conv is not None and conv.db_session_created and conv.db_session_id:
+            if conv is not None and conv.save_conversations and conv.db_session_created and conv.db_session_id:
                 ids.add(str(conv.db_session_id))
         return ids
 

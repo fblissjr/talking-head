@@ -95,10 +95,12 @@ def test_conversations_are_ephemeral_by_default_and_opt_in_flushes_current_chat(
     data_dir = tmp_path / "data"
     cfg = AppConfig().with_mock_mode()
     assert cfg.storage.save_conversations is False
-    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=data_dir)
+    db_path = data_dir / "talking_head.db"
 
-    with TestClient(app) as client:
-        # 1. Default call: multi-turn RAM context works normally, while SQLite stays empty.
+    app1 = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=data_dir)
+    with TestClient(app1) as client:
+        # 1. Default call: multi-turn history stays in SQLite as ephemeral=1 while live
+        #    (hidden from /api/sessions, turns_fts, and telemetry text) and purged on shutdown.
         with client.websocket_connect("/ws/session") as ws:
             ready = _recv_until(ws, "session_ready")
             assert ready["save_conversations"] is False
@@ -107,25 +109,32 @@ def test_conversations_are_ephemeral_by_default_and_opt_in_flushes_current_chat(
             ws.send_json({"type": "text_turn", "text": "What did I just ask you to do?"})
             _recv_until(ws, "turn_complete")
 
-            # Verify TurnManager kept both turns in RAM for multi-turn LLM context.
-            sess = app.state.calls.get(ready["session_id"])
+            sess = app1.state.calls.get(ready["session_id"])
             assert sess is not None
             active_mgr = sess.manager
             assert len(active_mgr.history) == 4
             assert "off the record" in str(active_mgr.history[0]["content"])
             assert "What did I just ask" in str(active_mgr.history[2]["content"])
 
-        db_path = data_dir / "talking_head.db"
-        assert _db_scalar(db_path, "SELECT COUNT(*) FROM sessions") == 0
-        assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns") == 0
-        assert client.get("/api/sessions").json()["sessions"] == []
+            assert client.get("/api/sessions").json()["sessions"] == []
+            assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns_fts WHERE turns_fts MATCH 'record'") == 0
+            assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns_fts_docsize") == 0
+            telem = client.get("/api/telemetry/turns").json()["turns"]
+            assert telem and all(t["user_text"] == "" and t["assistant_text"] == "" for t in telem)
 
-        # 2. Opting in mid-call retroactively saves the turns from that conversation.
+    # Shutdown purges ephemeral transcripts while preserving anonymous decoupled turn_metrics.
+    assert _db_scalar(db_path, "SELECT COUNT(*) FROM sessions") == 0
+    assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns") == 0
+    assert _db_scalar(db_path, "SELECT COUNT(*) FROM turn_metrics WHERE session_ephemeral = 1") == 2
+
+    # 2. Opting in mid-call atomically promotes the ephemeral session + turns to saved (ephemeral=0).
+    app2 = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=data_dir)
+    with TestClient(app2) as client:
         with client.websocket_connect("/ws/session") as ws:
             _recv_until(ws, "session_ready")
             ws.send_json({"type": "text_turn", "text": "First unsaved line."})
             _recv_until(ws, "turn_complete")
-            assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns") == 0
+            assert _db_scalar(db_path, "SELECT COUNT(*) FROM sessions WHERE ephemeral = 0") == 0
 
             ws.send_json({"type": "set_config", "save_conversations": True})
             upd = _recv_until(ws, "config_updated")
@@ -134,12 +143,13 @@ def test_conversations_are_ephemeral_by_default_and_opt_in_flushes_current_chat(
             ws.send_json({"type": "text_turn", "text": "Second saved line."})
             _recv_until(ws, "turn_complete")
 
-        assert _db_scalar(db_path, "SELECT COUNT(*) FROM sessions") == 1
-        assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns") == 2
         saved = client.get("/api/sessions").json()["sessions"]
         assert len(saved) == 1
         assert saved[0]["turn_count"] == 2
         assert "First unsaved line" in saved[0]["preview_text"]
+
+    assert _db_scalar(db_path, "SELECT COUNT(*) FROM sessions") == 1
+    assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns") == 2
 
 
 @pytest.mark.asyncio
@@ -315,12 +325,17 @@ def test_live_call_learn_from_chat_dreams_from_ram_without_saving_transcript(
 
     dreamer._llm = _MemLLM()  # type: ignore[assignment]
 
+    db_path = data_dir / "talking_head.db"
     with TestClient(app) as client:
         with client.websocket_connect("/ws/session") as ws:
             ready = _recv_until(ws, "session_ready")
             assert ready["save_conversations"] is False
             ws.send_json({"type": "text_turn", "text": "My golden retriever is named Sunny!"})
             _recv_until(ws, "turn_complete")
+
+            assert client.get("/api/sessions").json()["sessions"] == []
+            assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns_fts WHERE turns_fts MATCH 'Sunny'") == 0
+            assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns_fts_docsize") == 0
 
             # Click "Learn from chat" while the unsaved call is still open.
             res = client.post("/api/characters/dirk/dream", json={"profile_id": "family"})
@@ -329,15 +344,15 @@ def test_live_call_learn_from_chat_dreams_from_ram_without_saving_transcript(
             assert len(body["added"]) == 1
             assert body["added"][0]["fact_text"] == "Has a golden retriever named Sunny."
 
-            # Clicking a second time with no new turns doesn't re-scan the same RAM turn.
+            # Clicking a second time with no new turns doesn't re-scan the same turn.
             res2 = client.post("/api/characters/dirk/dream", json={"profile_id": "family"})
             assert res2.status_code == 200
             assert res2.json().get("skipped") is True
             assert res2.json().get("reason") == "no_new_turns"
 
-        # Transcript was NEVER saved to SQLite, while the memory IS saved.
-        db_path = data_dir / "talking_head.db"
-        assert _db_scalar(db_path, "SELECT COUNT(*) FROM sessions") == 0
-        assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns") == 0
         mems = client.get("/api/characters/dirk/memories?profile_id=family").json()["memories"]
         assert any("Sunny" in m["fact_text"] for m in mems)
+
+    # On shutdown, the ephemeral transcript is purged while the extracted memory remains.
+    assert _db_scalar(db_path, "SELECT COUNT(*) FROM sessions") == 0
+    assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns") == 0

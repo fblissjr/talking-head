@@ -138,6 +138,7 @@ def main() -> None:
         port=rcfg.port,
         log_level=uvicorn_log_level(lvl),
         proxy_headers=False,
+        timeout_graceful_shutdown=5,
     )
 
 

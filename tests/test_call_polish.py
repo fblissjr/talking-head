@@ -16,11 +16,7 @@ from talking_head.clients.stt import MockSTTClient
 from talking_head.clients.tts import MockTTSClient
 from talking_head.config import VADConfig
 from talking_head.ingest import parse_cocreator_tags
-from talking_head.orchestrator.turn_manager import (
-    HISTORY_MAX_MESSAGES,
-    HISTORY_TRIM_TO,
-    TurnManager,
-)
+from talking_head.orchestrator.turn_manager import TurnManager
 from talking_head.orchestrator.vad import TurnEndpointDetector
 from talking_head.prompts import (
     CAMERA_RULES,
@@ -628,21 +624,16 @@ def test_payload_renders_a_message_level_image_in_place() -> None:
     assert text_only["messages"][0] == {"role": "user", "content": "look"}
 
 
-async def test_history_is_trimmed_in_blocks_not_every_turn() -> None:
+async def test_history_retains_all_text_turns_without_eviction() -> None:
     llm = ScriptedLLM("Okay.")
     mgr, _ = await _make_manager(llm)
-    first_messages: list[str] = []
-    for i in range(HISTORY_MAX_MESSAGES):
+    for i in range(18):
         await mgr.start_text_turn(f"message {i}")
         await mgr.wait_active_turn()
-        first_messages.append(mgr.history[0]["content"])
-        assert len(mgr.history) <= HISTORY_MAX_MESSAGES
-        assert mgr.history[0]["role"] == "user"
-    # The first message of the window changes rarely: every change invalidates the LLM's
-    # prompt-prefix cache, so a window that slid on every turn would never hit it.
-    changes = sum(1 for a, b in zip(first_messages, first_messages[1:]) if a != b)
-    assert 1 <= changes <= (2 * HISTORY_MAX_MESSAGES) // (HISTORY_MAX_MESSAGES - HISTORY_TRIM_TO) + 1
-    assert changes < len(first_messages) // 2
+    assert len(mgr.history) == 36
+    assert mgr.history[0]["role"] == "user"
+    assert mgr.history[0]["content"] == "message 0"
+    assert mgr.history[-2]["content"] == "message 17"
 
 
 # ── Barge-in detection ───────────────────────────────────────────────────────

@@ -170,10 +170,12 @@ class SpeechChunker:
 
         # 3. Hard ceiling so a punctuation-free rant never stalls TTS indefinitely.
         if len(buf) >= self._max_chars:
+            min_clause = max(8, min(self._min_chars, self._max_chars // 2))
             cm = None
             for match in _CLAUSE_END.finditer(buf):
                 if match.end() <= self._max_chars:
-                    cm = match
+                    if match.end() >= min_clause:
+                        cm = match
                 else:
                     break
             if cm is not None and cm.end() > 0:

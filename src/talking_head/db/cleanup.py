@@ -234,12 +234,14 @@ async def delete_remote_voices(llm: Any, remote_voices: list[tuple[str, str]]) -
     if delete_fn is None:
         return 0
     removed = 0
-    seen_names: set[str] = set()
+    seen_pairs: set[tuple[str, str]] = set()
     for tts_model, voice_name in remote_voices:
-        key = str(voice_name or "").strip().lower()
-        if not key or key in seen_names:
+        model_key = str(tts_model or "").strip()
+        voice_key = str(voice_name or "").strip().lower()
+        pair = (model_key, voice_key)
+        if not voice_key or pair in seen_pairs:
             continue
-        seen_names.add(key)
+        seen_pairs.add(pair)
         try:
             await delete_fn(tts_model, voice_name)
             removed += 1

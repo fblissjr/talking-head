@@ -59,6 +59,17 @@ TTS_SAMPLING_CONFIG_KEYS: tuple[str, ...] = (
     "seed",
 )
 
+# Fields rejected by `heylook < 2.0.425` (`extra="forbid"` on POST /v1/audio/speech).
+DECOUPLED_TTS_SAMPLING_KEYS: frozenset[str] = frozenset(
+    {
+        "top_k",
+        "subtalker_temperature",
+        "subtalker_top_k",
+        "subtalker_top_p",
+        "repetition_penalty",
+    }
+)
+
 _TTS_OVERRIDE_FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
     "temperature": (0.05, 2.0),
     "top_p": (0.05, 1.0),
@@ -148,6 +159,7 @@ class TTSClient(Protocol):
         streaming_interval: float | None = None,
         seed: int | None = None,
         inherit_config_sampling: bool = True,
+        exclude_sampling_keys: Iterable[str] = (),
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -178,6 +190,7 @@ class TTSClient(Protocol):
         streaming_interval: float | None = None,
         seed: int | None = None,
         inherit_config_sampling: bool = True,
+        exclude_sampling_keys: Iterable[str] = (),
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -327,6 +340,7 @@ class HTTPTTSClient:
         streaming_interval: float | None,
         seed: int | None,
         inherit_config: bool = True,
+        exclude_sampling_keys: Iterable[str] = (),
     ) -> None:
         explicit = {
             "temperature": temperature,
@@ -338,7 +352,10 @@ class HTTPTTSClient:
             "repetition_penalty": repetition_penalty,
             "seed": seed,
         }
+        excluded = {str(k) for k in exclude_sampling_keys}
         for key in TTS_SAMPLING_CONFIG_KEYS:
+            if key in excluded:
+                continue
             val = explicit[key]
             if val is None and inherit_config:
                 val = getattr(self._cfg, key, None)
@@ -367,6 +384,7 @@ class HTTPTTSClient:
         streaming_interval: float | None = None,
         seed: int | None = None,
         inherit_config_sampling: bool = True,
+        exclude_sampling_keys: Iterable[str] = (),
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -411,6 +429,7 @@ class HTTPTTSClient:
                 streaming_interval=streaming_interval,
                 seed=seed,
                 inherit_config=inherit_config_sampling,
+                exclude_sampling_keys=exclude_sampling_keys,
             )
             if eff_voice == "default":
                 ref_audio = self._get_ref_audio()
@@ -564,6 +583,7 @@ class HTTPTTSClient:
         streaming_interval: float | None = None,
         seed: int | None = None,
         inherit_config_sampling: bool = True,
+        exclude_sampling_keys: Iterable[str] = (),
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -607,6 +627,7 @@ class HTTPTTSClient:
                 streaming_interval=streaming_interval,
                 seed=seed,
                 inherit_config=inherit_config_sampling,
+                exclude_sampling_keys=exclude_sampling_keys,
             )
             if include_ref_audio:
                 ref_audio = self._get_ref_audio()
@@ -684,6 +705,7 @@ class MockTTSClient:
         streaming_interval: float | None = None,
         seed: int | None = None,
         inherit_config_sampling: bool = True,
+        exclude_sampling_keys: Iterable[str] = (),
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -778,11 +800,12 @@ class MockTTSClient:
         streaming_interval: float | None = None,
         seed: int | None = None,
         inherit_config_sampling: bool = True,
+        exclude_sampling_keys: Iterable[str] = (),
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
     ) -> bytes:
-        del inherit_config_sampling
+        del inherit_config_sampling, exclude_sampling_keys
         self.last_wav_call = {
             "text": text,
             "voice": voice,

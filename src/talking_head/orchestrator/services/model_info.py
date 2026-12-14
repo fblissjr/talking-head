@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from types import SimpleNamespace
 
 from talking_head.orchestrator.services import AppServices
@@ -44,7 +45,8 @@ def build(s: AppServices) -> SimpleNamespace:
     llm = s.llm
     runtime_state = s.runtime_state
 
-    caps_probed = False
+    caps_last_attempt_s: float | None = None
+    caps_retry_cooldown_s: float = 10.0
 
     def _raw_server_version() -> str | None:
         prof_now: RuntimeProfile | None = runtime_state.get("profile")
@@ -56,15 +58,16 @@ def build(s: AppServices) -> SimpleNamespace:
 
     async def _ensure_model_info(model_id: str | None) -> Any | None:
         """Return cached `HeylookModelInfo` for `model_id`, refreshing `/v1/models` once on miss."""
-        nonlocal caps_probed
+        nonlocal caps_last_attempt_s
+        now_s = time.monotonic()
         if (
-            not caps_probed
-            and _raw_server_version() is None
+            _raw_server_version() is None
+            and (caps_last_attempt_s is None or (now_s - caps_last_attempt_s) >= caps_retry_cooldown_s)
             and config.tts.backend == "heylook_audio"
             and llm.supports_model_catalog
             and callable(getattr(llm, "get_capabilities", None))
         ):
-            caps_probed = True
+            caps_last_attempt_s = now_s
             try:
                 caps = await llm.get_capabilities()
                 if isinstance(caps, dict) and isinstance(caps.get("server_version"), str):

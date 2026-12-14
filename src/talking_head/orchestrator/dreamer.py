@@ -298,11 +298,11 @@ class MemoryDreamer:
                     t
                     for t in (turns_override or [])
                     if str(t.get("user_text") or "").strip()
-                ][-30:]
+                ]
             else:
                 cursor = self._repo.get_last_dream_cursor(char["id"], profile_id)
                 turns = self._repo.list_undreamed_turns(
-                    char["id"], profile_id, after_turn_id=cursor, limit=30
+                    char["id"], profile_id, after_turn_id=cursor, limit=None
                 )
             if not turns:
                 return {
@@ -343,7 +343,7 @@ class MemoryDreamer:
             existing_norms = {_normalize_fact(str(m["fact_text"])) for m in existing}
 
             existing_lines = [
-                f"- [{m['category']}] {m['fact_text']}" for m in existing[:25]
+                f"- [{m['category']}] {m['fact_text']}" for m in existing
             ]
             transcript_lines: list[str] = []
             for t in turns:
@@ -372,6 +372,7 @@ class MemoryDreamer:
                 config_max_tokens=None,
                 min_tokens=256,
                 preset_params=dream_params,
+                default_thinking_budget=self._default_thinking_budget,
             )
             dream_stream_kwargs = translate_preset_params_for_stream_turn(
                 dream_params,

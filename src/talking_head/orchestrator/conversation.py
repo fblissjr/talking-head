@@ -1,10 +1,12 @@
-"""Conversation persistence, ephemeral RAM history, and end-of-call memory extraction.
+"""Conversation persistence, ephemeral lifecycle, and end-of-call memory extraction.
 
-Owns the boundary between what stays in RAM and what is written to SQLite for one live call:
-- Conversations stay ephemeral in RAM unless `save_conversations` is opted in.
-- Opting in mid-call flushes the buffered RAM turns into one newly created DB session row.
-- Switching characters, pressing "New conversation", or disconnecting ends the conversation row
-  and schedules the background memory pass for the character whose conversation just ended.
+Owns the single SQLite conversation store for one live call:
+- Unsaved calls write to `sessions` and `turns` with `ephemeral = 1`, excluded from `/api/sessions`,
+  `turns_fts`, and `/api/telemetry/turns` text, and purged + WAL-truncated at shutdown/startup.
+- Toggling `save_conversations` mid-call atomically promotes (`ephemeral = 1 -> 0`) or demotes
+  (`0 -> 1`) the current session and its turns without copying or dropping rows.
+- Switching characters, pressing "New conversation", or disconnecting closes the session row and
+  schedules the background memory pass for the character whose conversation just ended.
 - Privacy invariant: webcam images, audio, and video are never written to disk.
 """
 
@@ -54,6 +56,7 @@ class Conversation:
         dream_tasks: set[asyncio.Task[Any]],
         snapshot_provider: Callable[[], SessionSnapshot],
         on_new_row: Callable[[], None] | None = None,
+        dreamed_ephemeral_ids: set[str] | None = None,
     ) -> None:
         self.db_session_id: str = db_session_id
         self.profile_id: str = profile_id
@@ -61,8 +64,9 @@ class Conversation:
         self.db_session_created: bool = False
         self.completed_turns: int = 0
         self.recorded_turns: int = 0
-        self.ephemeral_records: list[dict[str, Any]] = []
-        self.dreamed_ephemeral_ids: set[str] = set()
+        self.dreamed_ephemeral_ids: set[str] = (
+            dreamed_ephemeral_ids if dreamed_ephemeral_ids is not None else set()
+        )
 
         self._repo = repo
         self._config = config
@@ -73,7 +77,7 @@ class Conversation:
         self._on_new_row = on_new_row
 
     def ensure_db_session(self) -> None:
-        """Create the SQLite `sessions` row once (only called when saving is enabled)."""
+        """Create the SQLite `sessions` row once (`ephemeral=1` unless saving is opted in)."""
         if self.db_session_created:
             return
         snap = self._snapshot()
@@ -82,7 +86,7 @@ class Conversation:
             profile_id=self.profile_id,
             character_id=snap.character_id,
             character_version_id=snap.character_version_id,
-            ephemeral=False,
+            ephemeral=not self.save_conversations,
             audio_env_preset=snap.audio_env or "speakers",
             vision_mode=snap.vision_mode,
             transport_mode=snap.transport_mode or "ws_pts",
@@ -92,6 +96,21 @@ class Conversation:
             active_renderer=self._config.renderer.backend,
         )
         self.db_session_created = True
+
+    def attach_resumed(
+        self,
+        *,
+        db_session_id: str,
+        ephemeral: bool,
+        recorded_turns: int,
+        completed_turns: int,
+    ) -> None:
+        """Bind this live call to a reopened SQLite conversation row on WS reconnect."""
+        self.db_session_id = db_session_id
+        self.save_conversations = not bool(ephemeral)
+        self.db_session_created = True
+        self.recorded_turns = max(0, int(recorded_turns))
+        self.completed_turns = max(0, int(completed_turns))
 
     def update_db_session(self, **fields: Any) -> None:
         """Update metadata on the persisted session row if one has been created."""
@@ -116,23 +135,19 @@ class Conversation:
             vocal_cues=record.get("vocal_cues"),
         )
 
-    def flush_ephemeral(self) -> None:
-        """Create the DB session row and persist all buffered RAM turns in order."""
-        self.ensure_db_session()
-        if self.ephemeral_records:
-            for rec in self.ephemeral_records:
-                self._persist_record_to_db(rec)
-            self.ephemeral_records.clear()
-
     def set_save_conversations(self, enabled: bool) -> None:
         want = bool(enabled)
-        prev = self.save_conversations
         self.save_conversations = want
-        if want and not prev:
-            self.flush_ephemeral()
+        if want:
+            if self.db_session_created:
+                self._repo.promote_session_to_saved(self.db_session_id)
+            else:
+                self.ensure_db_session()
+        elif self.db_session_created:
+            self._repo.demote_session_to_ephemeral(self.db_session_id)
 
     async def record_turn(self, record: dict[str, Any]) -> None:
-        """Record one completed/aborted turn (into SQLite if saving, else RAM ring buffer)."""
+        """Record one completed/aborted turn into the single SQLite store (`ephemeral` or saved)."""
         self.recorded_turns += 1
         if record.get("status") == "completed" and record.get("trigger_kind") in (
             "voice",
@@ -142,13 +157,8 @@ class Conversation:
             self.completed_turns += 1
         rec = dict(record)
         rec["character_version_id"] = self._snapshot().character_version_id
-        if self.save_conversations:
-            self.ensure_db_session()
-            self._persist_record_to_db(rec)
-        else:
-            self.ephemeral_records.append(rec)
-            if len(self.ephemeral_records) > 60:
-                del self.ephemeral_records[:-60]
+        self.ensure_db_session()
+        self._persist_record_to_db(rec)
 
     def record_late_metrics(self, turn_id: str, values: dict[str, float]) -> None:
         """Attach client/delivery timings arriving after the turn row was saved."""
@@ -156,27 +166,25 @@ class Conversation:
             self._repo.update_turn_delivery(turn_id, values)
 
     def peek_ephemeral_turns(self, char_id: str) -> list[dict[str, Any]]:
-        """Return undreamed RAM-only user/assistant turns for `char_id`."""
+        """Return undreamed ephemeral user/assistant turns for `char_id` from SQLite."""
+        if self.save_conversations or not self.db_session_created:
+            return []
         if str(self._snapshot().character_id or "") != char_id:
             return []
+        rows = self._repo.list_session_turns(self.db_session_id, completed_only=True)
         picked: list[dict[str, Any]] = []
-        for rec in self.ephemeral_records:
-            tid = str(rec.get("turn_id") or "")
-            if tid in self.dreamed_ephemeral_ids:
+        for row in rows:
+            tid = str(row.get("id") or "")
+            if not tid or tid in self.dreamed_ephemeral_ids:
                 continue
-            if (
-                rec.get("status") == "completed"
-                and rec.get("trigger_kind") in ("voice", "text", "ptt")
-                and str(rec.get("user_text") or "").strip()
-            ):
-                picked.append(
-                    {
-                        "id": tid,
-                        "session_id": self.db_session_id,
-                        "user_text": str(rec.get("user_text") or ""),
-                        "assistant_text": str(rec.get("assistant_text") or ""),
-                    }
-                )
+            picked.append(
+                {
+                    "id": tid,
+                    "session_id": self.db_session_id,
+                    "user_text": str(row.get("user_text") or ""),
+                    "assistant_text": str(row.get("assistant_text") or ""),
+                }
+            )
         return picked
 
     def mark_ephemeral_dreamed(self, turn_ids: Iterable[str]) -> None:
@@ -201,13 +209,25 @@ class Conversation:
 
         async def _bg_dream() -> None:
             try:
-                await self._dreamer.dream(
+                res = await self._dreamer.dream(
                     dream_char_id,
                     profile_id=dream_pid,
                     job_type="session_close",
                     skip_if_busy=True,
                     turns_override=turns_override,
                 )
+                if (
+                    turns_override
+                    and isinstance(res, dict)
+                    and not res.get("error")
+                    and not res.get("deferred")
+                    and not res.get("skipped")
+                ):
+                    self.mark_ephemeral_dreamed(
+                        [str(t.get("id") or "") for t in turns_override]
+                    )
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.exception(
                     "Memory pass at conversation end failed char=%s", dream_char_id
@@ -218,29 +238,25 @@ class Conversation:
         t.add_done_callback(self._dream_tasks.discard)
 
     def end(self, *, skip_dream: bool = False) -> None:
-        """Close the current conversation row (if saved) and kick off memory extraction."""
+        """Close the current conversation row (keeping ephemeral rows until purge) and schedule dreaming."""
         snap = self._snapshot()
-        ram_turns: list[dict[str, Any]] | None = None
-        was_saved = self.db_session_created
-        if not was_saved and snap.character_id:
-            ram_turns = self.peek_ephemeral_turns(str(snap.character_id))
-        self.ephemeral_records.clear()
-        self.dreamed_ephemeral_ids.clear()
-        if was_saved:
+        ephemeral_turns: list[dict[str, Any]] | None = None
+        was_created = self.db_session_created
+        if was_created and not self.save_conversations and snap.character_id:
+            ephemeral_turns = self.peek_ephemeral_turns(str(snap.character_id))
+        if was_created:
             self._repo.end_session(self.db_session_id)
             self.db_session_created = False
-        if not skip_dream:
-            if was_saved:
+        if not skip_dream and was_created:
+            if self.save_conversations:
                 self._schedule_dream()
-            elif ram_turns:
-                self._schedule_dream(turns_override=ram_turns)
+            elif ephemeral_turns:
+                self._schedule_dream(turns_override=ephemeral_turns)
 
     def begin(self, *, new_db_session_id: str | None = None) -> None:
         """Rotate to a brand-new conversation row and reset per-conversation counters."""
         self.db_session_id = new_db_session_id or uuid.uuid4().hex[:12]
         self.db_session_created = False
-        self.ephemeral_records.clear()
-        self.dreamed_ephemeral_ids.clear()
         self.completed_turns = 0
         self.recorded_turns = 0
         # Turn numbers count within one conversation row (B8). Only here, where a new row
@@ -251,7 +267,5 @@ class Conversation:
             self.ensure_db_session()
 
     def mark_deleted_in_db(self) -> None:
-        """Clear local flags/buffers when the backing DB row was deleted externally."""
+        """Clear local flags when the backing DB row was deleted externally."""
         self.db_session_created = False
-        self.ephemeral_records.clear()
-        self.dreamed_ephemeral_ids.clear()

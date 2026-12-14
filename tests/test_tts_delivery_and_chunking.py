@@ -27,6 +27,8 @@ from talking_head.config import AppConfig, HeylookConfig, TTSConfig
 from talking_head.db import BlobStore, Database, Repository
 from talking_head.db.cleanup import delete_remote_voices, plan_cleanup
 from talking_head.orchestrator.app import create_orchestrator_app
+from talking_head.orchestrator.app_presets import resolve_xml_default_max_tokens
+from talking_head.orchestrator.guided_creator import parse_guided_synthesis
 from talking_head.orchestrator.tts_delivery import (
     CLONE_SUBTALKER_TEMPERATURE,
     DECOUPLED_SAMPLING_KEYS,
@@ -706,7 +708,7 @@ def test_track1_voice_hygiene_repo_collision_sync_and_cleanup(tmp_path: Path) ->
     assert synced_name == "Mia_Voice"
     assert reg_called is False
 
-    # delete_remote_voices deduplicates case-insensitively and ignores 404.
+    # delete_remote_voices deduplicates per-(model, voice_lower) pair and ignores 404.
     del_calls: list[tuple[str, str]] = []
 
     class _FakeDeleteLLM:
@@ -720,11 +722,11 @@ def test_track1_voice_hygiene_repo_collision_sync_and_cleanup(tmp_path: Path) ->
     removed = asyncio.run(
         delete_remote_voices(
             _FakeDeleteLLM(),
-            [("m1", "Alpha"), ("m2", "alpha"), ("m1", "GoneVoice")],
+            [("m1", "Alpha"), ("m2", "alpha"), ("m1", "alpha"), ("m1", "GoneVoice")],
         )
     )
-    assert del_calls == [("m1", "Alpha"), ("m1", "GoneVoice")]
-    assert removed == 1
+    assert del_calls == [("m1", "Alpha"), ("m2", "alpha"), ("m1", "GoneVoice")]
+    assert removed == 2
 
     # plan_cleanup uses LOWER(cv.voice_id) = LOWER(rv.voice_name)
     orphan_sha = blobs.put_bytes(_make_wav_bytes(), kind="audio_isolated", mime_type="audio/wav", ext="wav")
@@ -733,3 +735,158 @@ def test_track1_voice_hygiene_repo_collision_sync_and_cleanup(tmp_path: Path) ->
         conn.execute("UPDATE media_blobs SET created_at = '2000-01-01T00:00:00Z' WHERE sha256 = ?", (orphan_sha,))
         plan = plan_cleanup(conn, tmp_path / "blobs")
     assert ("custom-tts", "Dirk_Custom") in plan.remote_voices
+
+
+def test_pass2a_polish_regressions(tmp_path: Path) -> None:
+    # 1. HTTPTTSClient excludes decoupled sampling keys from global [tts] config when pre-2.0.425 strip is active.
+    sent_payloads: list[dict[str, Any]] = []
+
+    def _speech_handler(request: httpx.Request) -> httpx.Response:
+        sent_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=b"\x00\x00" * 160)
+
+    async def _run_http_strip() -> None:
+        cfg = TTSConfig(
+            backend="heylook_audio",
+            base_url="http://127.0.0.1:8080",
+            temperature=0.8,
+            subtalker_temperature=0.35,
+            top_k=40,
+            repetition_penalty=1.1,
+        )
+        client = HTTPTTSClient(cfg)
+        await client._client.aclose()
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(_speech_handler), base_url="http://127.0.0.1:8080"
+        )
+        try:
+            async for _ in client.synthesize_stream(
+                "Hello there",
+                voice="ryan",
+                model="custom-tts",
+                exclude_sampling_keys=DECOUPLED_SAMPLING_KEYS,
+            ):
+                pass
+        finally:
+            await client.aclose()
+
+    asyncio.run(_run_http_strip())
+    assert sent_payloads[0]["temperature"] == 0.8
+    for k in DECOUPLED_SAMPLING_KEYS:
+        assert k not in sent_payloads[0]
+
+    # 2. resolve_xml_default_max_tokens does not clamp uncapped thinking (budget == 0)
+    class _StubLLM:
+        def get_cached_model_info(self, _mid: str) -> Any:
+            return None
+
+    assert (
+        resolve_xml_default_max_tokens(
+            _StubLLM(),
+            "qwen4",
+            config_max_tokens=None,
+            min_tokens=512,
+            preset_params={"enable_thinking": True, "thinking_budget_tokens": 0},
+        )
+        is None
+    )
+    assert (
+        resolve_xml_default_max_tokens(
+            _StubLLM(),
+            "qwen4",
+            config_max_tokens=None,
+            min_tokens=512,
+            preset_params={"enable_thinking": True},
+            default_thinking_budget=0,
+        )
+        is None
+    )
+    assert (
+        resolve_xml_default_max_tokens(
+            _StubLLM(),
+            "qwen4",
+            config_max_tokens=None,
+            min_tokens=512,
+            preset_params={"enable_thinking": True, "thinking_budget_tokens": 256},
+        )
+        == 512
+    )
+
+    # 3. SpeechChunker Step-3 max_chars respects min_clause floor (skips "Oh," stub)
+    ch = SpeechChunker(first_chunk_min_chars=24, min_chars=40, max_chars=80)
+    ch._emitted_any = True
+    out = ch.push("Oh, " + ("word " * 20))
+    assert out and len(out[0]) >= 20
+
+    # 4. Runaway backstop triggers on repeated [bracket] cues stripped to empty clean_delta
+    class _BracketFloodLLM:
+        def __init__(self) -> None:
+            self.yielded = 0
+            self.aborted_ids: set[str] = set()
+
+        async def list_models(self) -> list[str]:
+            return ["m"]
+
+        async def stream_turn(self, **kw: Any) -> AsyncIterator[LLMStreamEvent]:
+            req_id = str(kw.get("request_id") or "flood-1")
+            yield LLMStreamEvent(kind="request_id", request_id=req_id)
+            for _ in range(300):
+                if req_id in self.aborted_ids:
+                    yield LLMStreamEvent(kind="done")
+                    return
+                self.yielded += 1
+                yield LLMStreamEvent(kind="text", text="[laughs] ")
+            yield LLMStreamEvent(kind="done")
+
+        async def abort_request(self, req_id: str) -> bool:
+            self.aborted_ids.add(req_id)
+            return True
+
+    async def _run_bracket_flood() -> None:
+        llm_flood = _BracketFloodLLM()
+        renderer = InProcessRendererClient(MockAvatarBackend())
+        mgr = TurnManager(
+            llm=llm_flood,
+            stt=MockSTTClient(),
+            tts=MockTTSClient(),
+            renderer=renderer,
+            persona=DEFAULT_PERSONAS["dirk"],
+            emit=lambda _ev: asyncio.sleep(0),
+            max_spoken_chars=100,
+        )
+        try:
+            await mgr.start_text_turn("Tell a joke")
+            await mgr.wait_active_turn()
+            assert len(llm_flood.aborted_ids) == 1
+            assert llm_flood.yielded < 300
+        finally:
+            await renderer.aclose()
+
+    asyncio.run(_run_bracket_flood())
+
+    # 5. /audition with voice_mode="cloned_voice" on a custom_voice persona does not apply clone subtalker_temperature
+    cfg = AppConfig().with_mock_mode()
+    cfg.tts.backend = "heylook_audio"
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "aud_clone")
+    spy_tts = _SpyTTS()
+    app.state.services.clients["tts"] = spy_tts
+    app.state.services.llm.server_version = "2.0.431"  # type: ignore[misc]
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/characters/dirk/audition",
+            json={"text": "Hello!", "voice_mode": "cloned_voice"},
+        )
+        assert res.status_code == 200
+        assert "subtalker_temperature" not in spy_tts.calls[-1]
+
+    # 6. parse_guided_synthesis Option-A: builtin with <tts_prosody> and no <tts_instruct> does not backfill instruct
+    syn = parse_guided_synthesis(
+        "<name>Milo</name><system_prompt>You are Milo.</system_prompt>"
+        "<tts_prosody>warm=0.4, amused=0.3</tts_prosody>",
+        idea="Friendly barista",
+        available_speakers=["ryan", "aiden"],
+        prosody_axes=["warm", "amused", "energetic"],
+    )
+    assert syn["tts_prosody"] == {"warm": 0.4, "amused": 0.3}
+    assert syn["tts_instruct"] == ""
+

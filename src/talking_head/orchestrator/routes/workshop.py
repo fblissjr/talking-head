@@ -415,6 +415,7 @@ def register(app: FastAPI, s: AppServices) -> None:
             config_max_tokens=config.heylook.max_tokens,
             min_tokens=min_tokens,
             preset_params=draft_params,
+            default_thinking_budget=int(config.heylook.thinking_budget_tokens or 0),
         )
         draft_stream_kwargs = translate_preset_params_for_stream_turn(
             draft_params,
@@ -589,6 +590,7 @@ def register(app: FastAPI, s: AppServices) -> None:
             config_max_tokens=config.heylook.max_tokens,
             min_tokens=CHARACTER_GUIDED_QUESTION_MIN_TOKENS,
             preset_params=q_params,
+            default_thinking_budget=int(config.heylook.thinking_budget_tokens or 0),
         )
         q_kwargs = translate_preset_params_for_stream_turn(
             q_params,
@@ -970,6 +972,7 @@ def register(app: FastAPI, s: AppServices) -> None:
             config_max_tokens=config.heylook.max_tokens,
             min_tokens=CHARACTER_GUIDED_SYNTHESIZE_MIN_TOKENS,
             preset_params=syn_params,
+            default_thinking_budget=int(config.heylook.thinking_budget_tokens or 0),
         )
         syn_kwargs = translate_preset_params_for_stream_turn(
             syn_params,

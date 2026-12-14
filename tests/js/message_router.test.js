@@ -230,6 +230,42 @@ describe("web/js/message_router.js", () => {
     expect(h.welcomes).toEqual([{ persona: { id: "dirk", name: "Dirk" }, opts: { hasHistory: false } }]);
   });
 
+  test("resumed session_ready keeps conversationHasTurns, skips welcome, and re-attaches live mic", () => {
+    const h = makeHarness();
+    const fakeTrack = { readyState: "live", kind: "audio" };
+    const fakeStream = { id: "mic-stream-1" };
+    h.callCtrl.getActiveMicMedia = () => ({ micTrack: fakeTrack, micMediaStream: fakeStream });
+
+    h.route({
+      type: "session_ready",
+      session_id: "ws-2",
+      conversation_id: "conv-1",
+      resumed: true,
+      resumed_turns: 4,
+      persona: { id: "dirk", name: "Dirk" },
+      model: "Qwen4-35B",
+      webrtc_available: true,
+      backends: { llm: "heylook" },
+    });
+
+    expect(h.state.sessionId).toBe("ws-2");
+    expect(h.state.conversationId).toBe("conv-1");
+    expect(h.state.conversationHasTurns).toBe(true);
+    expect(h.welcomes).toEqual([{ persona: { id: "dirk", name: "Dirk" }, opts: { hasHistory: true } }]);
+    expect(h.webrtcCtrl.started).toEqual([
+      {
+        sid: "ws-2",
+        opts: {
+          userInteracted: false,
+          micNodeActive: false,
+          micTrack: fakeTrack,
+          micMediaStream: fakeStream,
+        },
+      },
+    ]);
+    expect(h.log.some((line) => line.includes("Session resumed") && line.includes("4 turns"))).toBe(true);
+  });
+
   test("B6 regression: history_cleared skips old welcome on character_switch but renders on manual clear", () => {
     const h = makeHarness();
     h.state.activePersona = { id: "dirk", name: "Dirk" };
@@ -372,5 +408,35 @@ describe("web/js/message_router.js", () => {
     });
     expect(h.els.wireVisionImg.src).toBe("data:image/jpeg;base64,BBB");
     expect(h.els.wireVisionMeta.textContent).toBe("576×448 · 252 tok · resized");
+  });
+
+  test("reconnect triggers ensureMicTransportFallback when WebRTC fails or is unavailable on active mic", async () => {
+    const h = makeHarness();
+    let fallbackCount = 0;
+    h.callCtrl.getActiveMicMedia = () => ({ micTrack: { id: "t1", readyState: "live" }, micMediaStream: {} });
+    h.callCtrl.ensureMicTransportFallback = async () => {
+      fallbackCount += 1;
+      return true;
+    };
+    h.webrtcCtrl.startWebRTC = async () => false;
+
+    h.route({
+      type: "session_ready",
+      session_id: "s-rtc-fail",
+      webrtc_available: true,
+      persona: { id: "dirk", name: "Dirk", greeting: "Hi", voice_mode: "custom_voice", voice: "ryan" },
+      backends: {},
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fallbackCount).toBe(1);
+
+    h.route({
+      type: "session_ready",
+      session_id: "s-no-rtc",
+      webrtc_available: false,
+      persona: { id: "dirk", name: "Dirk", greeting: "Hi", voice_mode: "custom_voice", voice: "ryan" },
+      backends: {},
+    });
+    expect(fallbackCount).toBe(2);
   });
 });

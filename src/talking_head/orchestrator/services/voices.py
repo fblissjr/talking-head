@@ -67,7 +67,8 @@ def build(s: AppServices) -> SimpleNamespace:
                     v.lower() for v in (getattr(info, "audio_builtin_voices", None) or ())
                 )
         if name.lower() in builtin_lower:
-            return f"{name}_{str(fallback_sha)[:6]}"
+            base = name[:57].rstrip("._-") or "v"
+            return f"{base}_{str(fallback_sha)[:6]}"
         return name
 
     async def _sync_persona_voice(persona: Any) -> tuple[str | None, str]:
@@ -109,7 +110,11 @@ def build(s: AppServices) -> SimpleNamespace:
             if tts_info is not None and isinstance(audio_eng.get("registered_voices"), list):
                 known_voices = set(tts_info.audio_registered_voices)
             else:
-                known_voices = set(tts_info.audio_voices) if tts_info is not None else set()
+                known_voices = (
+                    set(tts_info.audio_voices) - set(tts_info.audio_builtin_voices)
+                    if tts_info is not None
+                    else set()
+                )
             safe_name = (
                 re.sub(r"[^a-zA-Z0-9._-]+", "_", voice_name)[:60].strip("._-")
                 or f"v_{str(persona.voice_ref_sha256)[:8]}"
@@ -119,7 +124,11 @@ def build(s: AppServices) -> SimpleNamespace:
             )
             known_by_lower = {v.lower(): v for v in known_voices}
             matched_safe = known_by_lower.get(safe_name.lower())
-            matched_voice = known_by_lower.get(voice_name.lower())
+            matched_voice = (
+                known_by_lower.get(voice_name.lower())
+                if safe_name.lower() == voice_name.lower()
+                else None
+            )
             if matched_safe is not None:
                 voice_name = matched_safe
             elif matched_voice is not None:

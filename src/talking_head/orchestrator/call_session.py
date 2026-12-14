@@ -15,6 +15,7 @@ import math
 import time
 import uuid
 from collections.abc import Iterable
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 import numpy as np
@@ -50,7 +51,7 @@ from talking_head.orchestrator.vad import (
     calibrate_noise_floor,
 )
 from talking_head.orchestrator.vision_observer import VISION_MODES
-from talking_head.prompts import MAX_MEMORY_FACTS, build_banter_cue, build_sfx_cue
+from talking_head.prompts import build_banter_cue, build_sfx_cue
 from talking_head.renderer.base import create_renderer_backend
 from talking_head.transport.webrtc import MediaSyncBridge
 from talking_head.tuner import RuntimeProfile, resolve_runtime_profile
@@ -158,6 +159,8 @@ class CallSession:
 
         self._send_lock = asyncio.Lock()
         self.disconnected: bool = False
+        self._was_resumed: bool = False
+        self._resumed_turns: int = 0
 
         cfg = services.config
         self.renderer: RendererClient = (
@@ -204,6 +207,7 @@ class CallSession:
             dream_tasks=services.dream_tasks,
             snapshot_provider=self._snapshot,
             on_new_row=self._on_new_conversation_row,
+            dreamed_ephemeral_ids=services.calls.dreamed_ephemeral_turn_ids,
         )
         self.manager: TurnManager | None = None  # initialized in `_init_runtime()`
 
@@ -274,6 +278,16 @@ class CallSession:
             except (WebSocketDisconnect, RuntimeError):
                 self.disconnected = True
 
+    async def close_ws(self, *, code: int = 1012, reason: str = "server_shutdown") -> None:
+        """Close the client WebSocket cleanly (used during graceful server shutdown)."""
+        self.disconnected = True
+        try:
+            async with asyncio.timeout(1.0):
+                async with self._send_lock:
+                    await self._ws.close(code=code, reason=reason)
+        except Exception:
+            pass
+
     def on_webrtc_connected(self) -> None:
         assert self.manager is not None
         self.manager.set_media_bridge(self.bridge)
@@ -315,7 +329,7 @@ class CallSession:
         rows = repo.list_memories(str(char_id), profile_id=self.profile_id, active_only=True)
         facts = tuple(
             str(r["fact_text"]) for r in rows if str(r.get("fact_text") or "").strip()
-        )[:MAX_MEMORY_FACTS]
+        )
         self._memories_cache = (char_id, rev, facts)
         return list(facts)
 
@@ -391,6 +405,7 @@ class CallSession:
             "character_id": self.character_id,
             "character_version_id": self.character_version_id,
             "audio_env": self.audio_env,
+            "conversation_id": self.conversation.db_session_id,
             "save_conversations": self.conversation.save_conversations,
             "dumb_mode": mgr.dumb_mode,
             "model": mgr.model or (prof_now.selected_model if prof_now else ""),
@@ -510,7 +525,13 @@ class CallSession:
         self.manager.clear_history()
         self.conversation.mark_deleted_in_db()
         self.conversation.begin()
-        await self.emit({"type": "history_cleared", "reason": "conversation_deleted"})
+        await self.emit(
+            {
+                "type": "history_cleared",
+                "reason": "conversation_deleted",
+                "conversation_id": self.conversation.db_session_id,
+            }
+        )
 
     async def _start_new_conversation(
         self,
@@ -524,11 +545,25 @@ class CallSession:
         await self.manager.abort_active_turn(reason=reason)
         self.manager.clear_history()
         if self.conversation.recorded_turns > 0:
+            old_ephemeral = not self.conversation.save_conversations
+            old_sid = self.conversation.db_session_id
             self.conversation.end()
             self.conversation.begin()
+            if old_ephemeral and old_sid:
+                try:
+                    removed_tids = self._s.repo.delete_ephemeral_session(old_sid)
+                    self._s.calls.prune_dreamed_ephemeral_ids(removed_tids)
+                except Exception as exc:
+                    logger.debug("Immediate ephemeral cleanup failed sid=%s: %s", old_sid, exc)
         if next_character is not None:
             await self._apply_character(next_character, explicit_keys=explicit_keys)
-        await self.emit({"type": "history_cleared", "reason": reason})
+        await self.emit(
+            {
+                "type": "history_cleared",
+                "reason": reason,
+                "conversation_id": self.conversation.db_session_id,
+            }
+        )
 
     async def apply_character_refresh(self, char_id: str) -> bool:
         """Re-apply the character on the call after a Workshop save, keeping the conversation."""
@@ -860,6 +895,70 @@ class CallSession:
         self._apply_resolved(
             self._resolve_settings(start_load, with_overrides=True), persona="if_changed"
         )
+        try:
+            stale_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=35)).isoformat()
+            s.repo.purge_ephemeral_sessions(
+                exclude_session_ids=s.calls.active_and_closing_db_session_ids(),
+                older_than_iso=stale_cutoff,
+            )
+        except Exception as exc:
+            logger.debug("Lazy stale ephemeral purge skipped: %s", exc)
+        await self._try_resume_conversation()
+
+    async def _try_resume_conversation(self) -> None:
+        """If the client passed `resume_session_id` after a drop, rehydrate SQLite turn history."""
+        assert self.manager is not None
+        s = self._s
+        cfg = s.config
+        resume_id = str(self._ws.query_params.get("resume_session_id") or "").strip()
+        if not resume_id:
+            return
+        await s.calls.wait_db_session_closed(resume_id, timeout=2.0)
+        if s.calls.has_active_db_session(resume_id):
+            return
+        prior = s.repo.get_session(resume_id)
+        if prior is None:
+            return
+        if str(prior.get("profile_id") or "") != self.profile_id:
+            return
+        if str(prior.get("character_id") or "") != str(self.character_id or ""):
+            return
+        raw_ended = prior.get("ended_at")
+        if not raw_ended:
+            return
+        try:
+            ended_dt = datetime.fromisoformat(str(raw_ended))
+            if ended_dt.tzinfo is None:
+                ended_dt = ended_dt.replace(tzinfo=timezone.utc)
+            age_s = (datetime.now(timezone.utc) - ended_dt).total_seconds()
+            if age_s > 1800.0:
+                return
+        except ValueError:
+            return
+        if not s.repo.reopen_session(resume_id):
+            return
+        prior_turns = s.repo.list_session_turns(resume_id)
+        restored = self.manager.restore_history(prior_turns)
+        completed_cnt = sum(
+            1
+            for t in prior_turns
+            if t.get("status") == "completed"
+            and t.get("trigger_kind") in ("voice", "text", "ptt")
+            and str(t.get("user_text") or "").strip()
+        )
+        self.conversation.attach_resumed(
+            db_session_id=resume_id,
+            ephemeral=bool(prior.get("ephemeral", 1)),
+            recorded_turns=len(prior_turns),
+            completed_turns=completed_cnt,
+        )
+        self._was_resumed = True
+        self._resumed_turns = restored
+        self.conversation.update_db_session(
+            transport_mode="ws_pts",
+            active_llm_model=self.manager.model or cfg.heylook.model or "",
+            active_tts_model=self.manager.tts_model or self._initial_tts_model or "",
+        )
 
     async def run(self) -> None:
         """Execute the full WebSocket session lifecycle with guaranteed cleanup."""
@@ -876,6 +975,8 @@ class CallSession:
             )
         except Exception as exc:
             s.calls.unregister(self.session_id)
+            if self.conversation.db_session_created:
+                self.conversation.end(skip_dream=True)
             await self.emit({"type": "error", "message": f"Renderer connection failed: {exc}"})
             await self._ws.close()
             return
@@ -888,6 +989,8 @@ class CallSession:
             {
                 "type": "session_ready",
                 "session_id": self.session_id,
+                "resumed": self._was_resumed,
+                "resumed_turns": self._resumed_turns,
                 "webrtc_available": bool(cfg.orchestrator.prefer_webrtc and s.webrtc.available),
                 "webrtc_video_encoder": s.webrtc.video_encoder_name,
                 **self.session_config_fields(),
@@ -902,6 +1005,7 @@ class CallSession:
                 },
             }
         )
+        skip_dream_on_exit = False
         try:
             try:
                 await self.renderer.configure(
@@ -919,12 +1023,16 @@ class CallSession:
                 raw = await self._ws.receive_text()
                 msg = json.loads(raw)
                 await self._handle_message(msg)
-        except WebSocketDisconnect:
-            pass
+        except WebSocketDisconnect as exc:
+            if exc.code == 1012:
+                skip_dream_on_exit = True
+        except asyncio.CancelledError:
+            skip_dream_on_exit = True
+            raise
         finally:
-            await self._cleanup()
+            await self._cleanup(skip_dream=skip_dream_on_exit)
 
-    async def _cleanup(self) -> None:
+    async def _cleanup(self, *, skip_dream: bool = False) -> None:
         self.disconnected = True
         self._cancel_reflex_revert()
         if self._vision_worker_task is not None and not self._vision_worker_task.done():
@@ -933,6 +1041,8 @@ class CallSession:
                 await self._vision_worker_task
             except asyncio.CancelledError:
                 pass
+        closing_db_sid = self.conversation.db_session_id if self.conversation.db_session_created else ""
+        self._s.calls.mark_db_session_closing(closing_db_sid)
         self._s.calls.unregister(self.session_id)
         if self.manager is not None:
             self.manager.set_media_bridge(None)
@@ -957,7 +1067,12 @@ class CallSession:
                         "Call cleanup step %r failed session=%s", step_name, self.session_id
                     )
         finally:
-            self.conversation.end()
+            try:
+                self.conversation.end(
+                    skip_dream=bool(skip_dream or self._s.runtime_state.get("shutting_down"))
+                )
+            finally:
+                self._s.calls.unmark_db_session_closing(closing_db_sid)
 
     # ── WebSocket message dispatch ────────────────────────────────────────
 

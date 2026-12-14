@@ -572,6 +572,8 @@ def parse_guided_synthesis(
     raw_tts_instruct = _extract_tag(text, "tts_instruct")
     tts_instruct = raw_tts_instruct
     voice_design_description = _extract_tag(text, "voice_design_description")
+    p_lo, p_hi, p_cap = prosody_bounds
+    p_list = [str(a).strip() for a in (prosody_axes or ()) if str(a).strip()]
     if voice_source in ("clone", "design"):
         # Keep cloned and VoiceDesign takes recognizable: preserve a physical description for
         # fallback/reference, while defaulting delivery overrides (pitch/speed/FX/prosody/style)
@@ -585,14 +587,33 @@ def parse_guided_synthesis(
             )
             voice_design_description = tts_instruct or f"Natural {hint} {desc_suffix}"
         tts_instruct = ""
+        tts_prosody = {}
     else:
-        if not tts_instruct and voice_design_description:
-            tts_instruct = voice_design_description
-        if not tts_instruct:
-            hint = KNOWN_TTS_SPEAKER_HINTS.get(voice.lower(), "warm, expressive conversational voice")
-            tts_instruct = f"Speak with a {hint}, clear pacing, and lively character energy."
+        parsed_prosody = _parse_axis_weights(_extract_tag(text, "tts_prosody"))
+        tts_prosody = sanitize_prosody_weights(
+            parsed_prosody,
+            allowed_axes=p_list if p_list else None,
+            weight_min=max(p_lo, -1.0),
+            weight_max=min(p_hi, 1.0),
+            max_axes=p_cap,
+        )
+        if not tts_prosody and not raw_tts_instruct and p_list:
+            tts_prosody = _infer_prosody_weights(
+                f"{clue_for_voice}\n{raw_tts_instruct}",
+                p_list,
+                weight_min=p_lo,
+                weight_max=p_hi,
+                max_axes=p_cap,
+            )
+        if not tts_instruct and not tts_prosody:
+            if voice_design_description:
+                tts_instruct = voice_design_description
+            else:
+                hint = KNOWN_TTS_SPEAKER_HINTS.get(voice.lower(), "warm, expressive conversational voice")
+                tts_instruct = f"Speak with a {hint}, clear pacing, and lively character energy."
         if not voice_design_description:
-            voice_design_description = tts_instruct
+            hint = KNOWN_TTS_SPEAKER_HINTS.get(voice.lower(), "warm, expressive conversational voice")
+            voice_design_description = tts_instruct or f"Natural {hint} voice."
 
     speech_speed = 1.0
     speech_pitch = 0.0
@@ -620,23 +641,6 @@ def parse_guided_synthesis(
         voice_fx_preset = raw_fx if raw_fx in VALID_VOICE_FX else "none"
 
     clue_all = f"{clue_for_voice}\n{tts_instruct}"
-    p_lo, p_hi, p_cap = prosody_bounds
-    p_list = [str(a).strip() for a in (prosody_axes or ()) if str(a).strip()]
-    if voice_source in ("clone", "design"):
-        tts_prosody = {}
-    else:
-        parsed_prosody = _parse_axis_weights(_extract_tag(text, "tts_prosody"))
-        tts_prosody = sanitize_prosody_weights(
-            parsed_prosody,
-            allowed_axes=p_list if p_list else None,
-            weight_min=max(p_lo, -1.0),
-            weight_max=min(p_hi, 1.0),
-            max_axes=p_cap,
-        )
-        if not tts_prosody and not raw_tts_instruct and p_list:
-            tts_prosody = _infer_prosody_weights(
-                clue_all, p_list, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap
-            )
 
     llm_temperature: float
     raw_temp = _extract_tag(text, "llm_temperature")

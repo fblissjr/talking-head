@@ -182,6 +182,7 @@ const els = {
 
 const state = {
   sessionId: null,
+  conversationId: null,
   webrtcSupportedOnServer: false,
   webrtcVideoEncoder: "",
   userInteracted: false,
@@ -328,6 +329,7 @@ const routeServerMessage = createMessageRouter({
 wsClient = createWsClient({
   getProfileId: () => getStored("profile_id", "family"),
   getCharacterId: () => getStored("active_character", ""),
+  getResumeSessionId: () => state.conversationId || "",
   onOpen: () => {
     els.connDot.classList.add("ok");
     xrayCtrl.logEvent("Connected to orchestrator /ws/session");
@@ -452,8 +454,9 @@ async function loadProfilesPicker() {
 
 els.profileSelect.addEventListener("change", () => {
   setStored("profile_id", els.profileSelect.value);
+  state.conversationId = null;
   xrayCtrl.logEvent(`Switched profile -> ${els.profileSelect.value}`);
-  wsClient.reconnect();
+  wsClient.reconnect({ clearResume: true });
   workshopCtrl.reloadMemories().catch(() => {});
   workshopCtrl.reloadConversations().catch(() => {});
   xrayCtrl.refreshTelemetryHistory().catch(() => {});
@@ -465,8 +468,9 @@ els.addProfileBtn.addEventListener("click", async () => {
   try {
     const created = await createProfile(name.trim());
     setStored("profile_id", created.id);
+    state.conversationId = null;
     await loadProfilesPicker();
-    wsClient.reconnect();
+    wsClient.reconnect({ clearResume: true });
     workshopCtrl.reloadMemories().catch(() => {});
     workshopCtrl.reloadConversations().catch(() => {});
     xrayCtrl.refreshTelemetryHistory().catch(() => {});

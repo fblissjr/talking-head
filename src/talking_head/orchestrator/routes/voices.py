@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -12,6 +13,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from talking_head.audio_dsp import AudioDSPConfig, apply_audio_dsp
 from talking_head.audio_utils import pcm16_to_wav_bytes
 from talking_head.clients.tts import (
+    DECOUPLED_TTS_SAMPLING_KEYS,
     TTS_SAMPLING_CONFIG_KEYS,
     HTTPTTSClient,
 )
@@ -148,17 +150,17 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             return None
         issues: list[str] = []
         peak = ac.get("peak_db")
-        if isinstance(peak, (int, float)) and peak > -0.3:
-            issues.append(f"clipped peak ({peak:.1f} dBFS)")
+        if isinstance(peak, (int, float)) and not isinstance(peak, bool) and math.isfinite(float(peak)) and float(peak) > -0.3:
+            issues.append(f"clipped peak ({float(peak):.1f} dBFS)")
         rms = ac.get("rms_db")
-        if isinstance(rms, (int, float)) and rms < -34.0:
-            issues.append(f"very quiet level ({rms:.1f} dBFS)")
+        if isinstance(rms, (int, float)) and not isinstance(rms, bool) and math.isfinite(float(rms)) and float(rms) < -34.0:
+            issues.append(f"very quiet level ({float(rms):.1f} dBFS)")
         voiced_r = ac.get("voiced_ratio")
-        if isinstance(voiced_r, (int, float)) and voiced_r < 0.35:
-            issues.append(f"low speech density ({voiced_r * 100:.0f}% voiced)")
+        if isinstance(voiced_r, (int, float)) and not isinstance(voiced_r, bool) and math.isfinite(float(voiced_r)) and float(voiced_r) < 0.35:
+            issues.append(f"low speech density ({float(voiced_r) * 100:.0f}% voiced)")
         pause_r = ac.get("pause_ratio")
-        if isinstance(pause_r, (int, float)) and pause_r > 0.65:
-            issues.append(f"long silence/pauses ({pause_r * 100:.0f}%)")
+        if isinstance(pause_r, (int, float)) and not isinstance(pause_r, bool) and math.isfinite(float(pause_r)) and float(pause_r) > 0.65:
+            issues.append(f"long silence/pauses ({float(pause_r) * 100:.0f}%)")
         if not issues:
             return None
         return "Reference clip acoustics notice: " + ", ".join(issues) + "."
@@ -388,16 +390,18 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                 or (req.lock_to_base and len(sample_text) < 48)
             ):
                 sample_text = _expand_voice_design_sample(sample_text, name=char_name)
-            raw_wav = await clients["tts"].synthesize_wav(
-                sample_text,
-                voice="default",
-                model=design_model,
-                instruct=clean_instruct,
-                request_id=f"th-vd-{uuid.uuid4().hex[:8]}",
-                include_ref_audio=False,
-                seed=req.seed,
-                inherit_config_sampling=False,
-            )
+            wav_kwargs: dict[str, Any] = {
+                "voice": "default",
+                "model": design_model,
+                "instruct": clean_instruct,
+                "request_id": f"th-vd-{uuid.uuid4().hex[:8]}",
+                "include_ref_audio": False,
+                "seed": req.seed,
+                "inherit_config_sampling": False,
+            }
+            if isinstance(clients["tts"], HTTPTTSClient):
+                wav_kwargs["max_instruct_chars"] = max(1, int(max_instruct_chars))
+            raw_wav = await clients["tts"].synthesize_wav(sample_text, **wav_kwargs)
             wav_bytes, wav_meta = normalize_voice_wav_bytes_with_stats(raw_wav)
         if not req.lock_to_base:
             sample_id = hashlib.sha256(wav_bytes).hexdigest()[:16]
@@ -564,7 +568,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
         delivery = resolve_tts_delivery(
             tts_model=eff_tts_model,
             voice=eff_voice,
-            is_clone=(eff_voice_mode == "cloned_voice"),
+            is_clone=(eff_voice_mode == "cloned_voice" and persona.voice_mode == "cloned_voice"),
             supports_instruct=bool(supported_instruct),
             max_instruct_chars=int(max_instruct_chars),
             supports_prosody=bool(p_ok and p_axes),
@@ -604,6 +608,8 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             if p_ok:
                 tts_kwargs["prosody_bounds"] = (p_lo, p_hi)
                 tts_kwargs["max_prosody_axes"] = p_cap
+            if _tts_strip_decoupled_overrides():
+                tts_kwargs["exclude_sampling_keys"] = DECOUPLED_TTS_SAMPLING_KEYS
         tts_kwargs.update(delivery.sampling)
         async for chunk in clients["tts"].synthesize_stream(sample_text, **tts_kwargs):
             if chunk.pcm16:

@@ -6,7 +6,11 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from talking_head.clients.tts import TTS_OVERRIDE_KEYS, sanitize_prosody_weights
+from talking_head.clients.tts import (
+    DECOUPLED_TTS_SAMPLING_KEYS as DECOUPLED_SAMPLING_KEYS,
+    TTS_OVERRIDE_KEYS,
+    sanitize_prosody_weights,
+)
 from talking_head.prompts import (
     DUMB_CLONE_VOICE_PROSODY,
     DUMB_VOICE_INSTRUCT,
@@ -21,17 +25,6 @@ from talking_head.prompts import (
 # Default Code Predictor temperature for CustomVoice `x_vector_only` clones: cools timbre
 # drift on codebooks 1..15 while keeping Talker codebook 0 at checkpoint defaults (0.9 / 50).
 CLONE_SUBTALKER_TEMPERATURE: float = 0.30
-
-# Fields rejected by `heylook < 2.0.425` (`extra="forbid"` on POST /v1/audio/speech).
-DECOUPLED_SAMPLING_KEYS: frozenset[str] = frozenset(
-    {
-        "top_k",
-        "subtalker_temperature",
-        "subtalker_top_k",
-        "subtalker_top_p",
-        "repetition_penalty",
-    }
-)
 
 
 @dataclass(frozen=True)

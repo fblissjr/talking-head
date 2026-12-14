@@ -1809,6 +1809,12 @@ dialog::backdrop {
   gap: 12px;
 }
 
+.ws-mood-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .ws-temp-field {
   min-width: 160px;
   flex: 0 1 200px;

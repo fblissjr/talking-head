@@ -367,6 +367,9 @@ def create_orchestrator_app(
                 purged["purged_turns"],
                 purged["wal_busy"],
             )
+        closed_orphans = repo.close_orphaned_sessions()
+        if closed_orphans:
+            logger.info("Startup closed %d orphaned open session(s)", closed_orphans)
         if config.storage.cleanup_on_start:
             try:
                 plan = await asyncio.to_thread(cleanup_stored_media, db, blobs.blobs_dir)
@@ -508,11 +511,11 @@ def create_orchestrator_app(
         yield
 
         runtime_state["shutting_down"] = True
+        await calls.close_all(code=1012, reason="server_shutdown")
         for task in (
             runtime_state.get("preload_task"),
             audio_preload_task,
             vision_warm_task,
-            *list(dream_tasks),
         ):
             if task is not None and not task.done():
                 task.cancel()
@@ -520,6 +523,30 @@ def create_orchestrator_app(
                     await task
                 except asyncio.CancelledError:
                     pass
+        try:
+            await dreamer.abort_active()
+        except Exception as exc:
+            logger.debug("Shutdown dreamer.abort_active failed: %s", exc)
+        for _ in range(3):
+            if not dream_tasks:
+                break
+            batch = list(dream_tasks)
+            dream_tasks.clear()
+            for task in batch:
+                if not task.done():
+                    task.cancel()
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*batch, return_exceptions=True),
+                    timeout=3.0,
+                )
+            except TimeoutError:
+                logger.warning(
+                    "Timed out waiting for %d background dream task(s) on shutdown",
+                    len(batch),
+                )
+                break
+        await calls.wait_all_closed(timeout=1.5)
         await webrtc.aclose()
         if shared_vision_embedder is not None:
             try:
@@ -609,6 +636,7 @@ def create_orchestrator_app(
 # Caddy's default reverse_proxy upstream keepalive idle timeout is 2m (120s); stay above
 # it so uvicorn does not race Caddy closing an idle socket first.
 UVICORN_TIMEOUT_KEEP_ALIVE = 130
+UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN = 8
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -654,6 +682,7 @@ def main(argv: list[str] | None = None) -> None:
         log_level=uvicorn_log_level(lvl),
         proxy_headers=False,
         timeout_keep_alive=UVICORN_TIMEOUT_KEEP_ALIVE,
+        timeout_graceful_shutdown=UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN,
     )
 
 

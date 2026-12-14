@@ -204,12 +204,19 @@ def resolve_xml_default_max_tokens(
     config_max_tokens: int | None,
     min_tokens: int,
     preset_params: dict[str, Any] | None = None,
+    default_thinking_budget: int = 0,
 ) -> int | None:
     """Resolve `default_max_tokens` for structured XML calls without clipping when config omits a cap."""
     if config_max_tokens is not None:
         return max(min_tokens, int(config_max_tokens))
     if isinstance(preset_params, dict) and preset_params.get("enable_thinking") is True:
-        return min_tokens
+        raw_budget = preset_params.get("thinking_budget_tokens")
+        if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) and 0 <= raw_budget <= 8192:
+            eff_budget = raw_budget
+        else:
+            eff_budget = max(0, int(default_thinking_budget or 0))
+        if eff_budget > 0:
+            return min_tokens
     get_fn = getattr(llm, "get_cached_model_info", None)
     if callable(get_fn) and model_id:
         info = get_fn(model_id)

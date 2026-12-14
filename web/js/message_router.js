@@ -43,31 +43,46 @@ export function createMessageRouter({
     const webrtcCtrl = getWebrtcCtrl();
 
     switch (msg.type) {
-      case "session_ready":
+      case "session_ready": {
         state.sessionId = msg.session_id || null;
+        state.conversationId = msg.conversation_id || msg.session_id || null;
         state.activeCharacterId = msg.character_id || msg.persona?.id || "";
         state.banterActive = false;
         if (state.activeCharacterId) setStored("active_character", state.activeCharacterId);
         state.activePersona = msg.persona || null;
-        state.conversationHasTurns = false;
+        const resumed = !!msg.resumed;
+        const resumedTurns = Number(msg.resumed_turns || 0);
+        state.conversationHasTurns = resumed && resumedTurns > 0;
         state.webrtcVideoEncoder = msg.webrtc_video_encoder || "";
         renderBackendPills(msg.backends);
         xrayCtrl.applyConfigToControls(msg, { forceInputs: true });
         callCtrl.renderCastStrip(state.latestCharacters, state.activeCharacterId);
-        callCtrl.renderPersonaWelcome(state.activePersona, { hasHistory: false });
+        callCtrl.renderPersonaWelcome(state.activePersona, { hasHistory: state.conversationHasTurns });
         noteMissingPortrait();
         els.controlsStatus.textContent = msg.loading_model
           ? `loading ${msg.loading_model}...`
           : "changes apply next turn";
         xrayCtrl.logEvent(
-          `Session ready (${msg.persona.name}${msg.model ? ` · ${msg.model}` : ""})`
+          `${resumed ? "Session resumed" : "Session ready"} (${msg.persona.name}${msg.model ? ` · ${msg.model}` : ""}${resumed ? ` · ${resumedTurns} turns` : ""})`
         );
         state.webrtcSupportedOnServer = !!msg.webrtc_available;
+        const activeMic = !callCtrl.hasMicNode() ? (callCtrl.getActiveMicMedia?.() || {}) : {};
         if (state.webrtcSupportedOnServer && state.sessionId) {
-          webrtcCtrl.startWebRTC(state.sessionId, {
+          const rtcOpts = {
             userInteracted: state.userInteracted,
             micNodeActive: callCtrl.hasMicNode(),
+          };
+          if (activeMic.micTrack) {
+            rtcOpts.micTrack = activeMic.micTrack;
+            rtcOpts.micMediaStream = activeMic.micMediaStream || null;
+          }
+          Promise.resolve(webrtcCtrl.startWebRTC(state.sessionId, rtcOpts)).then((ok) => {
+            if (ok === false && !callCtrl.hasMicNode() && activeMic.micTrack) {
+              callCtrl.ensureMicTransportFallback?.();
+            }
           });
+        } else if (activeMic.micTrack && !callCtrl.hasMicNode()) {
+          callCtrl.ensureMicTransportFallback?.();
         }
         // Sync local audio_env preset only when user has explicitly chosen one
         if (callCtrl.hasStoredAudioEnv()) {
@@ -80,6 +95,7 @@ export function createMessageRouter({
           sendJson({ type: "set_config", vision_enabled: vMode !== "off", vision_mode: vMode });
         }
         break;
+      }
 
       case "model_loading":
         els.controlsStatus.textContent = `loading ${msg.model}...`;
@@ -107,6 +123,7 @@ export function createMessageRouter({
         const nextId = incomingId || state.activeCharacterId;
         const personaChanged = !!(incomingId && incomingId !== state.activeCharacterId);
         state.activeCharacterId = nextId;
+        if (msg.conversation_id) state.conversationId = msg.conversation_id;
         if (state.activeCharacterId && !state.banterActive) {
           setStored("active_character", state.activeCharacterId);
         }
@@ -372,6 +389,7 @@ export function createMessageRouter({
         break;
 
       case "history_cleared":
+        if (msg.conversation_id) state.conversationId = msg.conversation_id;
         state.conversationHasTurns = false;
         audioCtrl.setTurnInFlight(false);
         setCaption(null);

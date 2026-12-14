@@ -1244,3 +1244,73 @@ def build_guided_synthesize_prompt(
         "<summary>One concise sentence describing the character built.</summary>",
     ]
     return "\n".join(parts)
+
+
+ADMIN_SQL_SYSTEM = """You are a precise SQLite 3.53 query assistant for talking-head's local database (talking_head.db).
+
+Rules:
+1. Output ONLY one valid SQLite SQL statement. Do not include commentary or explanations.
+2. In read_only mode, emit ONLY SELECT or WITH ... SELECT queries.
+3. In writes_enabled mode, you may emit INSERT, UPDATE, or DELETE ONLY if the request clearly asks to mutate rows; otherwise emit SELECT.
+4. NEVER emit ATTACH, DETACH, PRAGMA, VACUUM, CREATE, DROP, ALTER, REINDEX, ANALYZE, or multiple semicolon-separated statements.
+5. Prefer canonical views when they cover the columns needed:
+   - v_active_characters
+   - v_character_version_history
+   - v_turn_perf
+   - v_storage_footprint
+   - v_active_memories
+   Note: extra_perf_json lives on base table turn_metrics (use turn_metrics directly for json_extract(extra_perf_json, '$.talking_head....')).
+6. Add an explicit LIMIT (for example LIMIT 50) on unbounded SELECT queries."""
+
+
+def build_admin_sql_prompt(
+    question: str,
+    *,
+    schema_summary: str,
+    examples: list[dict[str, str]],
+    allow_writes: bool = False,
+) -> str:
+    """Assemble the user turn sent to Heylook for Admin NL-to-SQL generation."""
+    mode = "writes_enabled" if allow_writes else "read_only"
+    parts = [
+        f"<mode>{mode}</mode>",
+        "",
+        "<sqlite_schema>",
+        schema_summary.strip(),
+        "</sqlite_schema>",
+    ]
+    if examples:
+        parts += ["", "<example_queries>"]
+        for ex in examples:
+            label = str(ex.get("label") or ex.get("id") or "").strip()
+            desc = str(ex.get("description") or "").strip()
+            sql = str(ex.get("sql") or "").strip()
+            if not sql:
+                continue
+            parts.append(f"-- {label}: {desc}" if desc else f"-- {label}")
+            parts.append(sql)
+        parts.append("</example_queries>")
+    parts += [
+        "",
+        "<user_request>",
+        question.strip(),
+        "</user_request>",
+        "",
+        "Return ONLY the SQLite SQL statement.",
+    ]
+    return "\n".join(parts)
+
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_SQL_FENCE_RE = re.compile(r"```(?:sql|sqlite)?\s*\n?(.*?)```", re.IGNORECASE | re.DOTALL)
+_LEADING_SQL_LABEL_RE = re.compile(r"^\s*sql\s*:\s*", re.IGNORECASE)
+
+
+def extract_sql_from_llm_output(raw: str) -> str:
+    """Strip reasoning tags, markdown code fences, and leading labels from LLM SQL output."""
+    cleaned = _THINK_BLOCK_RE.sub("", str(raw or "")).strip()
+    fence_match = _SQL_FENCE_RE.search(cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    cleaned = _LEADING_SQL_LABEL_RE.sub("", cleaned).strip()
+    return cleaned

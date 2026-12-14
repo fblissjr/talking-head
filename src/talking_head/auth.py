@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import os
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -141,3 +142,55 @@ class RequestAuthResolver:
             if found is not None:
                 return found
         return self._repo.ensure_default_profile()
+
+    def is_same_origin(self, conn: HTTPConnection) -> bool:
+        """Reject cross-site browser requests/WebSockets while allowing absent Origin headers."""
+        sec_fetch_site = (conn.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return False
+
+        origin_raw = (conn.headers.get("origin") or "").strip()
+        if not origin_raw:
+            return True
+        if origin_raw.lower() == "null":
+            return False
+
+        try:
+            orig = urllib.parse.urlsplit(origin_raw)
+        except ValueError:
+            return False
+        if orig.scheme not in ("http", "https") or not orig.hostname:
+            return False
+
+        trusted_proxy_verified = (
+            self._cfg.mode == "trusted_proxy"
+            and self._is_trusted_client(conn)
+            and self._verify_proxy_secret(conn)
+        )
+        expected_host = ""
+        if trusted_proxy_verified:
+            fwd_host = (conn.headers.get("x-forwarded-host") or "").split(",", 1)[0].strip()
+            expected_host = fwd_host
+        if not expected_host:
+            expected_host = (conn.headers.get("host") or "").strip()
+        if not expected_host:
+            return False
+
+        try:
+            exp = urllib.parse.urlsplit(f"//{expected_host}")
+        except ValueError:
+            return False
+        if not exp.hostname or orig.hostname.lower() != exp.hostname.lower():
+            return False
+
+        raw_scheme = ""
+        if trusted_proxy_verified:
+            raw_scheme = (conn.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+        if not raw_scheme:
+            url_scheme = (getattr(getattr(conn, "url", None), "scheme", "") or "").lower()
+            raw_scheme = "https" if url_scheme in ("https", "wss") else "http"
+        exp_scheme = "https" if raw_scheme in ("https", "wss") else "http"
+
+        orig_port = orig.port or (443 if orig.scheme == "https" else 80)
+        exp_port = exp.port or (443 if exp_scheme == "https" else 80)
+        return orig_port == exp_port

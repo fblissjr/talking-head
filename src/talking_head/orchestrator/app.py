@@ -52,6 +52,7 @@ from talking_head.orchestrator.decisions_vision import (
     load_probe_catalog,
 )
 from talking_head.orchestrator.dreamer import MemoryDreamer
+from talking_head.orchestrator.routes import admin_sql as admin_sql_routes
 from talking_head.orchestrator.routes import characters as characters_routes
 from talking_head.orchestrator.routes import history as history_routes
 from talking_head.orchestrator.routes import system as system_routes
@@ -599,6 +600,14 @@ def create_orchestrator_app(
                     JSONResponse({"detail": str(exc)}, status_code=401),
                     request.url.path,
                 )
+        if (
+            request.method.upper() not in ("GET", "HEAD", "OPTIONS")
+            and not auth_resolver.is_same_origin(request)
+        ):
+            return _apply_security_headers(
+                JSONResponse({"detail": "Cross-origin request rejected"}, status_code=403),
+                request.url.path,
+            )
         response = await call_next(request)
         return _apply_security_headers(response, request.url.path)
 
@@ -607,6 +616,7 @@ def create_orchestrator_app(
     services.voice_catalog = voices_routes.register(app, services)
     workshop_routes.register(app, services)
     characters_routes.register(app, services)
+    admin_sql_routes.register(app, services)
 
     @app.get("/")
     async def index() -> FileResponse:
@@ -625,6 +635,11 @@ def create_orchestrator_app(
         except AuthError as exc:
             logger.warning("Rejected unauthenticated WebSocket session: %s", exc)
             await ws.close(code=4401)
+            return
+
+        if not auth_resolver.is_same_origin(ws):
+            logger.warning("Rejected cross-origin WebSocket session")
+            await ws.close(code=4403)
             return
 
         await ws.accept()

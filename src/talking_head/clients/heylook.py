@@ -2330,6 +2330,15 @@ class MockHeylookClient:
                 "<starter_hooks>Ask about today's wildest detour\nPitch a ridiculous mission together\nCompare favorite midnight snacks</starter_hooks>\n"
                 "<summary>Built Captain Ember with a lively navigator persona and matching warm voice.</summary>"
             )
+        elif req_id.startswith("th-admin-sql-"):
+            reply = (
+                "```sql\n"
+                "SELECT slug, display_name, version_num, voice_source, voice_id\n"
+                "FROM v_active_characters\n"
+                "ORDER BY is_builtin DESC, slug\n"
+                "LIMIT 50;\n"
+                "```"
+            )
         elif "ms. sterling" in prompt_l or "classroom teacher" in prompt_l:
             reply = (
                 f"Ooh, what a fun question about '{last_user}'!{vision_note} "

@@ -299,6 +299,9 @@ class StorageConfig(BaseModel):
     # Maximum immutable character_versions retained per character (0 = unlimited; active, live-call,
     # and built-in seed versions are always protected).
     max_character_versions: int = Field(default=20, ge=0, le=1000)
+    # Allow INSERT/UPDATE/DELETE from the Admin SQL tab (requires BOTH this server opt-in
+    # AND checking "Allow writes" in the UI; DDL/PRAGMA/ATTACH/VACUUM remain blocked).
+    admin_sql_allow_write: bool = False
     # At app start, delete stored media nothing uses (`db/cleanup.py`).
     cleanup_on_start: bool = True
 

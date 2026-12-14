@@ -14,6 +14,7 @@
         <nav class="nav-tabs" aria-label="Primary views">
           <button class="nav-tab active" id="tab-call-btn" type="button">Call</button>
           <button class="nav-tab" id="tab-workshop-btn" type="button">Workshop</button>
+          <button class="nav-tab hidden" id="tab-admin-btn" type="button">Admin</button>
         </nav>
       </div>
       <div class="topbar-actions">
@@ -686,6 +687,91 @@
                 <div class="versions-list" id="ws-versions-list"></div>
               </div>
             </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Admin / SQLite Debug Console -->
+      <section class="admin-pane hidden" id="admin-view" aria-label="Admin SQL Console">
+        <div class="admin-sql-shell">
+          <aside class="admin-schema-sidebar card">
+            <div class="card-head">
+              <h2>SQLite Schema</h2>
+              <div class="admin-schema-actions">
+                <span class="mono muted" id="admin-db-name">talking_head.db</span>
+                <button class="btn btn-ghost btn-xs" id="admin-schema-refresh-btn" type="button" title="Reload live SQLite schema and row counts">Refresh</button>
+              </div>
+            </div>
+            <input
+              id="admin-schema-filter"
+              type="search"
+              placeholder="Filter tables, views, columns..."
+              autocomplete="off"
+            />
+            <div class="admin-schema-list" id="admin-schema-list"></div>
+          </aside>
+
+          <div class="admin-sql-main">
+            <section class="card admin-nl-card">
+              <div class="card-head">
+                <h2>Heylook NL-to-SQL</h2>
+                <span class="pill">Review before running</span>
+              </div>
+              <form class="admin-nl-form" id="admin-nl-form">
+                <input
+                  id="admin-nl-input"
+                  type="text"
+                  placeholder="Ask Heylook to write SQL (e.g. show the last 5 versions of dirk)..."
+                  autocomplete="off"
+                />
+                <button class="btn btn-primary btn-sm" id="admin-nl-generate-btn" type="submit">Generate SQL</button>
+              </form>
+              <div class="admin-examples-bar" id="admin-examples-bar" role="group" aria-label="Quick SQL presets"></div>
+              <p class="ws-hint mono" id="admin-nl-status" aria-live="polite"></p>
+            </section>
+
+            <section class="card admin-editor-card">
+              <div class="admin-editor-toolbar">
+                <div class="admin-toolbar-group">
+                  <button class="btn btn-primary btn-sm" id="admin-sql-run-btn" type="button">Run SQL (Cmd/Ctrl+Enter)</button>
+                  <label class="admin-limit-label">
+                    <span>Limit</span>
+                    <select id="admin-sql-limit" aria-label="Row limit">
+                      <option value="100">100 rows</option>
+                      <option value="200" selected>200 rows</option>
+                      <option value="500">500 rows</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="admin-toolbar-group">
+                  <label class="toggle admin-write-toggle hidden" id="admin-sql-allow-writes-wrap" title="Allow INSERT, UPDATE, and DELETE on talking_head.db (DDL/PRAGMA/ATTACH remain blocked)">
+                    <input type="checkbox" id="admin-sql-allow-writes" />
+                    <span>Allow writes</span>
+                  </label>
+                  <span class="pill hidden" id="admin-write-badge">WRITES UNLOCKED (DML ONLY)</span>
+                  <span class="pill" id="admin-server-ro-pill" title="Enable [storage].admin_sql_allow_write = true in config to allow DML writes">Server read-only</span>
+                  <button class="btn btn-ghost btn-sm" id="admin-sql-copy-csv-btn" type="button" disabled>Copy CSV</button>
+                </div>
+              </div>
+              <div class="admin-editor-host" id="admin-sql-editor"></div>
+              <p class="admin-sql-status mono" id="admin-sql-status" role="status" aria-live="polite">
+                Ready (read-only · scoped to talking_head.db)
+              </p>
+            </section>
+
+            <section class="card admin-results-card">
+              <div class="card-head">
+                <h2>Results</h2>
+                <span class="mono muted" id="admin-results-meta">No query run yet</span>
+              </div>
+              <div class="sql-table-wrapper" id="admin-results-wrap" tabindex="0" role="region" aria-labelledby="admin-results-caption">
+                <table class="sql-results-table" id="admin-results-table">
+                  <caption id="admin-results-caption" class="visually-hidden">SQLite query results</caption>
+                  <thead id="admin-results-thead"></thead>
+                  <tbody id="admin-results-tbody"></tbody>
+                </table>
+              </div>
+            </section>
           </div>
         </div>
       </section>

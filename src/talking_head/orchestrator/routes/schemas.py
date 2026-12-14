@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 
 class ProfileCreateRequest(BaseModel):
@@ -239,3 +239,20 @@ class TuneRequest(BaseModel):
     probe_vision: bool | None = None
     probe_tts: bool = True
     dry_run: bool = False
+
+
+class AdminSqlQueryRequest(BaseModel):
+    sql: str
+    allow_writes: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("allow_writes", "allow_write"),
+    )
+    max_rows: int = Field(default=200, ge=1, le=500)
+
+
+class AdminSqlGenerateRequest(BaseModel):
+    prompt: str
+    allow_writes: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("allow_writes", "allow_write"),
+    )

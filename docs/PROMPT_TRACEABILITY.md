@@ -145,24 +145,26 @@ Every utility call streams via `HeylookMessagesClient.stream_turn()` (`clients/h
 | `util.tuner_probe_system` | `src/talking_head/tuner.py:106-120` (`_PROBE_SYSTEM_PROMPT`, 1,020 chars) | `"You are Juniper, a retired lighthouse keeper on a live video call with a family member..."` | `tuner.py:1049-1055` -> `POST /v1/messages` (`max_tokens=64`) | CLI `talking-head-tune` only. |
 | `util.tuner_probe_users` | `src/talking_head/tuner.py:121-125` (`_PROBE_USER_TURNS`) | 3 verbatim caller turns (`"Hey, it's me. How has your day been so far?"`, `"Nice. What do you think I should make for dinner tonight?"`, `"Good idea. Anything I should pick up on the way home?"`). | `tuner.py:1091-1109` -> `POST /v1/messages` | CLI `talking-head-tune` only. |
 | `util.bench_utterances` | `bench/utterances.txt:5-12`, `src/talking_head/bench.py:706-762` | 8 spoken caller prompts (`"Hey, how's it going today?"` .. `"Thanks, that's all for now."`). | `bench.py:725` -> `POST /v1/audio/speech` -> streamed as 16 kHz PCM into `/ws/session` | Benchmark harness only. |
+| `util.admin_sql_system` | `prompts.py` (`ADMIN_SQL_SYSTEM`) | `"You are a precise SQLite 3.53 query assistant for talking-head's local database (talking_head.db)..."` (single statement, canonical `v_*` views, `turn_metrics.extra_perf_json` keys). | `routes/admin_sql.py` (`POST /api/admin/sql/generate`) -> `POST /v1/messages` (`thinking=False, temperature=0.1, presence_penalty=0.0, max_tokens=768`) | **No** (admin-gated; schema DDL + static examples only). |
+| `util.admin_sql_user` | `prompts.py` (`build_admin_sql_prompt`) | `<mode>read_only\|writes_enabled</mode>` + `<sqlite_schema>` + `<example_queries>` + `<user_request>`. | `routes/admin_sql.py` (`POST /api/admin/sql/generate`) -> `extract_sql_from_llm_output()` (review-only; never auto-executes) | N/A |
 
 ---
 
 ## 6. Heylook Server-Derived & Preset Prompts
 
-Talking Head talks exclusively to heylook's CRUD preset endpoints **`GET /v1/presets`**, **`POST /v1/presets`**, **`PUT /v1/presets/{id}`**, and **`DELETE /v1/presets/{id}`** (`clients/heylook.py:1345-1417`). Neither `POST /v1/presets/resolve` nor `POST /v1/presets/sync` is called anywhere in the codebase.
+Talking Head now uses **`POST /v1/presets/sync`** (`client` sync for the 5 system prompts) alongside CRUD endpoints **`GET /v1/presets`**, **`POST /v1/presets`**, **`PUT /v1/presets/{id}`**, and **`DELETE /v1/presets/{id}`** (`clients/heylook.py`).
 
-1. **`preset.app_system_5` (`orchestrator/app_presets.py:216-247`, `db/migrations/004_app_preset_seeds.sql`)**:
-   - 5 one-way synced system presets (max 16,000 chars):
+1. **`preset.app_system_5` (`orchestrator/app_presets.py`, `b9add32` removed `app_preset_seeds` SQLite table)**:
+   - 5 server-synced system presets (`external_key`, `mode="apply"`, `auto_update=True`):
      - `character_draft` -> `"Talking Head System: Character Draft"`
      - `character_edit` -> `"Talking Head System: Character Edit"`
      - `character_guided_question` -> `"Talking Head System: Character Guided Question"`
      - `character_guided_synthesize` -> `"Talking Head System: Character Guided Synthesize"`
      - `memory_dream` -> `"Talking Head System: Memory Dream"`
-   - **API retrieval & sync:** Startup (`app.py:241-254, 456-464`) calls `GET /v1/presets` (`heylook.py:1345`) to read remote `system_prompt` and `params` (translated by `translate_preset_params_for_stream_turn()`), creates missing presets via `POST /v1/presets`, and updates unmodified presets via `PUT /v1/presets/{id}`. Runtime consumers call `app_presets.get_prompt_and_params(key)` -> `POST /v1/messages`.
-2. **`preset.character_linked` (`orchestrator/services/presets.py`, `orchestrator/routes/characters.py`, `002`/`003` migrations)**:
+   - **API retrieval & sync:** Startup (`app.py`) calls `POST /v1/presets/sync` + `GET /v1/presets` (3-way sync via heylook's `seeded_sha256 == prompt_sha256`). Runtime consumers call `app_presets.get_prompt_and_params(key)` -> `POST /v1/messages`.
+2. **`preset.character_linked` (`orchestrator/services/presets.py`, `orchestrator/routes/characters.py`)**:
    - Bidirectional 3-way sync between `character_versions.system_prompt` and a named preset on heylook (default `"Talking Head: {display_name}"`).
-   - **API retrieval & sync:** `GET /v1/presets` (`services/presets.py:60`, `routes/characters.py:292,390,686,707`), `POST /v1/presets` (`routes/characters.py:460`), `PUT /v1/presets/{id}` (`services/presets.py:226`, `routes/characters.py:754`), and `DELETE /v1/presets/{id}` (orphan rollback only at `routes/characters.py:498`). Pulled prompts update SQLite `character_versions.system_prompt` and feed live `POST /v1/messages` & `/v1/cache/warm`.
+   - **API retrieval & sync:** `GET /v1/presets`, `POST /v1/presets`, `PUT /v1/presets/{id}`, and `DELETE /v1/presets/{id}` (orphan rollback). Pulled prompts update SQLite `character_versions.system_prompt` and feed live `POST /v1/messages` & `/v1/cache/warm`.
 
 ---
 
@@ -231,7 +233,7 @@ Transport: `LocalCudaEmbeddingGemma2` prepends the checkpoint's `config_sentence
 | `HeylookMessagesClient.list_model_info` (`heylook.py:1197`) | `GET /v1/models` | Reads `embedding.prompts`, `audio.*` limits/voices/prosody, `supports_system_media`, `thinking.depth` | `embeddings.py:1005`, `tuner.py:714`, `doctor.py:102,334`, `services/model_info.py:55,180`, `routes/system.py:105` | Active |
 | `HeylookMessagesClient.list_models` (`heylook.py:1212`) | `GET /v1/models` | Chat model ID list | Tests only (`tests/test_doctor.py:174`) | **DEAD in prod** |
 | `HeylookMessagesClient.register_voice` (`heylook.py:1285`) | `POST /v1/audio/voices` | Multipart `file`, `model`, `name`, `overwrite`, `ref_text` | `routes/voices.py:192,374`, `services/voices.py:115` | Active |
-| `HeylookMessagesClient.delete_voice` (`heylook.py:1326`) | `DELETE /v1/audio/voices/{model}/{name}` | Deletes server-side clone voice | Tests only (`tests/test_logging_and_correlation.py:298`) | **DEAD in prod** |
+| `HeylookMessagesClient.delete_voice` (`heylook.py`) | `DELETE /v1/audio/voices/{model}/{name}` | Deletes orphaned server-side clone voice (`registered_voices`) | `db/cleanup.py` (orphan prune & startup cleanup), `routes/characters.py` (version delete/auto-prune) | Active (deduped & 404-tolerant) |
 | `HeylookMessagesClient.embed` (`heylook.py:1532`) | `POST /v1/embeddings` | Sends `input[*]` with optional `prompt_name` on text | `clients/embeddings.py:1105..1259` | Active |
 | `HeylookMessagesClient.abort_request` (`:1855`) / `end_reasoning` (`:1866`) | `DELETE /v1/requests/{id}` / `POST .../reasoning-end` | Cooperative cancel / early CoT close | `turn_manager.py`, `dreamer.py`, `embeddings.py` | Active |
 | `HTTPTTSClient.synthesize_stream` (`tts.py:345`) | `POST /v1/audio/speech` (`stream=true`) | Sends `input`, `voice`, `instruct`, `prosody`, `language`, samplers, `ref_audio`/`ref_text` (when `voice=="default"`) | `turn_manager.py:2070`, `routes/voices.py:512` | Active |
@@ -244,13 +246,10 @@ Transport: `LocalCudaEmbeddingGemma2` prepends the checkpoint's `config_sentence
 
 ## 11. Summary: Dead, Dropped, Shadowed & Bypassed Prompt Artifacts
 
-1. **Silently dropped at runtime (`src/talking_head/orchestrator/vision_observer.py:158`)**: `SmartVisionObserver` returns `"Camera frame unchanged from prior turn; rely on earlier visual context."`, which is dropped by `turn_manager.py:1968` (`startswith("[Live camera cues:")`) and never reaches `/v1/messages`.
-2. **Dead schema column (`src/talking_head/db/migrations/001_initial.sql:75`)**: `character_versions.generator_prompt_sha256` is never written or read anywhere in `src/`.
-3. **Never sent to LLM (`src/talking_head/orchestrator/probes/default.json:223-245`)**: `engagement` score anchor prompts go exclusively to X-Ray telemetry.
-4. **Gated off by default (`src/talking_head/ingest.py:1061-1098`)**: 18 semantic ingest prompts (`PORTRAIT_ANCHOR_*`, `PORTRAIT_REFLEX_POSE_PROBES`, `VOICE_CLEAN_*`) are inert unless `[vision] workshop_semantic_ingest = true`.
-5. **Shadowed fallback (`src/talking_head/clients/heylook.py:890-893`)**: Inline `avatar_portrait_label` fallback in `build_messages_payload()` is always shadowed by `prompts.build_avatar_portrait_label()`.
-6. **Conditionally bypassed (`src/talking_head/prompts.py:59-71, 527`)**: `MOOD_INSTRUCT_MAP` and `DUMB_VOICE_INSTRUCT` are bypassed on prosody-capable CustomVoice models and stripped on `Base` ICL.
-7. **Bypassed in default `"auto"` mode (`src/talking_head/clients/heylook.py:924-929`)**: Avatar Turn-0 assistant prefill is never sent under default `avatar_awareness_mode = "auto"`.
-8. **Dead production client methods**: `HeylookMessagesClient.list_models()` (`heylook.py:1212`), `HeylookMessagesClient.delete_voice()` (`heylook.py:1326`), `embed_video_windows()` (`embeddings.py:1287`), `HTTPTTSClient.synthesize_wav(..., include_ref_audio=True)` (`tts.py:602-607`), and `RenderChunkRequest.text` (`protocol.py:194` — transmitted over renderer WS, unread by both `MockAvatarBackend` and `FlashHeadLiteBackend`).
-9. **Unused upstream preset routes**: `/v1/presets/resolve` and `/v1/presets/sync` are never called; all preset sync runs via `GET/POST/PUT /v1/presets`.
-10. **Mock coverage gaps (`src/talking_head/clients/heylook.py:2136-2214`)**: `MockHeylookClient` lacks dedicated branches for `dirk`, `skeptic`, `th-draft-`, and `th-dream-`.
+1. **Resolved in Round 2 (`b9add32`..`ed9aa16`)**: `SmartVisionObserver` `[Live camera cues: ...]` prefix (`ed9aa16`), `POST /v1/presets/sync` adoption (`b9add32`), `DELETE /v1/audio/voices` orphan cleanup (`467f554`/`ed9aa16`), lifted `MAX_MEMORY_FACTS` & Dreamer slice limits (`467f554`), and removal of unused `character_versions.generator_prompt_sha256` in v2 DDL (`b9add32`).
+2. **Never sent to LLM (`src/talking_head/orchestrator/probes/default.json:223-245`)**: `engagement` score anchor prompts go exclusively to X-Ray telemetry.
+3. **Gated off by default (`src/talking_head/ingest.py:1061-1098`)**: 18 semantic ingest prompts (`PORTRAIT_ANCHOR_*`, `PORTRAIT_REFLEX_POSE_PROBES`, `VOICE_CLEAN_*`) are inert unless `[vision] workshop_semantic_ingest = true`.
+4. **Shadowed fallback (`src/talking_head/clients/heylook.py`)**: Inline `avatar_portrait_label` fallback in `build_messages_payload()` is always shadowed by `prompts.build_avatar_portrait_label()`.
+5. **Conditionally suppressed (`src/talking_head/orchestrator/tts_delivery.py`)**: Under Option A (`3f9aba6`), whenever any standing `tts_prosody` or active `[mood]` prosody is sent, `instruct` is suppressed so heylook does not damp prosody L2 by 44%; `DUMB_VOICE_INSTRUCT` is suppressed on prosody models while keeping `DUMB_CLONE_VOICE_PROSODY`.
+6. **Bypassed in default `"auto"` mode (`src/talking_head/clients/heylook.py`)**: Avatar Turn-0 assistant prefill is never sent under default `avatar_awareness_mode = "auto"`.
+7. **Other dead/mock-gap items**: `HeylookMessagesClient.list_models()`, `embed_video_windows()`, `HTTPTTSClient.synthesize_wav(..., include_ref_audio=True)`, `RenderChunkRequest.text` (`protocol.py`), unused `/v1/presets/resolve`, and `MockHeylookClient` missing dedicated `dirk`/`skeptic`/`th-draft-`/`th-dream-` branches (`th-admin-sql-` added in Commit 3b).

@@ -238,6 +238,8 @@ flashhead_settle_frames = 8
 save_conversations = false
 # Maximum saved versions kept per character (0 = unlimited; active, live-call, and baseline seeds are kept).
 max_character_versions = 20
+# Double-gate for Admin SQL tab write queries (INSERT/UPDATE/DELETE); false = strictly read-only.
+admin_sql_allow_write = false
 
 [auth]
 # "none" = local family profile switcher; "trusted_proxy" = read identity from Caddy + Authelia forward_auth headers.

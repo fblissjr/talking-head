@@ -1,3 +1,4 @@
+import { createAdminSqlController } from "./admin_sql.js";
 import { createProfile, fetchMe, fetchPersonas, fetchProfiles, triggerAuthReload } from "./api.js";
 import { createAudioController } from "./audio.js";
 import { createCallController } from "./call.js";
@@ -17,12 +18,35 @@ const els = {
   backendPills: $("backend-pills"),
   tabCallBtn: $("tab-call-btn"),
   tabWorkshopBtn: $("tab-workshop-btn"),
+  tabAdminBtn: $("tab-admin-btn"),
   profileSelect: $("profile-select"),
   addProfileBtn: $("add-profile-btn"),
   toggleXrayBtn: $("toggle-xray-btn"),
   workspace: $("workspace"),
   callView: $("call-view"),
   workshopView: $("workshop-view"),
+  adminView: $("admin-view"),
+  adminDbName: $("admin-db-name"),
+  adminSchemaRefreshBtn: $("admin-schema-refresh-btn"),
+  adminSchemaFilter: $("admin-schema-filter"),
+  adminSchemaList: $("admin-schema-list"),
+  adminNlForm: $("admin-nl-form"),
+  adminNlInput: $("admin-nl-input"),
+  adminNlGenerateBtn: $("admin-nl-generate-btn"),
+  adminExamplesBar: $("admin-examples-bar"),
+  adminNlStatus: $("admin-nl-status"),
+  adminSqlRunBtn: $("admin-sql-run-btn"),
+  adminSqlLimit: $("admin-sql-limit"),
+  adminSqlAllowWritesWrap: $("admin-sql-allow-writes-wrap"),
+  adminSqlAllowWrites: $("admin-sql-allow-writes"),
+  adminWriteBadge: $("admin-write-badge"),
+  adminServerRoPill: $("admin-server-ro-pill"),
+  adminSqlCopyCsvBtn: $("admin-sql-copy-csv-btn"),
+  adminSqlEditor: $("admin-sql-editor"),
+  adminSqlStatus: $("admin-sql-status"),
+  adminResultsMeta: $("admin-results-meta"),
+  adminResultsThead: $("admin-results-thead"),
+  adminResultsTbody: $("admin-results-tbody"),
   castStrip: $("cast-strip"),
   avatarImg: $("avatar-img"),
   avatarVideo: $("avatar-video"),
@@ -193,6 +217,7 @@ const state = {
   latestCharacters: [],
   activeCharacterId: "",
   activePersona: null,
+  isAdmin: null,
   conversationHasTurns: false,
   // While a banter runs, the call's persona is the guest's on alternate rounds. Saving it as the
   // active character would make a reload mid-banter start as the guest.
@@ -215,14 +240,24 @@ function handleUserInteraction() {
 }
 
 function setView(view) {
-  activeView = view === "workshop" ? "workshop" : "call";
+  let target = view === "workshop" ? "workshop" : view === "admin" ? "admin" : "call";
+  if (target === "admin" && state.isAdmin === false) {
+    target = "call";
+  }
+  activeView = target;
   setStored("active_view", activeView);
   els.callView.classList.toggle("hidden", activeView !== "call");
   els.workshopView.classList.toggle("hidden", activeView !== "workshop");
+  els.adminView?.classList.toggle("hidden", activeView !== "admin");
   els.tabCallBtn.classList.toggle("active", activeView === "call");
   els.tabWorkshopBtn.classList.toggle("active", activeView === "workshop");
+  els.tabAdminBtn?.classList.toggle("active", activeView === "admin");
   if (activeView === "workshop") {
     workshopCtrl.refreshCatalog().catch(() => {});
+  } else if (activeView === "admin") {
+    if (state.isAdmin === true) {
+      adminSqlCtrl.activate().catch(() => {});
+    }
   } else {
     noteMissingPortrait();
   }
@@ -417,6 +452,11 @@ const workshopCtrl = createWorkshopController({
   onCallCharacter: () => setView("call"),
 });
 
+const adminSqlCtrl = createAdminSqlController({
+  els,
+  logEvent: (m) => xrayCtrl.logEvent(m),
+});
+
 async function loadPersonasDropdown() {
   const list = await fetchPersonas().catch(() => []);
   els.personaSelect.innerHTML = "";
@@ -448,6 +488,15 @@ async function loadProfilesPicker() {
     if (profRes.auth_mode === "trusted_proxy") {
       els.profileSelect.disabled = true;
       els.addProfileBtn.classList.add("hidden");
+    }
+    const isAdmin =
+      profRes.auth_mode !== "trusted_proxy" || String(active?.role || "member") === "admin";
+    state.isAdmin = isAdmin;
+    els.tabAdminBtn?.classList.toggle("hidden", !isAdmin);
+    if (!isAdmin && activeView === "admin") {
+      setView("call");
+    } else if (isAdmin && activeView === "admin") {
+      adminSqlCtrl.activate().catch(() => {});
     }
   } catch (_) {}
 }
@@ -481,6 +530,7 @@ els.addProfileBtn.addEventListener("click", async () => {
 
 els.tabCallBtn.addEventListener("click", () => setView("call"));
 els.tabWorkshopBtn.addEventListener("click", () => setView("workshop"));
+els.tabAdminBtn?.addEventListener("click", () => setView("admin"));
 els.toggleXrayBtn.addEventListener("click", () => setXray(!xrayOn));
 
 document.addEventListener("pointerdown", handleUserInteraction);
@@ -505,6 +555,7 @@ document.addEventListener("visibilitychange", async () => {
 
 callCtrl.bindEvents();
 workshopCtrl.bindEvents();
+adminSqlCtrl.bindEvents();
 xrayCtrl.bindEvents();
 setXray(xrayOn);
 setView(activeView);

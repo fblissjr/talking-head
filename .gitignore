@@ -9,7 +9,7 @@ talking-head.toml
 talking-head.tuned.toml
 run.sh
 assets/uploads/
-vendor/
+/vendor/
 .DS_Store
 internal/
 data/

@@ -46,33 +46,45 @@ def register(app: FastAPI, s: AppServices) -> None:
     _request_profile = s.access._request_profile
 
     @app.get("/api/status")
-    async def status() -> dict[str, Any]:
+    async def status(request: Request) -> dict[str, Any]:
         prof: RuntimeProfile | None = runtime_state.get("profile")
+        show_urls = config.auth.mode != "trusted_proxy" or _is_admin_profile(
+            _request_profile(request)
+        )
+        llm_info: dict[str, Any] = {
+            "backend": config.heylook.backend,
+            "model": config.heylook.model or (prof.selected_model if prof else "(auto)"),
+            "reasoning_effort": config.heylook.reasoning_effort,
+        }
+        stt_info: dict[str, Any] = {
+            "backend": config.stt.backend,
+            "model": config.stt.model,
+        }
+        tts_info: dict[str, Any] = {
+            "backend": config.tts.backend,
+            "model": config.tts.model,
+            "voice": config.tts.voice,
+        }
+        ren_info: dict[str, Any] = {
+            "mode": "in_process" if in_process_renderer else "remote_ws",
+            "backend": config.renderer.backend,
+        }
+        if show_urls:
+            llm_info["base_url"] = config.heylook.base_url
+            stt_info["base_url"] = config.stt.base_url
+            tts_info["base_url"] = config.tts.base_url
+            ren_info["ws_url"] = config.renderer.ws_url
         return {
             "status": "ok",
             "code_version": code_version(),
             "webrtc_available": bool(config.orchestrator.prefer_webrtc and webrtc.available),
             "webrtc_video_encoder": webrtc.video_encoder_name,
             "backends": {
-                "llm": {
-                    "backend": config.heylook.backend,
-                    "base_url": config.heylook.base_url,
-                    "model": config.heylook.model or (prof.selected_model if prof else "(auto)"),
-                    "reasoning_effort": config.heylook.reasoning_effort,
-                },
-                "stt": {"backend": config.stt.backend, "base_url": config.stt.base_url, "model": config.stt.model},
-                "tts": {
-                    "backend": config.tts.backend,
-                    "base_url": config.tts.base_url,
-                    "model": config.tts.model,
-                    "voice": config.tts.voice,
-                },
+                "llm": llm_info,
+                "stt": stt_info,
+                "tts": tts_info,
                 "vad": {"backend": config.vad.backend, "silence_ms": config.vad.silence_ms},
-                "renderer": {
-                    "mode": "in_process" if in_process_renderer else "remote_ws",
-                    "backend": config.renderer.backend,
-                    "ws_url": config.renderer.ws_url,
-                },
+                "renderer": ren_info,
             },
             "thinking_enabled": config.heylook.thinking_enabled,
             "vision_max_edge": config.orchestrator.vision_max_edge,
@@ -202,7 +214,7 @@ def register(app: FastAPI, s: AppServices) -> None:
         return {
             "profile": prof.to_dict(),
             "auto_applied": runtime_state.get("auto_applied", {}),
-            "tuned_path": str(config.tuned_path) if config.tuned_path else None,
+            "tuned_path": config.tuned_path.name if config.tuned_path else None,
             "tune_meta": config.tune_meta,
             "tuned_fields": {sec: sorted(keys) for sec, keys in config.tuned_fields().items()},
             "tuned_overlay_ignored": runtime_state.get("tuned_overlay_ignored", []),

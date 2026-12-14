@@ -165,7 +165,7 @@ def register(app: FastAPI, s: AppServices) -> None:
     @app.delete("/api/sessions/{target_session_id}")
     async def delete_saved_session(target_session_id: str, request: Request) -> dict[str, Any]:
         existing_sess = repo.get_session(target_session_id)
-        if existing_sess is None:
+        if existing_sess is None or int(existing_sess.get("ephemeral") or 0) == 1:
             raise HTTPException(status_code=404, detail=f"Session not found: {target_session_id}")
         caller = _request_profile(request)
         if config.auth.mode == "trusted_proxy" and not _is_admin_profile(caller):

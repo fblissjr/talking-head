@@ -2881,7 +2881,7 @@ class Repository:
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"""
             SELECT COALESCE(t.id, m.turn_id, printf('metric-%d', m.id)) AS id,
-                   m.session_id,
+                   CASE WHEN m.session_ephemeral = 0 THEN m.session_id ELSE NULL END AS session_id,
                    m.profile_id,
                    m.character_id,
                    m.seq_num,

@@ -463,3 +463,60 @@ export async function auditionCharacterVoice(characterId, payload) {
   }
   return resp.blob();
 }
+
+async function reqJsonDetailed(url, opts = {}) {
+  const resp = await fetch(url, {
+    ...opts,
+    redirect: "manual",
+    headers: {
+      ...profileHeaders(),
+      ...(opts.headers || {}),
+    },
+  });
+  const ctype = resp.headers.get("content-type") || "";
+  if (
+    resp.type === "opaqueredirect" ||
+    resp.status === 401 ||
+    (resp.redirected && !ctype.includes("application/json"))
+  ) {
+    triggerAuthReload();
+    throw new Error("Session expired; reloading...");
+  }
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => "");
+    let msg = txt.slice(0, 300);
+    try {
+      const parsed = JSON.parse(txt);
+      if (parsed && parsed.detail) msg = String(parsed.detail);
+    } catch (_) {}
+    throw new Error(`HTTP ${resp.status}: ${msg}`);
+  }
+  return resp.json();
+}
+
+export function fetchAdminSqlSchema() {
+  return reqJsonDetailed("/api/admin/sql/schema");
+}
+
+export function runAdminSqlQuery({ sql, allowWrites = false, maxRows = 200 }) {
+  return reqJsonDetailed("/api/admin/sql/query", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sql,
+      allow_writes: Boolean(allowWrites),
+      max_rows: Number(maxRows || 200),
+    }),
+  });
+}
+
+export function generateAdminSql({ prompt, allowWrites = false }) {
+  return reqJsonDetailed("/api/admin/sql/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      prompt,
+      allow_writes: Boolean(allowWrites),
+    }),
+  });
+}

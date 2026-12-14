@@ -462,7 +462,7 @@ def _build_authorizer(
 
 def introspect_schema(db_path: Path) -> dict[str, Any]:
     """Read live tables, views, column definitions, and row counts strictly read-only."""
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, isolation_level=None)
+    conn = sqlite3.connect(str(db_path), isolation_level=None)
     try:
         conn.execute("PRAGMA query_only = ON;")
         conn.execute("PRAGMA busy_timeout = 2000;")
@@ -593,7 +593,7 @@ def execute_admin_sql(
     }
 
     if not allow_writes:
-        conn = sqlite3.connect(f"file:{db.db_path}?mode=ro", uri=True, isolation_level=None)
+        conn = sqlite3.connect(str(db.db_path), isolation_level=None)
         try:
             conn.execute("PRAGMA query_only = ON;")
             conn.execute("PRAGMA busy_timeout = 2000;")
@@ -658,6 +658,8 @@ def execute_admin_sql(
 
             if "turns_fts" in auth_state["triggered_fts"]:
                 conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('optimize');")
+            if "memories_fts" in auth_state["triggered_fts"]:
+                conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize');")
             conn.execute("COMMIT;")
             in_tx = False
 

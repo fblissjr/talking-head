@@ -14,7 +14,7 @@ locations see [`SYSTEM_MAP.md`](SYSTEM_MAP.md); for invariants and deferred item
 All planned structural foundation work (Steps 1–6), EmbeddingGemma 2 Phases 2A/2B, Speed Wave 1,
 voice-cloning / Base ICL routing, Dumb AI voice-layer rework, audio awareness Phase 1a, bandlimited
 resampling, and Workshop/X-Ray transparency receipts are **complete, tested, and pushed on `main`**
-(`95edf0b`).
+(`a37282e`).
 
 ### Recent Commit Arc (Oldest → Newest)
 - `882da5e`, `1467294`: Reverted Grounding DINO portrait detector and Wespeaker second-voice
@@ -87,18 +87,21 @@ resampling, and Workshop/X-Ray transparency receipts are **complete, tested, and
   (`subtalker_temperature`, `temperature`, `top_k`, `seed`, `Clear` with live unsaved audition
   preview, explicit `{}` prosody clear), `dynamic_emotion_instruct` inherit semantics, Studio audit
   cleanups, and `docs/SYSTEM_MAP.md` sync.
-- `95edf0b`: Bandlimited polyphase resampling in `audio_utils.py` (`scipy.signal.resample_poly`
-  with `padtype="line"`, `soxr` / linear fallback), Pillow EXIF + neutral-gray alpha compositing and
-  face-box sharpness scoring in `ingest.py`, skipping redundant audio/video demux by `src_kind`,
-  Workshop Clone 1-line ingest receipt (`kept X s of Y s · gain +Z dB`), and X-Ray wire-vision
-  receipt (`W×H · N tok · passthrough/resized`).
+- `95edf0b`, `6aa809e`, `a37282e`: Bandlimited polyphase resampling in `audio_utils.py`
+  (`scipy.signal.resample_poly` with `padtype="line"`, `soxr` / linear fallback), Pillow EXIF +
+  neutral-gray alpha compositing in both `ingest.py` and `vision_geometry.py`, face-box sharpness
+  scoring in `ingest.py`, skipping redundant audio/video demux by `src_kind`, accurate combined
+  `pre_gain` + post-cut `gain_db` reporting (capped at `+20 dB` total), persisted voice ingest
+  receipts across Workshop (new uploads + reopened `"In use"` clones) and Guided Creator
+  (`web/js/voice_receipt.js`), `music_background` cooldown stamped only on non-`heard_nothing` LLM
+  turns, and X-Ray wire-vision receipt (`W×H · N tok · passthrough/resized`).
 
-### Verified Test Suite (at `95edf0b`)
+### Verified Test Suite (at `a37282e`)
 - **Python (`pytest`)**: `540/540` core sandbox tests (~30 s) + `33/33` CUDA/NVENC/Silero/YuNet/bench
   tests (**`573/573`** total, `0` failed, `0` skipped).
-- **Browser JS (`bun test tests/js/`)**: **`49/49`** passing across 8 files (`177 expect()` calls,
-  ~44 ms).
-- **Total**: **`622/622`** passing.
+- **Browser JS (`bun test tests/js/`)**: **`50/50`** passing across 8 files (`179 expect()` calls,
+  ~69 ms).
+- **Total**: **`623/623`** passing.
 
 ### Verified Paired Live Benchmark (`heylook 2.0.417`, 3 repeats + barge-in, `dirk`)
 Comparing `bench/results/2026-12-12-cb093cf-bench-before-app-split.json` (pre-split `app.py`)
@@ -157,11 +160,16 @@ regression.)*
 
 ---
 
-## 4. Next Priorities (Live Listening + Hands-On Calibration)
+## 4. Next Priorities (Agreed 1–2–3 Roadmap + Hands-On Calibration)
 
-1. **Immediate next step (when ready to bring the stack back up):**
-   - Start `./run.sh start` (already verified `6/6 [OK]` on `95edf0b` + `heylook v2.0.428`) and run a live call on **Clone** (`Base` ICL + Workshop `subtalker_temperature`), **Dumb AI**, and X-Ray to check the 8 audio probe margins (`sigh_yawn = 0.095`, `cough_sneeze = 0.08`, `music_background = 0.085`) and the new VLM `passthrough`/`resized` receipt.
-2. **Multimodal & Workshop hands-on calibrations** (see [`AGENTS.md`](../AGENTS.md) and
+1. **Step 1 — Ear-test live first (zero code):**
+   - Start `heylookllm` (`v2.0.428`) on the Mac and `./run.sh start` on `vojo` (`a37282e`; `talking-head.tuned.toml` is already in sync at `fp=05a293c82bc68296`).
+   - Record a **lively, naturally spoken 10–12 s clip** for `Clone` on `Base` ICL (vs. the earlier quiet mic-check clip), try existing **Dynamic Mood** (`dynamic_emotion_instruct`) on a built-in (`dirk`/`teacher`), test **Dumb AI**, and check the 8 audio probe margins (`sigh_yawn = 0.095`, `cough_sneeze = 0.08`, `music_background = 0.085`) and VLM `passthrough`/`resized` receipt in X-Ray.
+2. **Step 2 — First small universal delivery win (~15 lines):**
+   - **Chunk-1-fast / Chunk-2+-coherent** in `src/talking_head/chunking.py`: keep chunk 1 snappy (`first_chunk_min_chars = 40`) to mask LLM generation, then let chunks 2+ run cleanly to sentence end / ~180–220 chars so Qwen3-TTS holds natural pitch/cadence across the rest of the reply on every voice mode (`Base` ICL, `CustomVoice`, accented presets).
+3. **Step 3 — Big acting leap for clones when ready (deferred per-clause `CustomVoice` `prosody_end`):**
+   - **Optional turn-level Multi-clip Reference Acting on `Base` ICL:** allow 2–3 optional mood clips (`neutral`, `lively`, `quiet`) of the same speaker — ideally auto-sliced from a single 30–60 s recording/video via `embed_audio_windows` so both speaker identity and room acoustics match — kept hot in `heylook`'s 32-slot `PreparedVoiceCache` (`< 1 ms` switch) and selected turn-by-turn via Qwen4's `[mood]` tag (preserving character personality rather than hardcoding caller mirroring, never switching mid-sentence).
+4. **Multimodal & Workshop hands-on calibrations** (see [`AGENTS.md`](../AGENTS.md) and
    [`FOUNDATION_PLAN.md`](FOUNDATION_PLAN.md)):
    - Collect labeled webcam photos and run `talking_head.orchestrator.probe_calibration` to
      calibrate the EmbeddingGemma 2 camera probe cutoffs in
@@ -169,9 +177,8 @@ regression.)*
    - Calibrate Workshop semantic portrait/voice ingest on real uploads before enabling
      `[vision] workshop_semantic_ingest`.
    - Verify phone video display-rotation handling on a real iPhone video upload.
-3. **Optional later / deferred items:**
-   - Zero-prompt per-clause `embed_text()` → `prosody` / `prosody_end` on `CustomVoice` built-ins.
-   - Surface the saved blob `clip_meta` receipt in Workshop `"In use"` view and Guided Creator voice uploads; add timestamp-seeking for long 4K video portrait extraction and optional `.heic` support.
+5. **Optional later / deferred items:**
+   - Timestamp-seeking for long 4K video portrait extraction in `ingest.py` and optional `.heic` support (`pillow-heif`).
    - Optional `app_presets.py` simplification using `heylook v2.0.419+` `POST /v1/presets/sync` + `external_key`.
    - Deferred perf candidates (`P5`, `P6`, `P8`, `P10`, `P11`): leave untouched unless live calls
      or traces show an actual bottleneck (see `FOUNDATION_PLAN.md`).

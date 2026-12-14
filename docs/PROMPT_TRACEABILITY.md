@@ -82,7 +82,7 @@ Defined in `src/talking_head/prompts.py:539-612` & `src/talking_head/protocol.py
 | `char.interviewer` | `prompts.py:568-582` (`INTERVIEWER_SHEET`), `protocol.py:98-108` | `voice="aiden"`, `badge="BRAD MILLER · LIVE"`, `tts_instruct="Speak in a warm, upbeat, welcoming recruiter tone with genuine enthusiasm and easy pace."` | `"You are Brad Miller, an upbeat, friendly hiring manager running a fun mock video job interview..."` -> same trace. |
 | `char.babushka` | `prompts.py:584-597` (`BABUSHKA_SHEET`), `protocol.py:109-119` | `voice="serena"`, `badge="OLGA · LIVE"`, `tts_instruct="Speak in a warm, affectionate, joyful grandmotherly tone with gentle warmth and unhurried cadence."` | `"You are Babushka Olga, a warm, joyful grandmother from the old country on a video call with family..."` -> same trace. |
 | `char.skeptic` | `prompts.py:599-612` (`SKEPTIC_SHEET`), `protocol.py:120-130` | `voice="aiden"`, `badge="SAM PATEL · LIVE"`, `tts_instruct="Speak in a warm, upbeat, approachable conversational engineer tone with light humor."` | `"You are Sam Patel, a friendly, upbeat engineer living inside a talking-head video avatar..."` -> same trace. |
-| `char.default_badges` | `db/repository.py:514,617,662,1018`, `routes/schemas.py:19`, `001_initial.sql:78` | `"CUSTOM · LIVE"` (create/schema default) / `"LIVE"` (DB default) | Stored in `character_versions.badge`; sent to UI and inside `<current_character>` in `build_character_edit_prompt()`. |
+| `char.default_badges` | `db/repository.py:365,1026,3334`, `routes/schemas.py:19`, `db/migrations/200_v2_schema.sql:77` | `"CUSTOM · LIVE"` (create/schema default) / `"LIVE"` (DB default) | Stored in `character_versions.badge`; sent to UI and inside `<current_character>` in `build_character_edit_prompt()`. |
 
 ---
 

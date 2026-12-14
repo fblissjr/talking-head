@@ -104,7 +104,7 @@ Copy [`talking-head.example.toml`](talking-head.example.toml) to `talking-head.t
 - **`[stt]` & `[tts]`**: default to `backend = "heylook_audio"`. Leave `base_url` and `model` unset so they inherit `[heylook].base_url` and auto-select your server's best install-local STT/TTS models.
 - **`[vision]`**: defaults to `classifier_backend = "local_cuda"` with `embedding_enable_audio_tower = true` (`models/google_embeddinggemma-2` on the 4090, auto-failing over to `heylook` CoreAI ANE if absent or VRAM is below `classifier_min_free_vram_mb`).
 - **`[renderer]`**: `backend = "flashhead_lite"`, `host = "127.0.0.1"` (loopback only), checkpoint paths under `vendor/`, and `flashhead_portrait`.
-- **`[storage]`, `[auth]`, `[logging]`**: SQLite WAL + blob store (`data_dir = "data"`), `save_conversations = false` (ephemeral RAM by default), `[auth]` (`"none"` locally or `"trusted_proxy"` behind Caddy + Authelia), and rotating file log options.
+- **`[storage]`, `[auth]`, `[logging]`**: SQLite WAL + blob store (`data_dir = "data"`), `save_conversations = false` (ephemeral SQLite by default, purged on startup & clean shutdown), `[auth]` (`"none"` locally or `"trusted_proxy"` behind Caddy + Authelia), and rotating file log options.
 
 ### 4. Tune & Verify
 

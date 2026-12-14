@@ -64,7 +64,7 @@ this file does not repeat it.
 - `orchestrator/app.py`: builds the app, lifespan, middleware, and `ws_session` entry.
 - `orchestrator/call_session.py`: one live WebSocket call (`CallSession`), media/VAD/vision/banter/config handlers.
 - `orchestrator/call_registry.py`: typed registry of active live calls (`CallRegistry`, exposed at `app.state.calls`).
-- `orchestrator/conversation.py`: ephemeral RAM vs SQLite conversation boundary and end-of-call dreaming (`Conversation`).
+- `orchestrator/conversation.py`: ephemeral vs saved SQLite conversation boundary and end-of-call dreaming (`Conversation`).
 - `orchestrator/routes/`: HTTP routes, one module per area (`schemas.py` for request models).
 - `orchestrator/services/`: shared objects (`AppServices`, `app.state.services`) and route/call helpers.
 - `orchestrator/turn_manager.py`: one turn, from speech to reply audio and renderer frames.

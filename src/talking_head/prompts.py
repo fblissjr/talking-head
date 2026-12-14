@@ -49,11 +49,17 @@ from typing import Any, Iterable
 MAX_MEMORY_FACTS = 12
 
 APP_PRESET_PREFIX = "Talking Head System: "
+APP_PRESET_EXTERNAL_KEY_PREFIX = "talking-head/system/"
 
 
 def is_app_system_preset_name(name: str | None) -> bool:
     """True when `name` uses the reserved prefix for app-level system presets."""
     return str(name or "").strip().lower().startswith(APP_PRESET_PREFIX.lower())
+
+
+def is_app_system_preset_external_key(external_key: str | None) -> bool:
+    """True when `external_key` uses Talking Head's reserved system-preset namespace."""
+    return str(external_key or "").strip().lower().startswith(APP_PRESET_EXTERNAL_KEY_PREFIX)
 
 # Per-reply vocal mood palette for Qwen3-TTS CustomVoice `instruct` steering.
 MOOD_INSTRUCT_MAP: dict[str, str] = {

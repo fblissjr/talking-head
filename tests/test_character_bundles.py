@@ -531,12 +531,7 @@ def test_import_strips_reserved_system_preset_by_id(tmp_path: Path) -> None:
     )
     repo = _find_repo(app)
     with TestClient(app) as client:
-        repo.upsert_app_preset_seed(
-            "character_draft",
-            preset_name="Talking Head System: Character Draft",
-            preset_id="sys_renamed_99",
-            seeded_sha256="abc",
-        )
+        app.state.services.app_presets._state["character_draft"]["preset_id"] = "sys_renamed_99"
         renamed_toml = (
             'slug = "renamed-sys-import"\n'
             'name = "Renamed Sys Import"\n'

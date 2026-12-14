@@ -67,19 +67,26 @@ _SCALAR_DIFF_FIELDS = (
     "badge",
     "greeting",
     "system_prompt",
+    "appearance_summary",
+    "show_own_portrait",
+    "dumb_mode",
+    "llm_temperature",
     "primary_portrait_sha256",
-    "voice_mode",
+    "voice_source",
     "voice_id",
     "voice_ref_sha256",
     "voice_ref_text",
+    "voice_design_prompt",
+    "tts_instruct",
+    "dynamic_mood_enabled",
     "speech_speed",
     "speech_pitch_semitones",
     "voice_fx_preset",
 )
 
 _JSON_DIFF_FIELDS = (
-    "engine_overrides_json",
-    "vision_policy_json",
+    "tts_prosody_json",
+    "tts_sampling_json",
     "starter_hooks_json",
     "extras_json",
 )
@@ -111,6 +118,7 @@ class TableInfo:
 class SchemaSnapshot:
     version: int
     tables: dict[str, TableInfo] = field(default_factory=dict)
+    views: dict[str, str] = field(default_factory=dict)
     indexes: dict[str, str] = field(default_factory=dict)
     triggers: dict[str, str] = field(default_factory=dict)
     migration_files: list[str] = field(default_factory=list)
@@ -184,7 +192,7 @@ def _snapshot_connection(conn: sqlite3.Connection, version: int, migration_files
         SELECT type, name, tbl_name, sql
         FROM sqlite_master
         WHERE name NOT LIKE 'sqlite_%'
-        ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'trigger' THEN 2 ELSE 3 END,
+        ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 WHEN 'index' THEN 2 WHEN 'trigger' THEN 3 ELSE 4 END,
                  rowid
         """
     ).fetchall()
@@ -261,6 +269,8 @@ def _snapshot_connection(conn: sqlite3.Connection, version: int, migration_files
                 unique_cols=unique_cols,
                 foreign_keys=fks,
             )
+        elif obj_type == "view" and sql:
+            snap.views[name] = sql
         elif obj_type == "index" and sql:
             snap.indexes[name] = sql
         elif obj_type == "trigger" and sql:
@@ -451,6 +461,13 @@ def render_consolidated_ddl(snap: SchemaSnapshot) -> str:
             lines.append(stmt)
         lines.append("")
 
+    if snap.views:
+        lines.append("-- Canonical SQL views")
+        for view_sql in snap.views.values():
+            stmt = view_sql if view_sql.endswith(";") else view_sql + ";"
+            lines.append(stmt)
+            lines.append("")
+
     vtables = [t for t in snap.tables.values() if t.is_virtual]
     if vtables or snap.triggers:
         lines.append("-- FTS5 virtual tables and sync triggers")
@@ -496,8 +513,9 @@ def render_schema_overview(snap: SchemaSnapshot) -> str:
     mig_list = ", ".join(f"`{m}`" for m in snap.migration_files)
     return "\n".join(
         [
-            f"- **Schema version**: `v{snap.version}` ({len(snap.migration_files)} migrations: {mig_list})",
+            f"- **Schema version**: `v{snap.version}` ({len(snap.migration_files)} migration(s): {mig_list})",
             f"- **Objects**: **{strict_count}** `STRICT` tables, **{vtable_count}** FTS5 virtual tables, "
+            f"**{len(snap.views)}** canonical SQL views, "
             f"**{len(snap.indexes)}** explicit secondary indexes, **{len(snap.triggers)}** triggers, "
             f"**{fk_count}** foreign key edges.",
             "- **Rebuild / verify command**: `.venv/bin/python scripts/build_db_model_doc.py --check`",
@@ -509,13 +527,12 @@ def render_migration_diffs(
     snapshots: list[SchemaSnapshot],
     migrations: list[tuple[int, Path, str]],
 ) -> str:
-    """Render per-migration structural changes and SQL diffs from v0..vN."""
-    by_ver = {s.version: s for s in snapshots}
+    """Render per-migration structural changes and SQL diffs across sequential snapshots."""
     lines: list[str] = []
-    for ver, path, sql in migrations:
-        prev = by_ver[ver - 1]
-        curr = by_ver[ver]
-        lines.append(f"### Migration `{path.name}` (`v{ver - 1}` -> `v{ver}`)")
+    for idx, (ver, path, sql) in enumerate(migrations):
+        prev = snapshots[idx]
+        curr = snapshots[idx + 1]
+        lines.append(f"### Migration `{path.name}` (`v{prev.version}` -> `v{curr.version}`)")
         lines.append("")
         summary = _structural_diff_lines(prev, curr)
         lines.extend(summary)
@@ -559,6 +576,13 @@ def _structural_diff_lines(prev: SchemaSnapshot, curr: SchemaSnapshot) -> list[s
             out.append(f"- **Added FK**: `{t}.{col} -> {pt}.{pc}` (`ON DELETE {od}`)")
         for col, pt, pc, od in sorted(p_fks - c_fks):
             out.append(f"- **Removed FK**: `{t}.{col} -> {pt}.{pc}` (`ON DELETE {od}`)")
+
+    added_views = sorted(set(curr.views) - set(prev.views))
+    removed_views = sorted(set(prev.views) - set(curr.views))
+    if added_views:
+        out.append("- **Added views**: " + ", ".join(f"`{v}`" for v in added_views))
+    if removed_views:
+        out.append("- **Removed views**: " + ", ".join(f"`{v}`" for v in removed_views))
 
     added_idx = sorted(set(curr.indexes) - set(prev.indexes))
     removed_idx = sorted(set(prev.indexes) - set(curr.indexes))
@@ -679,7 +703,10 @@ def diff_character_versions(db_path: Path, id_or_slug: str, *, limit: int = 5) -
         changes: list[str] = []
         prompt_diff: list[str] = []
 
+        ver_keys = set(versions[0].keys()) if versions else set()
         for field_name in _SCALAR_DIFF_FIELDS:
+            if field_name not in ver_keys:
+                continue
             old_v = prev[field_name]
             new_v = curr[field_name]
             if old_v != new_v:
@@ -698,6 +725,8 @@ def diff_character_versions(db_path: Path, id_or_slug: str, *, limit: int = 5) -
                     changes.append(f"- **`{field_name}`**: `{old_v!r}` -> `{new_v!r}`")
 
         for jfield in _JSON_DIFF_FIELDS:
+            if jfield not in ver_keys:
+                continue
             old_raw = prev[jfield]
             new_raw = curr[jfield]
             if old_raw == new_raw:

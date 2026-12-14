@@ -196,6 +196,7 @@ def build(s: AppServices) -> SimpleNamespace:
                         "heylook_preset_synced_sha256": info["remote_hash"],
                     },
                     change_note=f"Synced prompt from heylook preset ({resolved_name})",
+                    origin="preset_sync",
                 )
             except ConflictError:
                 fresh = repo.get_character(char["id"]) or char

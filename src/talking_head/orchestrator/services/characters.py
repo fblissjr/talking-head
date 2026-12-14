@@ -50,16 +50,13 @@ def build(s: AppServices) -> SimpleNamespace:
         if not portrait_sha:
             return ""
         mid = _active_llm_model_id(model_id)
-        row = repo.find_derived_cache_for_blob(
+        row = repo.find_portrait_mirror_for_blob(
             portrait_sha,
-            backend_id="heylook_mirror",
-            preferred_version=mid or "default",
+            preferred_model_id=mid or "default",
         )
         if row is None:
             return ""
-        meta = row.get("meta") or {}
-        text = str(meta.get("appearance_summary") or row.get("external_ref") or "").strip()
-        return text
+        return str(row.get("appearance_summary") or "").strip()
 
     def _resolve_portrait_bytes(
         portrait_b64: str | None,
@@ -85,15 +82,10 @@ def build(s: AppServices) -> SimpleNamespace:
         model_id: str | None = None,
     ) -> tuple[str, bool, str]:
         mid = _active_llm_model_id(model_id) or ("mock-llm" if config.heylook.backend == "mock" else "default")
-        cache_key = f"mirror:{portrait_sha}:{mid}"
         if not force:
-            cached = repo.get_derived_cache(cache_key)
+            cached = repo.get_portrait_mirror(portrait_sha, mid)
             if cached is not None and cached.get("status") == "ready":
-                summary = str(
-                    (cached.get("meta") or {}).get("appearance_summary")
-                    or cached.get("external_ref")
-                    or ""
-                ).strip()
+                summary = str(cached.get("appearance_summary") or "").strip()
                 if summary:
                     return summary, True, mid
 
@@ -141,18 +133,13 @@ def build(s: AppServices) -> SimpleNamespace:
                     detail="Mirror Pass returned an empty appearance description",
                 )
 
-        repo.upsert_derived_cache(
-            cache_key,
-            source_blob_sha256=portrait_sha,
-            backend_id="heylook_mirror",
-            backend_version=mid,
-            external_ref=summary,
-            meta={
-                "appearance_summary": summary,
-                "width": w,
-                "height": h,
-                "est_tokens": est_tokens,
-            },
+        repo.upsert_portrait_mirror(
+            portrait_sha,
+            mid,
+            appearance_summary=summary,
+            width=w,
+            height=h,
+            est_tokens=est_tokens,
         )
         return summary, False, mid
 

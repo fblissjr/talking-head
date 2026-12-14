@@ -83,7 +83,9 @@ def test_retired_store_vision_snapshots_is_ignored_and_never_persists_webcam_med
 
     db_path = data_dir / "talking_head.db"
     assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns") == 1
-    assert _db_scalar(db_path, "SELECT COUNT(*) FROM turns WHERE vision_blob_sha256 IS NOT NULL") == 0
+    with sqlite3.connect(str(db_path)) as conn:
+        turn_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(turns)").fetchall()}
+    assert "vision_blob_sha256" not in turn_cols
     assert _db_scalar(db_path, "SELECT COUNT(*) FROM media_blobs WHERE kind = 'webcam_snap'") == 0
 
 

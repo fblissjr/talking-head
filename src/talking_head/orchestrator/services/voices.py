@@ -119,13 +119,12 @@ def build(s: AppServices) -> SimpleNamespace:
                             ref_text=str(getattr(persona, "voice_ref_text", "") or ""),
                             overwrite=True,
                         )
-                        repo.upsert_derived_cache(
-                            f"voice:{target_tts}:{safe_name}",
+                        repo.upsert_registered_voice(
+                            target_tts,
+                            safe_name,
                             source_blob_sha256=str(persona.voice_ref_sha256),
-                            backend_id="heylook_audio",
-                            backend_version=target_tts,
-                            external_ref=safe_name,
-                            meta={"voice_name": safe_name, "auto_synced": True},
+                            ref_text=str(getattr(persona, "voice_ref_text", "") or ""),
+                            origin="auto_sync",
                         )
                         voice_name = safe_name
                     except Exception as exc:

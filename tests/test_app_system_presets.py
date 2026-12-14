@@ -51,6 +51,7 @@ def _make_system_preset_transport(
         "presets": {p["id"]: dict(p) for p in (initial_presets or [])},
         "put_bodies": [],
         "post_bodies": [],
+        "sync_bodies": [],
         "messages_bodies": [],
         "list_calls": 0,
         "offline": False,
@@ -63,7 +64,7 @@ def _make_system_preset_transport(
 
         path = request.url.path
         if path == "/v1/capabilities":
-            return httpx.Response(200, json={"server_version": "2.0.343"})
+            return httpx.Response(200, json={"server_version": "2.0.428"})
         if path == "/v1/models":
             return httpx.Response(
                 200,
@@ -93,6 +94,63 @@ def _make_system_preset_transport(
                     "models": [],
                 },
             )
+
+        if path == "/v1/presets/sync" and request.method == "POST":
+            body = json.loads(request.content.decode("utf-8"))
+            state["sync_bodies"].append(body)
+            auto_update = bool(body.get("auto_update", True))
+            overwrite = bool(body.get("overwrite", False))
+            sync_params = bool(body.get("sync_params", False))
+            results: list[dict[str, Any]] = []
+            for item in body.get("presets") or []:
+                ext_key = (str(item.get("external_key") or "").strip() or None)
+                name = str(item.get("name") or "").strip()
+                sys_prompt = item.get("system_prompt")
+                new_hash = preset_prompt_sha256(sys_prompt) if sys_prompt else None
+                match = next(
+                    (
+                        p
+                        for p in state["presets"].values()
+                        if ext_key and str(p.get("external_key") or "") == ext_key
+                    ),
+                    None,
+                )
+                if match is None and name:
+                    match = next(
+                        (p for p in state["presets"].values() if str(p.get("name") or "").strip() == name),
+                        None,
+                    )
+                if match is None:
+                    state["seq"] += 1
+                    pid = f"sys_preset_{state['seq']}"
+                    match = {
+                        "id": pid,
+                        "name": name,
+                        "external_key": ext_key,
+                        "seeded_sha256": new_hash,
+                        "system_prompt": sys_prompt,
+                        "params": dict(item.get("params") or {}) if sync_params else {},
+                    }
+                    state["presets"][pid] = match
+                    results.append({"id": pid, "status": "created"})
+                    continue
+
+                pid = match["id"]
+                if ext_key and not match.get("external_key"):
+                    match["external_key"] = ext_key
+                cur_seeded = match.get("seeded_sha256")
+                cur_hash = preset_prompt_sha256(match.get("system_prompt")) if match.get("system_prompt") else None
+                unedited_seeded = bool(cur_seeded and cur_hash == cur_seeded)
+                if overwrite or (auto_update and unedited_seeded):
+                    if sys_prompt is not None:
+                        match["system_prompt"] = sys_prompt
+                        match["seeded_sha256"] = new_hash
+                    if sync_params and "params" in item:
+                        match["params"] = dict(item.get("params") or {})
+                    results.append({"id": pid, "status": "updated"})
+                else:
+                    results.append({"id": pid, "status": "unchanged"})
+            return httpx.Response(200, json={"results": results})
 
         if path == "/v1/presets" and request.method == "GET":
             state["list_calls"] += 1
@@ -195,7 +253,6 @@ def test_startup_seeds_system_presets_and_reports_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, state = _create_app_with_system_presets(tmp_path, monkeypatch, [])
-    repo = _find_repo(app)
 
     with TestClient(app) as client:
         names = {p["name"] for p in state["presets"].values()}
@@ -205,16 +262,19 @@ def test_startup_seeds_system_presets_and_reports_status(
         assert f"{APP_PRESET_PREFIX}Character Guided Synthesize" in names
         assert f"{APP_PRESET_PREFIX}Memory Dream" in names
 
-        draft_seed = repo.get_app_preset_seed("character_draft")
-        edit_seed = repo.get_app_preset_seed("character_edit")
-        guided_q_seed = repo.get_app_preset_seed("character_guided_question")
-        guided_syn_seed = repo.get_app_preset_seed("character_guided_synthesize")
-        dream_seed = repo.get_app_preset_seed("memory_dream")
-        assert draft_seed is not None and draft_seed["seeded_sha256"] == preset_prompt_sha256(CHARACTER_DRAFT_SYSTEM)
-        assert edit_seed is not None and edit_seed["seeded_sha256"] is not None
-        assert guided_q_seed is not None and guided_q_seed["seeded_sha256"] == preset_prompt_sha256(CHARACTER_GUIDED_QUESTION_SYSTEM)
-        assert guided_syn_seed is not None and guided_syn_seed["seeded_sha256"] == preset_prompt_sha256(CHARACTER_GUIDED_SYNTHESIZE_SYSTEM)
-        assert dream_seed is not None and dream_seed["seeded_sha256"] == preset_prompt_sha256(MEMORY_DREAM_SYSTEM)
+        by_ext = {p.get("external_key"): p for p in state["presets"].values()}
+        assert by_ext["talking-head/system/character_draft"]["seeded_sha256"] == preset_prompt_sha256(CHARACTER_DRAFT_SYSTEM)
+        assert by_ext["talking-head/system/character_edit"]["seeded_sha256"] is not None
+        assert by_ext["talking-head/system/character_guided_question"]["seeded_sha256"] == preset_prompt_sha256(CHARACTER_GUIDED_QUESTION_SYSTEM)
+        assert by_ext["talking-head/system/character_guided_synthesize"]["seeded_sha256"] == preset_prompt_sha256(CHARACTER_GUIDED_SYNTHESIZE_SYSTEM)
+        assert by_ext["talking-head/system/memory_dream"]["seeded_sha256"] == preset_prompt_sha256(MEMORY_DREAM_SYSTEM)
+        assert len(state["sync_bodies"]) >= 1
+        with app.state.services.repo._db.read_conn() as conn:
+            tbls = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+        assert "app_preset_seeds" not in tbls
 
         sys_res = client.get("/api/heylook/system-presets").json()
         assert sys_res["available"] is True
@@ -279,8 +339,8 @@ def test_repo_prompt_update_updates_unedited_preset_only_never_user_edited_or_ma
         assert reloaded_by_key["memory_dream"]["source"] == "heylook_seeded"
         assert state["presets"][dream_id]["system_prompt"] == "Updated repo Memory Dream system v2."
         assert state["presets"][dream_id]["params"] == {"temperature": 0.3}
-        assert len(state["put_bodies"]) == 1
-        assert state["put_bodies"][0]["body"] == {"system_prompt": "Updated repo Memory Dream system v2."}
+        assert state["sync_bodies"][-1]["auto_update"] is True
+        assert state["sync_bodies"][-1]["sync_params"] is False
 
         # Pre-existing manual preset is untouched!
         assert reloaded_by_key["character_draft"]["source"] == "heylook_custom"
@@ -758,26 +818,16 @@ def test_list_heylook_presets_queries_seed_table_once(
     app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "presets_once")
 
     with TestClient(app) as client:
-        repo = app.state.services.repo
-        repo.upsert_app_preset_seed(
-            "character_draft",
-            preset_name="Talking Head System: Character Draft",
-            preset_id="p_sys_renamed",
-            seeded_sha256="abc",
-        )
+        app.state.services.app_presets._state["character_draft"]["preset_id"] = "p_sys_renamed"
+        with app.state.services.repo._db.read_conn() as conn:
+            tbls = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+        assert "app_preset_seeds" not in tbls
 
-        orig_list = repo.list_app_preset_seeds
-        calls = 0
-
-        def _counting_list():
-            nonlocal calls
-            calls += 1
-            return orig_list()
-
-        monkeypatch.setattr(repo, "list_app_preset_seeds", _counting_list)
         resp = client.get("/api/heylook/presets")
         assert resp.status_code == 200
         body = resp.json()
         assert body["available"] is True
         assert {p["id"] for p in body["presets"]} == {f"p_{i}" for i in range(6)}
-        assert calls == 1

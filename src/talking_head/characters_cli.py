@@ -138,11 +138,6 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             return 1
         db, repo = _open_repo(data_dir, seed_defaults=True)
         try:
-            reserved_ids = {
-                str(r.get("preset_id") or "").strip()
-                for r in repo.list_app_preset_seeds()
-                if r.get("preset_id")
-            }
             if src.is_file() and src.suffix.lower() == ".zip":
                 with tempfile.TemporaryDirectory(prefix="th_cli_imp_") as tmpdir:
                     extracted = safe_extract_zip(src, Path(tmpdir))
@@ -151,7 +146,6 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         on_conflict=args.on_conflict,
                         include_memories=not args.no_memories,
                         allow_builtin_overwrite=True,
-                        reserved_preset_ids=reserved_ids,
                     )
             else:
                 summary = repo.import_characters_bundle(
@@ -159,7 +153,6 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     on_conflict=args.on_conflict,
                     include_memories=not args.no_memories,
                     allow_builtin_overwrite=True,
-                    reserved_preset_ids=reserved_ids,
                 )
             print(json.dumps(summary, indent=2))
             return 1 if summary.get("errors") else 0

@@ -9,60 +9,145 @@ import math
 import re
 import sqlite3
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import tomllib
 
-from talking_head.telemetry import latency_summary
 from talking_head.audio_dsp import VALID_VOICE_FX
 from talking_head.db.blobs import BlobStore
 from talking_head.db.bundles import safe_bundle_path
 from talking_head.db.database import Database, utc_now_iso
 from talking_head.prompts import is_app_system_preset_name
 from talking_head.protocol import DEFAULT_PERSONAS, Persona, TurnMetrics
+from talking_head.telemetry import latency_summary
 
 logger = logging.getLogger(__name__)
 
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 _UNSET = object()
 
+VALID_VERSION_ORIGINS = frozenset(
+    {
+        "builtin_seed",
+        "builtin_update",
+        "builtin_update_kept_other",
+        "builtin_update_kept_style",
+        "user_edit",
+        "voice_clone",
+        "voice_design",
+        "bundle_import",
+        "preset_sync",
+        "mirror_pass",
+        "voice_repair",
+    }
+)
 
-# Change notes that mark a character version as a shipped built-in sheet (see seed_defaults).
+VALID_VOICE_SOURCES = frozenset({"builtin", "recorded_clone", "voice_design", "external"})
+
+# Keys promoted out of `extras_json` into first-class `character_versions` columns.
+_PROMOTED_EXTRAS_KEYS = frozenset(
+    {
+        "appearance_summary",
+        "show_own_portrait",
+        "dumb_mode",
+        "voice_source",
+        "voice_design_description",
+        "voice_design_prompt",
+        "dynamic_emotion_instruct",
+        "dynamic_mood_enabled",
+    }
+)
+
+# Change notes that mark a character version as a shipped built-in sheet (kept for UX & bundle compat).
 _SEED_NOTE = "Seeded built-in persona"
 _SHEET_UPDATE_NOTE = "Updated built-in character sheet"
 _SHIPPED_SHEET_NOTES = frozenset({_SEED_NOTE, _SHEET_UPDATE_NOTE})
-# A shipped sheet written onto a built-in the user has changed in other ways (voice, portrait).
 _SHEET_UPDATE_KEPT_NOTE = "Updated built-in character sheet, kept your other changes"
-# Shipped instructions written onto a built-in whose speaking style is the user's own, as it
-# is after "Design a voice", which stores the voice description as the speaking style.
 _PERSONA_UPDATE_KEPT_NOTE = "Updated built-in character instructions, kept your speaking style"
-# Versions in which the app wrote the whole sheet, speaking style included.
-_SHEET_BASELINE_NOTES = _SHIPPED_SHEET_NOTES | {_SHEET_UPDATE_KEPT_NOTE}
-# Versions in which the app wrote at least the persona: name, tagline, badge, instructions.
-_PERSONA_BASELINE_NOTES = _SHEET_BASELINE_NOTES | {_PERSONA_UPDATE_KEPT_NOTE}
+
+# Structured v2 origin sets for built-in baseline tracking.
+_SHIPPED_SHEET_ORIGINS = frozenset({"builtin_seed", "builtin_update"})
+_SHEET_BASELINE_ORIGINS = _SHIPPED_SHEET_ORIGINS | frozenset({"builtin_update_kept_other"})
+_PERSONA_BASELINE_ORIGINS = _SHEET_BASELINE_ORIGINS | frozenset({"builtin_update_kept_style"})
+
+_ALLOWED_INPUT_KINDS = frozenset(
+    {
+        "manual",
+        "text",
+        "photo",
+        "video",
+        "audio",
+        "mixed",
+        "webcam_snap",
+        "mp4_clip",
+        "fork",
+        "toml_import",
+        "builtin",
+    }
+)
+
+
+def _voice_mode_for_source(voice_source: str) -> str:
+    src = str(voice_source or "builtin")
+    if src == "builtin":
+        return "custom_voice"
+    if src == "external":
+        return "external"
+    return "cloned_voice"
+
+
+def _resolve_voice_source(
+    *,
+    voice_mode: str | None = None,
+    raw_voice_source: Any = None,
+    voice_design_prompt: str = "",
+) -> str:
+    raw_src = str(raw_voice_source or "").strip().lower()
+    if raw_src in VALID_VOICE_SOURCES:
+        return raw_src
+    mode = str(voice_mode or "").strip().lower()
+    if mode == "external":
+        return "external"
+    if mode == "custom_voice":
+        return "builtin"
+    if mode == "cloned_voice":
+        if raw_src in ("description", "voice_design"):
+            return "voice_design"
+        if raw_src in ("recording", "recorded_clone"):
+            return "recorded_clone"
+        if str(voice_design_prompt or "").strip():
+            return "voice_design"
+        return "recorded_clone"
+    if raw_src == "description":
+        return "voice_design"
+    if raw_src == "recording":
+        return "recorded_clone"
+    return "builtin"
 
 
 def _sheet_of(row: Any) -> tuple[str, str, str, str, str]:
     """The fields a shipped sheet owns: name, tagline, badge, instructions and speaking style."""
-    qtts = (_json_loads_safe(row["engine_overrides_json"], {}) or {}).get("qwen3_tts") or {}
     return (
         str(row["name"] or "").strip(),
         str(row["tagline"] or "").strip(),
         str(row["badge"] or "").strip(),
         str(row["system_prompt"] or "").strip(),
-        str(qtts.get("instruct") or "").strip(),
+        str(row["tts_instruct"] or "").strip(),
     )
 
 
-def _newest_version_noted(conn: Any, character_id: str, notes: frozenset[str]) -> Any:
-    ordered = sorted(notes)
+def _newest_version_with_origins(
+    conn: Any, character_id: str, origins: frozenset[str]
+) -> Any:
+    ordered = sorted(origins)
     marks = ",".join("?" for _ in ordered)
     return conn.execute(
         f"""
-        SELECT name, tagline, badge, system_prompt, engine_overrides_json
+        SELECT name, tagline, badge, system_prompt, tts_instruct
         FROM character_versions
-        WHERE character_id = ? AND change_note IN ({marks})
+        WHERE character_id = ? AND origin IN ({marks})
         ORDER BY version_num DESC LIMIT 1
         """,
         (character_id, *ordered),
@@ -70,21 +155,13 @@ def _newest_version_noted(conn: Any, character_id: str, notes: frozenset[str]) -
 
 
 def _builtin_sheet_state(conn: Any, character_id: str, active: Any) -> tuple[bool, bool]:
-    """Whether a built-in's persona, and its speaking style, are still what the app wrote.
-
-    `active` is the active version row. The two are judged apart because they are edited
-    apart: designing a voice replaces the speaking style and leaves the instructions alone,
-    and that must not cut the character off from better instructions. Each part is compared
-    with the newest version in which the app wrote that part, so which save came last does
-    not matter. The speaking style only counts as the app's while the persona is too: a
-    rewritten character keeps whatever style it has.
-    """
-    if active["change_note"] in _SHIPPED_SHEET_NOTES:
+    """Whether a built-in's persona, and its speaking style, are still what the app wrote."""
+    if str(active["origin"] or "") in _SHIPPED_SHEET_ORIGINS:
         return True, True
     sheet = _sheet_of(active)
-    persona_base = _newest_version_noted(conn, character_id, _PERSONA_BASELINE_NOTES)
+    persona_base = _newest_version_with_origins(conn, character_id, _PERSONA_BASELINE_ORIGINS)
     persona_unedited = persona_base is not None and sheet[:4] == _sheet_of(persona_base)[:4]
-    style_base = _newest_version_noted(conn, character_id, _SHEET_BASELINE_NOTES)
+    style_base = _newest_version_with_origins(conn, character_id, _SHEET_BASELINE_ORIGINS)
     style_unedited = (
         persona_unedited and style_base is not None and sheet[4] == _sheet_of(style_base)[4]
     )
@@ -134,10 +211,120 @@ def _json_loads_safe(raw: str | None, default: Any) -> Any:
         return default
 
 
+def _clean_tts_prosody(raw: Any) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for k, val in raw.items():
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            out[str(k)] = round(float(val), 4)
+    return out
+
+
+def _clean_tts_sampling(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    from talking_head.clients.tts import TTS_OVERRIDE_KEYS
+
+    out: dict[str, Any] = {}
+    for k in TTS_OVERRIDE_KEYS:
+        if k in raw and raw[k] is not None:
+            out[k] = raw[k]
+    return out
+
+
+def _clean_float_or_none(raw: Any) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+        return float(raw)
+    return None
+
+
+def _clean_custom_extras(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k): v
+        for k, v in raw.items()
+        if k not in _PROMOTED_EXTRAS_KEYS and v is not None
+    }
+
+
+def canonical_version_content_sha256(
+    *,
+    name: str,
+    tagline: str,
+    badge: str,
+    greeting: str,
+    system_prompt: str,
+    appearance_summary: str,
+    show_own_portrait: bool,
+    dumb_mode: bool,
+    llm_temperature: float | None,
+    primary_portrait_sha256: str | None,
+    voice_source: str,
+    voice_id: str,
+    voice_ref_sha256: str | None,
+    voice_ref_text: str,
+    voice_design_prompt: str,
+    tts_instruct: str,
+    tts_prosody: dict[str, float],
+    tts_sampling: dict[str, Any],
+    dynamic_mood_enabled: bool | None,
+    speech_speed: float,
+    speech_pitch_semitones: float,
+    voice_fx_preset: str,
+    starter_hooks: list[str],
+    custom_extras: dict[str, Any],
+    poses: list[tuple[str, str, dict[str, Any] | str, int]],
+) -> str:
+    """Compute a deterministic SHA-256 over all version-owned character fields and poses."""
+    norm_poses: list[list[Any]] = []
+    for pkey, bsha, crop, sorder in poses:
+        crop_obj = _json_loads_safe(crop, {}) if isinstance(crop, str) else (crop or {})
+        norm_poses.append(
+            [
+                int(sorder),
+                str(pkey),
+                str(bsha),
+                json.dumps(crop_obj if isinstance(crop_obj, dict) else {}, sort_keys=True, ensure_ascii=False),
+            ]
+        )
+    norm_poses.sort(key=lambda item: (item[0], item[1]))
+    payload = {
+        "name": str(name).strip(),
+        "tagline": str(tagline).strip(),
+        "badge": str(badge).strip(),
+        "greeting": str(greeting).strip(),
+        "system_prompt": str(system_prompt),
+        "appearance_summary": str(appearance_summary).strip(),
+        "show_own_portrait": bool(show_own_portrait),
+        "dumb_mode": bool(dumb_mode),
+        "llm_temperature": round(float(llm_temperature), 4) if llm_temperature is not None else None,
+        "primary_portrait_sha256": primary_portrait_sha256 or None,
+        "voice_source": str(voice_source),
+        "voice_id": str(voice_id or "default").strip() or "default",
+        "voice_ref_sha256": voice_ref_sha256 or None,
+        "voice_ref_text": str(voice_ref_text),
+        "voice_design_prompt": str(voice_design_prompt).strip(),
+        "tts_instruct": str(tts_instruct).strip(),
+        "tts_prosody": {str(k): round(float(v), 4) for k, v in sorted(tts_prosody.items())},
+        "tts_sampling": tts_sampling,
+        "dynamic_mood_enabled": (
+            bool(dynamic_mood_enabled) if isinstance(dynamic_mood_enabled, bool) else None
+        ),
+        "speech_speed": round(float(speech_speed), 6),
+        "speech_pitch_semitones": round(float(speech_pitch_semitones), 6),
+        "voice_fx_preset": str(voice_fx_preset or "none"),
+        "starter_hooks": [str(h) for h in starter_hooks],
+        "custom_extras": custom_extras,
+        "poses": norm_poses,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 _TOML_SHORT_ESCAPES = {"\\": "\\\\", '"': '\\"', "\r": "\\r", "\n": "\\n", "\t": "\\t"}
-# Everything a TOML basic string may not hold raw: backslash, quote and control characters.
 _TOML_BASIC_UNSAFE = re.compile(r'[\\"\x00-\x1f\x7f]')
-# The same for a multi-line basic string, where newline, tab and lone quotes are allowed raw.
 _TOML_MULTILINE_UNSAFE = re.compile(r'"+|[\\\x00-\x08\x0b-\x1f\x7f]')
 
 
@@ -151,15 +338,7 @@ def _toml_escape(text: str) -> str:
 
 
 def _toml_multiline(text: str) -> str:
-    """Write `text` so that a TOML reader gets back exactly `text`.
-
-    A backslash starts an escape in a multi-line basic string too, so it is escaped here:
-    left raw, a sheet with a shrug emoticon or a Windows path failed to import, and one
-    with the two characters backslash-n came back with a real line break. Quotes stay
-    readable except where three in a row, or a run at the very end, would close the string.
-    Nothing is added after the text: the closing quotes follow it directly, so a sheet does
-    not gain a trailing newline on every export and import.
-    """
+    """Write `text` so that a TOML reader gets back exactly `text`."""
     if "\n" not in text:
         return _toml_escape(text)
 
@@ -172,6 +351,284 @@ def _toml_multiline(text: str) -> str:
         return "".join('\\"' if i % 3 == 2 else '"' for i in range(len(run)))
 
     return f'"""\n{_TOML_MULTILINE_UNSAFE.sub(_fix, text)}"""'
+
+
+def _extract_version_fields_from_inputs(
+    *,
+    cur_ver: dict[str, Any] | None,
+    updates: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve v2 promoted columns + non-promoted custom extras from legacy or direct inputs."""
+    cur = cur_ver or {}
+
+    name = str(updates.get("name", cur.get("name", ""))).strip()
+    tagline = str(updates.get("tagline", cur.get("tagline", ""))).strip()
+    badge = str(updates.get("badge", cur.get("badge", "LIVE"))).strip() or "CUSTOM · LIVE"
+    greeting = str(updates.get("greeting", cur.get("greeting", ""))).strip()
+    system_prompt = str(updates.get("system_prompt", cur.get("system_prompt", "")))
+
+    primary_portrait = (
+        updates["primary_portrait_sha256"]
+        if "primary_portrait_sha256" in updates
+        else cur.get("primary_portrait_sha256")
+    )
+    voice_id = str(updates.get("voice_id", cur.get("voice_id", "default"))).strip() or "default"
+    voice_ref = (
+        updates["voice_ref_sha256"]
+        if "voice_ref_sha256" in updates
+        else cur.get("voice_ref_sha256")
+    )
+    voice_ref_text = str(updates.get("voice_ref_text", cur.get("voice_ref_text", "")))
+    speech_speed = float(updates.get("speech_speed", cur.get("speech_speed", 1.0)))
+    speech_pitch = float(
+        updates.get("speech_pitch_semitones", cur.get("speech_pitch_semitones", 0.0))
+    )
+    voice_fx = str(updates.get("voice_fx_preset", cur.get("voice_fx_preset", "none")))
+    starter_hooks = list(updates.get("starter_hooks", cur.get("starter_hooks", [])) or [])
+
+    # Promoted extras / engine_overrides merged cleanly.
+    cur_extras = dict(cur.get("extras") or {})
+    upd_extras = updates.get("extras") if isinstance(updates.get("extras"), dict) else {}
+    merged_extras = dict(cur_extras)
+    for k, val in upd_extras.items():
+        if val is None:
+            merged_extras.pop(k, None)
+        else:
+            merged_extras[k] = val
+
+    appearance_summary = str(
+        updates.get(
+            "appearance_summary",
+            upd_extras.get("appearance_summary", cur.get("appearance_summary", "")),
+        )
+        or ""
+    ).strip()
+
+    if "show_own_portrait" in updates and updates["show_own_portrait"] is not None:
+        show_own_portrait = bool(updates["show_own_portrait"])
+    elif "show_own_portrait" in upd_extras:
+        raw_show = upd_extras["show_own_portrait"]
+        show_own_portrait = True if raw_show is None else bool(raw_show)
+    else:
+        show_own_portrait = bool(cur.get("show_own_portrait", True))
+
+    if "dumb_mode" in updates and updates["dumb_mode"] is not None:
+        dumb_mode = bool(updates["dumb_mode"])
+    elif "dumb_mode" in upd_extras:
+        dumb_mode = bool(upd_extras["dumb_mode"])
+    else:
+        dumb_mode = bool(merged_extras.get("dumb_mode", cur.get("dumb_mode", False)))
+
+    if "dynamic_mood_enabled" in updates:
+        raw_dyn = updates["dynamic_mood_enabled"]
+    elif "dynamic_emotion_instruct" in updates:
+        raw_dyn = updates["dynamic_emotion_instruct"]
+    elif "dynamic_mood_enabled" in upd_extras:
+        raw_dyn = upd_extras["dynamic_mood_enabled"]
+    elif "dynamic_emotion_instruct" in upd_extras:
+        raw_dyn = upd_extras["dynamic_emotion_instruct"]
+    else:
+        raw_dyn = cur.get("dynamic_emotion_instruct")
+    dynamic_mood_enabled: bool | None = raw_dyn if isinstance(raw_dyn, bool) else None
+
+    if "voice_design_prompt" in updates:
+        voice_design_prompt = str(updates["voice_design_prompt"] or "").strip()
+    elif "voice_design_description" in updates:
+        voice_design_prompt = str(updates["voice_design_description"] or "").strip()
+    elif "voice_design_description" in upd_extras:
+        voice_design_prompt = str(upd_extras["voice_design_description"] or "").strip()
+    else:
+        voice_design_prompt = str(
+            merged_extras.get("voice_design_description", cur.get("voice_design_description", ""))
+            or ""
+        ).strip()
+
+    # Engine overrides -> promoted tts_instruct, tts_prosody, tts_sampling, llm_temperature
+    cur_ov = dict(cur.get("engine_overrides") or {})
+    upd_ov = updates.get("engine_overrides") if isinstance(updates.get("engine_overrides"), dict) else {}
+    merged_ov = dict(cur_ov)
+    for k, val in upd_ov.items():
+        if val is None:
+            merged_ov.pop(k, None)
+        else:
+            merged_ov[k] = val
+
+    qtts = dict(merged_ov.get("qwen3_tts") or {}) if isinstance(merged_ov.get("qwen3_tts"), dict) else {}
+    if "tts_instruct" in updates:
+        tts_instruct = str(updates["tts_instruct"] or "").strip()
+    elif "qwen3_tts" in upd_ov:
+        tts_instruct = str(qtts.get("instruct") or "").strip()
+    else:
+        tts_instruct = str(cur.get("tts_instruct") or "").strip()
+
+    if "tts_prosody" in updates:
+        tts_prosody = _clean_tts_prosody(updates["tts_prosody"])
+    elif "tts_prosody" in upd_ov:
+        tts_prosody = _clean_tts_prosody(upd_ov.get("tts_prosody"))
+    else:
+        tts_prosody = _clean_tts_prosody(merged_ov.get("tts_prosody", cur.get("tts_prosody")))
+
+    if "tts_sampling" in updates:
+        tts_sampling = _clean_tts_sampling(updates["tts_sampling"])
+    else:
+        tts_sampling = _clean_tts_sampling(qtts)
+
+    if "llm_temperature" in updates:
+        llm_temperature = _clean_float_or_none(updates["llm_temperature"])
+    elif "llm" in upd_ov:
+        llm_ov = upd_ov.get("llm")
+        llm_temperature = _clean_float_or_none(llm_ov.get("temperature") if isinstance(llm_ov, dict) else None)
+    else:
+        llm_ov = merged_ov.get("llm") if isinstance(merged_ov.get("llm"), dict) else {}
+        llm_temperature = _clean_float_or_none(
+            llm_ov.get("temperature") if llm_ov else cur.get("llm_temperature")
+        )
+
+    # Voice source resolution
+    explicit_voice_source = (
+        updates.get("voice_source")
+        or upd_extras.get("voice_source")
+    )
+    if "voice_source" in upd_extras and upd_extras["voice_source"] is None:
+        explicit_voice_source = None
+    elif explicit_voice_source is None and "voice_mode" not in updates:
+        explicit_voice_source = cur.get("voice_source") or merged_extras.get("voice_source")
+
+    voice_mode = str(updates.get("voice_mode") or cur.get("voice_mode") or "").strip() or None
+    voice_source = _resolve_voice_source(
+        voice_mode=voice_mode,
+        raw_voice_source=explicit_voice_source,
+        voice_design_prompt=voice_design_prompt,
+    )
+    if voice_source in ("builtin", "external"):
+        # Clearing clone-only annotations when switching to built-in/external unless re-set explicitly.
+        if "voice_mode" in updates and "voice_design_prompt" not in updates and "voice_design_description" not in upd_extras:
+            if updates["voice_mode"] == "custom_voice":
+                voice_design_prompt = ""
+
+    custom_extras = _clean_custom_extras(merged_extras)
+
+    return {
+        "name": name,
+        "tagline": tagline,
+        "badge": badge,
+        "greeting": greeting,
+        "system_prompt": system_prompt,
+        "appearance_summary": appearance_summary,
+        "show_own_portrait": show_own_portrait,
+        "dumb_mode": dumb_mode,
+        "llm_temperature": llm_temperature,
+        "primary_portrait_sha256": primary_portrait,
+        "voice_source": voice_source,
+        "voice_id": voice_id,
+        "voice_ref_sha256": voice_ref,
+        "voice_ref_text": voice_ref_text,
+        "voice_design_prompt": voice_design_prompt,
+        "tts_instruct": tts_instruct,
+        "tts_prosody": tts_prosody,
+        "tts_sampling": tts_sampling,
+        "dynamic_mood_enabled": dynamic_mood_enabled,
+        "speech_speed": speech_speed,
+        "speech_pitch_semitones": speech_pitch,
+        "voice_fx_preset": voice_fx,
+        "starter_hooks": starter_hooks,
+        "custom_extras": custom_extras,
+    }
+
+
+def _hydrate_version_row(row: sqlite3.Row | dict[str, Any], *, is_active: bool | None = None) -> dict[str, Any]:
+    """Hydrate one `character_versions` row into the public API/test dict shape."""
+    keys = set(row.keys())
+    voice_source = str(row["voice_source"] or "builtin")
+    voice_mode = _voice_mode_for_source(voice_source)
+    tts_instruct = str(row["tts_instruct"] or "")
+    tts_prosody = _clean_tts_prosody(_json_loads_safe(row["tts_prosody_json"], {}))
+    tts_sampling = _clean_tts_sampling(_json_loads_safe(row["tts_sampling_json"], {}))
+    llm_temperature = _clean_float_or_none(row["llm_temperature"])
+    raw_dyn = row["dynamic_mood_enabled"]
+    dynamic_emotion = bool(raw_dyn) if raw_dyn is not None else None
+    appearance_summary = str(row["appearance_summary"] or "").strip()
+    show_own_portrait = bool(row["show_own_portrait"])
+    dumb_mode = bool(row["dumb_mode"])
+    voice_design_prompt = str(row["voice_design_prompt"] or "").strip()
+
+    # Synthesize backwards-compatible `engine_overrides` for callers/tests/UI.
+    engine_overrides: dict[str, Any] = {}
+    qtts: dict[str, Any] = dict(tts_sampling)
+    if tts_instruct:
+        qtts["instruct"] = tts_instruct
+    if qtts:
+        engine_overrides["qwen3_tts"] = qtts
+    if tts_prosody:
+        engine_overrides["tts_prosody"] = dict(tts_prosody)
+    if llm_temperature is not None:
+        engine_overrides["llm"] = {"temperature": llm_temperature}
+
+    # Synthesize backwards-compatible `extras` from promoted columns + custom extension keys.
+    custom_extras = _clean_custom_extras(_json_loads_safe(row["extras_json"], {}))
+    extras: dict[str, Any] = dict(custom_extras)
+    if dumb_mode:
+        extras["dumb_mode"] = True
+    if appearance_summary:
+        extras["appearance_summary"] = appearance_summary
+    if not show_own_portrait:
+        extras["show_own_portrait"] = False
+    if voice_source == "recorded_clone":
+        extras["voice_source"] = "recording"
+    elif voice_source == "voice_design":
+        extras["voice_source"] = "description"
+    if voice_design_prompt:
+        extras["voice_design_description"] = voice_design_prompt
+    if dynamic_emotion is not None:
+        extras["dynamic_emotion_instruct"] = dynamic_emotion
+
+    ver_id = row["v_id"] if "v_id" in keys else row["id"]
+    out: dict[str, Any] = {
+        "id": ver_id,
+        "version_num": row["version_num"],
+        "parent_version_id": row["parent_version_id"] if "parent_version_id" in keys else None,
+        "origin": row["origin"] if "origin" in keys else "user_edit",
+        "change_note": row["change_note"] if "change_note" in keys else None,
+        "content_sha256": row["content_sha256"] if "content_sha256" in keys else "",
+        "generator_model": row["generator_model"] if "generator_model" in keys else None,
+        "created_at": (
+            row["v_created_at"]
+            if "v_created_at" in keys
+            else (row["created_at"] if "created_at" in keys else None)
+        ),
+        "name": row["v_name"] if "v_name" in keys else row["name"],
+        "tagline": row["v_tagline"] if "v_tagline" in keys else row["tagline"],
+        "badge": row["v_badge"] if "v_badge" in keys else row["badge"],
+        "greeting": row["v_greeting"] if "v_greeting" in keys else row["greeting"],
+        "system_prompt": row["v_system_prompt"] if "v_system_prompt" in keys else row["system_prompt"],
+        "primary_portrait_sha256": row["primary_portrait_sha256"],
+        "voice_source": voice_source,
+        "voice_mode": voice_mode,
+        "voice_id": row["voice_id"],
+        "tts_instruct": tts_instruct,
+        "voice_ref_sha256": row["voice_ref_sha256"],
+        "voice_ref_text": row["voice_ref_text"],
+        "speech_speed": row["speech_speed"],
+        "speech_pitch_semitones": row["speech_pitch_semitones"],
+        "voice_fx_preset": row["voice_fx_preset"],
+        "engine_overrides": engine_overrides,
+        "starter_hooks": _json_loads_safe(row["starter_hooks_json"], []),
+        "extras": extras,
+        "appearance_summary": appearance_summary,
+        "show_own_portrait": show_own_portrait,
+        "dumb_mode": dumb_mode,
+        "voice_design_description": voice_design_prompt,
+        "tts_prosody": tts_prosody,
+        "tts_sampling": tts_sampling,
+        "llm_temperature": llm_temperature,
+        "dynamic_emotion_instruct": dynamic_emotion,
+        "dynamic_mood_enabled": dynamic_emotion,
+    }
+    if "character_id" in keys and "slug" not in keys:
+        out["character_id"] = row["character_id"]
+    if is_active is not None:
+        out["is_active"] = is_active
+    return out
 
 
 class Repository:
@@ -198,7 +655,12 @@ class Repository:
                 """,
                 (now, now),
             )
-        return self.get_profile("family") or {"id": "family", "display_name": "Family", "role": "admin", "prefs": {}}
+        return self.get_profile("family") or {
+            "id": "family",
+            "display_name": "Family",
+            "role": "admin",
+            "prefs": {},
+        }
 
     def list_profiles(self) -> list[dict[str, Any]]:
         with self._db.read_conn() as conn:
@@ -228,8 +690,10 @@ class Repository:
         pid = _slugify(profile_id or display_name)
         now = utc_now_iso()
         with self._db.write_tx() as conn:
-            # Disambiguate slug if needed when profile_id wasn't pinned
-            if profile_id is None and conn.execute("SELECT 1 FROM profiles WHERE id = ?", (pid,)).fetchone():
+            if (
+                profile_id is None
+                and conn.execute("SELECT 1 FROM profiles WHERE id = ?", (pid,)).fetchone()
+            ):
                 pid = f"{pid}-{uuid.uuid4().hex[:4]}"
             conn.execute(
                 """
@@ -297,73 +761,88 @@ class Repository:
                 ).fetchone()
                 if exists is not None:
                     continue
-                input_id = f"in-{slug}-builtin"
                 ver_id = f"ver-{slug}-1"
-                overrides = {"qwen3_tts": {"instruct": p.tts_instruct}} if p.tts_instruct else {}
+                voice_id = p.voice or "default"
+                tts_instruct = (p.tts_instruct or "").strip()
+                csha = canonical_version_content_sha256(
+                    name=p.name,
+                    tagline=p.tagline,
+                    badge=p.badge,
+                    greeting="",
+                    system_prompt=p.system_prompt,
+                    appearance_summary="",
+                    show_own_portrait=True,
+                    dumb_mode=False,
+                    llm_temperature=None,
+                    primary_portrait_sha256=None,
+                    voice_source="builtin",
+                    voice_id=voice_id,
+                    voice_ref_sha256=None,
+                    voice_ref_text="",
+                    voice_design_prompt="",
+                    tts_instruct=tts_instruct,
+                    tts_prosody={},
+                    tts_sampling={},
+                    dynamic_mood_enabled=None,
+                    speech_speed=1.0,
+                    speech_pitch_semitones=0.0,
+                    voice_fx_preset="none",
+                    starter_hooks=[],
+                    custom_extras={},
+                    poses=[],
+                )
                 conn.execute(
                     """
                     INSERT INTO characters(
                         id, slug, display_name, active_version_id,
-                        is_builtin, tags_json, memory_enabled, row_version,
+                        is_builtin, input_kind, raw_idea_text,
+                        tags_json, memory_enabled, row_version,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 1, '["builtin"]', 1, 1, ?, ?)
+                    ) VALUES (?, ?, ?, ?, 1, 'builtin', ?, '["builtin"]', 1, 1, ?, ?)
                     """,
-                    (slug, slug, p.name, ver_id, now, now),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO character_inputs(
-                        id, character_id, input_kind, raw_idea_text, created_at
-                    ) VALUES (?, ?, 'builtin', ?, ?)
-                    """,
-                    (input_id, slug, p.tagline, now),
+                    (slug, slug, p.name, ver_id, p.tagline, now, now),
                 )
                 conn.execute(
                     """
                     INSERT INTO character_versions(
-                        id, character_id, version_num, source_input_id, change_note,
+                        id, character_id, version_num, origin, change_note, content_sha256,
                         name, tagline, badge, system_prompt,
-                        voice_mode, voice_id, engine_overrides_json, created_at
-                    ) VALUES (?, ?, 1, ?, 'Seeded built-in persona', ?, ?, ?, ?, 'custom_voice', ?, ?, ?)
+                        voice_source, voice_id, tts_instruct, created_at
+                    ) VALUES (?, ?, 1, 'builtin_seed', ?, ?, ?, ?, ?, ?, 'builtin', ?, ?, ?)
                     """,
                     (
                         ver_id,
                         slug,
-                        input_id,
+                        _SEED_NOTE,
+                        csha,
                         p.name,
                         p.tagline,
                         p.badge,
                         p.system_prompt,
-                        p.voice or "default",
-                        json.dumps(overrides),
+                        voice_id,
+                        tts_instruct,
                         now,
                     ),
                 )
 
-        # A built-in follows the shipped sheet for as long as its own is still what the app
-        # wrote, so prompt improvements reach existing databases. That is judged by the sheet
-        # itself, not by which save came last: giving a stock character a portrait or a voice
-        # in the Workshop, or restoring it from a backup, must not cut it off from later
-        # improvements. What the user edited is theirs and is left alone, part by part (see
-        # `_builtin_sheet_state`).
         with self._db.read_conn() as conn:
             shipped_rows = conn.execute(
                 """
                 SELECT c.id, c.slug, c.row_version, c.heylook_preset_id, c.heylook_preset_name,
-                       v.change_note, v.name, v.tagline, v.badge, v.system_prompt,
-                       v.voice_mode, v.voice_id, v.engine_overrides_json
+                       v.origin, v.change_note, v.name, v.tagline, v.badge, v.system_prompt,
+                       v.voice_source, v.voice_id, v.tts_instruct
                 FROM characters c
                 JOIN character_versions v ON v.id = c.active_version_id
                 WHERE c.is_builtin = 1 AND c.archived_at IS NULL
                 """
             ).fetchall()
             states = {row["id"]: _builtin_sheet_state(conn, row["id"], row) for row in shipped_rows}
+
         for row in shipped_rows:
             p = DEFAULT_PERSONAS.get(row["slug"])
-            untouched = row["change_note"] in _SHIPPED_SHEET_NOTES
+            untouched = str(row["origin"] or "") in _SHIPPED_SHEET_ORIGINS
             persona_unedited, style_unedited = states[row["id"]]
             if p is None:
-                # Retiring is only for a character nobody has changed in any way.
                 if persona_unedited and untouched:
                     try:
                         self.archive_character(row["id"], row_version=int(row["row_version"]))
@@ -373,7 +852,7 @@ class Repository:
             needs_default_voice = bool(
                 p.voice
                 and p.voice != "default"
-                and row["voice_mode"] == "custom_voice"
+                and row["voice_source"] == "builtin"
                 and (row["voice_id"] or "default") == "default"
             )
             updates: dict[str, Any] = {}
@@ -384,10 +863,18 @@ class Repository:
             )
             if follow_sheet:
                 active_sheet = _sheet_of(row)
-                shipped_persona = (p.name.strip(), p.tagline.strip(), p.badge.strip(), p.system_prompt.strip())
+                shipped_persona = (
+                    p.name.strip(),
+                    p.tagline.strip(),
+                    p.badge.strip(),
+                    p.system_prompt.strip(),
+                )
                 if active_sheet[:4] != shipped_persona:
                     updates.update(
-                        name=p.name, tagline=p.tagline, badge=p.badge, system_prompt=p.system_prompt
+                        name=p.name,
+                        tagline=p.tagline,
+                        badge=p.badge,
+                        system_prompt=p.system_prompt,
                     )
                 if style_unedited and active_sheet[4] != (p.tts_instruct or "").strip():
                     updates["tts_instruct"] = p.tts_instruct
@@ -395,21 +882,25 @@ class Repository:
                 continue
             if not follow_sheet:
                 note = "Updated built-in default voice"
+                next_origin = "voice_repair"
             elif untouched:
                 note = _SHEET_UPDATE_NOTE
+                next_origin = "builtin_update"
             elif style_unedited:
                 note = _SHEET_UPDATE_KEPT_NOTE
+                next_origin = "builtin_update_kept_other"
             else:
                 note = _PERSONA_UPDATE_KEPT_NOTE
+                next_origin = "builtin_update_kept_style"
             try:
                 self.patch_character(
                     row["id"],
                     row_version=int(row["row_version"]),
                     updates=updates,
                     change_note=note,
+                    origin=next_origin,
                 )
             except ConflictError:
-                # Edited between the read and the write: it is the user's now.
                 continue
 
     # ── Characters & Versioning ───────────────────────────────────────────
@@ -418,11 +909,17 @@ class Repository:
         where = "" if include_archived else "WHERE c.archived_at IS NULL"
         sql = f"""
             SELECT c.*,
-                   v.version_num, v.name AS v_name, v.tagline AS v_tagline, v.badge AS v_badge,
+                   v.id AS v_id, v.version_num, v.parent_version_id, v.origin, v.change_note,
+                   v.content_sha256, v.generator_model,
+                   v.name AS v_name, v.tagline AS v_tagline, v.badge AS v_badge,
                    v.greeting AS v_greeting, v.system_prompt AS v_system_prompt,
-                   v.primary_portrait_sha256, v.voice_mode, v.voice_id, v.voice_ref_sha256,
-                   v.voice_ref_text, v.speech_speed, v.speech_pitch_semitones, v.voice_fx_preset,
-                   v.engine_overrides_json, v.vision_policy_json, v.starter_hooks_json, v.extras_json
+                   v.appearance_summary, v.show_own_portrait, v.dumb_mode, v.llm_temperature,
+                   v.primary_portrait_sha256, v.voice_source, v.voice_id,
+                   v.voice_ref_sha256, v.voice_ref_text, v.voice_design_prompt,
+                   v.tts_instruct, v.tts_prosody_json, v.tts_sampling_json,
+                   v.dynamic_mood_enabled, v.speech_speed, v.speech_pitch_semitones,
+                   v.voice_fx_preset, v.starter_hooks_json, v.extras_json,
+                   v.created_at AS v_created_at
             FROM characters c
             LEFT JOIN character_versions v ON v.id = c.active_version_id
             {where}
@@ -437,13 +934,17 @@ class Repository:
     ) -> dict[str, Any] | None:
         sql = """
             SELECT c.*,
-                   v.version_num, v.parent_version_id, v.source_input_id, v.change_note,
-                   v.generator_model, v.name AS v_name, v.tagline AS v_tagline, v.badge AS v_badge,
+                   v.id AS v_id, v.version_num, v.parent_version_id, v.origin, v.change_note,
+                   v.content_sha256, v.generator_model,
+                   v.name AS v_name, v.tagline AS v_tagline, v.badge AS v_badge,
                    v.greeting AS v_greeting, v.system_prompt AS v_system_prompt,
-                   v.primary_portrait_sha256, v.voice_mode, v.voice_id, v.voice_ref_sha256,
-                   v.voice_ref_text, v.speech_speed, v.speech_pitch_semitones, v.voice_fx_preset,
-                   v.engine_overrides_json, v.vision_policy_json, v.starter_hooks_json,
-                   v.extras_json, v.created_at AS v_created_at
+                   v.appearance_summary, v.show_own_portrait, v.dumb_mode, v.llm_temperature,
+                   v.primary_portrait_sha256, v.voice_source, v.voice_id,
+                   v.voice_ref_sha256, v.voice_ref_text, v.voice_design_prompt,
+                   v.tts_instruct, v.tts_prosody_json, v.tts_sampling_json,
+                   v.dynamic_mood_enabled, v.speech_speed, v.speech_pitch_semitones,
+                   v.voice_fx_preset, v.starter_hooks_json, v.extras_json,
+                   v.created_at AS v_created_at
             FROM characters c
             LEFT JOIN character_versions v ON v.id = c.active_version_id
             WHERE c.id = ? OR c.slug = ?
@@ -452,7 +953,7 @@ class Repository:
             row = conn.execute(sql, (character_id, character_id)).fetchone()
             if row is None:
                 return None
-            poses = []
+            poses: list[dict[str, Any]] = []
             if row["active_version_id"]:
                 poses = [
                     {
@@ -498,7 +999,7 @@ class Repository:
                 for key in ("source_duration_s", "gain_db", "normalized"):
                     if key in blob_meta and blob_meta[key] is not None:
                         ref_meta[key] = blob_meta[key]
-                if ref_meta:
+                if ref_meta and out.get("active_version") is not None:
                     out["active_version"]["voice_ref_meta"] = ref_meta
         out["poses"] = poses
         out["memory_count"] = int(mem_cnt_row["cnt"]) if mem_cnt_row else 0
@@ -516,21 +1017,33 @@ class Repository:
         slug: str | None = None,
         tags: list[str] | None = None,
         voice_mode: str = "custom_voice",
+        voice_source: str | None = None,
         voice_id: str = "default",
-        tts_instruct: str = "",
+        tts_instruct: str | None = None,
         voice_ref_sha256: str | None = None,
         voice_ref_text: str = "",
+        voice_design_description: str | None = None,
         primary_portrait_sha256: str | None = None,
+        portrait_crop: dict[str, Any] | None = None,
+        full_frame_sha256: str | None = None,
         speech_speed: float = 1.0,
         speech_pitch_semitones: float = 0.0,
         voice_fx_preset: str = "none",
         engine_overrides: dict[str, Any] | None = None,
-        vision_policy: dict[str, Any] | None = None,
+        tts_prosody: dict[str, float] | None = None,
+        tts_sampling: dict[str, Any] | None = None,
+        llm_temperature: float | None = None,
+        dynamic_mood_enabled: bool | None = None,
+        appearance_summary: str | None = None,
+        show_own_portrait: bool | None = None,
+        dumb_mode: bool | None = None,
         starter_hooks: list[str] | None = None,
         extras: dict[str, Any] | None = None,
         input_kind: str = "manual",
         input_extras: dict[str, Any] | None = None,
+        guided_session_id: str | None = None,
         raw_idea_text: str = "",
+        origin: str = "user_edit",
         change_note: str = "Initial version",
         character_id: str | None = None,
         heylook_preset_id: str | None = None,
@@ -540,16 +1053,92 @@ class Repository:
     ) -> dict[str, Any]:
         char_id = character_id or uuid.uuid4().hex[:12]
         chosen_slug = _slugify(slug or name)
-        input_id = f"in-{uuid.uuid4().hex[:10]}"
         ver_id = f"ver-{uuid.uuid4().hex[:10]}"
         clean_preset_id = (heylook_preset_id or "").strip() or None
         clean_preset_name = (heylook_preset_name or "").strip() or None
         clean_synced_sha = (heylook_preset_synced_sha256 or "").strip() or None
+        clean_input_kind = input_kind if input_kind in _ALLOWED_INPUT_KINDS else "manual"
+        gs_id = (
+            (guided_session_id or "").strip()
+            or str((input_extras or {}).get("guided_session_id") or "").strip()
+            or None
+        )
+        eff_origin = origin if origin in VALID_VERSION_ORIGINS else "user_edit"
         now = utc_now_iso()
 
-        overrides = dict(engine_overrides or {})
-        if tts_instruct.strip():
-            overrides.setdefault("qwen3_tts", {})["instruct"] = tts_instruct.strip()
+        updates_like: dict[str, Any] = {
+            "name": name,
+            "tagline": tagline,
+            "badge": badge,
+            "greeting": greeting,
+            "system_prompt": system_prompt,
+            "primary_portrait_sha256": primary_portrait_sha256,
+            "voice_mode": voice_mode,
+            "voice_id": voice_id,
+            "voice_ref_sha256": voice_ref_sha256,
+            "voice_ref_text": voice_ref_text,
+            "speech_speed": speech_speed,
+            "speech_pitch_semitones": speech_pitch_semitones,
+            "voice_fx_preset": voice_fx_preset,
+            "starter_hooks": starter_hooks or [],
+            "engine_overrides": engine_overrides or {},
+            "extras": extras or {},
+        }
+        if tts_instruct is not None:
+            updates_like["tts_instruct"] = tts_instruct
+        if show_own_portrait is not None:
+            updates_like["show_own_portrait"] = show_own_portrait
+        if dumb_mode is not None:
+            updates_like["dumb_mode"] = dumb_mode
+        if voice_source is not None:
+            updates_like["voice_source"] = voice_source
+        if voice_design_description is not None:
+            updates_like["voice_design_description"] = voice_design_description
+        if appearance_summary is not None:
+            updates_like["appearance_summary"] = appearance_summary
+        if tts_prosody is not None:
+            updates_like["tts_prosody"] = tts_prosody
+        if tts_sampling is not None:
+            updates_like["tts_sampling"] = tts_sampling
+        if llm_temperature is not None:
+            updates_like["llm_temperature"] = llm_temperature
+        if dynamic_mood_enabled is not None:
+            updates_like["dynamic_mood_enabled"] = dynamic_mood_enabled
+
+        fields = _extract_version_fields_from_inputs(cur_ver=None, updates=updates_like)
+        poses: list[tuple[str, str, dict[str, Any] | str, int]] = []
+        if primary_portrait_sha256:
+            poses.append(("default", primary_portrait_sha256, portrait_crop or {}, 0))
+        if full_frame_sha256:
+            poses.append(("full_frame", full_frame_sha256, {}, 1))
+
+        csha = canonical_version_content_sha256(
+            name=fields["name"],
+            tagline=fields["tagline"],
+            badge=fields["badge"],
+            greeting=fields["greeting"],
+            system_prompt=fields["system_prompt"],
+            appearance_summary=fields["appearance_summary"],
+            show_own_portrait=fields["show_own_portrait"],
+            dumb_mode=fields["dumb_mode"],
+            llm_temperature=fields["llm_temperature"],
+            primary_portrait_sha256=fields["primary_portrait_sha256"],
+            voice_source=fields["voice_source"],
+            voice_id=fields["voice_id"],
+            voice_ref_sha256=fields["voice_ref_sha256"],
+            voice_ref_text=fields["voice_ref_text"],
+            voice_design_prompt=fields["voice_design_prompt"],
+            tts_instruct=fields["tts_instruct"],
+            tts_prosody=fields["tts_prosody"],
+            tts_sampling=fields["tts_sampling"],
+            dynamic_mood_enabled=fields["dynamic_mood_enabled"],
+            speech_speed=fields["speech_speed"],
+            speech_pitch_semitones=fields["speech_pitch_semitones"],
+            voice_fx_preset=fields["voice_fx_preset"],
+            starter_hooks=fields["starter_hooks"],
+            custom_extras=fields["custom_extras"],
+            poses=poses,
+        )
 
         with self._db.write_tx() as conn:
             if conn.execute("SELECT 1 FROM characters WHERE slug = ?", (chosen_slug,)).fetchone():
@@ -558,16 +1147,20 @@ class Repository:
                 """
                 INSERT INTO characters(
                     id, slug, display_name, active_version_id, is_builtin,
+                    input_kind, raw_idea_text, guided_session_id,
                     heylook_preset_id, heylook_preset_name, heylook_preset_synced_sha256,
                     tags_json, memory_enabled, row_version,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     char_id,
                     chosen_slug,
-                    name.strip(),
+                    fields["name"],
                     ver_id,
+                    clean_input_kind,
+                    raw_idea_text,
+                    gs_id,
                     clean_preset_id,
                     clean_preset_name,
                     clean_synced_sha,
@@ -579,64 +1172,58 @@ class Repository:
             )
             conn.execute(
                 """
-                INSERT INTO character_inputs(
-                    id, character_id, input_kind, source_blob_sha256, voice_blob_sha256,
-                    raw_idea_text, voice_transcript, extras_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    input_id,
-                    char_id,
-                    input_kind,
-                    primary_portrait_sha256,
-                    voice_ref_sha256,
-                    raw_idea_text,
-                    voice_ref_text,
-                    json.dumps(input_extras or {}),
-                    now,
-                ),
-            )
-            conn.execute(
-                """
                 INSERT INTO character_versions(
-                    id, character_id, version_num, parent_version_id, source_input_id, change_note,
-                    name, tagline, badge, greeting, system_prompt, primary_portrait_sha256,
-                    voice_mode, voice_id, voice_ref_sha256, voice_ref_text,
+                    id, character_id, version_num, parent_version_id, origin, change_note,
+                    content_sha256, name, tagline, badge, greeting, system_prompt,
+                    appearance_summary, show_own_portrait, dumb_mode, llm_temperature,
+                    primary_portrait_sha256, voice_source, voice_id, voice_ref_sha256,
+                    voice_ref_text, voice_design_prompt, tts_instruct,
+                    tts_prosody_json, tts_sampling_json, dynamic_mood_enabled,
                     speech_speed, speech_pitch_semitones, voice_fx_preset,
-                    engine_overrides_json, vision_policy_json, starter_hooks_json,
-                    extras_json, created_at
-                ) VALUES (?, ?, 1, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    starter_hooks_json, extras_json, created_at
+                ) VALUES (?, ?, 1, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ver_id,
                     char_id,
-                    input_id,
+                    eff_origin,
                     change_note,
-                    name.strip(),
-                    tagline.strip(),
-                    badge.strip() or "CUSTOM · LIVE",
-                    greeting.strip(),
-                    system_prompt,
-                    primary_portrait_sha256,
-                    voice_mode,
-                    voice_id or "default",
-                    voice_ref_sha256,
-                    voice_ref_text,
-                    float(speech_speed),
-                    float(speech_pitch_semitones),
-                    voice_fx_preset,
-                    json.dumps(overrides),
-                    json.dumps(vision_policy or {}),
-                    json.dumps(starter_hooks or []),
-                    json.dumps(extras or {}),
+                    csha,
+                    fields["name"],
+                    fields["tagline"],
+                    fields["badge"],
+                    fields["greeting"],
+                    fields["system_prompt"],
+                    fields["appearance_summary"],
+                    1 if fields["show_own_portrait"] else 0,
+                    1 if fields["dumb_mode"] else 0,
+                    fields["llm_temperature"],
+                    fields["primary_portrait_sha256"],
+                    fields["voice_source"],
+                    fields["voice_id"],
+                    fields["voice_ref_sha256"],
+                    fields["voice_ref_text"],
+                    fields["voice_design_prompt"],
+                    fields["tts_instruct"],
+                    json.dumps(fields["tts_prosody"]),
+                    json.dumps(fields["tts_sampling"]),
+                    (1 if fields["dynamic_mood_enabled"] else 0)
+                    if isinstance(fields["dynamic_mood_enabled"], bool)
+                    else None,
+                    float(fields["speech_speed"]),
+                    float(fields["speech_pitch_semitones"]),
+                    fields["voice_fx_preset"],
+                    json.dumps(fields["starter_hooks"]),
+                    json.dumps(fields["custom_extras"]),
                     now,
                 ),
             )
-            if primary_portrait_sha256:
+            for pkey, bsha, crop_obj, sorder in poses:
+                crop_str = json.dumps(crop_obj) if isinstance(crop_obj, dict) else str(crop_obj)
                 conn.execute(
-                    "INSERT INTO character_poses(version_id, pose_key, blob_sha256, sort_order) "
-                    "VALUES (?, 'default', ?, 0)",
-                    (ver_id, primary_portrait_sha256),
+                    "INSERT INTO character_poses(version_id, pose_key, blob_sha256, crop_json, sort_order) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (ver_id, pkey, bsha, crop_str, sorder),
                 )
         return self.get_character(char_id)  # type: ignore[return-value]
 
@@ -647,29 +1234,22 @@ class Repository:
         row_version: int,
         updates: dict[str, Any],
         change_note: str = "Updated in Workshop",
+        origin: str = "user_edit",
+        portrait_crop: dict[str, Any] | None = None,
+        full_frame_sha256: str | None = None,
+        force_new_version: bool = False,
     ) -> dict[str, Any]:
-        """Field-scoped character update producing a new immutable character_version."""
+        """Field-scoped character update producing a new immutable character_version when content changes."""
         current = self.get_character(character_id)
         if current is None:
             raise NotFoundError(f"Character not found: {character_id}")
 
         char_pk = current["id"]
         now = utc_now_iso()
-        cur_ver = current["active_version"] or {}
+        cur_ver = current.get("active_version") or {}
+        eff_origin = origin if origin in VALID_VERSION_ORIGINS else "user_edit"
 
-        next_name = str(updates.get("name", cur_ver.get("name", current["display_name"]))).strip()
-        next_tagline = str(updates.get("tagline", cur_ver.get("tagline", ""))).strip()
-        next_badge = str(updates.get("badge", cur_ver.get("badge", "LIVE"))).strip()
-        next_greeting = str(updates.get("greeting", cur_ver.get("greeting", ""))).strip()
-        next_prompt = str(updates.get("system_prompt", cur_ver.get("system_prompt", "")))
-        next_voice_mode = str(updates.get("voice_mode", cur_ver.get("voice_mode", "custom_voice")))
-        next_voice_id = str(updates.get("voice_id", cur_ver.get("voice_id", "default"))).strip() or "default"
-        next_portrait = updates.get("primary_portrait_sha256", cur_ver.get("primary_portrait_sha256"))
-        next_voice_ref = updates.get("voice_ref_sha256", cur_ver.get("voice_ref_sha256"))
-        next_voice_ref_text = str(updates.get("voice_ref_text", cur_ver.get("voice_ref_text", "")))
-        next_speed = float(updates.get("speech_speed", cur_ver.get("speech_speed", 1.0)))
-        next_pitch = float(updates.get("speech_pitch_semitones", cur_ver.get("speech_pitch_semitones", 0.0)))
-        next_fx = str(updates.get("voice_fx_preset", cur_ver.get("voice_fx_preset", "none")))
+        # Character-level metadata
         next_tags = updates.get("tags", current.get("tags", []))
         next_memory_enabled = int(bool(updates.get("memory_enabled", current.get("memory_enabled", True))))
         if "heylook_preset_id" in updates:
@@ -688,154 +1268,257 @@ class Repository:
         else:
             next_preset_sha = current.get("heylook_preset_synced_sha256")
 
-        overrides = dict(cur_ver.get("engine_overrides") or {})
-        if isinstance(updates.get("engine_overrides"), dict):
-            for k, val in updates["engine_overrides"].items():
-                if val is None:
-                    overrides.pop(k, None)
-                else:
-                    overrides[k] = val
-        if "tts_instruct" in updates:
-            qtts = dict(overrides.get("qwen3_tts") or {})
-            qtts["instruct"] = str(updates["tts_instruct"] or "").strip()
-            overrides["qwen3_tts"] = qtts
+        fields = _extract_version_fields_from_inputs(cur_ver=cur_ver, updates=updates)
+        cur_fields = _extract_version_fields_from_inputs(cur_ver=cur_ver, updates={})
 
-        vision_policy = dict(cur_ver.get("vision_policy") or {})
-        if isinstance(updates.get("vision_policy"), dict):
-            vision_policy.update(updates["vision_policy"])
+        # Compute current & next poses deterministically.
+        cur_poses_raw: list[tuple[str, str, dict[str, Any] | str, int]] = [
+            (
+                str(p["pose_key"]),
+                str(p["blob_sha256"]),
+                p.get("crop") if isinstance(p.get("crop"), dict) else {},
+                int(p.get("sort_order") or 0),
+            )
+            for p in (current.get("poses") or [])
+        ]
+        next_portrait = fields["primary_portrait_sha256"]
+        portrait_changed = next_portrait != cur_ver.get("primary_portrait_sha256")
+        next_poses_map: dict[str, tuple[str, dict[str, Any] | str, int]] = {}
+        for pkey, bsha, crop_obj, sorder in cur_poses_raw:
+            if not next_portrait and pkey == "default":
+                continue
+            if pkey == "full_frame" and portrait_changed and not full_frame_sha256:
+                continue
+            next_poses_map[pkey] = (bsha, crop_obj, sorder)
 
-        starter_hooks = updates.get("starter_hooks", cur_ver.get("starter_hooks", []))
+        if next_portrait:
+            if portrait_crop:
+                next_poses_map["default"] = (next_portrait, dict(portrait_crop), 0)
+            elif portrait_changed:
+                next_poses_map["default"] = (next_portrait, {}, 0)
+            else:
+                existing_def = next_poses_map.get("default")
+                next_poses_map["default"] = (
+                    next_portrait,
+                    existing_def[1] if existing_def else {},
+                    0,
+                )
+        if full_frame_sha256:
+            next_poses_map["full_frame"] = (full_frame_sha256, {}, 1)
 
-        # Extras (voice provenance and other non-engine annotations) follow the character
-        # across versions; explicit None removes stale keys (e.g. voice_source on mode change).
-        extras = dict(cur_ver.get("extras") or {})
-        if isinstance(updates.get("extras"), dict):
-            for k, val in updates["extras"].items():
-                if val is None:
-                    extras.pop(k, None)
-                else:
-                    extras[k] = val
+        next_poses: list[tuple[str, str, dict[str, Any] | str, int]] = [
+            (pkey, val[0], val[1], val[2]) for pkey, val in next_poses_map.items()
+        ]
 
+        cur_sha = canonical_version_content_sha256(
+            name=cur_fields["name"],
+            tagline=cur_fields["tagline"],
+            badge=cur_fields["badge"],
+            greeting=cur_fields["greeting"],
+            system_prompt=cur_fields["system_prompt"],
+            appearance_summary=cur_fields["appearance_summary"],
+            show_own_portrait=cur_fields["show_own_portrait"],
+            dumb_mode=cur_fields["dumb_mode"],
+            llm_temperature=cur_fields["llm_temperature"],
+            primary_portrait_sha256=cur_fields["primary_portrait_sha256"],
+            voice_source=cur_fields["voice_source"],
+            voice_id=cur_fields["voice_id"],
+            voice_ref_sha256=cur_fields["voice_ref_sha256"],
+            voice_ref_text=cur_fields["voice_ref_text"],
+            voice_design_prompt=cur_fields["voice_design_prompt"],
+            tts_instruct=cur_fields["tts_instruct"],
+            tts_prosody=cur_fields["tts_prosody"],
+            tts_sampling=cur_fields["tts_sampling"],
+            dynamic_mood_enabled=cur_fields["dynamic_mood_enabled"],
+            speech_speed=cur_fields["speech_speed"],
+            speech_pitch_semitones=cur_fields["speech_pitch_semitones"],
+            voice_fx_preset=cur_fields["voice_fx_preset"],
+            starter_hooks=cur_fields["starter_hooks"],
+            custom_extras=cur_fields["custom_extras"],
+            poses=cur_poses_raw,
+        )
+        next_sha = canonical_version_content_sha256(
+            name=fields["name"],
+            tagline=fields["tagline"],
+            badge=fields["badge"],
+            greeting=fields["greeting"],
+            system_prompt=fields["system_prompt"],
+            appearance_summary=fields["appearance_summary"],
+            show_own_portrait=fields["show_own_portrait"],
+            dumb_mode=fields["dumb_mode"],
+            llm_temperature=fields["llm_temperature"],
+            primary_portrait_sha256=fields["primary_portrait_sha256"],
+            voice_source=fields["voice_source"],
+            voice_id=fields["voice_id"],
+            voice_ref_sha256=fields["voice_ref_sha256"],
+            voice_ref_text=fields["voice_ref_text"],
+            voice_design_prompt=fields["voice_design_prompt"],
+            tts_instruct=fields["tts_instruct"],
+            tts_prosody=fields["tts_prosody"],
+            tts_sampling=fields["tts_sampling"],
+            dynamic_mood_enabled=fields["dynamic_mood_enabled"],
+            speech_speed=fields["speech_speed"],
+            speech_pitch_semitones=fields["speech_pitch_semitones"],
+            voice_fx_preset=fields["voice_fx_preset"],
+            starter_hooks=fields["starter_hooks"],
+            custom_extras=fields["custom_extras"],
+            poses=next_poses,
+        )
+
+        baseline_upgrade = (
+            eff_origin in _PERSONA_BASELINE_ORIGINS
+            and eff_origin != str(cur_ver.get("origin") or "")
+        )
+        content_changed = (next_sha != cur_sha) or force_new_version or baseline_upgrade
+        char_meta_changed = (
+            list(next_tags or []) != list(current.get("tags") or [])
+            or next_memory_enabled != int(bool(current.get("memory_enabled", True)))
+            or next_preset_id != current.get("heylook_preset_id")
+            or next_preset_name != current.get("heylook_preset_name")
+            or next_preset_sha != current.get("heylook_preset_synced_sha256")
+        )
+
+        no_op = not content_changed and not char_meta_changed
         with self._db.write_tx() as conn:
-            max_row = conn.execute(
-                "SELECT COALESCE(MAX(version_num), 0) AS max_v FROM character_versions WHERE character_id = ?",
+            lock_row = conn.execute(
+                "SELECT row_version FROM characters WHERE id = ?",
                 (char_pk,),
             ).fetchone()
-            next_vnum = int(max_row["max_v"]) + 1
-            new_ver_id = f"ver-{uuid.uuid4().hex[:10]}"
-
-            conn.execute(
-                """
-                INSERT INTO character_versions(
-                    id, character_id, version_num, parent_version_id, source_input_id, change_note,
-                    name, tagline, badge, greeting, system_prompt, primary_portrait_sha256,
-                    voice_mode, voice_id, voice_ref_sha256, voice_ref_text,
-                    speech_speed, speech_pitch_semitones, voice_fx_preset,
-                    engine_overrides_json, vision_policy_json, starter_hooks_json,
-                    extras_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    new_ver_id,
-                    char_pk,
-                    next_vnum,
-                    cur_ver.get("id"),
-                    cur_ver.get("source_input_id"),
-                    change_note,
-                    next_name,
-                    next_tagline,
-                    next_badge,
-                    next_greeting,
-                    next_prompt,
-                    next_portrait,
-                    next_voice_mode,
-                    next_voice_id,
-                    next_voice_ref,
-                    next_voice_ref_text,
-                    next_speed,
-                    next_pitch,
-                    next_fx,
-                    json.dumps(overrides),
-                    json.dumps(vision_policy),
-                    json.dumps(starter_hooks),
-                    json.dumps(extras),
-                    now,
-                ),
-            )
-
-            # Copy prior poses forward (skipping 'default' when portrait was cleared).
-            # 'full_frame' is the uncut picture behind the portrait, so it goes when the
-            # portrait changes; a caller that still has the same picture sends it again.
-            if cur_ver.get("id"):
-                prior_poses = conn.execute(
-                    "SELECT pose_key, blob_sha256, crop_json, sort_order FROM character_poses WHERE version_id = ?",
-                    (cur_ver["id"],),
-                ).fetchall()
-                for pr in prior_poses:
-                    if not next_portrait and pr["pose_key"] == "default":
-                        continue
-                    if pr["pose_key"] == "full_frame" and next_portrait != cur_ver.get("primary_portrait_sha256"):
-                        continue
-                    conn.execute(
-                        "INSERT INTO character_poses(version_id, pose_key, blob_sha256, crop_json, sort_order) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (new_ver_id, pr["pose_key"], pr["blob_sha256"], pr["crop_json"], pr["sort_order"]),
-                    )
-            if next_portrait:
-                portrait_changed = next_portrait != cur_ver.get("primary_portrait_sha256")
-                if portrait_changed:
-                    conn.execute(
-                        """
-                        INSERT INTO character_poses(version_id, pose_key, blob_sha256, crop_json, sort_order)
-                        VALUES (?, 'default', ?, '{}', 0)
-                        ON CONFLICT(version_id, pose_key) DO UPDATE SET
-                            blob_sha256 = excluded.blob_sha256,
-                            crop_json = '{}'
-                        """,
-                        (new_ver_id, next_portrait),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        INSERT INTO character_poses(version_id, pose_key, blob_sha256, sort_order)
-                        VALUES (?, 'default', ?, 0)
-                        ON CONFLICT(version_id, pose_key) DO UPDATE SET blob_sha256 = excluded.blob_sha256
-                        """,
-                        (new_ver_id, next_portrait),
-                    )
-
-            updated = conn.execute(
-                """
-                UPDATE characters
-                SET display_name = ?,
-                    active_version_id = ?,
-                    heylook_preset_id = ?,
-                    heylook_preset_name = ?,
-                    heylook_preset_synced_sha256 = ?,
-                    tags_json = ?,
-                    memory_enabled = ?,
-                    row_version = row_version + 1,
-                    updated_at = ?
-                WHERE id = ? AND row_version = ?
-                RETURNING *
-                """,
-                (
-                    next_name,
-                    new_ver_id,
-                    next_preset_id,
-                    next_preset_name,
-                    next_preset_sha,
-                    json.dumps(next_tags),
-                    next_memory_enabled,
-                    now,
-                    char_pk,
-                    row_version,
-                ),
-            ).fetchone()
-            if updated is None:
+            if lock_row is None:
+                raise NotFoundError(f"Character not found: {character_id}")
+            if int(lock_row["row_version"]) != int(row_version):
                 raise ConflictError(
                     f"Character {char_pk} modified concurrently (expected row_version={row_version})"
                 )
+
+            if no_op:
+                pass
+            elif not content_changed:
+                updated = conn.execute(
+                    """
+                    UPDATE characters
+                    SET heylook_preset_id = ?,
+                        heylook_preset_name = ?,
+                        heylook_preset_synced_sha256 = ?,
+                        tags_json = ?,
+                        memory_enabled = ?,
+                        row_version = row_version + 1,
+                        updated_at = ?
+                    WHERE id = ? AND row_version = ?
+                    RETURNING *
+                    """,
+                    (
+                        next_preset_id,
+                        next_preset_name,
+                        next_preset_sha,
+                        json.dumps(next_tags),
+                        next_memory_enabled,
+                        now,
+                        char_pk,
+                        row_version,
+                    ),
+                ).fetchone()
+                if updated is None:
+                    raise ConflictError(
+                        f"Character {char_pk} modified concurrently (expected row_version={row_version})"
+                    )
+            else:
+                max_row = conn.execute(
+                    "SELECT COALESCE(MAX(version_num), 0) AS max_v FROM character_versions WHERE character_id = ?",
+                    (char_pk,),
+                ).fetchone()
+                next_vnum = int(max_row["max_v"]) + 1
+                new_ver_id = f"ver-{uuid.uuid4().hex[:10]}"
+
+                conn.execute(
+                    """
+                    INSERT INTO character_versions(
+                        id, character_id, version_num, parent_version_id, origin, change_note,
+                        content_sha256, name, tagline, badge, greeting, system_prompt,
+                        appearance_summary, show_own_portrait, dumb_mode, llm_temperature,
+                        primary_portrait_sha256, voice_source, voice_id, voice_ref_sha256,
+                        voice_ref_text, voice_design_prompt, tts_instruct,
+                        tts_prosody_json, tts_sampling_json, dynamic_mood_enabled,
+                        speech_speed, speech_pitch_semitones, voice_fx_preset,
+                        starter_hooks_json, extras_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_ver_id,
+                        char_pk,
+                        next_vnum,
+                        cur_ver.get("id"),
+                        eff_origin,
+                        change_note,
+                        next_sha,
+                        fields["name"],
+                        fields["tagline"],
+                        fields["badge"],
+                        fields["greeting"],
+                        fields["system_prompt"],
+                        fields["appearance_summary"],
+                        1 if fields["show_own_portrait"] else 0,
+                        1 if fields["dumb_mode"] else 0,
+                        fields["llm_temperature"],
+                        fields["primary_portrait_sha256"],
+                        fields["voice_source"],
+                        fields["voice_id"],
+                        fields["voice_ref_sha256"],
+                        fields["voice_ref_text"],
+                        fields["voice_design_prompt"],
+                        fields["tts_instruct"],
+                        json.dumps(fields["tts_prosody"]),
+                        json.dumps(fields["tts_sampling"]),
+                        (1 if fields["dynamic_mood_enabled"] else 0)
+                        if isinstance(fields["dynamic_mood_enabled"], bool)
+                        else None,
+                        float(fields["speech_speed"]),
+                        float(fields["speech_pitch_semitones"]),
+                        fields["voice_fx_preset"],
+                        json.dumps(fields["starter_hooks"]),
+                        json.dumps(fields["custom_extras"]),
+                        now,
+                    ),
+                )
+                for pkey, bsha, crop_obj, sorder in next_poses:
+                    crop_str = json.dumps(crop_obj) if isinstance(crop_obj, dict) else str(crop_obj)
+                    conn.execute(
+                        "INSERT INTO character_poses(version_id, pose_key, blob_sha256, crop_json, sort_order) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (new_ver_id, pkey, bsha, crop_str, sorder),
+                    )
+                updated = conn.execute(
+                    """
+                    UPDATE characters
+                    SET display_name = ?,
+                        active_version_id = ?,
+                        heylook_preset_id = ?,
+                        heylook_preset_name = ?,
+                        heylook_preset_synced_sha256 = ?,
+                        tags_json = ?,
+                        memory_enabled = ?,
+                        row_version = row_version + 1,
+                        updated_at = ?
+                    WHERE id = ? AND row_version = ?
+                    RETURNING *
+                    """,
+                    (
+                        fields["name"],
+                        new_ver_id,
+                        next_preset_id,
+                        next_preset_name,
+                        next_preset_sha,
+                        json.dumps(next_tags),
+                        next_memory_enabled,
+                        now,
+                        char_pk,
+                        row_version,
+                    ),
+                ).fetchone()
+                if updated is None:
+                    raise ConflictError(
+                        f"Character {char_pk} modified concurrently (expected row_version={row_version})"
+                    )
 
         if "memory_enabled" in updates:
             self.memories_revision += 1
@@ -889,37 +1572,7 @@ class Repository:
                 "SELECT * FROM character_versions WHERE character_id = ? ORDER BY version_num DESC",
                 (char["id"],),
             ).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "character_id": r["character_id"],
-                "version_num": r["version_num"],
-                "parent_version_id": r["parent_version_id"],
-                "source_input_id": r["source_input_id"],
-                "change_note": r["change_note"],
-                "generator_model": r["generator_model"],
-                "name": r["name"],
-                "tagline": r["tagline"],
-                "badge": r["badge"],
-                "greeting": r["greeting"],
-                "system_prompt": r["system_prompt"],
-                "primary_portrait_sha256": r["primary_portrait_sha256"],
-                "voice_mode": r["voice_mode"],
-                "voice_id": r["voice_id"],
-                "voice_ref_sha256": r["voice_ref_sha256"],
-                "voice_ref_text": r["voice_ref_text"],
-                "vision_policy": _json_loads_safe(r["vision_policy_json"], {}),
-                "starter_hooks": _json_loads_safe(r["starter_hooks_json"], []),
-                "extras": _json_loads_safe(r["extras_json"], {}),
-                "speech_speed": r["speech_speed"],
-                "speech_pitch_semitones": r["speech_pitch_semitones"],
-                "voice_fx_preset": r["voice_fx_preset"],
-                "engine_overrides": _json_loads_safe(r["engine_overrides_json"], {}),
-                "is_active": r["id"] == char["active_version_id"],
-                "created_at": r["created_at"],
-            }
-            for r in rows
-        ]
+        return [_hydrate_version_row(r, is_active=(r["id"] == char["active_version_id"])) for r in rows]
 
     def activate_version(self, character_id: str, version_id: str, *, row_version: int) -> dict[str, Any]:
         char = self.get_character(character_id)
@@ -969,35 +1622,6 @@ class Repository:
         if char is None or not char.get("active_version"):
             return None
         v = char["active_version"]
-        from talking_head.clients.tts import TTS_OVERRIDE_KEYS
-
-        overrides = v.get("engine_overrides") or {}
-        qtts = overrides.get("qwen3_tts") or {}
-        tts_overrides = {
-            k: qtts[k]
-            for k in TTS_OVERRIDE_KEYS
-            if k in qtts and qtts[k] is not None
-        }
-        raw_prosody = overrides.get("tts_prosody")
-        tts_prosody = (
-            {
-                str(k): float(val)
-                for k, val in raw_prosody.items()
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
-            }
-            if isinstance(raw_prosody, dict)
-            else {}
-        )
-        llm_ov = overrides.get("llm") if isinstance(overrides.get("llm"), dict) else {}
-        raw_temp = llm_ov.get("temperature")
-        llm_temperature = (
-            float(raw_temp)
-            if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool) and math.isfinite(float(raw_temp))
-            else None
-        )
-        extras = v.get("extras") or {}
-        raw_dyn = extras.get("dynamic_emotion_instruct")
-        dynamic_emotion_instruct = raw_dyn if isinstance(raw_dyn, bool) else None
         return Persona(
             id=char["id"],
             name=v["name"],
@@ -1007,36 +1631,38 @@ class Repository:
             voice=v["voice_id"] or "default",
             voice_ref_sha256=v.get("voice_ref_sha256"),
             voice_ref_text=str(v.get("voice_ref_text") or ""),
-            tts_instruct=str(qtts.get("instruct") or ""),
-            tts_overrides=tts_overrides,
-            tts_prosody=tts_prosody,
-            llm_temperature=llm_temperature,
-            dynamic_emotion_instruct=dynamic_emotion_instruct,
+            tts_instruct=str(v.get("tts_instruct") or ""),
+            tts_overrides=dict(v.get("tts_sampling") or {}),
+            tts_prosody=dict(v.get("tts_prosody") or {}),
+            llm_temperature=v.get("llm_temperature"),
+            dynamic_emotion_instruct=v.get("dynamic_emotion_instruct"),
             speech_speed=float(v.get("speech_speed") or 1.0),
             speech_pitch_semitones=float(v.get("speech_pitch_semitones") or 0.0),
             voice_fx_preset=str(v.get("voice_fx_preset") or "none"),
             badge=v["badge"] or "LIVE",
             greeting=str(v.get("greeting") or ""),
             starter_hooks=[str(h) for h in (v.get("starter_hooks") or []) if str(h).strip()],
-            dumb_mode=bool(extras.get("dumb_mode", False)),
-            appearance_summary=str(extras.get("appearance_summary") or "").strip(),
-            show_own_portrait=bool(extras.get("show_own_portrait", True)),
+            dumb_mode=bool(v.get("dumb_mode", False)),
+            appearance_summary=str(v.get("appearance_summary") or "").strip(),
+            show_own_portrait=bool(v.get("show_own_portrait", True)),
         )
 
     @staticmethod
     def _hydrate_character_summary(row: sqlite3.Row) -> dict[str, Any]:
         row_keys = set(row.keys())
-        overrides = _json_loads_safe(row["engine_overrides_json"], {})
-        qtts = overrides.get("qwen3_tts") if isinstance(overrides, dict) else {}
-        tts_instruct = str((qtts or {}).get("instruct") or "")
-        portrait_sha = row["primary_portrait_sha256"]
-        extras = _json_loads_safe(row["extras_json"], {})
+        portrait_sha = row["primary_portrait_sha256"] if "primary_portrait_sha256" in row_keys else None
+        active_ver = (
+            _hydrate_version_row(row) if row["active_version_id"] else None
+        )
         return {
             "id": row["id"],
             "slug": row["slug"],
             "display_name": row["display_name"],
             "active_version_id": row["active_version_id"],
             "is_builtin": bool(row["is_builtin"]),
+            "input_kind": row["input_kind"] if "input_kind" in row_keys else "manual",
+            "raw_idea_text": row["raw_idea_text"] if "raw_idea_text" in row_keys else "",
+            "guided_session_id": row["guided_session_id"] if "guided_session_id" in row_keys else None,
             "heylook_preset_id": row["heylook_preset_id"] if "heylook_preset_id" in row_keys else None,
             "heylook_preset_name": row["heylook_preset_name"] if "heylook_preset_name" in row_keys else None,
             "heylook_preset_synced_sha256": (
@@ -1051,53 +1677,7 @@ class Repository:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "portrait_url": f"/api/blobs/{portrait_sha}" if portrait_sha else None,
-            "active_version": {
-                "id": row["active_version_id"],
-                "version_num": row["version_num"],
-                "parent_version_id": row["parent_version_id"] if "parent_version_id" in row_keys else None,
-                "source_input_id": row["source_input_id"] if "source_input_id" in row_keys else None,
-                "change_note": row["change_note"] if "change_note" in row_keys else None,
-                "generator_model": row["generator_model"] if "generator_model" in row_keys else None,
-                "created_at": row["v_created_at"] if "v_created_at" in row_keys else None,
-                "name": row["v_name"],
-                "tagline": row["v_tagline"],
-                "badge": row["v_badge"],
-                "greeting": row["v_greeting"],
-                "system_prompt": row["v_system_prompt"],
-                "primary_portrait_sha256": portrait_sha,
-                "voice_mode": row["voice_mode"],
-                "voice_id": row["voice_id"],
-                "tts_instruct": tts_instruct,
-                "voice_ref_sha256": row["voice_ref_sha256"],
-                "voice_ref_text": row["voice_ref_text"],
-                "speech_speed": row["speech_speed"],
-                "speech_pitch_semitones": row["speech_pitch_semitones"],
-                "voice_fx_preset": row["voice_fx_preset"],
-                "engine_overrides": overrides,
-                "vision_policy": _json_loads_safe(row["vision_policy_json"], {}),
-                "starter_hooks": _json_loads_safe(row["starter_hooks_json"], []),
-                "extras": extras,
-                "appearance_summary": str(extras.get("appearance_summary") or "").strip(),
-                "show_own_portrait": bool(extras.get("show_own_portrait", True)),
-                "voice_design_description": str(extras.get("voice_design_description") or "").strip(),
-                "tts_prosody": (
-                    dict(overrides.get("tts_prosody") or {})
-                    if isinstance(overrides.get("tts_prosody"), dict)
-                    else {}
-                ),
-                "llm_temperature": (
-                    (overrides.get("llm") or {}).get("temperature")
-                    if isinstance(overrides.get("llm"), dict)
-                    else None
-                ),
-                "dynamic_emotion_instruct": (
-                    extras.get("dynamic_emotion_instruct")
-                    if isinstance(extras.get("dynamic_emotion_instruct"), bool)
-                    else None
-                ),
-            }
-            if row["active_version_id"]
-            else None,
+            "active_version": active_ver,
         }
 
     # ── Memories & FTS5 Search ────────────────────────────────────────────
@@ -1114,7 +1694,7 @@ class Repository:
                 f"""
                 SELECT * FROM character_memories
                 WHERE character_id = ? AND profile_id = ? {where_active}
-                ORDER BY pinned DESC, updated_at DESC
+                ORDER BY pinned DESC, created_at ASC, id ASC
                 """,
                 (char["id"], profile_id),
             ).fetchall()
@@ -1204,7 +1784,7 @@ class Repository:
         return dict(row) if row is not None else None
 
     def delete_memory(self, memory_id: str, *, profile_id: str | None = None) -> bool:
-        """Permanently delete a memory (cascades `memory_embeddings` and `memories_fts`)."""
+        """Permanently delete a memory and rebuild `memories_fts` to purge inverted tombstones."""
         with self._db.write_tx() as conn:
             if profile_id is not None:
                 cur = conn.execute(
@@ -1213,7 +1793,9 @@ class Repository:
                 )
             else:
                 cur = conn.execute("DELETE FROM character_memories WHERE id = ?", (memory_id,))
-        deleted = int(cur.rowcount or 0) > 0
+            deleted = int(cur.rowcount or 0) > 0
+            if deleted:
+                conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild');")
         if deleted:
             self.memories_revision += 1
         return deleted
@@ -1299,6 +1881,8 @@ class Repository:
             ).fetchall()
         return {str(r["memory_id"]): (str(r["fact_sha256"]), bytes(r["vector_blob"])) for r in rows}
 
+    # ── Voice Ownership & Remote Projection Helpers ───────────────────────
+
     def is_voice_owned_by_other_character(
         self, voice_id: str, *, exclude_character_id: str
     ) -> bool:
@@ -1311,7 +1895,7 @@ class Repository:
                 WHERE c.archived_at IS NULL
                   AND c.id != ?
                   AND cv.voice_id = ?
-                  AND cv.voice_mode = 'cloned_voice'
+                  AND cv.voice_source IN ('recorded_clone', 'voice_design')
                 LIMIT 1
                 """,
                 (exclude_character_id, voice_id),
@@ -1352,7 +1936,9 @@ class Repository:
             hist = conn.execute(
                 """
                 SELECT 1 FROM character_versions
-                WHERE character_id != ? AND voice_mode = 'cloned_voice' AND voice_id = ?
+                WHERE character_id != ?
+                  AND voice_source IN ('recorded_clone', 'voice_design')
+                  AND voice_id = ?
                 LIMIT 1
                 """,
                 (exclude_character_id, voice_id),
@@ -1365,18 +1951,15 @@ class Repository:
         )
 
     def find_character_clone(self, character_id: str, voice_id: str) -> dict[str, Any] | None:
-        """The cloned voice this character holds under `voice_id`, or None.
-
-        A name counts as this character's clone when one of its own versions used it as a
-        cloned voice, or when it was registered on the speech backend from one of this
-        character's reference recordings. Returns the reference that goes with the name.
-        """
+        """The cloned voice this character holds under `voice_id`, or None."""
         with self._db.read_conn() as conn:
             ver = conn.execute(
                 """
                 SELECT voice_ref_sha256, voice_ref_text
                 FROM character_versions
-                WHERE character_id = ? AND voice_mode = 'cloned_voice' AND voice_id = ?
+                WHERE character_id = ?
+                  AND voice_source IN ('recorded_clone', 'voice_design')
+                  AND voice_id = ?
                 ORDER BY version_num DESC
                 LIMIT 1
                 """,
@@ -1387,27 +1970,25 @@ class Repository:
                     "voice_ref_sha256": ver["voice_ref_sha256"],
                     "voice_ref_text": ver["voice_ref_text"] or "",
                 }
-            cache = conn.execute(
+            reg = conn.execute(
                 """
-                SELECT dc.source_blob_sha256, dc.meta_json
-                FROM derived_caches dc
-                WHERE dc.cache_key LIKE 'voice:%'
-                  AND dc.external_ref = ?
-                  AND dc.source_blob_sha256 IN (
+                SELECT rv.source_blob_sha256, rv.ref_text
+                FROM registered_voices rv
+                WHERE rv.voice_name = ?
+                  AND rv.source_blob_sha256 IN (
                       SELECT voice_ref_sha256 FROM character_versions
                       WHERE character_id = ? AND voice_ref_sha256 IS NOT NULL
                   )
-                ORDER BY dc.last_used_at DESC
+                ORDER BY rv.last_used_at DESC
                 LIMIT 1
                 """,
                 (voice_id, character_id),
             ).fetchone()
-        if cache is None:
+        if reg is None:
             return None
-        meta = _json_loads_safe(cache["meta_json"], {})
         return {
-            "voice_ref_sha256": cache["source_blob_sha256"],
-            "voice_ref_text": str(meta.get("ref_text") or "") if isinstance(meta, dict) else "",
+            "voice_ref_sha256": reg["source_blob_sha256"],
+            "voice_ref_text": str(reg["ref_text"] or ""),
         }
 
     def find_clone_name_for_ref(self, character_id: str, voice_ref_sha256: str) -> str | None:
@@ -1417,7 +1998,9 @@ class Repository:
                 """
                 SELECT voice_id
                 FROM character_versions
-                WHERE character_id = ? AND voice_mode = 'cloned_voice' AND voice_ref_sha256 = ?
+                WHERE character_id = ?
+                  AND voice_source IN ('recorded_clone', 'voice_design')
+                  AND voice_ref_sha256 = ?
                 ORDER BY version_num DESC
                 LIMIT 1
                 """,
@@ -1425,18 +2008,18 @@ class Repository:
             ).fetchone()
             if ver is not None and ver["voice_id"] and ver["voice_id"] != "default":
                 return str(ver["voice_id"])
-            cache = conn.execute(
+            reg = conn.execute(
                 """
-                SELECT external_ref
-                FROM derived_caches
-                WHERE cache_key LIKE 'voice:%' AND source_blob_sha256 = ?
+                SELECT voice_name
+                FROM registered_voices
+                WHERE source_blob_sha256 = ?
                 ORDER BY last_used_at DESC
                 LIMIT 1
                 """,
                 (voice_ref_sha256,),
             ).fetchone()
-        if cache is not None and cache["external_ref"]:
-            return str(cache["external_ref"])
+        if reg is not None and reg["voice_name"]:
+            return str(reg["voice_name"])
         return None
 
     def is_known_clone_name(self, voice_id: str) -> bool:
@@ -1445,10 +2028,10 @@ class Repository:
             row = conn.execute(
                 """
                 SELECT 1 FROM character_versions
-                WHERE voice_mode = 'cloned_voice' AND voice_id = ?
+                WHERE voice_source IN ('recorded_clone', 'voice_design') AND voice_id = ?
                 UNION ALL
-                SELECT 1 FROM derived_caches
-                WHERE cache_key LIKE 'voice:%' AND external_ref = ?
+                SELECT 1 FROM registered_voices
+                WHERE voice_name = ?
                 LIMIT 1
                 """,
                 (voice_id, voice_id),
@@ -1498,7 +2081,7 @@ class Repository:
         sql = f"""
             SELECT m.* FROM character_memories m
             WHERE {' AND '.join(clauses)}
-            ORDER BY m.pinned DESC, m.updated_at DESC
+            ORDER BY m.pinned DESC, m.created_at ASC, m.id ASC
             LIMIT ?
         """
         with self._db.read_conn() as conn:
@@ -1512,11 +2095,12 @@ class Repository:
         if not clean:
             return []
         joins: list[str] = []
-        clauses: list[str] = []
+        clauses: list[str] = ["t.ephemeral = 0"]
         params: list[Any] = []
         if profile_id:
             joins.append("JOIN sessions s ON s.id = t.session_id")
             clauses.append("s.profile_id = ?")
+            clauses.append("s.ephemeral = 0")
             params.append(profile_id)
         fts_expr = _build_fts_prefix_query(clean)
         if fts_expr:
@@ -1529,7 +2113,7 @@ class Repository:
             clauses.append("(t.user_text LIKE ? OR t.assistant_text LIKE ?)")
             params.extend([like_pat, like_pat])
         join_sql = "\n            ".join(joins)
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        where = "WHERE " + " AND ".join(clauses)
         sql = f"""
             SELECT t.* FROM turns t
             {join_sql}
@@ -1541,7 +2125,7 @@ class Repository:
             rows = conn.execute(sql, (*params, limit)).fetchall()
         return [dict(r) for r in rows]
 
-    # ── Sessions & Turn Telemetry ─────────────────────────────────────────
+    # ── Sessions & Decoupled Turn Telemetry ───────────────────────────────
 
     def create_session(
         self,
@@ -1550,23 +2134,27 @@ class Repository:
         profile_id: str = "family",
         character_id: str | None = None,
         character_version_id: str | None = None,
-        conversation_engine: str = "cascade",
+        ephemeral: bool = False,
         audio_env_preset: str = "speakers",
         vision_mode: str = "off",
         transport_mode: str = "ws_pts",
         active_llm_model: str = "",
         active_tts_model: str = "",
+        active_stt_model: str = "",
         active_renderer: str = "",
+        conversation_engine: str | None = None,
     ) -> None:
+        del conversation_engine
         now = utc_now_iso()
         with self._db.write_tx() as conn:
             conn.execute(
                 """
                 INSERT INTO sessions(
-                    id, profile_id, character_id, character_version_id,
-                    conversation_engine, audio_env_preset, vision_mode, transport_mode,
-                    active_llm_model, active_tts_model, active_renderer, started_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    id, profile_id, character_id, character_version_id, ephemeral,
+                    audio_env_preset, vision_mode, transport_mode,
+                    active_llm_model, active_tts_model, active_stt_model,
+                    active_renderer, started_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO NOTHING
                 """,
                 (
@@ -1574,12 +2162,13 @@ class Repository:
                     profile_id,
                     character_id,
                     character_version_id,
-                    conversation_engine,
+                    1 if ephemeral else 0,
                     audio_env_preset,
                     vision_mode,
                     transport_mode,
                     active_llm_model,
                     active_tts_model,
+                    active_stt_model,
                     active_renderer,
                     now,
                 ),
@@ -1596,12 +2185,12 @@ class Repository:
         allowed = {
             "character_id",
             "character_version_id",
-            "conversation_engine",
             "audio_env_preset",
             "vision_mode",
             "transport_mode",
             "active_llm_model",
             "active_tts_model",
+            "active_stt_model",
             "active_renderer",
         }
         updates = [(k, v) for k, v in fields.items() if k in allowed]
@@ -1611,6 +2200,60 @@ class Repository:
         params = [v for _, v in updates] + [session_id]
         with self._db.write_tx() as conn:
             conn.execute(f"UPDATE sessions SET {set_clause} WHERE id = ?", params)
+
+    def promote_session_to_saved(self, session_id: str) -> bool:
+        """Convert an ephemeral session + its turns into a saved (FTS5-indexed) conversation."""
+        with self._db.write_tx() as conn:
+            row = conn.execute(
+                "UPDATE sessions SET ephemeral = 0 WHERE id = ? AND ephemeral = 1 RETURNING id",
+                (session_id,),
+            ).fetchone()
+            conn.execute(
+                "UPDATE turns SET ephemeral = 0 WHERE session_id = ? AND ephemeral = 1",
+                (session_id,),
+            )
+            conn.execute(
+                "UPDATE turn_metrics SET session_ephemeral = 0 WHERE session_id = ? AND session_ephemeral = 1",
+                (session_id,),
+            )
+        return row is not None
+
+    def purge_ephemeral_sessions(
+        self, *, exclude_session_ids: set[str] | None = None
+    ) -> dict[str, int]:
+        """Delete all `ephemeral = 1` sessions/turns while keeping anonymous `turn_metrics`, then TRUNCATE WAL."""
+        clauses = ["ephemeral = 1"]
+        params: list[Any] = []
+        clean_excl = sorted(s for s in (exclude_session_ids or set()) if s)
+        if clean_excl:
+            marks = ", ".join("?" for _ in clean_excl)
+            clauses.append(f"id NOT IN ({marks})")
+            params.extend(clean_excl)
+        where = " AND ".join(clauses)
+
+        deleted_sessions = 0
+        deleted_turns = 0
+        with self._db.write_tx() as conn:
+            target_rows = conn.execute(f"SELECT id FROM sessions WHERE {where}", params).fetchall()
+            target_ids = [str(r["id"]) for r in target_rows]
+            if target_ids:
+                ph = ", ".join("?" for _ in target_ids)
+                deleted_turns = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM turns WHERE session_id IN ({ph})",
+                        target_ids,
+                    ).fetchone()[0]
+                )
+                deleted_sessions = len(target_ids)
+                conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", target_ids)
+        busy, log_frames, checkpointed = self._db.wal_checkpoint_truncate()
+        return {
+            "purged_sessions": deleted_sessions,
+            "purged_turns": deleted_turns,
+            "wal_busy": busy,
+            "wal_log_frames": log_frames,
+            "wal_checkpointed": checkpointed,
+        }
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         with self._db.read_conn() as conn:
@@ -1623,11 +2266,14 @@ class Repository:
         profile_id: str | None = None,
         character_id: str | None = None,
         include_empty: bool = False,
+        include_ephemeral: bool = False,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         """List saved conversations newest-first with turn counts and first-message snippet."""
         clauses: list[str] = []
         params: list[Any] = []
+        if not include_ephemeral:
+            clauses.append("s.ephemeral = 0")
         if profile_id is not None:
             clauses.append("s.profile_id = ?")
             params.append(profile_id)
@@ -1644,6 +2290,7 @@ class Repository:
                    s.character_id,
                    c.display_name AS character_name,
                    c.slug AS character_slug,
+                   s.ephemeral,
                    s.started_at,
                    s.ended_at,
                    COUNT(t.id) AS turn_count,
@@ -1689,13 +2336,7 @@ class Repository:
         profile_id: str | None = None,
         character_id: str | None = None,
     ) -> dict[str, Any]:
-        """Permanently delete matching conversations (cascades turns, turn_metrics, turns_fts).
-
-        Requires at least one scope filter (`session_ids`, `profile_id`, or `character_id`) so
-        an accidental unfiltered call can never wipe the entire table. Also removes any
-        now-unreferenced `webcam_snap` blobs from `media_blobs` and returns their relative paths
-        so callers can unlink them from disk immediately.
-        """
+        """Permanently delete matching conversations (cascades turns, rebuilds turns_fts, preserves anonymous turn_metrics)."""
         if session_ids is None and profile_id is None and character_id is None:
             raise ValueError("delete_sessions requires session_ids, profile_id, or character_id")
 
@@ -1723,7 +2364,6 @@ class Repository:
             params.append(resolved_cid)
 
         where = " AND ".join(clauses)
-        purged_paths: list[str] = []
         with self._db.write_tx() as conn:
             target_rows = conn.execute(
                 f"SELECT id FROM sessions WHERE {where}",
@@ -1744,39 +2384,14 @@ class Repository:
                     target_ids,
                 ).fetchone()[0]
             )
-            snap_shas = [
-                str(r["vision_blob_sha256"])
-                for r in conn.execute(
-                    f"SELECT DISTINCT vision_blob_sha256 FROM turns "
-                    f"WHERE session_id IN ({ph}) AND vision_blob_sha256 IS NOT NULL",
-                    target_ids,
-                ).fetchall()
-            ]
             conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", target_ids)
-
-            for sha in snap_shas:
-                still_used = conn.execute(
-                    "SELECT 1 FROM turns WHERE vision_blob_sha256 = ? LIMIT 1",
-                    (sha,),
-                ).fetchone()
-                if still_used is not None:
-                    continue
-                blob_row = conn.execute(
-                    "SELECT rel_path FROM media_blobs WHERE sha256 = ? AND kind = 'webcam_snap'",
-                    (sha,),
-                ).fetchone()
-                if blob_row is not None:
-                    conn.execute(
-                        "DELETE FROM media_blobs WHERE sha256 = ? AND kind = 'webcam_snap'",
-                        (sha,),
-                    )
-                    purged_paths.append(str(blob_row["rel_path"]))
+            conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('rebuild');")
 
         return {
             "deleted_sessions": len(target_ids),
             "deleted_turns": turn_count,
             "deleted_session_ids": target_ids,
-            "purged_blob_paths": purged_paths,
+            "purged_blob_paths": [],
         }
 
     def record_turn(
@@ -1796,20 +2411,52 @@ class Repository:
         vision_blob_sha256: str | None = None,
         vocal_cues: dict[str, Any] | None = None,
     ) -> None:
+        del vision_blob_sha256  # Privacy invariant: webcam frames are never stored on turns.
         now = utc_now_iso()
-        vocal_cues_json = json.dumps(vocal_cues or {}, ensure_ascii=False)
+        vc = vocal_cues or {}
+        vocal_cues_json = json.dumps(vc, ensure_ascii=False)
+        tts_mood_tag = (str(vc.get("mood") or "").strip() or None) if isinstance(vc, dict) else None
+        tts_prosody_active = 1 if (isinstance(vc, dict) and bool(vc.get("prosody"))) else 0
+
         with self._db.write_tx() as conn:
+            sess_row = conn.execute(
+                """
+                SELECT ephemeral, profile_id, character_id,
+                       active_llm_model, active_tts_model, active_stt_model,
+                       active_renderer, transport_mode
+                FROM sessions WHERE id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            sess_ephemeral = int(sess_row["ephemeral"]) if sess_row is not None else 1
+            profile_id = str(sess_row["profile_id"]) if sess_row is not None else None
+            char_id = sess_row["character_id"] if sess_row is not None else None
+            active_llm = str(sess_row["active_llm_model"] or "") if sess_row is not None else ""
+            active_tts = str(sess_row["active_tts_model"] or "") if sess_row is not None else ""
+            active_stt = str(sess_row["active_stt_model"] or "") if sess_row is not None else ""
+            active_renderer = str(sess_row["active_renderer"] or "") if sess_row is not None else ""
+            transport_mode = str(sess_row["transport_mode"] or "ws_pts") if sess_row is not None else "ws_pts"
+
+            tts_voice_source: str | None = None
+            if character_version_id:
+                vrow = conn.execute(
+                    "SELECT character_id, voice_source FROM character_versions WHERE id = ?",
+                    (character_version_id,),
+                ).fetchone()
+                if vrow is not None:
+                    char_id = char_id or vrow["character_id"]
+                    tts_voice_source = str(vrow["voice_source"] or "builtin")
+
             conn.execute(
                 """
                 INSERT INTO turns(
-                    id, session_id, seq_num, character_version_id, trigger_kind,
-                    user_text, assistant_text, thinking_text, vision_blob_sha256,
+                    id, session_id, seq_num, ephemeral, character_version_id, trigger_kind,
+                    user_text, assistant_text, thinking_text,
                     vocal_cues_json, status, abort_reason, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     assistant_text = excluded.assistant_text,
                     thinking_text = excluded.thinking_text,
-                    vision_blob_sha256 = COALESCE(excluded.vision_blob_sha256, turns.vision_blob_sha256),
                     vocal_cues_json = excluded.vocal_cues_json,
                     status = excluded.status,
                     abort_reason = excluded.abort_reason
@@ -1818,12 +2465,12 @@ class Repository:
                     turn_id,
                     session_id,
                     seq_num,
+                    sess_ephemeral,
                     character_version_id,
                     trigger_kind,
                     user_text,
                     assistant_text,
                     thinking_text,
-                    vision_blob_sha256,
                     vocal_cues_json,
                     status,
                     abort_reason,
@@ -1833,25 +2480,53 @@ class Repository:
             conn.execute(
                 """
                 INSERT INTO turn_metrics(
-                    turn_id, stt_ms, llm_ttft_ms, llm_total_ms, tts_first_audio_ms,
-                    tts_chunks, renderer_first_frame_ms, renderer_avg_frame_ms,
-                    renderer_fps, renderer_vram_mb, e2e_first_frame_ms, e2e_turn_ms,
-                    vision_attached, llm_tok_per_sec, llm_prompt_tokens, llm_output_tokens,
-                    llm_cache_read_tokens, llm_cache_outcome, llm_cache_cause,
-                    heylook_stt_req_id, heylook_llm_req_id, heylook_tts_req_ids_json,
-                    extra_perf_json, vad_endpoint_ms, delivery_first_frame_ms,
-                    delivery_playback_end_ms, client_first_frame_ms, client_playback_end_ms,
-                    client_rtc_audio_jitter_ms, client_rtc_video_jitter_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                          ?, ?, ?, ?, ?, ?, ?)
+                    turn_id, session_id, profile_id, character_id, character_version_id,
+                    seq_num, trigger_kind, status, abort_reason, session_ephemeral,
+                    active_llm_model, active_tts_model, active_stt_model, active_renderer,
+                    transport_mode, tts_voice_source, tts_voice_cache, tts_prosody_active,
+                    tts_mood_tag, stt_ms, vad_endpoint_ms, llm_ttft_ms, llm_total_ms,
+                    tts_first_audio_ms, tts_chunks, renderer_first_frame_ms,
+                    renderer_avg_frame_ms, renderer_fps, renderer_vram_mb,
+                    e2e_first_frame_ms, e2e_turn_ms, delivery_first_frame_ms,
+                    delivery_playback_end_ms, client_first_frame_ms,
+                    client_playback_end_ms, client_rtc_audio_jitter_ms,
+                    client_rtc_video_jitter_ms, vision_attached, llm_tok_per_sec,
+                    llm_prompt_tokens, llm_output_tokens, llm_cache_read_tokens,
+                    llm_cache_outcome, llm_cache_cause, heylook_stt_req_id,
+                    heylook_llm_req_id, heylook_tts_req_ids_json, extra_perf_json,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(turn_id) DO UPDATE SET
+                    status = excluded.status,
+                    abort_reason = excluded.abort_reason,
                     llm_total_ms = excluded.llm_total_ms,
                     e2e_turn_ms = excluded.e2e_turn_ms,
                     extra_perf_json = excluded.extra_perf_json
                 """,
                 (
                     turn_id,
+                    session_id,
+                    profile_id,
+                    char_id,
+                    character_version_id,
+                    int(seq_num),
+                    trigger_kind,
+                    status,
+                    abort_reason,
+                    sess_ephemeral,
+                    active_llm,
+                    active_tts,
+                    active_stt,
+                    active_renderer,
+                    transport_mode,
+                    tts_voice_source,
+                    metrics.tts_voice_cache,
+                    tts_prosody_active,
+                    tts_mood_tag,
                     metrics.stt_ms,
+                    metrics.vad_endpoint_ms,
                     metrics.llm_ttft_ms,
                     metrics.llm_total_ms,
                     metrics.tts_first_audio_ms,
@@ -1862,6 +2537,12 @@ class Repository:
                     metrics.renderer_vram_mb,
                     metrics.e2e_first_frame_ms,
                     metrics.e2e_turn_ms,
+                    metrics.delivery_first_frame_ms,
+                    metrics.delivery_playback_end_ms,
+                    metrics.client_first_frame_ms,
+                    metrics.client_playback_end_ms,
+                    metrics.client_rtc_audio_jitter_ms,
+                    metrics.client_rtc_video_jitter_ms,
                     1 if metrics.vision_attached else 0,
                     metrics.llm_tok_per_sec,
                     metrics.llm_prompt_tokens,
@@ -1873,18 +2554,10 @@ class Repository:
                     metrics.heylook_request_id,
                     json.dumps(metrics.heylook_tts_req_ids),
                     json.dumps(metrics.heylook_perf or {}),
-                    metrics.vad_endpoint_ms,
-                    metrics.delivery_first_frame_ms,
-                    metrics.delivery_playback_end_ms,
-                    metrics.client_first_frame_ms,
-                    metrics.client_playback_end_ms,
-                    metrics.client_rtc_audio_jitter_ms,
-                    metrics.client_rtc_video_jitter_ms,
+                    now,
                 ),
             )
 
-    # Turn metrics that may be measured after the row is written (delivery to the browser and
-    # what the browser reports). Only these can be set by `update_turn_delivery`.
     LATE_TURN_METRIC_COLUMNS: frozenset[str] = frozenset(
         {
             "delivery_first_frame_ms",
@@ -1917,22 +2590,24 @@ class Repository:
         query: str | None = None,
         trigger_kind: str | None = None,
     ) -> list[dict[str, Any]]:
-        joins = ["LEFT JOIN turn_metrics m ON m.turn_id = t.id"]
         clauses: list[str] = []
         params: list[Any] = []
         if profile_id:
-            joins.append("JOIN sessions s ON s.id = t.session_id")
-            clauses.append("s.profile_id = ?")
+            clauses.append("m.profile_id = ?")
             params.append(profile_id)
         if session_id:
-            clauses.append("t.session_id = ?")
+            clauses.append("m.session_id = ?")
             params.append(session_id)
         if trigger_kind and trigger_kind in ("voice", "text", "ptt", "proactive_vision", "banter"):
-            clauses.append("t.trigger_kind = ?")
+            clauses.append("m.trigger_kind = ?")
             params.append(trigger_kind)
 
         clean_q = (query or "").strip()
+        join_kw = "LEFT JOIN"
         if clean_q:
+            join_kw = "INNER JOIN"
+            clauses.append("t.id IS NOT NULL")
+            clauses.append("t.ephemeral = 0")
             fts_expr = _build_fts_prefix_query(clean_q)
             if fts_expr:
                 clauses.append(
@@ -1944,24 +2619,52 @@ class Repository:
                 clauses.append("(t.user_text LIKE ? OR t.assistant_text LIKE ?)")
                 params.extend([like_pat, like_pat])
 
-        join_sql = "\n            ".join(joins)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"""
-            SELECT t.id, t.session_id, t.seq_num, t.trigger_kind, t.user_text,
-                   t.assistant_text, t.vocal_cues_json, t.status, t.abort_reason, t.created_at,
-                   m.stt_ms, m.llm_ttft_ms, m.llm_total_ms, m.tts_first_audio_ms,
-                   m.tts_chunks, m.renderer_first_frame_ms, m.renderer_avg_frame_ms,
-                   m.renderer_fps, m.e2e_first_frame_ms, m.e2e_turn_ms,
-                   m.vision_attached, m.llm_tok_per_sec, m.llm_cache_outcome,
-                   m.llm_cache_cause, m.llm_cache_read_tokens,
-                   m.heylook_stt_req_id, m.heylook_llm_req_id,
-                   m.vad_endpoint_ms, m.delivery_first_frame_ms, m.delivery_playback_end_ms,
-                   m.client_first_frame_ms, m.client_playback_end_ms,
-                   m.client_rtc_audio_jitter_ms, m.client_rtc_video_jitter_ms
-            FROM turns t
-            {join_sql}
+            SELECT COALESCE(t.id, m.turn_id, printf('metric-%d', m.id)) AS id,
+                   m.session_id,
+                   m.profile_id,
+                   m.character_id,
+                   m.seq_num,
+                   m.trigger_kind,
+                   CASE WHEN t.id IS NOT NULL AND t.ephemeral = 0 THEN t.user_text ELSE '' END AS user_text,
+                   CASE WHEN t.id IS NOT NULL AND t.ephemeral = 0 THEN t.assistant_text ELSE '' END AS assistant_text,
+                   CASE WHEN t.id IS NOT NULL AND t.ephemeral = 0 THEN t.vocal_cues_json ELSE '{{}}' END AS vocal_cues_json,
+                   m.status,
+                   m.abort_reason,
+                   m.session_ephemeral,
+                   m.created_at,
+                   m.stt_ms,
+                   m.llm_ttft_ms,
+                   m.llm_total_ms,
+                   m.tts_first_audio_ms,
+                   m.tts_chunks,
+                   m.renderer_first_frame_ms,
+                   m.renderer_avg_frame_ms,
+                   m.renderer_fps,
+                   m.e2e_first_frame_ms,
+                   m.e2e_turn_ms,
+                   m.vision_attached,
+                   m.llm_tok_per_sec,
+                   m.llm_cache_outcome,
+                   m.llm_cache_cause,
+                   m.llm_cache_read_tokens,
+                   m.heylook_stt_req_id,
+                   m.heylook_llm_req_id,
+                   m.vad_endpoint_ms,
+                   m.delivery_first_frame_ms,
+                   m.delivery_playback_end_ms,
+                   m.client_first_frame_ms,
+                   m.client_playback_end_ms,
+                   m.client_rtc_audio_jitter_ms,
+                   m.client_rtc_video_jitter_ms,
+                   m.tts_voice_source,
+                   m.tts_voice_cache,
+                   m.tts_mood_tag
+            FROM turn_metrics m
+            {join_kw} turns t ON t.id = m.turn_id AND t.ephemeral = 0
             {where}
-            ORDER BY t.created_at DESC
+            ORDER BY m.created_at DESC, m.id DESC
             LIMIT ?
         """
         with self._db.read_conn() as conn:
@@ -1971,11 +2674,14 @@ class Repository:
     @staticmethod
     def summarize_turns(rows: list[dict[str, Any]]) -> dict[str, Any]:
         """Compute aggregate latency & KV cache summary over a list of turn rows."""
+
         def _avg(key: str) -> float | None:
             vals = [float(r[key]) for r in rows if r.get(key) is not None]
             return round(sum(vals) / len(vals), 1) if vals else None
 
-        cache_outcomes = [str(r["llm_cache_outcome"]).lower() for r in rows if r.get("llm_cache_outcome")]
+        cache_outcomes = [
+            str(r["llm_cache_outcome"]).lower() for r in rows if r.get("llm_cache_outcome")
+        ]
         hits = sum(1 for o in cache_outcomes if o in ("hit", "reused"))
         return {
             "count": len(rows),
@@ -1995,8 +2701,8 @@ class Repository:
         with self._db.read_conn() as conn:
             row = conn.execute(
                 """
-                SELECT c.id, c.is_builtin, v.change_note, v.name, v.tagline, v.badge,
-                       v.system_prompt, v.engine_overrides_json
+                SELECT c.id, c.is_builtin, v.origin, v.change_note, v.name, v.tagline, v.badge,
+                       v.system_prompt, v.tts_instruct
                 FROM characters c
                 JOIN character_versions v ON v.id = c.active_version_id
                 WHERE c.id = ?
@@ -2022,7 +2728,7 @@ class Repository:
                 FROM character_memories m
                 LEFT JOIN profiles p ON p.id = m.profile_id
                 WHERE m.character_id = ? AND m.active = 1
-                ORDER BY m.profile_id ASC, m.pinned DESC, m.updated_at DESC
+                ORDER BY m.profile_id ASC, m.pinned DESC, m.created_at ASC, m.id ASC
                 """,
                 (char["id"],),
             ).fetchall()
@@ -2093,7 +2799,9 @@ class Repository:
                             }
                         )
                     payload = {
-                        "profiles": [{"id": pid, "display_name": name} for pid, name in prof_seen.items()],
+                        "profiles": [
+                            {"id": pid, "display_name": name} for pid, name in prof_seen.items()
+                        ],
                         "memories": mem_items,
                     }
                     (out_dir / "memories.json").write_text(
@@ -2104,7 +2812,7 @@ class Repository:
         extras = v.get("extras") or {}
         tags = [str(t) for t in (char.get("tags") or []) if str(t).strip()]
         starter_hooks = [str(h) for h in (v.get("starter_hooks") or []) if str(h).strip()]
-        dumb_val = "true" if extras.get("dumb_mode") else "false"
+        dumb_val = "true" if v.get("dumb_mode") else "false"
         mem_enabled_val = "true" if char.get("memory_enabled", True) else "false"
         show_own_val = "true" if v.get("show_own_portrait", True) else "false"
         appearance_summary = str(v.get("appearance_summary") or "").strip()
@@ -2125,15 +2833,17 @@ class Repository:
             f"starter_hooks = [{', '.join(_toml_escape(h) for h in starter_hooks)}]",
         ]
         if char.get("is_builtin"):
-            # Two marks, because the two parts are edited apart: a designed voice replaces the
-            # speaking style and leaves the persona (name, tagline, badge, instructions) alone.
             persona_unedited, style_unedited = self._builtin_sheet_marks(char["id"])
-            toml_lines.append(f"sheet_unedited = {'true' if persona_unedited and style_unedited else 'false'}")
+            toml_lines.append(
+                f"sheet_unedited = {'true' if persona_unedited and style_unedited else 'false'}"
+            )
             toml_lines.append(f"persona_unedited = {'true' if persona_unedited else 'false'}")
         if char.get("heylook_preset_id"):
             toml_lines.append(f"heylook_preset_id = {_toml_escape(str(char['heylook_preset_id']))}")
         if char.get("heylook_preset_name"):
-            toml_lines.append(f"heylook_preset_name = {_toml_escape(str(char['heylook_preset_name']))}")
+            toml_lines.append(
+                f"heylook_preset_name = {_toml_escape(str(char['heylook_preset_name']))}"
+            )
         toml_lines += [
             "",
             "[voice]",
@@ -2164,7 +2874,7 @@ class Repository:
                 val = tts_prosody[ax]
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
                     toml_lines.append(f"{ax} = {float(val)}")
-        qtts = (v.get("engine_overrides") or {}).get("qwen3_tts") or {}
+        qtts = v.get("tts_sampling") or (v.get("engine_overrides") or {}).get("qwen3_tts") or {}
         if isinstance(qtts, dict):
             export_qtts = {
                 k: qtts[k]
@@ -2349,7 +3059,6 @@ class Repository:
         )
         llm_sec = raw.get("llm") if isinstance(raw.get("llm"), dict) else {}
         sheet_unedited = bool(raw.get("sheet_unedited", False))
-        # Bundles written before the persona mark existed carry only the whole-sheet one.
         persona_unedited = sheet_unedited or bool(raw.get("persona_unedited", False))
 
         speech_speed = _parse_bundle_finite_float(
@@ -2411,7 +3120,6 @@ class Repository:
         if isinstance(raw_voice_ov, dict) and raw_voice_ov:
             imported_tts_overrides = sanitize_tts_overrides(raw_voice_ov)
         imported_overrides["qwen3_tts"] = dict(imported_tts_overrides) if imported_tts_overrides else None
-        # Ignore legacy [llm.steering] sections in older bundles cleanly.
 
         imported_temp: float | None = None
         if "temperature" in llm_sec and llm_sec.get("temperature") is not None:
@@ -2431,11 +3139,7 @@ class Repository:
 
         raw_preset_id = str(raw.get("heylook_preset_id") or "").strip() or None
         raw_preset_name = str(raw.get("heylook_preset_name") or "").strip() or None
-        blocked_preset_ids = {
-            str(r.get("preset_id") or "").strip()
-            for r in self.list_app_preset_seeds()
-            if r.get("preset_id")
-        }
+        blocked_preset_ids: set[str] = set()
         if reserved_preset_ids:
             blocked_preset_ids.update(
                 str(pid).strip() for pid in reserved_preset_ids if str(pid or "").strip()
@@ -2465,7 +3169,6 @@ class Repository:
         exclude_id = str(active_existing["id"]) if is_update else ""
         warnings: list[str] = []
 
-        # Read candidate media into memory first without persisting blobs until all checks pass.
         portrait_bytes: bytes | None = None
         portrait_ext = "png"
         portrait_mime = "image/png"
@@ -2530,7 +3233,6 @@ class Repository:
 
         existing_ver = (active_existing.get("active_version") or {}) if is_update else {}
         if is_update and missing_voice_ref and existing_ver.get("voice_ref_sha256"):
-            # Keeping the old recording on disk: keep its matching transcript and clone voice ID too.
             voice_ref_text = str(existing_ver.get("voice_ref_text") or "")
             if (
                 voice_mode == "cloned_voice"
@@ -2562,6 +3264,7 @@ class Repository:
                 voice_id = "default"
 
         change_note = f"Imported bundle ({slug})"
+        ver_origin = "bundle_import"
         if (
             is_update
             and active_existing.get("is_builtin")
@@ -2570,9 +3273,6 @@ class Repository:
             and not raw_preset_name
             and slug in DEFAULT_PERSONAS
         ):
-            # The backup's persona was the stock one of its day, so the installed release's
-            # takes its place, noted as app-written so later releases keep reaching it. A
-            # speaking style the user wrote (a designed voice's description) comes from the backup.
             shipped = DEFAULT_PERSONAS[slug]
             name = shipped.name
             tagline = shipped.tagline
@@ -2581,8 +3281,10 @@ class Repository:
             if sheet_unedited:
                 tts_instruct = shipped.tts_instruct
                 change_note = _SHEET_UPDATE_KEPT_NOTE
+                ver_origin = "builtin_update_kept_other"
             else:
                 change_note = _PERSONA_UPDATE_KEPT_NOTE
+                ver_origin = "builtin_update_kept_style"
 
         if is_update:
             assert active_existing is not None
@@ -2652,7 +3354,11 @@ class Repository:
                     and abs(float(imported_temp) - float(existing_temp)) <= 1e-6
                 )
             )
-            hooks_match = (not raw_hooks and not existing_hooks) if "starter_hooks" not in raw else (starter_hooks == existing_hooks)
+            hooks_match = (
+                (not raw_hooks and not existing_hooks)
+                if "starter_hooks" not in raw
+                else (starter_hooks == existing_hooks)
+            )
             existing_poses = {
                 str(p["pose_key"]): str(p["blob_sha256"])
                 for p in (active_existing.get("poses") or [])
@@ -2687,6 +3393,10 @@ class Repository:
                 and raw_preset_name == active_existing.get("heylook_preset_name")
                 and active_existing.get("heylook_preset_synced_sha256") is None
                 and next_extras == cur_extras
+                and (
+                    ver_origin not in _PERSONA_BASELINE_ORIGINS
+                    or str(existing_ver.get("origin") or "") in _SHEET_BASELINE_ORIGINS
+                )
             )
             if unchanged:
                 added_memories = 0
@@ -2763,6 +3473,7 @@ class Repository:
                 row_version=int(active_existing["row_version"]),
                 updates=updates,
                 change_note=change_note,
+                origin=ver_origin,
             )
             action = "updated"
         else:
@@ -2793,6 +3504,7 @@ class Repository:
                 heylook_preset_synced_sha256=None,
                 memory_enabled=memory_enabled,
                 input_kind="toml_import",
+                origin="bundle_import",
                 change_note=change_note,
             )
             action = "created"
@@ -3041,7 +3753,52 @@ class Repository:
             "characters": characters,
         }
 
-    # ── Multi-Pose, Ingest Jobs & Derived Cache Registry ──────────────────
+    # ── Multi-Pose, Ingest Jobs & Remote Heylook Projections ──────────────
+
+    def _refresh_version_content_sha(self, conn: sqlite3.Connection, version_id: str) -> None:
+        vrow = conn.execute("SELECT * FROM character_versions WHERE id = ?", (version_id,)).fetchone()
+        if vrow is None:
+            return
+        pose_rows = conn.execute(
+            "SELECT pose_key, blob_sha256, crop_json, sort_order FROM character_poses WHERE version_id = ?",
+            (version_id,),
+        ).fetchall()
+        poses = [
+            (str(pr["pose_key"]), str(pr["blob_sha256"]), pr["crop_json"], int(pr["sort_order"]))
+            for pr in pose_rows
+        ]
+        hyd = _hydrate_version_row(vrow)
+        csha = canonical_version_content_sha256(
+            name=hyd["name"],
+            tagline=hyd["tagline"],
+            badge=hyd["badge"],
+            greeting=hyd["greeting"],
+            system_prompt=hyd["system_prompt"],
+            appearance_summary=hyd["appearance_summary"],
+            show_own_portrait=hyd["show_own_portrait"],
+            dumb_mode=hyd["dumb_mode"],
+            llm_temperature=hyd["llm_temperature"],
+            primary_portrait_sha256=hyd["primary_portrait_sha256"],
+            voice_source=hyd["voice_source"],
+            voice_id=hyd["voice_id"],
+            voice_ref_sha256=hyd["voice_ref_sha256"],
+            voice_ref_text=hyd["voice_ref_text"],
+            voice_design_prompt=hyd["voice_design_description"],
+            tts_instruct=hyd["tts_instruct"],
+            tts_prosody=hyd["tts_prosody"],
+            tts_sampling=hyd["tts_sampling"],
+            dynamic_mood_enabled=hyd["dynamic_mood_enabled"],
+            speech_speed=hyd["speech_speed"],
+            speech_pitch_semitones=hyd["speech_pitch_semitones"],
+            voice_fx_preset=hyd["voice_fx_preset"],
+            starter_hooks=hyd["starter_hooks"],
+            custom_extras=_clean_custom_extras(_json_loads_safe(vrow["extras_json"], {})),
+            poses=poses,
+        )
+        conn.execute(
+            "UPDATE character_versions SET content_sha256 = ? WHERE id = ?",
+            (csha, version_id),
+        )
 
     def upsert_character_pose(
         self,
@@ -3065,6 +3822,7 @@ class Repository:
                 """,
                 (version_id, pose_key.strip(), blob_sha256, crop_json, int(sort_order)),
             )
+            self._refresh_version_content_sha(conn, version_id)
 
     def record_ingest_job(
         self,
@@ -3136,119 +3894,147 @@ class Repository:
                 (job_id, artifact_key, blob_sha256, json.dumps(payload or {})),
             )
 
-    def upsert_derived_cache(
+    def upsert_registered_voice(
         self,
-        cache_key: str,
+        tts_model: str,
+        voice_name: str,
         *,
         source_blob_sha256: str,
-        backend_id: str,
-        backend_version: str,
-        external_ref: str,
+        ref_text: str = "",
+        origin: str = "upload",
         status: str = "ready",
-        meta: dict[str, Any] | None = None,
     ) -> None:
         now = utc_now_iso()
+        eff_origin = origin if origin in ("upload", "voice_design", "auto_sync") else "upload"
+        eff_status = status if status in ("ready", "stale", "failed") else "ready"
         with self._db.write_tx() as conn:
             conn.execute(
                 """
-                INSERT INTO derived_caches(
-                    cache_key, source_blob_sha256, backend_id, backend_version,
-                    external_ref, status, meta_json, created_at, last_used_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(cache_key) DO UPDATE SET
+                INSERT INTO registered_voices(
+                    tts_model, voice_name, source_blob_sha256, ref_text,
+                    origin, status, created_at, last_used_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tts_model, voice_name) DO UPDATE SET
                     source_blob_sha256 = excluded.source_blob_sha256,
-                    backend_id = excluded.backend_id,
-                    backend_version = excluded.backend_version,
-                    external_ref = excluded.external_ref,
+                    ref_text = excluded.ref_text,
+                    origin = excluded.origin,
                     status = excluded.status,
-                    meta_json = excluded.meta_json,
+                    last_used_at = excluded.last_used_at
+                """,
+                (tts_model, voice_name, source_blob_sha256, ref_text, eff_origin, eff_status, now, now),
+            )
+
+    def list_registered_voices(
+        self,
+        *,
+        source_blob_sha256: str | None = None,
+        tts_model: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if source_blob_sha256:
+            clauses.append("source_blob_sha256 = ?")
+            params.append(source_blob_sha256)
+        if tts_model:
+            clauses.append("tts_model = ?")
+            params.append(tts_model)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._db.read_conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM registered_voices {where} ORDER BY last_used_at DESC",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_registered_voice(self, tts_model: str, voice_name: str) -> bool:
+        with self._db.write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM registered_voices WHERE tts_model = ? AND voice_name = ?",
+                (tts_model, voice_name),
+            )
+        return int(cur.rowcount or 0) > 0
+
+    def upsert_portrait_mirror(
+        self,
+        portrait_sha256: str,
+        model_id: str,
+        *,
+        appearance_summary: str,
+        width: int | None = None,
+        height: int | None = None,
+        est_tokens: int | None = None,
+        status: str = "ready",
+    ) -> None:
+        now = utc_now_iso()
+        eff_status = status if status in ("ready", "stale", "failed") else "ready"
+        with self._db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO portrait_mirrors(
+                    portrait_sha256, model_id, appearance_summary,
+                    width, height, est_tokens, status, created_at, last_used_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(portrait_sha256, model_id) DO UPDATE SET
+                    appearance_summary = excluded.appearance_summary,
+                    width = COALESCE(excluded.width, portrait_mirrors.width),
+                    height = COALESCE(excluded.height, portrait_mirrors.height),
+                    est_tokens = COALESCE(excluded.est_tokens, portrait_mirrors.est_tokens),
+                    status = excluded.status,
                     last_used_at = excluded.last_used_at
                 """,
                 (
-                    cache_key,
-                    source_blob_sha256,
-                    backend_id,
-                    backend_version,
-                    external_ref,
-                    status,
-                    json.dumps(meta or {}),
+                    portrait_sha256,
+                    model_id,
+                    appearance_summary,
+                    width,
+                    height,
+                    est_tokens,
+                    eff_status,
                     now,
                     now,
                 ),
             )
 
-    def get_derived_cache(self, cache_key: str) -> dict[str, Any] | None:
+    def get_portrait_mirror(self, portrait_sha256: str, model_id: str) -> dict[str, Any] | None:
         with self._db.read_conn() as conn:
-            row = conn.execute("SELECT * FROM derived_caches WHERE cache_key = ?", (cache_key,)).fetchone()
-        if row is None:
-            return None
-        return {
-            "cache_key": row["cache_key"],
-            "source_blob_sha256": row["source_blob_sha256"],
-            "backend_id": row["backend_id"],
-            "backend_version": row["backend_version"],
-            "external_ref": row["external_ref"],
-            "status": row["status"],
-            "meta": _json_loads_safe(row["meta_json"], {}),
-            "created_at": row["created_at"],
-            "last_used_at": row["last_used_at"],
-        }
+            row = conn.execute(
+                "SELECT * FROM portrait_mirrors WHERE portrait_sha256 = ? AND model_id = ?",
+                (portrait_sha256, model_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
 
-    def find_derived_cache_for_blob(
+    def find_portrait_mirror_for_blob(
         self,
-        source_blob_sha256: str,
+        portrait_sha256: str,
         *,
-        backend_id: str,
-        preferred_version: str = "",
+        preferred_model_id: str = "",
     ) -> dict[str, Any] | None:
-        """Find a ready derived_cache entry for a blob, preferring `preferred_version`."""
-        if not source_blob_sha256:
+        """Find a ready cached portrait mirror description for `portrait_sha256`."""
+        if not portrait_sha256:
             return None
         with self._db.read_conn() as conn:
-            if preferred_version:
+            if preferred_model_id:
                 row = conn.execute(
                     """
-                    SELECT * FROM derived_caches
-                    WHERE source_blob_sha256 = ? AND backend_id = ? AND backend_version = ? AND status = 'ready'
+                    SELECT * FROM portrait_mirrors
+                    WHERE portrait_sha256 = ? AND model_id = ? AND status = 'ready'
                     ORDER BY last_used_at DESC LIMIT 1
                     """,
-                    (source_blob_sha256, backend_id, preferred_version),
+                    (portrait_sha256, preferred_model_id),
                 ).fetchone()
                 if row is not None:
-                    return {
-                        "cache_key": row["cache_key"],
-                        "source_blob_sha256": row["source_blob_sha256"],
-                        "backend_id": row["backend_id"],
-                        "backend_version": row["backend_version"],
-                        "external_ref": row["external_ref"],
-                        "status": row["status"],
-                        "meta": _json_loads_safe(row["meta_json"], {}),
-                        "created_at": row["created_at"],
-                        "last_used_at": row["last_used_at"],
-                    }
+                    return dict(row)
             row = conn.execute(
                 """
-                SELECT * FROM derived_caches
-                WHERE source_blob_sha256 = ? AND backend_id = ? AND status = 'ready'
+                SELECT * FROM portrait_mirrors
+                WHERE portrait_sha256 = ? AND status = 'ready'
                 ORDER BY last_used_at DESC LIMIT 1
                 """,
-                (source_blob_sha256, backend_id),
+                (portrait_sha256,),
             ).fetchone()
-        if row is None:
-            return None
-        return {
-            "cache_key": row["cache_key"],
-            "source_blob_sha256": row["source_blob_sha256"],
-            "backend_id": row["backend_id"],
-            "backend_version": row["backend_version"],
-            "external_ref": row["external_ref"],
-            "status": row["status"],
-            "meta": _json_loads_safe(row["meta_json"], {}),
-            "created_at": row["created_at"],
-            "last_used_at": row["last_used_at"],
-        }
+        return dict(row) if row is not None else None
 
-    # ── Dream Jobs & Undreamed Turn Cursors ───────────────────────────────
+    # ── Dream Jobs, Undreamed Cursors & Workflow Reaper ───────────────────
 
     def get_last_dream_cursor(self, character_id: str, profile_id: str) -> str | None:
         char = self.get_character(character_id)
@@ -3280,6 +4066,8 @@ class Repository:
             return []
         clauses = [
             "s.profile_id = ?",
+            "s.ephemeral = 0",
+            "t.ephemeral = 0",
             "COALESCE(cv.character_id, s.character_id) = ?",
             "t.status = 'completed'",
             "t.trigger_kind IN ('voice', 'text', 'ptt')",
@@ -3375,51 +4163,38 @@ class Repository:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_app_preset_seed(self, preset_key: str) -> dict[str, Any] | None:
-        """Return stored seed tracking metadata for a 1-way Talking Head system preset."""
-        key = preset_key.strip()
-        if not key:
-            return None
-        with self._db.read_conn() as conn:
-            row = conn.execute(
-                "SELECT * FROM app_preset_seeds WHERE preset_key = ?",
-                (key,),
-            ).fetchone()
-        return dict(row) if row is not None else None
-
-    def list_app_preset_seeds(self) -> list[dict[str, Any]]:
-        """Return all persisted seed tracking rows for Talking Head system presets."""
-        with self._db.read_conn() as conn:
-            rows = conn.execute("SELECT * FROM app_preset_seeds ORDER BY preset_key ASC").fetchall()
-        return [dict(r) for r in rows]
-
-    def upsert_app_preset_seed(
-        self,
-        preset_key: str,
-        *,
-        preset_name: str,
-        preset_id: str | None,
-        seeded_sha256: str,
-    ) -> dict[str, Any]:
-        """Insert or update seed baseline tracking for one 1-way system preset."""
-        now = utc_now_iso()
-        clean_id = (preset_id or "").strip() or None
+    def reap_stale_workflows(
+        self, *, now: datetime | None = None, stale_hours: float = 24.0
+    ) -> dict[str, int]:
+        """Recover orphaned `running` dream_jobs and stale unfinished guided_sessions on startup."""
+        cur_now = now or datetime.now(timezone.utc)
+        now_iso = cur_now.isoformat()
+        cutoff = (cur_now - timedelta(hours=stale_hours)).isoformat()
         with self._db.write_tx() as conn:
-            row = conn.execute(
+            dcur = conn.execute(
                 """
-                INSERT INTO app_preset_seeds(
-                    preset_key, preset_name, preset_id, seeded_sha256, updated_at
-                ) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(preset_key) DO UPDATE SET
-                    preset_name   = excluded.preset_name,
-                    preset_id     = excluded.preset_id,
-                    seeded_sha256 = excluded.seeded_sha256,
-                    updated_at    = excluded.updated_at
-                RETURNING *
+                UPDATE dream_jobs
+                SET status = 'failed',
+                    finished_at = ?,
+                    error_text = COALESCE(NULLIF(error_text, ''), 'Interrupted by server restart')
+                WHERE status = 'running'
                 """,
-                (preset_key.strip(), preset_name.strip(), clean_id, seeded_sha256.strip(), now),
-            ).fetchone()
-        return dict(row)
+                (now_iso,),
+            )
+            gcur = conn.execute(
+                """
+                UPDATE guided_sessions
+                SET status = 'abandoned',
+                    updated_at = ?
+                WHERE status IN ('in_progress', 'synthesized')
+                  AND COALESCE(updated_at, created_at) < ?
+                """,
+                (now_iso, cutoff),
+            )
+        return {
+            "reaped_dream_jobs": int(dcur.rowcount or 0),
+            "abandoned_guided_sessions": int(gcur.rowcount or 0),
+        }
 
     # ── Guided Character Creator Sessions ─────────────────────────────────
 

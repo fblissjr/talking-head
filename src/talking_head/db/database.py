@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,13 @@ from typing import Iterator
 logger = logging.getLogger(__name__)
 
 _MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+
+SCHEMA_EPOCH = 2
+LEGACY_V1_TABLES = frozenset({"character_inputs", "app_preset_seeds", "derived_caches"})
+
+
+class IncompatibleSchemaError(RuntimeError):
+    """Raised when opening a legacy v1 SQLite database under v2 without rebuilding."""
 
 
 def utc_now_iso() -> str:
@@ -25,6 +33,24 @@ def _apply_common_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA temp_store = MEMORY;")
     conn.execute("PRAGMA cache_size = -64000;")
     conn.execute("PRAGMA mmap_size = 268435456;")
+
+
+def _strip_sql_line_comment(line: str) -> str:
+    """Strip a `-- ...` trailing SQL comment outside single-quoted string literals."""
+    in_sq = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "'":
+            if in_sq and i + 1 < n and line[i + 1] == "'":
+                i += 2
+                continue
+            in_sq = not in_sq
+        elif not in_sq and ch == "-" and i + 1 < n and line[i + 1] == "-":
+            return line[:i]
+        i += 1
+    return line
 
 
 class Database:
@@ -85,11 +111,47 @@ class Database:
             yield self._reader
 
     def migrate(self) -> list[int]:
-        """Apply numbered forward-only SQL migrations from `migrations/`."""
+        """Apply numbered forward-only SQL migrations from `migrations/` (v2 epoch)."""
         files = sorted(_MIGRATIONS_DIR.glob("*.sql"))
         applied_now: list[int] = []
 
         with self.write_tx() as conn:
+            user_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+            existing_tables = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            legacy_found = sorted(existing_tables & LEGACY_V1_TABLES)
+            non_meta_tables = sorted(existing_tables - {"schema_migrations"})
+            existing_versions = (
+                sorted(
+                    int(row["version"])
+                    for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+                )
+                if "schema_migrations" in existing_tables
+                else []
+            )
+            has_legacy_migrations = any(v < 200 for v in existing_versions)
+
+            if legacy_found or has_legacy_migrations or (
+                user_version < SCHEMA_EPOCH and (non_meta_tables or existing_versions)
+            ):
+                raise IncompatibleSchemaError(
+                    f"Database {self.db_path} uses an incompatible legacy v1 schema "
+                    f"(user_version={user_version}, migrations={existing_versions}, "
+                    f"legacy_tables={legacy_found or non_meta_tables[:5]}). "
+                    "Schema v2 requires a clean-slate rebuild: run "
+                    "`.venv/bin/python scripts/rebuild_v2_db.py` (or back up/remove "
+                    "talking_head.db*) before restarting."
+                )
+            if user_version > SCHEMA_EPOCH:
+                raise IncompatibleSchemaError(
+                    f"Database {self.db_path} has newer schema epoch user_version={user_version} "
+                    f"(this build supports schema epoch {SCHEMA_EPOCH})."
+                )
+
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -122,7 +184,34 @@ class Database:
                     raise RuntimeError(f"Foreign key violation after migration {path.name}: {fk_violations}")
                 applied_now.append(ver)
                 logger.info("Applied SQLite migration %03d (%s)", ver, path.name)
+
+            conn.execute(f"PRAGMA user_version = {int(SCHEMA_EPOCH)};")
         return applied_now
+
+    def wal_checkpoint_truncate(self, *, retries: int = 3) -> tuple[int, int, int]:
+        """Truncate the WAL journal and return `(busy, log_frames, checkpointed_frames)`."""
+        if self._closed:
+            return (0, 0, 0)
+        attempts = max(1, int(retries))
+        last_tuple = (0, 0, 0)
+        for attempt in range(attempts):
+            with self._write_lock:
+                row = self._writer.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+            busy = int(row[0]) if row is not None else 0
+            log_frames = int(row[1]) if row is not None else 0
+            checkpointed = int(row[2]) if row is not None else 0
+            last_tuple = (busy, log_frames, checkpointed)
+            if busy == 0:
+                return last_tuple
+            if attempt + 1 < attempts:
+                time.sleep(0.05)
+        logger.warning(
+            "WAL checkpoint(TRUNCATE) finished with busy=%d (log=%d, checkpointed=%d)",
+            last_tuple[0],
+            last_tuple[1],
+            last_tuple[2],
+        )
+        return last_tuple
 
     def close(self) -> None:
         if self._closed:
@@ -136,7 +225,14 @@ class Database:
         with self._write_lock:
             try:
                 self._writer.execute("PRAGMA optimize;")
-                self._writer.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                row = self._writer.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                if row is not None and int(row[0]) != 0:
+                    logger.warning(
+                        "Close WAL checkpoint(TRUNCATE) busy=%d (log=%d, checkpointed=%d)",
+                        int(row[0]),
+                        int(row[1]),
+                        int(row[2]),
+                    )
             except sqlite3.Error as exc:
                 logger.warning("SQLite shutdown optimize/checkpoint failed: %s", exc)
             finally:
@@ -152,11 +248,11 @@ def _split_sql_statements(sql: str) -> list[str]:
     buf: list[str] = []
     in_trigger_body = False
     for raw_line in sql.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("--"):
+        no_comment = _strip_sql_line_comment(raw_line).strip()
+        if not no_comment:
             continue
         buf.append(raw_line)
-        upper = stripped.upper()
+        upper = no_comment.upper()
         if upper.startswith("CREATE TRIGGER") or " BEGIN" in f" {upper}":
             if upper.endswith("BEGIN"):
                 in_trigger_body = True
@@ -165,7 +261,7 @@ def _split_sql_statements(sql: str) -> list[str]:
                 statements.append("\n".join(buf))
                 buf.clear()
                 in_trigger_body = False
-        elif stripped.endswith(";"):
+        elif no_comment.endswith(";"):
             statements.append("\n".join(buf))
             buf.clear()
     if buf:

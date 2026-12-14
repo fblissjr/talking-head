@@ -980,16 +980,12 @@ def test_default_personas_friendly_named_no_therapist_and_dirk_default(tmp_path:
         # plus one user-edited character whose active version must NOT be overwritten.
         with db.write_tx() as conn:
             conn.execute(
-                "INSERT INTO characters(id, slug, display_name, active_version_id, is_builtin, tags_json, memory_enabled, row_version, created_at, updated_at) "
-                "VALUES ('therapist', 'therapist', 'Dr. Vance (AI Therapist)', 'ver-therapist-1', 1, '[\"builtin\"]', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+                "INSERT INTO characters(id, slug, display_name, active_version_id, is_builtin, input_kind, raw_idea_text, tags_json, memory_enabled, row_version, created_at, updated_at) "
+                "VALUES ('therapist', 'therapist', 'Dr. Vance (AI Therapist)', 'ver-therapist-1', 1, 'builtin', 'legacy', '[\"builtin\"]', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
             )
             conn.execute(
-                "INSERT INTO character_inputs(id, character_id, input_kind, raw_idea_text, created_at) "
-                "VALUES ('in-therapist-builtin', 'therapist', 'builtin', 'legacy', '2026-01-01T00:00:00Z')"
-            )
-            conn.execute(
-                "INSERT INTO character_versions(id, character_id, version_num, source_input_id, change_note, name, tagline, badge, system_prompt, voice_mode, voice_id, engine_overrides_json, created_at) "
-                "VALUES ('ver-therapist-1', 'therapist', 1, 'in-therapist-builtin', 'Seeded built-in persona', 'Dr. Vance (AI Therapist)', 'legacy', 'THERAPIST', 'You are Dr. Vance.', 'custom_voice', 'default', '{}', '2026-01-01T00:00:00Z')"
+                "INSERT INTO character_versions(id, character_id, version_num, origin, change_note, name, tagline, badge, system_prompt, voice_source, voice_id, created_at) "
+                "VALUES ('ver-therapist-1', 'therapist', 1, 'builtin_seed', 'Seeded built-in persona', 'Dr. Vance (AI Therapist)', 'legacy', 'THERAPIST', 'You are Dr. Vance.', 'builtin', 'default', '2026-01-01T00:00:00Z')"
             )
         dirk = repo.get_character("dirk")
         assert dirk is not None

@@ -35,7 +35,7 @@ from talking_head.clients.stt import create_stt_client
 from talking_head.clients.tts import create_tts_client
 from talking_head.config import AppConfig, StorageConfig, load_config
 from talking_head.db import BlobStore, Database, Repository
-from talking_head.db.cleanup import cleanup_stored_media
+from talking_head.db.cleanup import cleanup_stored_media, delete_remote_voices
 from talking_head.logging_setup import configure_logging, normalize_log_level, uvicorn_log_level
 from talking_head.orchestrator.app_presets import AppPresetRegistry
 from talking_head.orchestrator.call_registry import CallRegistry
@@ -236,7 +236,7 @@ def create_orchestrator_app(
             catalog=audio_probe_catalog,
             enabled=True,
         )
-    app_presets = AppPresetRegistry(repo=repo)
+    app_presets = AppPresetRegistry()
 
     def _want_system_presets_sync() -> bool:
         return (
@@ -352,9 +352,26 @@ def create_orchestrator_app(
     async def lifespan(_app: FastAPI):
         db.migrate()
         repo.seed_defaults()
+        reaped = repo.reap_stale_workflows()
+        if reaped["reaped_dream_jobs"] or reaped["abandoned_guided_sessions"]:
+            logger.info(
+                "Startup workflow reaper: dream_jobs=%d guided_sessions=%d",
+                reaped["reaped_dream_jobs"],
+                reaped["abandoned_guided_sessions"],
+            )
+        purged = repo.purge_ephemeral_sessions()
+        if purged["purged_sessions"] or purged["purged_turns"]:
+            logger.info(
+                "Startup ephemeral purge: sessions=%d turns=%d wal_busy=%d",
+                purged["purged_sessions"],
+                purged["purged_turns"],
+                purged["wal_busy"],
+            )
         if config.storage.cleanup_on_start:
             try:
-                await asyncio.to_thread(cleanup_stored_media, db, blobs.blobs_dir)
+                plan = await asyncio.to_thread(cleanup_stored_media, db, blobs.blobs_dir)
+                if plan.remote_voices:
+                    await delete_remote_voices(llm, plan.remote_voices)
             except Exception:
                 logger.exception("Stored media cleanup failed; startup continues")
         if config.vad.backend == "silero_smart_turn":
@@ -512,6 +529,17 @@ def create_orchestrator_app(
         await llm.aclose()
         await clients["stt"].aclose()
         await clients["tts"].aclose()
+        try:
+            purged = repo.purge_ephemeral_sessions()
+            if purged["purged_sessions"] or purged["purged_turns"]:
+                logger.info(
+                    "Shutdown ephemeral purge: sessions=%d turns=%d wal_busy=%d",
+                    purged["purged_sessions"],
+                    purged["purged_turns"],
+                    purged["wal_busy"],
+                )
+        except Exception as exc:
+            logger.warning("Shutdown ephemeral purge failed: %s", exc)
         db.close()
         if temp_data_dir is not None and temp_data_dir.exists():
             shutil.rmtree(temp_data_dir, ignore_errors=True)

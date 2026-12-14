@@ -238,6 +238,9 @@ def register(app: FastAPI, s: AppServices) -> None:
                 repo.add_ingest_artifact(
                     job_id, f"portrait_{cand['index']}", blob_sha256=cropped_sha, payload=row
                 )
+                repo.add_ingest_artifact(
+                    job_id, f"full_frame_{cand['index']}", blob_sha256=full_sha
+                )
 
             voice_info: dict[str, Any] | None = None
             if clip_pcm:
@@ -334,6 +337,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                     row_version=int(body.row_version if body.row_version is not None else char["row_version"]),
                     updates={"extras": {"appearance_summary": summary}},
                     change_note="Updated appearance summary via Mirror Pass",
+                    origin="mirror_pass",
                 )
                 saved = True
                 await _sync_live_sessions_for_character(char["id"])

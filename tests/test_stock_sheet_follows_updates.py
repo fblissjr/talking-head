@@ -118,12 +118,12 @@ def test_a_new_shipped_speaking_style_reaches_a_character_that_only_changed_spea
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _repo(tmp_path)
-    _save(repo, "skeptic", voice_id="aiden")
+    _save(repo, "skeptic", voice_id="ryan")
     _ship(monkeypatch, "skeptic", DEFAULT_PERSONAS["skeptic"].system_prompt, style="A shipped style, v2.")
     repo.seed_defaults()
     skeptic = repo.get_character("skeptic")["active_version"]
     assert skeptic["tts_instruct"] == "A shipped style, v2."
-    assert skeptic["voice_id"] == "aiden"
+    assert skeptic["voice_id"] == "ryan"
     assert _active_note(repo, "skeptic") == _SHEET_UPDATE_KEPT_NOTE
 
 
@@ -214,7 +214,7 @@ def test_only_an_untouched_stock_character_is_retired(
 ) -> None:
     repo = _repo(tmp_path)
     _save(repo, "dirk", voice_id="aiden")                     # the user gave it a voice
-    _save(repo, "babushka", voice_id="serena")
+    _save(repo, "babushka", voice_id="vivian")
     _ship(monkeypatch, "babushka", "Babushka, second edition.")
     repo.seed_defaults()                                      # sheet updated, voice kept
 

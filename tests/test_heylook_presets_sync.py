@@ -165,7 +165,7 @@ def test_migration_003_repository_and_seed_defaults_guard_and_retirement(
 ) -> None:
     db = Database(tmp_path / "th.db")
     applied = db.migrate()
-    assert 2 in applied and 3 in applied
+    assert applied == [200]
     blobs = BlobStore(tmp_path, db)
     repo = Repository(db, blobs)
     repo.seed_defaults()
@@ -187,6 +187,7 @@ def test_migration_003_repository_and_seed_defaults_guard_and_retirement(
             "system_prompt": "Custom synced Dirk prompt",
         },
         change_note="Seeded built-in persona",
+        origin="builtin_seed",
     )
     assert linked["heylook_preset_id"] == "preset_dirk"
     assert linked["heylook_preset_name"] == "Dirk Preset"

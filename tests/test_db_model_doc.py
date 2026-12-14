@@ -58,14 +58,14 @@ def test_database_model_doc_check_passes() -> None:
     assert "up to date" in proc.stdout
 
 
-def test_schema_diff_versions_1_to_7() -> None:
-    diff_md = db_doc.format_version_diff(1, 7)
+def test_schema_diff_versions_0_to_200() -> None:
+    diff_md = db_doc.format_version_diff(0, 200)
     for expected in (
-        "app_preset_seeds",
-        "guided_sessions",
+        "registered_voices",
+        "portrait_mirrors",
+        "v_active_characters",
+        "turn_metrics",
         "memory_embeddings",
-        "heylook_preset_id",
-        "vad_endpoint_ms",
     ):
         assert expected in diff_md
 
@@ -91,12 +91,13 @@ def test_diff_character_detects_real_changes_and_noop(tmp_path: Path) -> None:
         updates={"tagline": "Star cartographer", "system_prompt": "You are Atlas.\nUpdated line 2."},
         change_note="Refine bio",
     )
-    # Identical no-op save
+    # Identical no-op save (explicitly forced to verify diff report flags no-op versions)
     repo.patch_character(
         created["id"],
         row_version=v2["row_version"],
         updates={"tagline": "Star cartographer", "system_prompt": "You are Atlas.\nUpdated line 2."},
         change_note="Workshop save",
+        force_new_version=True,
     )
     db.close()
 

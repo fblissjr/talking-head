@@ -724,6 +724,18 @@ class LLMClient(Protocol):
         self, preset_id: str, *, timeout_seconds: float = 10.0
     ) -> dict[str, Any]: ...
 
+    async def sync_presets(
+        self,
+        presets: list[dict[str, Any]],
+        *,
+        mode: str = "apply",
+        overwrite: bool = False,
+        auto_update: bool = True,
+        sync_params: bool = False,
+        reset_params: bool = False,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]: ...
+
     async def plan_image_sizes(
         self,
         model_id: str,
@@ -1416,6 +1428,36 @@ class HeylookMessagesClient:
         body = resp.json() if resp.content else {"status": "deleted", "id": clean_id}
         return body if isinstance(body, dict) else {"result": body}
 
+    async def sync_presets(
+        self,
+        presets: list[dict[str, Any]],
+        *,
+        mode: str = "apply",
+        overwrite: bool = False,
+        auto_update: bool = True,
+        sync_params: bool = False,
+        reset_params: bool = False,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        """Batch-sync app presets via POST /v1/presets/sync."""
+        payload = {
+            "presets": list(presets),
+            "mode": mode,
+            "overwrite": bool(overwrite),
+            "auto_update": bool(auto_update),
+            "sync_params": bool(sync_params),
+            "reset_params": bool(reset_params),
+        }
+        resp = await self._client.post(
+            "/v1/presets/sync",
+            json=payload,
+            timeout=float(timeout_seconds),
+        )
+        if resp.status_code >= 400:
+            raise self._format_http_error("/v1/presets/sync", resp.status_code, resp.text)
+        body = resp.json() if resp.content else {}
+        return body if isinstance(body, dict) else {"result": body}
+
     async def plan_image_sizes(
         self,
         model_id: str,
@@ -2031,6 +2073,91 @@ class MockHeylookClient:
             raise ValueError("Preset ID must not be empty")
         self.presets.pop(clean_id, None)
         return {"status": "deleted", "id": clean_id}
+
+    async def sync_presets(
+        self,
+        presets: list[dict[str, Any]],
+        *,
+        mode: str = "apply",
+        overwrite: bool = False,
+        auto_update: bool = True,
+        sync_params: bool = False,
+        reset_params: bool = False,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        _ = timeout_seconds
+        results: list[dict[str, Any]] = []
+
+        def _prompt_hash(txt: str | None) -> str | None:
+            norm = (txt or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+            return hashlib.sha256(norm.encode("utf-8")).hexdigest() if norm else None
+
+        for item in presets:
+            ext_key = (str(item.get("external_key") or "").strip() or None)
+            name = str(item.get("name") or "").strip()
+            sys_prompt = item.get("system_prompt")
+            new_hash = _prompt_hash(sys_prompt)
+            match = next(
+                (
+                    p
+                    for p in self.presets.values()
+                    if ext_key and str(p.get("external_key") or "") == ext_key
+                ),
+                None,
+            )
+            if match is None and name:
+                match = next(
+                    (p for p in self.presets.values() if str(p.get("name") or "").strip() == name),
+                    None,
+                )
+            if match is None:
+                if mode == "apply":
+                    pid = f"mock-preset-{len(self.presets) + 1}"
+                    self.presets[pid] = {
+                        "id": pid,
+                        "name": name or (ext_key or pid),
+                        "external_key": ext_key,
+                        "system_prompt": sys_prompt,
+                        "params": dict(item.get("params") or {}) if item.get("params") else {},
+                        "seeded_sha256": new_hash,
+                        "prompt_sha256": new_hash,
+                    }
+                    results.append({"id": pid, "external_key": ext_key, "action": "create"})
+                else:
+                    results.append({"external_key": ext_key, "action": "create"})
+                continue
+
+            cur_prompt_sha = _prompt_hash(match.get("system_prompt"))
+            seeded_sha = match.get("seeded_sha256")
+            if ext_key and not match.get("external_key") and mode == "apply":
+                match["external_key"] = ext_key
+            can_update = bool(overwrite) or (
+                bool(auto_update) and seeded_sha is not None and seeded_sha == cur_prompt_sha
+            )
+            if cur_prompt_sha == new_hash:
+                if mode == "apply" and new_hash and not seeded_sha:
+                    match["seeded_sha256"] = new_hash
+                results.append({"id": match["id"], "external_key": ext_key, "action": "unchanged"})
+            elif can_update:
+                if mode == "apply":
+                    match["system_prompt"] = sys_prompt
+                    match["seeded_sha256"] = new_hash
+                    match["prompt_sha256"] = new_hash
+                    if reset_params:
+                        match["params"] = dict(item.get("params") or {})
+                    elif sync_params and isinstance(item.get("params"), dict):
+                        match.setdefault("params", {}).update(item["params"])
+                results.append({"id": match["id"], "external_key": ext_key, "action": "update"})
+            else:
+                results.append(
+                    {
+                        "id": match["id"],
+                        "external_key": ext_key,
+                        "action": "skip_existing",
+                        "remote_system_prompt": match.get("system_prompt"),
+                    }
+                )
+        return {"mode": mode, "results": results}
 
     async def embed(
         self,

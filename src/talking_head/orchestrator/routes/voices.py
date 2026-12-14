@@ -196,13 +196,12 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                 ref_text=req.ref_text.strip(),
                 overwrite=True,
             )
-            repo.upsert_derived_cache(
-                f"voice:{reg_model}:{safe_name}",
+            repo.upsert_registered_voice(
+                reg_model,
+                safe_name,
                 source_blob_sha256=voice_sha,
-                backend_id="heylook_audio",
-                backend_version=reg_model,
-                external_ref=safe_name,
-                meta={"voice_name": safe_name, "ref_text": req.ref_text.strip()},
+                ref_text=req.ref_text.strip(),
+                origin="upload",
             )
 
         updates: dict[str, Any] = {
@@ -225,6 +224,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                 row_version=req.row_version,
                 updates=updates,
                 change_note=f"Voice cloned from a recording ({safe_name})",
+                origin="voice_clone",
             )
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -378,13 +378,12 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                 ref_text=sample_text,
                 overwrite=True,
             )
-            repo.upsert_derived_cache(
-                f"voice:{reg_model}:{safe_name}",
+            repo.upsert_registered_voice(
+                reg_model,
+                safe_name,
                 source_blob_sha256=voice_sha,
-                backend_id="heylook_audio",
-                backend_version=reg_model,
-                external_ref=safe_name,
-                meta={"voice_name": safe_name, "ref_text": sample_text, "source": "voice_design"},
+                ref_text=sample_text,
+                origin="voice_design",
             )
 
         try:
@@ -402,6 +401,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                     },
                 },
                 change_note=f"Voice designed from a description ({safe_name})",
+                origin="voice_design",
             )
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

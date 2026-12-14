@@ -75,15 +75,51 @@ def test_old_upload_goes_but_the_frame_a_character_chose_stays(tmp_path: Path) -
         assert not list((tmp_path / "blobs").rglob(f"{sha}.*"))
 
 
-def test_recent_uploads_fresh_files_and_hashes_inside_json_are_kept(tmp_path: Path) -> None:
-    db, blobs, _repo = _setup(tmp_path)
+def test_recent_uploads_authoritative_fks_projections_and_remote_voices(tmp_path: Path) -> None:
+    db, blobs, repo = _setup(tmp_path)
     recent_video = _put(blobs, "recent-video", "video_mp4", "mp4")
-    in_json = _put(blobs, "named-in-json")
+    full_frame_kept = _put(blobs, "full-frame-fk")
+    error_only_sha = _put(blobs, "unpinned-error-json-sha")
+    unused_proj_audio = _put(blobs, "unused-proj-audio", "audio_isolated", "wav")
+    used_voice_audio = _put(blobs, "used-voice-audio", "audio_isolated", "wav")
+    unused_mirror_img = _put(blobs, "unused-mirror-img", "portrait", "jpg")
+
     _upload_job(db, "ing-new", recent_video, [], when=datetime.now(timezone.utc).isoformat())
+    repo.create_character(
+        name="Keeper",
+        system_prompt="You keep your cloned voice.",
+        voice_source="recorded_clone",
+        voice_id="keeper_clone",
+        voice_ref_sha256=used_voice_audio,
+    )
+    repo.upsert_registered_voice(
+        tts_model="qwen-tts",
+        voice_name="orphaned_clone",
+        source_blob_sha256=unused_proj_audio,
+        ref_text="Old clip",
+    )
+    repo.upsert_registered_voice(
+        tts_model="qwen-tts",
+        voice_name="keeper_clone",
+        source_blob_sha256=unused_proj_audio,
+        ref_text="In use by Keeper",
+    )
+    repo.upsert_portrait_mirror(
+        portrait_sha256=unused_mirror_img,
+        model_id="qwen4",
+        appearance_summary="Cached mirror summary",
+    )
+
     with db.write_tx() as conn:
+        # Full-frame artifact FK keeps the blob alive under a recent job.
+        conn.execute(
+            "INSERT INTO ingest_artifacts(job_id, artifact_key, blob_sha256) VALUES (?, ?, ?)",
+            ("ing-new", "full_frame_0", full_frame_kept),
+        )
+        # Hashes only mentioned in free-form error_text do NOT pin blobs in v2.
         conn.execute(
             "UPDATE ingest_jobs SET error_text = ? WHERE id = 'ing-new'",
-            (f'{{"picked": "{in_json}"}}',),
+            (f'{{"picked": "{error_only_sha}"}}',),
         )
     _age_everything(db, tmp_path)
     fresh = _put(blobs, "just-written")  # created now: may not have its owner yet
@@ -98,10 +134,22 @@ def test_recent_uploads_fresh_files_and_hashes_inside_json_are_kept(tmp_path: Pa
     with db.read_conn() as conn:
         plan = plan_cleanup(conn, tmp_path / "blobs")
 
+    planned_shas = {b[0] for b in plan.blobs}
     assert plan.upload_jobs == []
-    assert plan.blobs == []  # the recent job's video, the JSON-named file, the fresh file
+    assert planned_shas == {error_only_sha, unused_proj_audio, unused_mirror_img}
+    assert plan.remote_voices == [("qwen-tts", "orphaned_clone")]
     assert plan.stray_files == [stray_old]
-    assert fresh not in {b[0] for b in plan.blobs}
+    assert fresh not in planned_shas
+    assert full_frame_kept not in planned_shas
+
+    with db.write_tx() as conn:
+        drop_rows(conn, plan)
+    remove_files(tmp_path / "blobs", plan)
+    # Empty shard directory for deleted unused blob should be pruned cleanly.
+    for sha in (error_only_sha, unused_proj_audio, unused_mirror_img):
+        shard = tmp_path / "blobs" / sha[:2]
+        if shard.exists():
+            assert list(shard.iterdir()) != []
 
 
 def test_in_progress_studio_session_keeps_its_portrait(tmp_path: Path) -> None:

@@ -1,15 +1,12 @@
-"""One-way registry for app-level system presets stored on heylook (/v1/presets).
+"""One-way registry for app-level system presets stored on heylook (`POST /v1/presets/sync`).
 
 Talking Head's internal system prompts (such as Workshop Character Draft and Memory
-Dreaming) have no local Character Studio editor, so they flow strictly one way:
-heylook `/v1/presets` is the editable runtime override when present, while
-`talking_head.prompts` provides the initial seed text, schema/tag safety, and
-offline/oversized fallback.
-
-Tracking `app_preset_seeds(preset_key, seeded_sha256)` ensures:
-- Repo updates to `prompts.py` automatically update presets the user has never edited.
-- User edits in heylook (or pre-existing manually created system presets) are never
-  overwritten on restart or reload.
+Dreaming) flow strictly one way using heylook's server-side `external_key` + `seeded_sha256`
+3-way sync (`heylook v2.0.419+`):
+- `talking_head.prompts` provides the canonical seed text and offline/oversized fallback.
+- `POST /v1/presets/sync` (`mode="apply"`, `auto_update=True`, `sync_params=False`) updates
+  unedited presets automatically when repo prompts change, while preserving user edits and
+  server-side sampler parameters even across local DB wipes or preset renames.
 """
 
 from __future__ import annotations
@@ -22,14 +19,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from talking_head.clients.heylook import HeylookHTTPStatusError
-from talking_head.db.repository import Repository
 from talking_head.prompts import (
+    APP_PRESET_EXTERNAL_KEY_PREFIX,
     APP_PRESET_PREFIX,
     CHARACTER_DRAFT_SYSTEM,
     CHARACTER_EDIT_SYSTEM,
     CHARACTER_GUIDED_QUESTION_SYSTEM,
     CHARACTER_GUIDED_SYNTHESIZE_SYSTEM,
     MEMORY_DREAM_SYSTEM,
+    is_app_system_preset_external_key,
     is_app_system_preset_name,
 )
 
@@ -113,13 +111,7 @@ def translate_preset_params_for_stream_turn(
     min_max_tokens: int | None = None,
     max_max_tokens: int | None = None,
 ) -> dict[str, Any]:
-    """Translate heylook store `preset["params"]` into `LLMClient.stream_turn()` kwargs.
-
-    Uses a strict allowlist + finite range checks so internal or out-of-range
-    preset-store keys never cause HTTP 422 on `/v1/messages`. When `enable_thinking`
-    is True, guarantees `max_tokens` has full output headroom on top of the active
-    thinking budget without triggering `build_messages_payload`'s double-add edge.
-    """
+    """Translate heylook store `preset["params"]` into `LLMClient.stream_turn()` kwargs."""
     src = params if isinstance(params, dict) else {}
     label = preset_label or "app preset"
 
@@ -212,6 +204,10 @@ class AppPresetSpec:
     default_text: str
     allow_params: bool = True
 
+    @property
+    def external_key(self) -> str:
+        return f"{APP_PRESET_EXTERNAL_KEY_PREFIX}{self.key}"
+
 
 APP_PRESET_SPECS: tuple[AppPresetSpec, ...] = (
     AppPresetSpec(
@@ -248,10 +244,9 @@ APP_PRESET_SPECS: tuple[AppPresetSpec, ...] = (
 
 
 class AppPresetRegistry:
-    """In-memory resolved cache + 1-way sync engine for Talking Head system presets."""
+    """In-memory resolved cache + server-first sync engine for Talking Head system presets."""
 
-    def __init__(self, repo: Repository) -> None:
-        self._repo = repo
+    def __init__(self) -> None:
         self._specs: dict[str, AppPresetSpec] = {s.key: s for s in APP_PRESET_SPECS}
         self._state: dict[str, dict[str, Any]] = {
             s.key: {
@@ -270,14 +265,10 @@ class AppPresetRegistry:
         self._sync_lock = asyncio.Lock()
 
     def reserved_preset_ids(self) -> set[str]:
-        """IDs reserved for Talking Head system presets (live cache + DB seeds)."""
+        """IDs currently bound to Talking Head system presets on heylook."""
         ids: set[str] = set()
         for entry in self._state.values():
             pid = str(entry.get("preset_id") or "").strip()
-            if pid:
-                ids.add(pid)
-        for row in self._repo.list_app_preset_seeds():
-            pid = str(row.get("preset_id") or "").strip()
             if pid:
                 ids.add(pid)
         return ids
@@ -287,10 +278,11 @@ class AppPresetRegistry:
         *,
         preset_id: str | None = None,
         name: str | None = None,
+        external_key: str | None = None,
         reserved_ids: set[str] | frozenset[str] | None = None,
     ) -> bool:
-        """True if preset name uses the reserved prefix OR its ID is tracked as a system preset."""
-        if is_app_system_preset_name(name):
+        """True when preset uses reserved `external_key` namespace, system prefix, or synced ID."""
+        if is_app_system_preset_external_key(external_key) or is_app_system_preset_name(name):
             return True
         clean_id = str(preset_id or "").strip()
         if not clean_id:
@@ -343,6 +335,29 @@ class AppPresetRegistry:
             )
         return rows
 
+    async def _fallback_seed_missing(
+        self,
+        llm: Any,
+        *,
+        timeout_seconds: float,
+    ) -> None:
+        """Create missing system presets via legacy POST /v1/presets on older heylook builds."""
+        plist = await llm.list_presets(timeout_seconds=timeout_seconds)
+        existing_names = {str(p.get("name") or "").strip() for p in plist}
+        for spec in APP_PRESET_SPECS:
+            if spec.name in existing_names:
+                continue
+            try:
+                await llm.create_preset(
+                    name=spec.name,
+                    system_prompt=spec.default_text,
+                    params={},
+                    timeout_seconds=timeout_seconds,
+                )
+            except HeylookHTTPStatusError as exc:
+                if exc.status_code != 409:
+                    raise
+
     async def sync_all(
         self,
         llm: Any,
@@ -351,11 +366,47 @@ class AppPresetRegistry:
         allow_seed_updates: bool = True,
         timeout_seconds: float = 5.0,
     ) -> list[dict[str, Any]]:
-        """Synchronize system presets with heylook once (non-fatal when heylook is down)."""
+        """Synchronize system presets with heylook via `POST /v1/presets/sync` (non-fatal when offline)."""
         if not getattr(llm, "supports_presets", False):
             self.available = False
             self.last_error = "heylook backend is not active."
             return self.status_list()
+
+        sync_error: str | None = None
+        if seed_missing:
+            sync_payload = [
+                {
+                    "external_key": spec.external_key,
+                    "name": spec.name,
+                    "system_prompt": spec.default_text,
+                }
+                for spec in APP_PRESET_SPECS
+            ]
+            try:
+                await llm.sync_presets(
+                    sync_payload,
+                    mode="apply",
+                    overwrite=False,
+                    auto_update=bool(allow_seed_updates),
+                    sync_params=False,
+                    reset_params=False,
+                    timeout_seconds=timeout_seconds,
+                )
+            except HeylookHTTPStatusError as exc:
+                if exc.status_code in (404, 405, 501):
+                    try:
+                        await self._fallback_seed_missing(llm, timeout_seconds=timeout_seconds)
+                    except Exception as fb_exc:
+                        logger.warning("Fallback system preset seeding failed: %s", fb_exc)
+                        sync_error = str(fb_exc)
+                else:
+                    logger.warning("heylook /v1/presets/sync returned error: %s", exc)
+                    sync_error = str(exc)
+            except Exception as exc:
+                self.available = False
+                self.last_error = str(exc)
+                logger.warning("Could not sync Talking Head system presets with heylook: %s", exc)
+                return self.status_list()
 
         try:
             plist = await llm.list_presets(timeout_seconds=timeout_seconds)
@@ -367,16 +418,14 @@ class AppPresetRegistry:
 
         self.available = True
         self.has_synced = True
-        self.last_error = None
+        self.last_error = sync_error
 
         for spec in APP_PRESET_SPECS:
             code_text = spec.default_text
             code_hash = preset_prompt_sha256(code_text)
-            stored = self._repo.get_app_preset_seed(spec.key)
-            stored_pid = str(stored.get("preset_id") or "").strip() if stored else ""
 
             preset = next(
-                (p for p in plist if stored_pid and str(p.get("id") or "") == stored_pid),
+                (p for p in plist if str(p.get("external_key") or "").strip() == spec.external_key),
                 None,
             )
             if preset is None:
@@ -386,73 +435,15 @@ class AppPresetRegistry:
                 )
 
             if preset is None:
-                if not seed_missing:
-                    self._state[spec.key] = {
-                        "key": spec.key,
-                        "name": spec.name,
-                        "source": "builtin",
-                        "preset_id": None,
-                        "text": code_text,
-                        "params": {},
-                    }
-                    continue
-                try:
-                    created = await llm.create_preset(
-                        name=spec.name,
-                        system_prompt=code_text,
-                        params={},
-                        timeout_seconds=timeout_seconds,
-                    )
-                    created_id = str(created.get("id") or "").strip() or None
-                    self._repo.upsert_app_preset_seed(
-                        spec.key,
-                        preset_name=spec.name,
-                        preset_id=created_id,
-                        seeded_sha256=code_hash,
-                    )
-                    self._state[spec.key] = {
-                        "key": spec.key,
-                        "name": spec.name,
-                        "source": "heylook_seeded",
-                        "preset_id": created_id,
-                        "text": code_text,
-                        "params": dict(created.get("params") or {}) if spec.allow_params else {},
-                    }
-                    continue
-                except HeylookHTTPStatusError as exc:
-                    if exc.status_code == 409:
-                        try:
-                            plist = await llm.list_presets(timeout_seconds=timeout_seconds)
-                            preset = next(
-                                (p for p in plist if str(p.get("name") or "").strip() == spec.name),
-                                None,
-                            )
-                        except Exception:
-                            preset = None
-                    if preset is None:
-                        logger.warning("Failed to seed system preset %r: %s", spec.name, exc)
-                        self.last_error = str(exc)
-                        self._state[spec.key] = {
-                            "key": spec.key,
-                            "name": spec.name,
-                            "source": "builtin",
-                            "preset_id": None,
-                            "text": code_text,
-                            "params": {},
-                        }
-                        continue
-                except Exception as exc:
-                    logger.warning("Failed to seed system preset %r: %s", spec.name, exc)
-                    self.last_error = str(exc)
-                    self._state[spec.key] = {
-                        "key": spec.key,
-                        "name": spec.name,
-                        "source": "builtin",
-                        "preset_id": None,
-                        "text": code_text,
-                        "params": {},
-                    }
-                    continue
+                self._state[spec.key] = {
+                    "key": spec.key,
+                    "name": spec.name,
+                    "source": "builtin",
+                    "preset_id": None,
+                    "text": code_text,
+                    "params": {},
+                }
+                continue
 
             pid = str(preset.get("id") or "").strip() or None
             raw_params = dict(preset.get("params") or {}) if spec.allow_params else {}
@@ -490,12 +481,6 @@ class AppPresetRegistry:
 
             remote_hash = preset_prompt_sha256(remote_raw)
             if remote_hash == code_hash:
-                self._repo.upsert_app_preset_seed(
-                    spec.key,
-                    preset_name=spec.name,
-                    preset_id=pid,
-                    seeded_sha256=code_hash,
-                )
                 self._state[spec.key] = {
                     "key": spec.key,
                     "name": spec.name,
@@ -504,58 +489,7 @@ class AppPresetRegistry:
                     "text": code_text,
                     "params": raw_params,
                 }
-            elif (
-                allow_seed_updates
-                and stored is not None
-                and pid is not None
-                and remote_hash == str(stored.get("seeded_sha256") or "")
-                and code_hash != str(stored.get("seeded_sha256") or "")
-            ):
-                # Preset still matches what the app last seeded while repo prompt updated: push new code default.
-                try:
-                    await llm.update_preset(
-                        pid,
-                        system_prompt=code_text,
-                        timeout_seconds=timeout_seconds,
-                    )
-                    self._repo.upsert_app_preset_seed(
-                        spec.key,
-                        preset_name=spec.name,
-                        preset_id=pid,
-                        seeded_sha256=code_hash,
-                    )
-                    self._state[spec.key] = {
-                        "key": spec.key,
-                        "name": spec.name,
-                        "source": "heylook_seeded",
-                        "preset_id": pid,
-                        "text": code_text,
-                        "params": raw_params,
-                    }
-                except Exception as exc:
-                    logger.warning("Failed to update seeded system preset %r: %s", spec.name, exc)
-                    self.last_error = str(exc)
-                    self._state[spec.key] = {
-                        "key": spec.key,
-                        "name": spec.name,
-                        "source": "builtin",
-                        "preset_id": pid,
-                        "text": code_text,
-                        "params": raw_params,
-                    }
             else:
-                # User edited preset in heylook or pre-existing manual preset: preserve user prompt & lock baseline.
-                baseline = (
-                    str(stored.get("seeded_sha256") or code_hash)
-                    if stored is not None
-                    else code_hash
-                )
-                self._repo.upsert_app_preset_seed(
-                    spec.key,
-                    preset_name=spec.name,
-                    preset_id=pid,
-                    seeded_sha256=baseline,
-                )
                 self._state[spec.key] = {
                     "key": spec.key,
                     "name": spec.name,

@@ -8,9 +8,12 @@ nothing points at do. Two steps:
    video uploaded again reuses it), and it pins its source video, the audio pulled from it and
    every candidate frame. A character made from an upload keeps its own copies of the portrait
    and voice clip it chose. Finished Character Studio sessions are dropped the same way.
-2. A stored file is deleted when no table refers to it. A reference is any `*_sha256` column,
-   or the hash appearing anywhere in another table's text (JSON payloads included), so a new
-   column or a hash kept inside JSON protects its file without this module knowing about it.
+2. A stored file is deleted when none of the authoritative FK columns refer to it:
+   `character_versions.{primary_portrait_sha256, voice_ref_sha256}`, `character_poses.blob_sha256`,
+   `ingest_jobs.source_blob_sha256`, `ingest_artifacts.blob_sha256`, and
+   `guided_sessions.{portrait_sha256, full_frame_sha256, voice_ref_sha256}`.
+   Projection caches (`registered_voices`, `portrait_mirrors`) use `ON DELETE CASCADE` and never
+   pin blobs.
 
 Nothing younger than the cache window is touched: a file is written before its row, and an
 upload's frames before the job that refers to them, so a fresh file can look unused for a moment.
@@ -24,11 +27,12 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from talking_head.db.database import Database
@@ -39,17 +43,8 @@ logger = logging.getLogger(__name__)
 # Reasoned, not measured.
 UPLOAD_CACHE_HOURS = 24.0
 
-# `*_sha256` columns that hash something other than a stored file.
-NOT_BLOB_COLUMNS = frozenset(
-    {
-        ("characters", "heylook_preset_synced_sha256"),
-        ("character_versions", "generator_prompt_sha256"),
-        ("app_preset_seeds", "seeded_sha256"),
-    }
-)
-
 # Studio sessions in these states are finished; anything else may still be in use.
-FINISHED_STUDIO_STATES = ("completed", "abandoned", "failed", "cancelled")
+FINISHED_STUDIO_STATES = ("completed", "abandoned")
 
 
 @dataclass
@@ -57,6 +52,7 @@ class CleanupPlan:
     upload_jobs: list[str] = field(default_factory=list)
     studio_sessions: list[str] = field(default_factory=list)
     blobs: list[tuple[str, str, int, str]] = field(default_factory=list)  # sha, kind, bytes, rel_path
+    remote_voices: list[tuple[str, str]] = field(default_factory=list)  # (tts_model, voice_name)
     stray_files: list[Path] = field(default_factory=list)
     # Records still in use whose file is gone: nothing to delete, but the owner should know.
     missing_files: list[str] = field(default_factory=list)
@@ -66,55 +62,51 @@ class CleanupPlan:
         return sum(b[2] for b in self.blobs)
 
 
-def _tables(conn: sqlite3.Connection) -> list[str]:
-    rows = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-    ).fetchall()
-    # Full-text index shadow tables repeat text already held elsewhere.
-    return [r[0] for r in rows if "_fts" not in r[0]]
-
-
 def _referenced(conn: sqlite3.Connection, skip_jobs: set[str], skip_sessions: set[str]) -> set[str]:
-    """Hashes some row still refers to, ignoring rows this cleanup is about to drop."""
-    blob_hashes = {r[0] for r in conn.execute("SELECT sha256 FROM media_blobs")}
+    """Return blob SHA-256 hashes referenced by authoritative FK columns (excluding dropped caches)."""
     refs: set[str] = set()
-    for table in _tables(conn):
-        if table == "media_blobs":
+
+    for col in ("primary_portrait_sha256", "voice_ref_sha256"):
+        for r in conn.execute(
+            f"SELECT DISTINCT {col} FROM character_versions WHERE {col} IS NOT NULL"
+        ):
+            refs.add(str(r[0]))
+
+    for r in conn.execute("SELECT DISTINCT blob_sha256 FROM character_poses WHERE blob_sha256 IS NOT NULL"):
+        refs.add(str(r[0]))
+
+    for r in conn.execute(
+        "SELECT id, source_blob_sha256 FROM ingest_jobs WHERE source_blob_sha256 IS NOT NULL"
+    ):
+        if str(r[0]) not in skip_jobs:
+            refs.add(str(r[1]))
+
+    for r in conn.execute(
+        "SELECT job_id, blob_sha256 FROM ingest_artifacts WHERE blob_sha256 IS NOT NULL"
+    ):
+        if str(r[0]) not in skip_jobs:
+            refs.add(str(r[1]))
+
+    for r in conn.execute(
+        """
+        SELECT id, portrait_sha256, full_frame_sha256, voice_ref_sha256
+        FROM guided_sessions
+        WHERE portrait_sha256 IS NOT NULL
+           OR full_frame_sha256 IS NOT NULL
+           OR voice_ref_sha256 IS NOT NULL
+        """
+    ):
+        if str(r[0]) in skip_sessions:
             continue
-        cols = [(r[1], (r[2] or "").upper()) for r in conn.execute(f'PRAGMA table_info("{table}")')]
-        text_cols = [c for c, t in cols if t in ("", "TEXT") or "CHAR" in t or "CLOB" in t]
-        if not text_cols:
-            continue
-        key = None
-        skip: set[str] = set()
-        if table == "ingest_jobs":
-            key, skip = "id", skip_jobs
-        elif table == "ingest_artifacts":
-            key, skip = "job_id", skip_jobs
-        elif table == "guided_sessions":
-            key, skip = "id", skip_sessions
-        select = ", ".join(f'"{c}"' for c in text_cols)
-        for row in conn.execute(f'SELECT {select} FROM "{table}"'):
-            values = dict(zip(text_cols, row))
-            if key is not None and values.get(key) in skip:
-                continue
-            for col, val in values.items():
-                if not isinstance(val, str) or (table, col) in NOT_BLOB_COLUMNS:
-                    continue
-                if col.endswith("_sha256"):
-                    if val in blob_hashes:
-                        refs.add(val)
-                elif len(val) >= 64:
-                    refs.update(h for h in blob_hashes if h in val)
+        for val in r[1:]:
+            if val:
+                refs.add(str(val))
+
     return refs
 
 
 def _only_archived_characters_use(conn: sqlite3.Connection, sha: str) -> bool:
-    """True when characters use this file and every one of them is archived.
-
-    An archived character keeps its files (it can be restored), but a file missing from one is
-    not worth a warning at every start.
-    """
+    """True when characters use this file and every one of them is archived."""
     rows = conn.execute(
         """
         SELECT c.archived_at FROM character_versions v JOIN characters c ON c.id = v.character_id
@@ -124,9 +116,6 @@ def _only_archived_characters_use(conn: sqlite3.Connection, sha: str) -> bool:
           JOIN character_versions v ON v.id = p.version_id
           JOIN characters c ON c.id = v.character_id
          WHERE p.blob_sha256 = :s
-        UNION ALL
-        SELECT c.archived_at FROM character_inputs i JOIN characters c ON c.id = i.character_id
-         WHERE i.source_blob_sha256 = :s OR i.voice_blob_sha256 = :s
         """,
         {"s": sha},
     ).fetchall()
@@ -144,7 +133,7 @@ def plan_cleanup(
     cutoff = (now - timedelta(hours=upload_cache_hours)).isoformat()
     plan = CleanupPlan()
     plan.upload_jobs = [
-        r[0]
+        str(r[0])
         for r in conn.execute(
             "SELECT id FROM ingest_jobs WHERE status IN ('succeeded', 'failed') "
             "AND COALESCE(finished_at, created_at) < ?",
@@ -153,7 +142,7 @@ def plan_cleanup(
     ]
     marks = ",".join("?" * len(FINISHED_STUDIO_STATES))
     plan.studio_sessions = [
-        r[0]
+        str(r[0])
         for r in conn.execute(
             f"SELECT id FROM guided_sessions WHERE status IN ({marks}) "
             "AND COALESCE(updated_at, created_at) < ?",
@@ -162,17 +151,35 @@ def plan_cleanup(
     ]
     refs = _referenced(conn, set(plan.upload_jobs), set(plan.studio_sessions))
     plan.blobs = [
-        (r[0], r[1], int(r[2] or 0), r[3])
+        (str(r[0]), str(r[1]), int(r[2] or 0), str(r[3]))
         for r in conn.execute(
             "SELECT sha256, kind, byte_size, rel_path FROM media_blobs WHERE created_at < ?",
             (cutoff,),
         )
-        if r[0] not in refs
+        if str(r[0]) not in refs
     ]
-    known = {r[0] for r in conn.execute("SELECT rel_path FROM media_blobs")}
+    doomed_shas = [b[0] for b in plan.blobs]
+    if doomed_shas:
+        ph = ", ".join("?" for _ in doomed_shas)
+        voice_rows = conn.execute(
+            f"""
+            SELECT DISTINCT rv.tts_model, rv.voice_name
+            FROM registered_voices rv
+            WHERE rv.source_blob_sha256 IN ({ph})
+              AND NOT EXISTS (
+                  SELECT 1 FROM character_versions cv
+                  WHERE cv.voice_id = rv.voice_name
+                    AND cv.voice_source IN ('recorded_clone', 'voice_design')
+              )
+            """,
+            doomed_shas,
+        ).fetchall()
+        plan.remote_voices = sorted((str(r[0]), str(r[1])) for r in voice_rows)
+
+    known = {str(r[0]) for r in conn.execute("SELECT rel_path FROM media_blobs")}
     data_dir = blobs_dir.parent
     going = {b[3] for b in plan.blobs}
-    rel_to_sha = {r[1]: r[0] for r in conn.execute("SELECT sha256, rel_path FROM media_blobs")}
+    rel_to_sha = {str(r[1]): str(r[0]) for r in conn.execute("SELECT sha256, rel_path FROM media_blobs")}
     plan.missing_files = sorted(
         rel
         for rel in known
@@ -205,11 +212,40 @@ def drop_rows(conn: sqlite3.Connection, plan: CleanupPlan) -> None:
 
 
 def remove_files(blobs_dir: Path, plan: CleanupPlan) -> None:
-    """Delete the planned files; call only after `drop_rows` has committed."""
+    """Delete the planned files and prune empty shard dirs; call only after `drop_rows` commits."""
     for blob in plan.blobs:
         (blobs_dir.parent / blob[3]).unlink(missing_ok=True)
     for path in plan.stray_files:
         path.unlink(missing_ok=True)
+    if blobs_dir.is_dir():
+        for shard_dir in sorted(blobs_dir.iterdir()):
+            if shard_dir.is_dir():
+                try:
+                    shard_dir.rmdir()
+                except OSError:
+                    pass
+
+
+async def delete_remote_voices(llm: Any, remote_voices: list[tuple[str, str]]) -> int:
+    """Best-effort, offline-safe cleanup of orphaned remote voices after DB commit."""
+    if not remote_voices or not getattr(llm, "supports_voice_registry", False):
+        return 0
+    delete_fn = getattr(llm, "delete_voice", None)
+    if delete_fn is None:
+        return 0
+    removed = 0
+    for tts_model, voice_name in remote_voices:
+        try:
+            await delete_fn(tts_model, voice_name)
+            removed += 1
+        except Exception as exc:
+            logger.warning(
+                "Could not delete orphaned remote voice %s on %s (continuing): %s",
+                voice_name,
+                tts_model,
+                exc,
+            )
+    return removed
 
 
 def cleanup_stored_media(db: "Database", blobs_dir: Path) -> CleanupPlan:
@@ -235,6 +271,8 @@ def report(plan: CleanupPlan) -> list[str]:
         by_kind.setdefault(blob[1], []).append(blob[2])
     for kind, sizes in sorted(by_kind.items()):
         lines.append(f"unused {kind}: {len(sizes)} files, {sum(sizes) / 1048576:.1f} MiB")
+    if plan.remote_voices:
+        lines.append(f"orphaned remote voices to delete: {len(plan.remote_voices)}")
     if plan.stray_files:
         lines.append(f"files on disk with no record: {len(plan.stray_files)}")
     for rel in plan.missing_files:
@@ -244,8 +282,22 @@ def report(plan: CleanupPlan) -> list[str]:
     return lines
 
 
+def _resolve_cli_data_dir(config_path: str | None) -> Path:
+    from talking_head.config import StorageConfig, load_config
+
+    cfg = load_config(config_path)
+    env_data_dir = os.environ.get("TALKING_HEAD_DATA_DIR", "").strip()
+    default_data_dir = StorageConfig.model_fields["data_dir"].default
+    if (
+        env_data_dir
+        and cfg.storage.data_dir == default_data_dir
+        and not cfg.is_explicit("storage", "data_dir")
+    ):
+        return Path(env_data_dir)
+    return Path(cfg.storage.data_dir)
+
+
 def main() -> None:
-    from talking_head.config import load_config
     from talking_head.db.database import Database
 
     parser = argparse.ArgumentParser(description="Remove stored media nothing uses")
@@ -254,7 +306,7 @@ def main() -> None:
     parser.add_argument("--upload-cache-hours", type=float, default=UPLOAD_CACHE_HOURS)
     args = parser.parse_args()
 
-    data_dir = Path(load_config(args.config).storage.data_dir)
+    data_dir = _resolve_cli_data_dir(args.config)
     db = Database(data_dir / "talking_head.db")
     blobs_dir = data_dir / "blobs"
     try:
@@ -264,7 +316,6 @@ def main() -> None:
             print(line)
         if args.delete:
             with db.write_tx() as conn:
-                # Re-plan under the write lock: the app may have saved something since.
                 plan = plan_cleanup(conn, blobs_dir, upload_cache_hours=args.upload_cache_hours)
                 drop_rows(conn, plan)
             remove_files(blobs_dir, plan)

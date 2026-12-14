@@ -5,7 +5,7 @@ Owns the boundary between what stays in RAM and what is written to SQLite for on
 - Opting in mid-call flushes the buffered RAM turns into one newly created DB session row.
 - Switching characters, pressing "New conversation", or disconnecting ends the conversation row
   and schedules the background memory pass for the character whose conversation just ended.
-- Privacy invariant: webcam images, audio, and video are never written to disk (`vision_blob_sha256=None`).
+- Privacy invariant: webcam images, audio, and video are never written to disk.
 """
 
 from __future__ import annotations
@@ -82,11 +82,13 @@ class Conversation:
             profile_id=self.profile_id,
             character_id=snap.character_id,
             character_version_id=snap.character_version_id,
+            ephemeral=False,
             audio_env_preset=snap.audio_env or "speakers",
             vision_mode=snap.vision_mode,
             transport_mode=snap.transport_mode or "ws_pts",
             active_llm_model=snap.active_llm_model,
             active_tts_model=snap.active_tts_model,
+            active_stt_model=str(getattr(self._config.stt, "model", "") or ""),
             active_renderer=self._config.renderer.backend,
         )
         self.db_session_created = True
@@ -111,7 +113,6 @@ class Conversation:
             status=record["status"],
             abort_reason=record["abort_reason"],
             metrics=record["metrics"],
-            vision_blob_sha256=None,
             vocal_cues=record.get("vocal_cues"),
         )
 

@@ -30,11 +30,13 @@ def test_sqlite_database_pragmas_strict_checks_and_reader_isolation(tmp_path: Pa
     # Every numbered migration on disk, in order: a fresh database applies them all.
     migrations_dir = Path(__file__).resolve().parents[1] / "src" / "talking_head" / "db" / "migrations"
     on_disk = sorted(int(p.stem.split("_", 1)[0]) for p in migrations_dir.glob("[0-9]*_*.sql"))
-    assert on_disk[:6] == [1, 2, 3, 4, 5, 6]
+    assert on_disk == [200]
     assert applied == on_disk
     assert db.migrate() == []  # idempotent
 
     with db.read_conn() as rconn:
+        user_ver = int(rconn.execute("PRAGMA user_version;").fetchone()[0])
+        assert user_ver == 2
         mode = rconn.execute("PRAGMA journal_mode;").fetchone()[0]
         assert str(mode).lower() == "wal"
         fk = rconn.execute("PRAGMA foreign_keys;").fetchone()[0]

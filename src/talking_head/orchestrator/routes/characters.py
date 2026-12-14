@@ -152,6 +152,8 @@ def register(app: FastAPI, s: AppServices) -> None:
             voice_ref_sha256=voice_fields["voice_ref_sha256"],
             voice_ref_text=req.voice_ref_text,
             primary_portrait_sha256=portrait_sha,
+            portrait_crop=req.portrait_crop,
+            full_frame_sha256=full_frame_sha,
             speech_speed=req.speech_speed,
             speech_pitch_semitones=req.speech_pitch_semitones,
             voice_fx_preset=req.voice_fx_preset,
@@ -172,12 +174,6 @@ def register(app: FastAPI, s: AppServices) -> None:
                 status="completed",
                 target_character_id=created["id"],
             )
-        ver_id = created.get("active_version_id")
-        if ver_id:
-            if portrait_sha and req.portrait_crop:
-                repo.upsert_character_pose(ver_id, "default", portrait_sha, crop=req.portrait_crop, sort_order=0)
-            if full_frame_sha:
-                repo.upsert_character_pose(ver_id, "full_frame", full_frame_sha, sort_order=1)
         out = repo.get_character(created["id"], profile_id=str(caller["id"])) or created
         out["voice_notice"] = voice_notice
         return out
@@ -297,6 +293,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                 if not app_presets.is_reserved_preset(
                     preset_id=p.get("id"),
                     name=p.get("name"),
+                    external_key=p.get("external_key"),
                     reserved_ids=reserved_ids,
                 )
             ]
@@ -394,7 +391,11 @@ def register(app: FastAPI, s: AppServices) -> None:
         if preset is None:
             raise HTTPException(status_code=404, detail=f"heylook preset not found: {pid}")
         preset_name = str(preset.get("name") or pid)
-        if app_presets.is_reserved_preset(preset_id=pid, name=preset_name):
+        if app_presets.is_reserved_preset(
+            preset_id=pid,
+            name=preset_name,
+            external_key=preset.get("external_key"),
+        ):
             raise HTTPException(status_code=400, detail="System presets cannot be linked to characters.")
         cur_prompt = str((existing.get("active_version") or {}).get("system_prompt") or "")
         remote_prompt = preset.get("system_prompt")
@@ -651,6 +652,8 @@ def register(app: FastAPI, s: AppServices) -> None:
                 row_version=req.row_version,
                 updates=updates,
                 change_note=req.change_note,
+                portrait_crop=req.portrait_crop,
+                full_frame_sha256=req.full_frame_sha256,
             )
             if req.guided_session_id and req.guided_session_id.strip():
                 repo.update_guided_session(
@@ -658,13 +661,6 @@ def register(app: FastAPI, s: AppServices) -> None:
                     status="completed",
                     target_character_id=updated["id"],
                 )
-            ver_id = updated.get("active_version_id")
-            if ver_id:
-                p_sha = (updated.get("active_version") or {}).get("primary_portrait_sha256")
-                if p_sha and req.portrait_crop:
-                    repo.upsert_character_pose(ver_id, "default", p_sha, crop=req.portrait_crop, sort_order=0)
-                if req.full_frame_sha256:
-                    repo.upsert_character_pose(ver_id, "full_frame", req.full_frame_sha256, sort_order=1)
             out = repo.get_character(updated["id"], profile_id=str(caller["id"])) or updated
             out["voice_notice"] = voice_notice
             linked_preset_id = str(updated.get("heylook_preset_id") or "").strip()
@@ -855,6 +851,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                     row_version=activated["row_version"],
                     updates=voice_fields,
                     change_note=f"Voice repaired after restoring v{ver.get('version_num')}",
+                    origin="voice_repair",
                 )
             activated["voice_notice"] = voice_notice
             restored_prompt = str((activated.get("active_version") or {}).get("system_prompt") or "")

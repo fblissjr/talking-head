@@ -18,6 +18,15 @@ prefer_webrtc = true
 auto_tune_runtime = true
 # Extract durable caller memories via free-form heylook generation when an idle session closes.
 auto_dream_on_close = true
+# Semantic deduplication of newly dreamed facts using EmbeddingGemma 2 (skip-only by default).
+memory_dedup_enabled = true
+memory_dedup_supersede_enabled = false
+memory_dedup_skip_threshold = 0.95
+memory_dedup_supersede_threshold = 0.85
+# Sync talking-head system presets to heylook on startup (null = auto when backend != mock).
+# sync_system_presets = true
+# Optional ICE servers for WebRTC behind NAT (e.g. [{ urls = ["stun:stun.l.google.com:19302"] }]).
+ice_servers = []
 # Soft ceiling on characters spoken per reply: generation stops at the first sentence end past
 # it, so no character can monologue whatever its prompt says. 0 disables.
 max_spoken_chars = 280
@@ -45,7 +54,7 @@ backend = "heylook_messages"
 # mid-thought so that its tail leaks into what the character says out loud.
 thinking_enabled = false
 # Used only when thinking is on. Keep it large enough for the model to finish a thought.
-thinking_budget_tokens = 256
+thinking_budget_tokens = 128
 # Optional reasoning effort (validated per model against engine.thinking.depth.values; omit for auto-low).
 # reasoning_effort = "low"
 # Optional dead-air ceiling (s) when thinking is ON: triggers POST /v1/requests/{id}/reasoning-end.
@@ -81,6 +90,8 @@ preload_on_start = true
 # "mock"          -> instant deterministic echo/transcript for zero-dep pipeline testing
 backend = "heylook_audio"
 # base_url = "http://127.0.0.1:8081"             # only needed for openai_compat
+# api_key = ""
+# api_key_file = ""
 # Auto-discovery from heylook `/v1/models` prefers ANE Cohere (`cohere-transcribe-2.0-nano_q8_ane`,
 # 0% GPU) when present, falling back to ANE Parakeet (`parakeet-tdt-0.6b-v3_float16_static`), then
 # batch Parakeet MLX over `nemotron-3.5-asr-streaming-0.6b-bf16`.
@@ -95,6 +106,8 @@ timeout_seconds = 15.0
 # "mock"          -> synthesizes local speech-cadence PCM16 so avatar lip-sync & timing can be tested offline
 backend = "heylook_audio"
 # base_url = "http://127.0.0.1:8081"             # only needed for openai_compat
+# api_key = ""
+# api_key_file = ""
 # Workshop supports CustomVoice built-in speakers, cloned Base voices (`POST /v1/audio/voices`),
 # and VoiceDesign instruct audition + one-click locking onto Base (`PreparedVoiceCache`).
 # model = "Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16" # leave unset to auto-discover from heylook /v1/models
@@ -147,6 +160,10 @@ barge_in_rms_multiplier = 2.4
 barge_in_min_speech_ms = 280
 # Longest dip (ms) tolerated inside a building interruption before the count restarts.
 barge_in_gap_ms = 64
+barge_in_lookback_ms = 1500
+barge_in_onset_hold_ms = 300
+barge_in_adaptive = true
+barge_in_echo_margin = 2.0
 # Optional Silero VAD v5/v6 ONNX path (run `bash scripts/setup_vad.sh`; falls back to RMS if empty)
 silero_onnx_path = ""
 # e.g. "models/vad/silero_vad.onnx"
@@ -170,6 +187,13 @@ embedding_device = "cuda"
 # Prompt preset from config_sentence_transformers.json for text probes ("Retrieval-query" or "Classification").
 embedding_prompt_name = "Retrieval-query"
 embedding_dimensions = 768
+embedding_vision_tokens = 280
+# Run EmbeddingGemma 2 candidate reranking on Workshop video/audio uploads (off until calibrated).
+workshop_semantic_ingest = false
+# Optional custom JSON path overriding the built-in camera/audio Decisions probe catalog.
+probe_catalog = ""
+# Minimum free GPU VRAM (MiB) required before loading local CUDA EmbeddingGemma 2.
+classifier_min_free_vram_mb = 2200
 # Low-res browser poll cadence (ms) and edge cap for Tier-1 perception when camera is active.
 classifier_poll_ms = 400
 classifier_max_edge = 384
@@ -189,6 +213,9 @@ speculative_warm_on_stt = true
 # Allow zero-MP4 2-4 frame video bursts when heylook advertises engine.vision.supports_video.
 allow_video_bursts = true
 video_burst_fps = 2.0
+video_burst_max_frames = 4
+video_burst_max_tokens = 108
+video_burst_max_edge = 384
 # Retain up to N recent media-bearing user turns in history (excluding pinned avatar portrait).
 # 2 keeps prefix-scoped APC hot across consecutive camera turns and enables visual comparison.
 max_retained_media_turns = 2
@@ -240,6 +267,8 @@ save_conversations = false
 max_character_versions = 20
 # Double-gate for Admin SQL tab write queries (INSERT/UPDATE/DELETE); false = strictly read-only.
 admin_sql_allow_write = false
+# Purge leftover ephemeral transcripts and expired cache rows on startup.
+cleanup_on_start = true
 
 [auth]
 # "none" = local family profile switcher; "trusted_proxy" = read identity from Caddy + Authelia forward_auth headers.

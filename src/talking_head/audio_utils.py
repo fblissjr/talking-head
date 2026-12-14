@@ -72,10 +72,11 @@ def _bandlimited_resample(samples: np.ndarray, src_rate: int, dst_rate: int) -> 
 
 def resample_pcm16_mono(pcm16: bytes, src_rate: int, dst_rate: int) -> np.ndarray:
     """Resample raw little-endian mono PCM16 bytes from `src_rate` to `dst_rate` int16."""
-    if not pcm16:
+    n_even = len(pcm16) - (len(pcm16) % 2)
+    if n_even < 2:
         return np.zeros(0, dtype=np.int16)
-    samples = np.frombuffer(pcm16, dtype="<i2")
-    if len(samples) == 0 or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+    samples = np.frombuffer(pcm16[:n_even], dtype="<i2")
+    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
         return samples.astype(np.int16, copy=True)
     interp = _bandlimited_resample(samples.astype(np.float64), src_rate, dst_rate)
     return np.clip(np.round(interp), -32768, 32767).astype(np.int16)
@@ -83,17 +84,21 @@ def resample_pcm16_mono(pcm16: bytes, src_rate: int, dst_rate: int) -> np.ndarra
 
 def resample_pcm16_bytes(pcm16: bytes, src_rate: int, dst_rate: int) -> bytes:
     """Resample raw little-endian mono PCM16 bytes and return raw `<i2` bytes."""
-    if not pcm16 or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
-        return pcm16
-    return resample_pcm16_mono(pcm16, src_rate, dst_rate).astype("<i2", copy=False).tobytes()
+    n_even = len(pcm16) - (len(pcm16) % 2)
+    if n_even < 2:
+        return b""
+    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+        return pcm16[:n_even]
+    return resample_pcm16_mono(pcm16[:n_even], src_rate, dst_rate).astype("<i2", copy=False).tobytes()
 
 
 def resample_pcm16_to_16k_float32(pcm16: bytes, sample_rate: int) -> np.ndarray:
     """Convert raw little-endian mono PCM16 bytes at `sample_rate` into 16 kHz float32 [-1, 1]."""
-    if not pcm16:
+    n_even = len(pcm16) - (len(pcm16) % 2)
+    if n_even < 2:
         return np.zeros(0, dtype=np.float32)
-    samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
-    if len(samples) == 0 or sample_rate <= 0 or sample_rate == 16000:
+    samples = np.frombuffer(pcm16[:n_even], dtype="<i2").astype(np.float32) / 32768.0
+    if sample_rate <= 0 or sample_rate == 16000:
         return samples
     out = _bandlimited_resample(samples.astype(np.float64), sample_rate, 16000)
     return np.clip(out, -1.0, 1.0).astype(np.float32)

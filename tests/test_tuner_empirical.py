@@ -569,6 +569,7 @@ def test_live_apply_matches_a_restart_and_says_what_needs_one(tmp_path: Path) ->
         "orchestrator.first_chunk_min_chars",
         "heylook.thinking_max_wait_seconds",
         "heylook.load_timeout_seconds",
+        "heylook.timeout_seconds",
         "stt.model",
     }
     # Stored for sessions opened from now on.
@@ -577,12 +578,11 @@ def test_live_apply_matches_a_restart_and_says_what_needs_one(tmp_path: Path) ->
     # Read once at process start: reported, and NOT written into the running config. The
     # legacy overlay pinned audio to another host; only a restart moves the bound HTTP clients.
     assert set(outcome["restart"]) == {
-        "heylook.timeout_seconds",
         "renderer.flashhead_fp8",
         "stt.base_url",
         "tts.base_url",
     }
-    assert cfg.heylook.timeout_seconds == 20.0
+    assert cfg.heylook.timeout_seconds == 45.0
     assert cfg.renderer.flashhead_fp8 is False
     assert cfg.stt.base_url == cfg.tts.base_url == "https://old-host.example.test"
     # The user's explicit key wins and is named.
@@ -744,6 +744,7 @@ def test_api_tune_reports_live_apply_follows_undiverged_sessions_and_refuses_mid
                 "tune_meta": {"schema": TUNE_SCHEMA},
                 "orchestrator": {"first_chunk_min_chars": 32, "chunk_min_chars": 48},
                 "heylook": {"timeout_seconds": 45.0},
+                "tts": {"base_url": "http://restarted-tts.example.test"},
             },
             written_path=None if kwargs.get("dry_run") else str(tmp_path / "talking-head.tuned.toml"),
             recommendations=["Thinking delays the first spoken word."],
@@ -788,12 +789,14 @@ def test_api_tune_reports_live_apply_follows_undiverged_sessions_and_refuses_mid
         body = resp.json()
         assert body["recommendations"] == ["Thinking delays the first spoken word."]
         assert body["live_apply"]["live"] == [
+            "heylook.timeout_seconds",
             "orchestrator.chunk_min_chars",
             "orchestrator.first_chunk_min_chars",
         ]
-        assert body["live_apply"]["restart"] == ["heylook.timeout_seconds"]
+        assert body["live_apply"]["restart"] == ["tts.base_url"]
         assert cfg.orchestrator.first_chunk_min_chars == 32 and cfg.orchestrator.chunk_min_chars == 48
-        assert cfg.heylook.timeout_seconds == HeylookConfig().timeout_seconds
+        assert cfg.heylook.timeout_seconds == 45.0
+        assert cfg.tts.base_url == "https://heylook.example.test"
 
         synced = ws.receive_json()
         while synced["type"] != "config_updated":

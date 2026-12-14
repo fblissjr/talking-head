@@ -30,7 +30,6 @@ from talking_head.renderer.base import AvatarBackend
 from talking_head.renderer.flashhead_backend import FlashHeadLiteBackend
 from talking_head.renderer.server import create_renderer_app
 from talking_head.transport.webrtc import MediaSyncBridge
-from talking_head.tuner import GPUInfo, recommend_renderer_settings
 
 
 def _jpeg_b64(rgb: tuple[int, int, int], size: tuple[int, int] = (32, 32)) -> str:

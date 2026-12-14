@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sqlite3
 import subprocess
 from collections import Counter
@@ -21,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from talking_head.config import load_config, resolve_data_dir
 from talking_head.telemetry import LATENCY_FIELDS, latency_summary
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -46,9 +46,7 @@ ROW_FIELDS = (
 
 
 def _default_db_path() -> Path:
-    env_dir = os.environ.get("TALKING_HEAD_DATA_DIR", "").strip()
-    base = Path(env_dir) if env_dir else (REPO_ROOT / "data")
-    return base / "talking_head.db"
+    return resolve_data_dir(load_config()) / "talking_head.db"
 
 
 def _git_commit() -> str:

@@ -77,7 +77,3 @@ def configure_logging(
         chosen_file or "none",
     )
     return logger
-
-
-def get_logger(name: str) -> logging.Logger:
-    return logging.getLogger(name)

@@ -165,7 +165,7 @@ def test_migration_003_repository_and_seed_defaults_guard_and_retirement(
 ) -> None:
     db = Database(tmp_path / "th.db")
     applied = db.migrate()
-    assert applied == [200]
+    assert applied == [200, 201]
     blobs = BlobStore(tmp_path, db)
     repo = Repository(db, blobs)
     repo.seed_defaults()

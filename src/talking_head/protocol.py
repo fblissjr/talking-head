@@ -36,10 +36,6 @@ class BoundedIdSet:
     def discard(self, item: str) -> None:
         self._items.discard(item)
 
-    def clear(self) -> None:
-        self._order.clear()
-        self._items.clear()
-
     def __contains__(self, item: object) -> bool:
         return item in self._items
 

@@ -48,7 +48,6 @@ def register(app: FastAPI, s: AppServices) -> None:
     blobs = s.blobs
     llm = s.llm
     app_presets = s.app_presets
-    resolved_data_dir = s.resolved_data_dir
     _request_profile = s.access._request_profile
     _resolve_voice_fields = s.voices._resolve_voice_fields
     _require_admin = s.access._require_admin
@@ -60,6 +59,7 @@ def register(app: FastAPI, s: AppServices) -> None:
     _normalize_prompt_for_sync = s.presets._normalize_prompt_for_sync
     _prompt_sha256 = s.presets._prompt_sha256
     _apply_preset_sync = s.presets._apply_preset_sync
+    _push_character_edit_to_preset = s.presets._push_character_edit_to_preset
     _prune_character_versions = s.characters._prune_character_versions
     calls = s.calls
 
@@ -132,9 +132,11 @@ def register(app: FastAPI, s: AppServices) -> None:
             init_engine_overrides["llm"] = {
                 "temperature": round(max(0.0, min(2.0, float(req.llm_temperature))), 2)
             }
-        merged_input_extras = dict(req.input_extras or {})
-        if req.guided_session_id and req.guided_session_id.strip():
-            merged_input_extras["guided_session_id"] = req.guided_session_id.strip()
+        clean_gs_id = (
+            (req.guided_session_id or "").strip()
+            or str((req.input_extras or {}).get("guided_session_id") or "").strip()
+            or None
+        )
         eff_input_kind = (
             req.input_kind
             if req.input_kind in ("manual", "text", "photo", "video", "audio", "mixed", "toml_import")
@@ -164,7 +166,7 @@ def register(app: FastAPI, s: AppServices) -> None:
             starter_hooks=req.starter_hooks,
             extras=init_extras,
             input_kind=eff_input_kind,
-            input_extras=merged_input_extras,
+            guided_session_id=clean_gs_id,
             raw_idea_text=req.raw_idea_text,
             change_note=req.change_note,
             character_id=char_id,
@@ -695,121 +697,13 @@ def register(app: FastAPI, s: AppServices) -> None:
             out["version_created"] = version_created
             out["no_changes"] = no_changes
             out["pruned_versions"] = len(prune_res.get("pruned_version_ids") or [])
-            linked_preset_id = str(updated.get("heylook_preset_id") or "").strip()
-            linked_preset_name = str(updated.get("heylook_preset_name") or "").strip()
-            new_prompt = str((updated.get("active_version") or {}).get("system_prompt") or "")
-            new_hash = _prompt_sha256(new_prompt)
-            should_push = bool(
-                (linked_preset_id or linked_preset_name)
-                and req.system_prompt is not None
-                and llm.supports_presets
-                and (
-                    _normalize_prompt_for_sync(new_prompt) != _normalize_prompt_for_sync(prev_prompt)
-                    or (prev_synced_sha and new_hash != prev_synced_sha)
+            if req.system_prompt is not None:
+                await _push_character_edit_to_preset(
+                    updated,
+                    prev_prompt=prev_prompt,
+                    prev_synced_sha=prev_synced_sha,
+                    out=out,
                 )
-            )
-            if should_push:
-                if not linked_preset_id:
-                    try:
-                        presets = await llm.list_presets(timeout_seconds=5.0)
-                        cand = next(
-                            (p for p in presets if linked_preset_name and str(p.get("name") or "") == linked_preset_name),
-                            None,
-                        )
-                    except Exception:
-                        cand = None
-                    suggested = (
-                        {"id": str(cand.get("id") or ""), "name": str(cand.get("name") or "")}
-                        if cand is not None
-                        else None
-                    )
-                    out["preset_missing"] = True
-                    if suggested:
-                        out["suggested_preset"] = suggested
-                    out["preset_notice"] = (
-                        "Saved locally, but the linked heylook preset was not found on heylook. "
-                        "Use Relink, Unlink, or Save as new preset."
-                    )
-                else:
-                    try:
-                        presets = await llm.list_presets(timeout_seconds=5.0)
-                        preset = next(
-                            (p for p in presets if str(p.get("id") or "") == linked_preset_id),
-                            None,
-                        )
-                        if preset is None:
-                            cand = next(
-                                (p for p in presets if linked_preset_name and str(p.get("name") or "") == linked_preset_name),
-                                None,
-                            )
-                            suggested = (
-                                {"id": str(cand.get("id") or ""), "name": str(cand.get("name") or "")}
-                                if cand is not None
-                                else None
-                            )
-                            out["preset_missing"] = True
-                            if suggested:
-                                out["suggested_preset"] = suggested
-                            out["preset_notice"] = (
-                                "Saved locally, but the linked heylook preset was not found on heylook. "
-                                + (
-                                    f'A preset named "{suggested["name"]}" exists if you want to relink it.'
-                                    if suggested
-                                    else "Unlink it or save as a new preset."
-                                )
-                            )
-                        else:
-                            remote_prompt = preset.get("system_prompt")
-                            has_remote = isinstance(remote_prompt, str) and remote_prompt.strip() != ""
-                            remote_changed = (
-                                has_remote
-                                and _normalize_prompt_for_sync(remote_prompt)
-                                != _normalize_prompt_for_sync(prev_prompt)
-                                and _normalize_prompt_for_sync(remote_prompt)
-                                != _normalize_prompt_for_sync(new_prompt)
-                                and (
-                                    not prev_synced_sha
-                                    or _prompt_sha256(remote_prompt) != prev_synced_sha
-                                )
-                            )
-                            if remote_changed:
-                                out["preset_conflict"] = True
-                                out["preset_notice"] = (
-                                    "Saved locally, but the heylook preset also changed since the last sync. "
-                                    "Use Pull or Push in the preset box to choose which version to keep."
-                                )
-                            else:
-                                await llm.update_preset(
-                                    linked_preset_id,
-                                    system_prompt=new_prompt,
-                                    timeout_seconds=5.0,
-                                )
-                                target_name = str(preset.get("name") or linked_preset_name).strip()
-                                healed = repo.update_character_preset_link(
-                                    updated["id"],
-                                    preset_name=target_name or None,
-                                    synced_sha256=new_hash,
-                                )
-                                if healed is not None:
-                                    out["heylook_preset_name"] = healed["heylook_preset_name"]
-                                    out["heylook_preset_synced_sha256"] = healed["heylook_preset_synced_sha256"]
-                                else:
-                                    out["heylook_preset_synced_sha256"] = new_hash
-                    except HeylookHTTPStatusError as exc:
-                        if exc.status_code == 404:
-                            out["preset_missing"] = True
-                            out["preset_notice"] = (
-                                "Saved locally, but the linked heylook preset was not found on heylook. "
-                                "Unlink it or save as a new preset."
-                            )
-                        else:
-                            out["preset_notice"] = (
-                                f"Saved locally, but could not sync to heylook preset: {exc}"
-                            )
-                    except Exception as exc:
-                        out["preset_notice"] = (
-                            f"Saved locally, but could not sync to heylook preset: {exc}"
-                        )
             if not no_changes:
                 await _sync_live_sessions_for_character(updated["id"])
             return out

@@ -98,9 +98,6 @@ class CallOverrides:
     def get(self, name: str, default: Any = None) -> Any:
         return copy.deepcopy(self._values.get(name, default))
 
-    def names(self) -> list[str]:
-        return list(self._values)
-
 
 @dataclass
 class CallModes:

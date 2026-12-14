@@ -201,6 +201,7 @@ export function createXrayController({
     if (!els.vdBars || !els.vdBackend) return;
     if (!msg || !msg.ready) {
       els.vdBackend.textContent = (msg && msg.backend) || "idle";
+      els.vdBars.innerHTML = "";
       return;
     }
     const msPart = msg.embed_ms != null ? ` · ${msg.embed_ms} ms` : "";

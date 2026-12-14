@@ -114,7 +114,6 @@ export function createCallController({
   let lastMotionSentAt = 0;
   let lastDetailSentAt = 0;
   let pttRecording = false;
-  let dumbMode = false;
   let storedAudioEnv = getStored("audio_env", "") || "";
   let audioEnv = storedAudioEnv || "speakers";
 
@@ -227,7 +226,6 @@ export function createCallController({
   function setMicUi() {
     const on = micActive && !micMuted;
     els.micBtn.classList.toggle("on", on);
-    els.micBtn.classList.toggle("active", on);
     els.micBtn.classList.toggle("warn", micActive && micMuted);
     els.micBtn.setAttribute("aria-pressed", on ? "true" : "false");
     if (ui.micLabel) ui.micLabel.textContent = on ? "Mic on" : "Mic off";
@@ -403,12 +401,12 @@ export function createCallController({
   applyAudioEnvUi(audioEnv, { persist: false });
 
   function applyDumbModeUi(on) {
-    dumbMode = !!on;
+    const active = !!on;
     if (els.dumbModeBtn) {
-      els.dumbModeBtn.textContent = dumbMode ? "Dumb AI: ON" : "Dumb AI: OFF";
-      els.dumbModeBtn.classList.toggle("btn-primary", dumbMode);
-      els.dumbModeBtn.classList.toggle("active", dumbMode);
-      els.dumbModeBtn.classList.toggle("btn-ghost", !dumbMode);
+      els.dumbModeBtn.textContent = active ? "Dumb AI: ON" : "Dumb AI: OFF";
+      els.dumbModeBtn.classList.toggle("btn-primary", active);
+      els.dumbModeBtn.classList.toggle("active", active);
+      els.dumbModeBtn.classList.toggle("btn-ghost", !active);
     }
   }
   applyDumbModeUi(false);
@@ -633,6 +631,8 @@ export function createCallController({
       }
       if (els.visionToggle) els.visionToggle.checked = false;
       if (els.visionModeSelect) els.visionModeSelect.value = "off";
+      if (els.vdBackend) els.vdBackend.textContent = "idle";
+      if (els.vdBars) els.vdBars.innerHTML = "";
       sendJson({ type: "set_config", vision_enabled: false, vision_mode: "off" });
       return;
     }
@@ -1234,6 +1234,7 @@ export function createCallController({
         logEvent(`Uploaded custom portrait (${file.name})`);
       };
       reader.readAsDataURL(file);
+      els.portraitInput.value = "";
     });
   }
 
@@ -1248,7 +1249,6 @@ export function createCallController({
     },
     renderCastStrip,
     applyAudioEnvUi,
-    applyDumbModeUi,
     hasMicNode: () => !!micNode,
     getActiveMicMedia: () => {
       if (!micActive || !micStream) return { micTrack: null, micMediaStream: null };

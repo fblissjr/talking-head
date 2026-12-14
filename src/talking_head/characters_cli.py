@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
-from talking_head.config import StorageConfig, load_config
+from talking_head.config import load_config, resolve_data_dir
 from talking_head.db import BlobStore, Database, NotFoundError, Repository
 from talking_head.db.bundles import BundleError, safe_extract_zip, zip_directory_to_file
 
@@ -18,16 +17,7 @@ from talking_head.db.bundles import BundleError, safe_extract_zip, zip_directory
 def _resolve_data_dir(config_path: str | None, explicit_data_dir: str | None) -> Path:
     if explicit_data_dir:
         return Path(explicit_data_dir)
-    cfg = load_config(config_path)
-    env_data_dir = os.environ.get("TALKING_HEAD_DATA_DIR", "").strip()
-    default_data_dir = StorageConfig.model_fields["data_dir"].default
-    if (
-        env_data_dir
-        and cfg.storage.data_dir == default_data_dir
-        and not cfg.is_explicit("storage", "data_dir")
-    ):
-        return Path(env_data_dir)
-    return Path(cfg.storage.data_dir)
+    return resolve_data_dir(load_config(config_path))
 
 
 def _open_repo(data_dir: Path, *, seed_defaults: bool = False) -> tuple[Database, Repository]:

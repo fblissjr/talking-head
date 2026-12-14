@@ -283,6 +283,29 @@ def build_ref_audio_payload(ref_audio_path: str, *, backend: str) -> Any:
     }
 
 
+def build_tts_speech_payload(
+    text: str,
+    *,
+    model: str,
+    voice: str = "default",
+    language: str = "",
+    response_format: str = "pcm",
+    stream: bool = True,
+) -> dict[str, Any]:
+    """Build the base `/v1/audio/speech` JSON payload shared by TTS synthesis and probes."""
+    payload: dict[str, Any] = {
+        "model": model,
+        "input": text,
+        "voice": voice,
+        "response_format": response_format,
+        "stream": stream,
+    }
+    clean_lang = (language or "").strip()
+    if clean_lang:
+        payload["language"] = clean_lang
+    return payload
+
+
 class HTTPTTSClient:
     """Streams PCM16 chunks from POST {base_url}/v1/audio/speech with X-Request-ID abort."""
 
@@ -364,6 +387,80 @@ class HTTPTTSClient:
         if streaming_interval is not None:
             payload["streaming_interval"] = streaming_interval
 
+    def _build_speech_payload(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        model: str | None = None,
+        instruct: str | None = None,
+        prosody: Mapping[str, float] | None = None,
+        language: str | None = None,
+        response_format: str = "pcm",
+        stream: bool = True,
+        include_ref_audio: bool = False,
+        temperature: float | None = None,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        subtalker_temperature: float | None = None,
+        subtalker_top_k: int | None = None,
+        subtalker_top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        streaming_interval: float | None = None,
+        seed: int | None = None,
+        inherit_config_sampling: bool = True,
+        exclude_sampling_keys: Iterable[str] = (),
+        max_instruct_chars: int | None = None,
+        prosody_bounds: tuple[float, float] | None = None,
+        max_prosody_axes: int | None = None,
+    ) -> dict[str, Any]:
+        eff_voice = (voice or self._cfg.voice or "default").strip() or "default"
+        raw_lang = self._cfg.language if language is None else language
+        payload = build_tts_speech_payload(
+            text,
+            model=model or self._cfg.model,
+            voice=eff_voice,
+            language=(raw_lang or "") if self._cfg.backend == "heylook_audio" else "",
+            response_format=response_format,
+            stream=stream,
+        )
+        clean_instruct = (self._cfg.instruct if instruct is None else instruct).strip()
+        instruct_limit = max(1, int(max_instruct_chars)) if max_instruct_chars is not None else 512
+        p_lo, p_hi = prosody_bounds if prosody_bounds is not None else (-2.0, 2.0)
+        p_cap = max(1, int(max_prosody_axes)) if max_prosody_axes is not None else 16
+        clean_prosody = (
+            sanitize_prosody_weights(prosody, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap)
+            if prosody
+            else {}
+        )
+        # Only attach `instruct`, `prosody`, `ref_audio`, and extended knobs for heylook_audio.
+        if self._cfg.backend == "heylook_audio":
+            if clean_instruct:
+                payload["instruct"] = clean_instruct[:instruct_limit]
+            if clean_prosody:
+                payload["prosody"] = clean_prosody
+            self._apply_heylook_sampling_fields(
+                payload,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                subtalker_temperature=subtalker_temperature,
+                subtalker_top_k=subtalker_top_k,
+                subtalker_top_p=subtalker_top_p,
+                repetition_penalty=repetition_penalty,
+                streaming_interval=streaming_interval,
+                seed=seed,
+                inherit_config=inherit_config_sampling,
+                exclude_sampling_keys=exclude_sampling_keys,
+            )
+            if include_ref_audio:
+                ref_audio = self._get_ref_audio()
+                if ref_audio is not None:
+                    payload["ref_audio"] = ref_audio
+                    if self._cfg.ref_text:
+                        payload["ref_text"] = self._cfg.ref_text
+        return payload
+
     async def synthesize_stream(
         self,
         text: str,
@@ -390,53 +487,31 @@ class HTTPTTSClient:
         max_prosody_axes: int | None = None,
     ) -> AsyncIterator[TTSAudioChunk]:
         eff_voice = (voice or self._cfg.voice or "default").strip() or "default"
-        payload: dict[str, Any] = {
-            "model": model or self._cfg.model,
-            "input": text,
-            "voice": eff_voice,
-            "response_format": "pcm",
-            "stream": True,
-        }
-        raw_instruct = self._cfg.instruct if instruct is None else instruct
-        clean_instruct = raw_instruct.strip()
-        raw_lang = self._cfg.language if language is None else language
-        clean_lang = (raw_lang or "").strip()
-        instruct_limit = max(1, int(max_instruct_chars)) if max_instruct_chars is not None else 512
-        p_lo, p_hi = prosody_bounds if prosody_bounds is not None else (-2.0, 2.0)
-        p_cap = max(1, int(max_prosody_axes)) if max_prosody_axes is not None else 16
-        clean_prosody = (
-            sanitize_prosody_weights(prosody, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap)
-            if prosody
-            else {}
+        payload = self._build_speech_payload(
+            text,
+            voice=eff_voice,
+            model=model,
+            instruct=instruct,
+            prosody=prosody,
+            language=language,
+            response_format="pcm",
+            stream=True,
+            include_ref_audio=(eff_voice == "default"),
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            subtalker_temperature=subtalker_temperature,
+            subtalker_top_k=subtalker_top_k,
+            subtalker_top_p=subtalker_top_p,
+            repetition_penalty=repetition_penalty,
+            streaming_interval=streaming_interval,
+            seed=seed,
+            inherit_config_sampling=inherit_config_sampling,
+            exclude_sampling_keys=exclude_sampling_keys,
+            max_instruct_chars=max_instruct_chars,
+            prosody_bounds=prosody_bounds,
+            max_prosody_axes=max_prosody_axes,
         )
-        # Only attach `instruct`, `prosody`, `ref_audio`, and extended knobs for heylook_audio.
-        if self._cfg.backend == "heylook_audio":
-            if clean_instruct:
-                payload["instruct"] = clean_instruct[:instruct_limit]
-            if clean_prosody:
-                payload["prosody"] = clean_prosody
-            if clean_lang:
-                payload["language"] = clean_lang
-            self._apply_heylook_sampling_fields(
-                payload,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                subtalker_temperature=subtalker_temperature,
-                subtalker_top_k=subtalker_top_k,
-                subtalker_top_p=subtalker_top_p,
-                repetition_penalty=repetition_penalty,
-                streaming_interval=streaming_interval,
-                seed=seed,
-                inherit_config=inherit_config_sampling,
-                exclude_sampling_keys=exclude_sampling_keys,
-            )
-            if eff_voice == "default":
-                ref_audio = self._get_ref_audio()
-                if ref_audio is not None:
-                    payload["ref_audio"] = ref_audio
-                    if self._cfg.ref_text:
-                        payload["ref_text"] = self._cfg.ref_text
 
         buf = bytearray()
         checked_wav_header = False
@@ -594,52 +669,31 @@ class HTTPTTSClient:
         max_prosody_axes: int | None = None,
     ) -> bytes:
         """Synthesize non-streaming WAV audio (ideal for VoiceDesign previews and Base locking)."""
-        eff_voice = (voice or self._cfg.voice or "default").strip() or "default"
-        payload: dict[str, Any] = {
-            "model": model or self._cfg.model,
-            "input": text,
-            "voice": eff_voice,
-            "response_format": "wav",
-            "stream": False,
-        }
-        clean_instruct = (self._cfg.instruct if instruct is None else instruct).strip()
-        raw_lang = self._cfg.language if language is None else language
-        clean_lang = (raw_lang or "").strip()
-        instruct_limit = max(1, int(max_instruct_chars)) if max_instruct_chars is not None else 512
-        p_lo, p_hi = prosody_bounds if prosody_bounds is not None else (-2.0, 2.0)
-        p_cap = max(1, int(max_prosody_axes)) if max_prosody_axes is not None else 16
-        clean_prosody = (
-            sanitize_prosody_weights(prosody, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap)
-            if prosody
-            else {}
+        payload = self._build_speech_payload(
+            text,
+            voice=voice,
+            model=model,
+            instruct=instruct,
+            prosody=prosody,
+            language=language,
+            response_format="wav",
+            stream=False,
+            include_ref_audio=include_ref_audio,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            subtalker_temperature=subtalker_temperature,
+            subtalker_top_k=subtalker_top_k,
+            subtalker_top_p=subtalker_top_p,
+            repetition_penalty=repetition_penalty,
+            streaming_interval=streaming_interval,
+            seed=seed,
+            inherit_config_sampling=inherit_config_sampling,
+            exclude_sampling_keys=exclude_sampling_keys,
+            max_instruct_chars=max_instruct_chars,
+            prosody_bounds=prosody_bounds,
+            max_prosody_axes=max_prosody_axes,
         )
-        if self._cfg.backend == "heylook_audio":
-            if clean_instruct:
-                payload["instruct"] = clean_instruct[:instruct_limit]
-            if clean_prosody:
-                payload["prosody"] = clean_prosody
-            if clean_lang:
-                payload["language"] = clean_lang
-            self._apply_heylook_sampling_fields(
-                payload,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                subtalker_temperature=subtalker_temperature,
-                subtalker_top_k=subtalker_top_k,
-                subtalker_top_p=subtalker_top_p,
-                repetition_penalty=repetition_penalty,
-                streaming_interval=streaming_interval,
-                seed=seed,
-                inherit_config=inherit_config_sampling,
-                exclude_sampling_keys=exclude_sampling_keys,
-            )
-            if include_ref_audio:
-                ref_audio = self._get_ref_audio()
-                if ref_audio is not None:
-                    payload["ref_audio"] = ref_audio
-                    if self._cfg.ref_text:
-                        payload["ref_text"] = self._cfg.ref_text
 
         req_id = request_id or f"th-tts-wav-{uuid.uuid4().hex[:8]}"
         resp = await self._client.post(
@@ -695,6 +749,80 @@ class MockTTSClient:
         self.aborted_ids: list[str] = []
         self.last_call: dict[str, Any] = {}
         self.last_wav_call: dict[str, Any] = {}
+
+    def _build_speech_payload(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        model: str | None = None,
+        instruct: str | None = None,
+        prosody: Mapping[str, float] | None = None,
+        language: str | None = None,
+        response_format: str = "pcm",
+        stream: bool = True,
+        include_ref_audio: bool = False,
+        temperature: float | None = None,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        subtalker_temperature: float | None = None,
+        subtalker_top_k: int | None = None,
+        subtalker_top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        streaming_interval: float | None = None,
+        seed: int | None = None,
+        inherit_config_sampling: bool = True,
+        exclude_sampling_keys: Iterable[str] = (),
+        max_instruct_chars: int | None = None,
+        prosody_bounds: tuple[float, float] | None = None,
+        max_prosody_axes: int | None = None,
+    ) -> dict[str, Any]:
+        eff_voice = (voice or self._cfg.voice or "default").strip() or "default"
+        raw_lang = self._cfg.language if language is None else language
+        payload = build_tts_speech_payload(
+            text,
+            model=model or self._cfg.model,
+            voice=eff_voice,
+            language=(raw_lang or "") if self._cfg.backend == "heylook_audio" else "",
+            response_format=response_format,
+            stream=stream,
+        )
+        clean_instruct = (self._cfg.instruct if instruct is None else instruct).strip()
+        instruct_limit = max(1, int(max_instruct_chars)) if max_instruct_chars is not None else 512
+        p_lo, p_hi = prosody_bounds if prosody_bounds is not None else (-2.0, 2.0)
+        p_cap = max(1, int(max_prosody_axes)) if max_prosody_axes is not None else 16
+        clean_prosody = (
+            sanitize_prosody_weights(prosody, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap)
+            if prosody
+            else {}
+        )
+        # Only attach `instruct`, `prosody`, `ref_audio`, and extended knobs for heylook_audio.
+        if self._cfg.backend == "heylook_audio":
+            if clean_instruct:
+                payload["instruct"] = clean_instruct[:instruct_limit]
+            if clean_prosody:
+                payload["prosody"] = clean_prosody
+            self._apply_heylook_sampling_fields(
+                payload,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                subtalker_temperature=subtalker_temperature,
+                subtalker_top_k=subtalker_top_k,
+                subtalker_top_p=subtalker_top_p,
+                repetition_penalty=repetition_penalty,
+                streaming_interval=streaming_interval,
+                seed=seed,
+                inherit_config=inherit_config_sampling,
+                exclude_sampling_keys=exclude_sampling_keys,
+            )
+            if include_ref_audio:
+                ref_audio = self._get_ref_audio()
+                if ref_audio is not None:
+                    payload["ref_audio"] = ref_audio
+                    if self._cfg.ref_text:
+                        payload["ref_text"] = self._cfg.ref_text
+        return payload
 
     async def synthesize_stream(
         self,
@@ -885,16 +1013,14 @@ async def probe_tts_stream(
     req_headers: dict[str, str] = {"X-Request-ID": req_id}
     if client is None and headers:
         req_headers.update(headers)
-    req_body: dict[str, Any] = {
-        "model": model,
-        "input": "Hello there.",
-        "voice": voice,
-        "response_format": "pcm",
-        "stream": True,
-    }
-    clean_lang = (language or "").strip()
-    if clean_lang:
-        req_body["language"] = clean_lang
+    req_body = build_tts_speech_payload(
+        "Hello there.",
+        model=model,
+        voice=voice,
+        language=language or "",
+        response_format="pcm",
+        stream=True,
+    )
 
     owns_client = client is None
     hc = (

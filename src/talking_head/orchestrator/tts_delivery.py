@@ -179,3 +179,36 @@ def resolve_tts_delivery(
         sampling=sampling,
         receipt=receipt,
     )
+
+
+def build_tts_stream_kwargs(
+    delivery: TTSDelivery,
+    *,
+    request_id: str,
+    is_http_client: bool,
+    supports_instruct: bool = False,
+    max_instruct_chars: int = 512,
+    supports_prosody: bool = False,
+    prosody_bounds: tuple[float, float] = (-2.0, 2.0),
+    max_prosody_axes: int = 16,
+    strip_decoupled_overrides: bool = False,
+) -> dict[str, Any]:
+    """Convert a resolved `TTSDelivery` into keyword arguments for `synthesize_stream()`."""
+    kwargs: dict[str, Any] = {
+        "voice": delivery.voice,
+        "model": delivery.tts_model,
+        "instruct": delivery.instruct,
+        "request_id": request_id,
+    }
+    if delivery.prosody:
+        kwargs["prosody"] = delivery.prosody
+    if is_http_client:
+        if supports_instruct:
+            kwargs["max_instruct_chars"] = max_instruct_chars
+        if supports_prosody:
+            kwargs["prosody_bounds"] = prosody_bounds
+            kwargs["max_prosody_axes"] = max_prosody_axes
+        if strip_decoupled_overrides:
+            kwargs["exclude_sampling_keys"] = DECOUPLED_SAMPLING_KEYS
+    kwargs.update(delivery.sampling)
+    return kwargs

@@ -270,41 +270,35 @@ class RenderConnection:
                 self._speaking_turns.discard(req.turn_id)
 
     async def _worker_loop(self) -> None:
-        try:
-            while True:
-                req, done = await self._queue.get()
-                try:
-                    await self._handle(req)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    if done is not None and not done.done():
-                        done.set_exception(exc)
-                    logger.exception(
-                        "Renderer request failed (%s); connection continues",
-                        "configure"
-                        if isinstance(req, RenderConfigureRequest)
-                        else "startup face"
-                        if req is _SHOW_DEFAULT_FACE
-                        else f"audio chunk turn={getattr(req, 'turn_id', '?')}",
-                    )
-                    if not self._has_face and not self._closed:
-                        # A connection whose first configure failed would otherwise stay
-                        # blank; show the startup face rather than nothing.
-                        try:
-                            self._adopt_pose(self._backend.default_pose_key())
-                            self._has_face = True
-                            await self._show_face()
-                        except Exception:
-                            logger.exception("Renderer startup-face fallback failed")
-                finally:
-                    if done is not None and not done.done():
-                        done.set_result(None)
-        except asyncio.CancelledError:
-            render = self._current_render
-            if render is not None and not render.done():
-                render.cancel()
-            raise
+        while True:
+            req, done = await self._queue.get()
+            try:
+                await self._handle(req)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if done is not None and not done.done():
+                    done.set_exception(exc)
+                logger.exception(
+                    "Renderer request failed (%s); connection continues",
+                    "configure"
+                    if isinstance(req, RenderConfigureRequest)
+                    else "startup face"
+                    if req is _SHOW_DEFAULT_FACE
+                    else f"audio chunk turn={getattr(req, 'turn_id', '?')}",
+                )
+                if not self._has_face and not self._closed:
+                    # A connection whose first configure failed would otherwise stay
+                    # blank; show the startup face rather than nothing.
+                    try:
+                        self._adopt_pose(self._backend.default_pose_key())
+                        self._has_face = True
+                        await self._show_face()
+                    except Exception:
+                        logger.exception("Renderer startup-face fallback failed")
+            finally:
+                if done is not None and not done.done():
+                    done.set_result(None)
 
     # -- idle ------------------------------------------------------------------------------
 

@@ -1,13 +1,10 @@
-"""Core plugin boundary contracts for vision decision making and avatar rendering."""
+"""Core plugin boundary contracts for vision decision making."""
 
 from __future__ import annotations
 
 from typing import Any, Protocol
 
-from talking_head.renderer.base import AvatarBackend  # re-exported boundary
-
 __all__ = [
-    "AvatarBackend",
     "VisionDecision",
     "VisionObserver",
 ]

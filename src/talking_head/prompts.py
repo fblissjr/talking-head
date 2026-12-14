@@ -32,7 +32,8 @@ When managing character sheets in Markdown and pushing them to `heylook` with
     preset awkward in `heylook`'s text chat UI.
   - Opening mood tags ("Start every reply with `[warm]`, `[amused]`, `[whisper]`...")
     — contradicts `VOICE_CALL_RULES` ("no brackets") whenever `dynamic_emotion_instruct`
-    is off or the character uses a cloned/designed voice, risking TTS speaking tags aloud.
+    is off or the character uses an engine without prosody steering (`Base` ICL), risking
+    TTS speaking tags aloud.
   - Webcam instructions ("You can see the caller on camera...") — `CAMERA_RULES` is
     attached only while the camera is active.
   - Per-caller memories — stored per profile in `character_memories` (`MEMORY_HEADER`).

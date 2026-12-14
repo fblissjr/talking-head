@@ -250,11 +250,6 @@ class FrameObservation:
 
 
 from talking_head.clients.embeddings import (  # noqa: E402
-    FailoverEmbedder,
-    FailoverVisionEmbedder,
-    HeylookAneEmbeddingAdapter,
-    LocalCudaEmbeddingGemma2,
-    MultimodalEmbedder,
     VisionEmbedder,
     is_embed_cancelled_error as _is_embed_cancelled_error,
     l2_normalize_rows as _l2_normalize_rows,
@@ -943,29 +938,6 @@ class DecisionsVisionObserver:
             }
         return aligned, burst[-1], summary_meta
 
-    def collect_aligned_video_burst(
-        self,
-        geometry: VisionGeometry,
-        *,
-        now: float | None = None,
-        max_frames: int | None = None,
-        max_tokens: int | None = None,
-        max_edge: int | None = None,
-    ) -> tuple[list[str], str | None]:
-        """Collect recent ring frames and align them for VLM video-burst attachment.
-
-        Returns `(aligned_frames, last_raw_jpeg_b64)`; returns `([], None)` when fewer than
-        2 frames are available in the ring buffer.
-        """
-        aligned, last_raw, _meta = self.collect_aligned_video_burst_with_meta(
-            geometry,
-            now=now,
-            max_frames=max_frames,
-            max_tokens=max_tokens,
-            max_edge=max_edge,
-        )
-        return aligned, last_raw
-
     async def process_frame(
         self,
         jpeg_b64: str,
@@ -1120,23 +1092,6 @@ class DecisionsVisionObserver:
         except Exception as exc:
             _align_failed(exc)
             return strip_data_url_prefix(jpeg_b64), None
-
-    @staticmethod
-    def _safe_align_jpeg(
-        jpeg_b64: str,
-        *,
-        max_tokens: int,
-        geometry: VisionGeometry,
-        max_edge: int | None = None,
-    ) -> str:
-        """Patch-align JPEG bytes; preserve synthetic test payloads verbatim if not real JPEG."""
-        aligned, _meta = DecisionsVisionObserver._safe_align_jpeg_with_meta(
-            jpeg_b64,
-            max_tokens=max_tokens,
-            geometry=geometry,
-            max_edge=max_edge,
-        )
-        return aligned
 
     @staticmethod
     def _regex_deixis(user_text: str) -> DeixisDecision:

@@ -4,7 +4,7 @@
 > Sections inside `<!-- BEGIN AUTO-GENERATED: ... -->` markers are deterministically rebuilt from `src/talking_head/db/migrations/*.sql` via [`scripts/build_db_model_doc.py`](../scripts/build_db_model_doc.py).
 
 <!-- BEGIN AUTO-GENERATED: SCHEMA_OVERVIEW -->
-- **Schema version**: `v200` (1 migration(s): `200_v2_schema.sql`)
+- **Schema version**: `v201` (2 migration(s): `200_v2_schema.sql`, `201_index_cleanup.sql`)
 - **Objects**: **17** `STRICT` tables, **2** FTS5 virtual tables, **5** canonical SQL views, **16** explicit secondary indexes, **8** triggers, **36** foreign key edges.
 - **Rebuild / verify command**: `.venv/bin/python scripts/build_db_model_doc.py --check`
 <!-- END AUTO-GENERATED: SCHEMA_OVERVIEW -->
@@ -663,7 +663,6 @@ CREATE TABLE portrait_mirrors (
 -- Explicit secondary indexes
 CREATE INDEX idx_characters_updated         ON characters(updated_at DESC);
 CREATE INDEX idx_characters_archived        ON characters(archived_at);
-CREATE INDEX idx_char_versions_char         ON character_versions(character_id, version_num DESC);
 CREATE INDEX idx_memories_lookup            ON character_memories(character_id, profile_id, active, pinned DESC, created_at ASC, id ASC);
 CREATE INDEX idx_sessions_char              ON sessions(character_id, started_at DESC);
 CREATE INDEX idx_sessions_ephemeral         ON sessions(ephemeral, started_at DESC);
@@ -676,7 +675,10 @@ CREATE INDEX idx_guided_sessions_created    ON guided_sessions(created_at DESC);
 CREATE INDEX idx_guided_sessions_target     ON guided_sessions(target_character_id);
 CREATE INDEX idx_memory_embeddings_space    ON memory_embeddings(model_id, runtime, dimensions);
 CREATE INDEX idx_registered_voices_blob     ON registered_voices(source_blob_sha256);
-CREATE INDEX idx_registered_voices_name     ON registered_voices(voice_name);
+CREATE INDEX idx_registered_voices_name_lower
+    ON registered_voices(LOWER(voice_name));
+CREATE INDEX idx_dream_jobs_lookup
+    ON dream_jobs(character_id, profile_id, started_at DESC);
 
 -- Canonical SQL views
 CREATE VIEW v_active_characters AS
@@ -1538,6 +1540,34 @@ FROM character_memories m
 JOIN characters c ON c.id = m.character_id
 JOIN profiles p ON p.id = m.profile_id
 WHERE m.active = 1;
+```
+</details>
+
+### Migration `201_index_cleanup.sql` (`v200` -> `v201`)
+
+- **Added indexes**: `idx_dream_jobs_lookup`, `idx_registered_voices_name_lower`
+- **Removed indexes**: `idx_char_versions_char`, `idx_registered_voices_name`
+
+<details>
+<summary>SQL in <code>201_index_cleanup.sql</code></summary>
+
+```sql
+-- 201_index_cleanup.sql
+-- Additive index cleanup on top of v2 schema (`200_v2_schema.sql`):
+-- - Drop `idx_char_versions_char` (redundant with `UNIQUE(character_id, version_num)` autoindex)
+-- - Replace `idx_registered_voices_name` (defeated by `LOWER(voice_name)` lookups) with
+--   an expression index matching all repo/cleanup/admin_sql queries
+-- - Add `idx_dream_jobs_lookup` for `get_last_dream_cursor()` and `list_dream_jobs()`
+--   (avoids full-table scan + temp B-tree sort, and indexes `ON DELETE CASCADE`)
+
+DROP INDEX IF EXISTS idx_char_versions_char;
+DROP INDEX IF EXISTS idx_registered_voices_name;
+
+CREATE INDEX IF NOT EXISTS idx_registered_voices_name_lower
+    ON registered_voices(LOWER(voice_name));
+
+CREATE INDEX IF NOT EXISTS idx_dream_jobs_lookup
+    ON dream_jobs(character_id, profile_id, started_at DESC);
 ```
 </details>
 <!-- END AUTO-GENERATED: MIGRATION_DIFFS -->

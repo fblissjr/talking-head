@@ -39,9 +39,6 @@ class CallRegistry:
     def all(self) -> list[Any]:
         return list(self._sessions.values())
 
-    def items(self) -> list[tuple[str, Any]]:
-        return list(self._sessions.items())
-
     def __len__(self) -> int:
         return len(self._sessions)
 
@@ -238,7 +235,7 @@ class CallRegistry:
     def collect_ephemeral_turns(
         self, profile_id: str, character_id: str
     ) -> tuple[list[dict[str, Any]], list[tuple[Callable[[list[str]], None], list[str]]]]:
-        """Collect undreamed RAM-only turns across live calls for one `(profile, character)`."""
+        """Collect undreamed ephemeral turns across live calls for one `(profile, character)`."""
         turns: list[dict[str, Any]] = []
         mark_callbacks: list[tuple[Callable[[list[str]], None], list[str]]] = []
         for sess in list(self._sessions.values()):

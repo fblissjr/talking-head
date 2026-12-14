@@ -30,7 +30,7 @@ def test_sqlite_database_pragmas_strict_checks_and_reader_isolation(tmp_path: Pa
     # Every numbered migration on disk, in order: a fresh database applies them all.
     migrations_dir = Path(__file__).resolve().parents[1] / "src" / "talking_head" / "db" / "migrations"
     on_disk = sorted(int(p.stem.split("_", 1)[0]) for p in migrations_dir.glob("[0-9]*_*.sql"))
-    assert on_disk == [200]
+    assert on_disk == [200, 201]
     assert applied == on_disk
     assert db.migrate() == []  # idempotent
 

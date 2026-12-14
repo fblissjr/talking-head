@@ -1,15 +1,4 @@
-function triggerWsAuthReload() {
-  try {
-    const last = Number(sessionStorage.getItem("th_auth_reload_ts") || "0");
-    const now = Date.now();
-    if (now - last > 5000) {
-      sessionStorage.setItem("th_auth_reload_ts", String(now));
-      window.location.reload();
-    }
-  } catch {
-    window.location.reload();
-  }
-}
+import { triggerAuthReload } from "./api.js";
 
 export function createWsClient({
   onOpen,
@@ -36,7 +25,7 @@ export function createWsClient({
       const probe = await fetch("/api/me", { redirect: "manual", cache: "no-store" });
       if (closedSock !== ws) return;
       if (probe.status === 401 || probe.status === 403 || probe.type === "opaqueredirect") {
-        triggerWsAuthReload();
+        triggerAuthReload();
         return;
       }
     } catch {

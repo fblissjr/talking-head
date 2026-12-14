@@ -14,13 +14,9 @@ from __future__ import annotations
 
 import logging
 import os
+import tomllib
 from pathlib import Path
 from typing import Any, Literal
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python < 3.11 fallback
-    import tomli as tomllib  # type: ignore[import-not-found,no-redef]
 
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
@@ -510,10 +506,6 @@ def load_config(
             if isinstance(merged["heylook"], dict):
                 merged["heylook"]["base_url"] = env_url
 
-    renderer_sec = merged.get("renderer")
-    if isinstance(renderer_sec, dict) and str(renderer_sec.get("backend") or "").strip().lower() == "musetalk":
-        raise ValueError(_RETIRED_MUSETALK_MSG)
-
     cfg = AppConfig.model_validate(merged)
     cfg._explicit_fields = explicit
     cfg._config_path = chosen
@@ -536,3 +528,16 @@ def load_config(
     if mock:
         cfg = cfg.with_mock_mode()
     return cfg
+
+
+def resolve_data_dir(cfg: AppConfig) -> Path:
+    """Resolve data directory, letting TALKING_HEAD_DATA_DIR override the unset default."""
+    env_data_dir = os.environ.get("TALKING_HEAD_DATA_DIR", "").strip()
+    default_data_dir = StorageConfig.model_fields["data_dir"].default
+    if (
+        env_data_dir
+        and cfg.storage.data_dir == default_data_dir
+        and not cfg.is_explicit("storage", "data_dir")
+    ):
+        return Path(env_data_dir)
+    return Path(cfg.storage.data_dir)

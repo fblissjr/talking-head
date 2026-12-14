@@ -34,7 +34,6 @@ def register(app: FastAPI, s: AppServices) -> None:
     blobs = s.blobs
     llm = s.llm
     app_presets = s.app_presets
-    auth_resolver = s.auth_resolver
     webrtc = s.webrtc
     calls = s.calls
     runtime_state = s.runtime_state
@@ -370,8 +369,7 @@ def register(app: FastAPI, s: AppServices) -> None:
 
     @app.get("/api/me")
     async def get_me(request: Request) -> dict[str, Any]:
-        profile = getattr(request.state, "profile", None) or auth_resolver.resolve_profile(request)
-        return {"profile": profile, "auth_mode": config.auth.mode}
+        return {"profile": _request_profile(request), "auth_mode": config.auth.mode}
 
     @app.get("/api/profiles")
     async def list_profiles(request: Request) -> dict[str, Any]:

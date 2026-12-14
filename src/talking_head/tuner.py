@@ -142,7 +142,7 @@ _LIVE_APPLY: dict[str, dict[str, str]] = {
         "thinking_max_wait_seconds": "live",
         "load_timeout_seconds": "live",
         "preload_on_start": "live",
-        "timeout_seconds": "restart",
+        "timeout_seconds": "live",
     },
     "stt": {"model": "live", "backend": "restart", "base_url": "restart"},
     "tts": {
@@ -262,86 +262,18 @@ def probe_local_gpu() -> GPUInfo:
         return GPUInfo(available=False)
 
 
-def recommend_renderer_settings(gpu: GPUInfo) -> dict[str, Any]:
-    """Derive safe CUDA renderer defaults from GPU compute capability and VRAM headroom."""
-    if not gpu.available:
-        return {}
-    return {
-        "flashhead_compile_mode": "default",
-        "flashhead_fp8": False,
-    }
-
-
-def choose_vision_edge_from_plan(
+def _select_vision_plan_entry(
     plan: dict[str, Any] | None,
     *,
     max_tokens_budget: int = 260,
     default_edge: int = 512,
-) -> tuple[int, int | None]:
-    """Pick the sharpest webcam edge from `/v1/models/{id}/image-plan` within a token budget.
-
-    Prefers engine-verified `recommended` / `recommended_tokens` (heylook v2.0.348+ budget-aware
-    `/image-plan`) when present and within `max_tokens_budget`.
-    """
+) -> tuple[int, int, int | None]:
+    """Return `(width, height, est_tokens)` from `/v1/models/{id}/image-plan` within budget."""
     if not isinstance(plan, dict):
-        return default_edge, None
+        return default_edge, default_edge, None
     images = plan.get("images")
     if not isinstance(images, list) or not images:
-        return default_edge, None
-
-    rec_candidates: list[tuple[int, int]] = []
-    parsed: list[tuple[int, int]] = []
-    for item in images:
-        if not isinstance(item, dict):
-            continue
-        rec_size = item.get("recommended")
-        rec_tok = item.get("recommended_tokens")
-        if (
-            isinstance(rec_size, list)
-            and len(rec_size) == 2
-            and isinstance(rec_tok, (int, float))
-            and rec_tok > 0
-            and rec_tok <= max_tokens_budget
-        ):
-            rec_candidates.append((int(max(rec_size[0], rec_size[1])), int(rec_tok)))
-        size = item.get("target") or item.get("size")
-        tokens = item.get("tokens")
-        if (
-            isinstance(size, list)
-            and len(size) == 2
-            and isinstance(tokens, (int, float))
-            and tokens > 0
-        ):
-            edge = int(max(size[0], size[1]))
-            parsed.append((edge, int(tokens)))
-
-    if rec_candidates:
-        best_edge, best_tok = max(rec_candidates, key=lambda x: (x[0], -x[1]))
-        return best_edge, best_tok
-
-    if not parsed:
-        return default_edge, None
-
-    within = [pair for pair in parsed if pair[1] <= max_tokens_budget]
-    if within:
-        best_edge, best_tok = max(within, key=lambda x: (x[0], -x[1]))
-        return best_edge, best_tok
-    smallest_edge, smallest_tok = min(parsed, key=lambda x: (x[1], x[0]))
-    return smallest_edge, smallest_tok
-
-
-def _choose_probe_image_dims(
-    plan: dict[str, Any] | None,
-    *,
-    max_tokens_budget: int = 260,
-    default_edge: int = 512,
-) -> tuple[int, int]:
-    """Return the exact `(width, height)` pair behind `choose_vision_edge_from_plan`."""
-    if not isinstance(plan, dict):
-        return default_edge, default_edge
-    images = plan.get("images")
-    if not isinstance(images, list) or not images:
-        return default_edge, default_edge
+        return default_edge, default_edge, None
 
     rec_candidates: list[tuple[int, int, int]] = []
     parsed: list[tuple[int, int, int]] = []
@@ -369,15 +301,49 @@ def _choose_probe_image_dims(
             parsed.append((int(size[0]), int(size[1]), int(tokens)))
 
     if rec_candidates:
-        w, h, _ = max(rec_candidates, key=lambda x: (max(x[0], x[1]), -x[2]))
-        return w, h
+        w, h, tok = max(rec_candidates, key=lambda x: (max(x[0], x[1]), -x[2]))
+        return w, h, tok
     if not parsed:
-        return default_edge, default_edge
+        return default_edge, default_edge, None
     within = [p for p in parsed if p[2] <= max_tokens_budget]
     if within:
-        w, h, _ = max(within, key=lambda x: (max(x[0], x[1]), -x[2]))
-        return w, h
-    w, h, _ = min(parsed, key=lambda x: (x[2], max(x[0], x[1])))
+        w, h, tok = max(within, key=lambda x: (max(x[0], x[1]), -x[2]))
+        return w, h, tok
+    w, h, tok = min(parsed, key=lambda x: (x[2], max(x[0], x[1])))
+    return w, h, tok
+
+
+def choose_vision_edge_from_plan(
+    plan: dict[str, Any] | None,
+    *,
+    max_tokens_budget: int = 260,
+    default_edge: int = 512,
+) -> tuple[int, int | None]:
+    """Pick the sharpest webcam edge from `/v1/models/{id}/image-plan` within a token budget.
+
+    Prefers engine-verified `recommended` / `recommended_tokens` (heylook v2.0.348+ budget-aware
+    `/image-plan`) when present and within `max_tokens_budget`.
+    """
+    w, h, tok = _select_vision_plan_entry(
+        plan,
+        max_tokens_budget=max_tokens_budget,
+        default_edge=default_edge,
+    )
+    return max(w, h), tok
+
+
+def _choose_probe_image_dims(
+    plan: dict[str, Any] | None,
+    *,
+    max_tokens_budget: int = 260,
+    default_edge: int = 512,
+) -> tuple[int, int]:
+    """Return the exact `(width, height)` pair behind `choose_vision_edge_from_plan`."""
+    w, h, _ = _select_vision_plan_entry(
+        plan,
+        max_tokens_budget=max_tokens_budget,
+        default_edge=default_edge,
+    )
     return w, h
 
 
@@ -520,7 +486,6 @@ class RuntimeProfile:
     tts_prosody_axes: list[str] = field(default_factory=list)
     ane_embedding_model: str = ""
     gpu: GPUInfo = field(default_factory=GPUInfo)
-    recommended_renderer: dict[str, Any] = field(default_factory=dict)
     fingerprint: str = ""
     drift_reasons: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -675,7 +640,6 @@ async def resolve_runtime_profile(
     gpu = probe_local_gpu()
     profile = RuntimeProfile(
         gpu=gpu,
-        recommended_renderer=recommend_renderer_settings(gpu),
         recommended_vision_max_edge=cfg.orchestrator.vision_max_edge,
     )
 
@@ -1162,7 +1126,9 @@ async def _probe_tts_ttfa(
         build_http_async_client(
             base_url=base,
             headers=headers,
-            timeout=cfg.tts.timeout_seconds,
+            timeout=httpx.Timeout(
+                connect=5.0, read=float(cfg.tts.timeout_seconds), write=10.0, pool=5.0
+            ),
         )
         if owns_pool
         else http_client
@@ -1608,17 +1574,6 @@ async def run_empirical_tune(
             if tts_sec:
                 tuned_sections["tts"] = tts_sec
 
-    if cfg.renderer.backend == "flashhead_lite":
-        r_sec: dict[str, Any] = {}
-        c_mode = profile.recommended_renderer.get("flashhead_compile_mode")
-        if c_mode is not None and c_mode != _field_default("renderer", "flashhead_compile_mode"):
-            r_sec["flashhead_compile_mode"] = c_mode
-        fp8_val = profile.recommended_renderer.get("flashhead_fp8")
-        if fp8_val is not None and fp8_val != _field_default("renderer", "flashhead_fp8"):
-            r_sec["flashhead_fp8"] = bool(fp8_val)
-        if r_sec:
-            tuned_sections["renderer"] = r_sec
-
     tuned_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     meta_section: dict[str, Any] = {
         "schema": TUNE_SCHEMA,
@@ -1996,11 +1951,6 @@ def main() -> None:
         type=str,
         default=None,
         help="Destination path for tuned TOML overlay (default: sibling talking-head.tuned.toml)",
-    )
-    parser.add_argument(
-        "--probe-vision",
-        action="store_true",
-        help="Accepted for compatibility: the vision probes now run whenever the model has vision",
     )
     parser.add_argument(
         "--no-probe-vision",

@@ -296,8 +296,15 @@ export function dreamCharacterMemories(characterId, profileId = "family") {
   });
 }
 
+let _inflightModelsCatalog = null;
+
 export function fetchModelsCatalog() {
-  return reqJson("/api/models");
+  if (!_inflightModelsCatalog) {
+    _inflightModelsCatalog = reqJson("/api/models").finally(() => {
+      _inflightModelsCatalog = null;
+    });
+  }
+  return _inflightModelsCatalog;
 }
 
 export function fetchTelemetryTurns(limit = 30, { q = "", triggerKind = "" } = {}) {

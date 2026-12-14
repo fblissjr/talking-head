@@ -111,9 +111,4 @@ def create_renderer_backend(config: RendererConfig) -> AvatarBackend:
         from talking_head.renderer.flashhead_backend import FlashHeadLiteBackend
 
         return FlashHeadLiteBackend(config)
-    if config.backend == "musetalk":
-        raise ValueError(
-            'Renderer backend "musetalk" has been retired. '
-            'Set [renderer] backend = "flashhead_lite" (or "mock") in your config.'
-        )
     raise ValueError(f"Unknown renderer backend: {config.backend!r}")

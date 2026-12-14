@@ -379,6 +379,21 @@ async def check_vision(cfg: AppConfig) -> CheckResult:
     )
 
 
+def _audio_check_kwargs(cfg: AppConfig, section: str) -> dict[str, Any]:
+    """Shared config-to-`check_audio_endpoint` arguments for STT/TTS probes."""
+    sub = getattr(cfg, section)
+    return {
+        "backend": sub.backend,
+        "base_url": sub.base_url,
+        "model": sub.model,
+        "api_key": sub.api_key,
+        "api_key_file": sub.api_key_file,
+        "fallback_api_key": cfg.heylook.api_key,
+        "fallback_api_key_file": cfg.heylook.api_key_file,
+        "timeout_seconds": sub.timeout_seconds,
+    }
+
+
 async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckResult]:
     # Resolve Layer 1 on a working copy so STT/TTS probes target the actual auto-selected
     # install-local models (even without talking-head.tuned.toml or when it is stale), while
@@ -403,30 +418,13 @@ async def run_checks(cfg: AppConfig, *, probe_tts: bool = False) -> list[CheckRe
     return list(
         await asyncio.gather(
             check_heylook(probe_cfg),
-            check_audio_endpoint(
-                "STT",
-                backend=probe_cfg.stt.backend,
-                base_url=probe_cfg.stt.base_url,
-                model=probe_cfg.stt.model,
-                api_key=probe_cfg.stt.api_key,
-                api_key_file=probe_cfg.stt.api_key_file,
-                fallback_api_key=probe_cfg.heylook.api_key,
-                fallback_api_key_file=probe_cfg.heylook.api_key_file,
-                timeout_seconds=probe_cfg.stt.timeout_seconds,
-            ),
+            check_audio_endpoint("STT", **_audio_check_kwargs(probe_cfg, "stt")),
             check_audio_endpoint(
                 "TTS",
-                backend=probe_cfg.tts.backend,
-                base_url=probe_cfg.tts.base_url,
-                model=probe_cfg.tts.model,
-                api_key=probe_cfg.tts.api_key,
-                api_key_file=probe_cfg.tts.api_key_file,
-                fallback_api_key=probe_cfg.heylook.api_key,
-                fallback_api_key_file=probe_cfg.heylook.api_key_file,
+                **_audio_check_kwargs(probe_cfg, "tts"),
                 probe_tts=probe_tts,
                 tts_voice=probe_cfg.tts.voice,
                 tts_language=probe_cfg.tts.language,
-                timeout_seconds=probe_cfg.tts.timeout_seconds,
             ),
             check_vision(probe_cfg),
             check_renderer(probe_cfg),

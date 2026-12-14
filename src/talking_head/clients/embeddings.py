@@ -318,48 +318,6 @@ class VisionEmbedder(Protocol):
     async def aclose(self) -> None: ...
 
 
-@runtime_checkable
-class MultimodalEmbedder(VisionEmbedder, Protocol):
-    """Full multimodal EmbeddingGemma 2 service (text, image, frames, audio, windowed audio/video)."""
-
-    @property
-    def supports_audio(self) -> bool: ...
-
-    def space_key(self) -> EmbeddingSpace: ...
-
-    async def embed_texts(
-        self,
-        texts: list[str],
-        *,
-        prompt_name: str | None = None,
-        task: EmbeddingTask | None = None,
-    ) -> np.ndarray: ...
-
-    async def embed_audio(
-        self, wav_bytes: bytes, *, request_id: str | None = None
-    ) -> np.ndarray: ...
-
-    async def embed_audio_windows(
-        self,
-        wav_bytes: bytes,
-        *,
-        seconds: float = 10.0,
-        stride: float = 5.0,
-        request_id: str | None = None,
-    ) -> list[AudioWindowEmbedding]: ...
-
-    async def embed_video_windows(
-        self,
-        video_bytes: bytes,
-        *,
-        seconds: float = 10.0,
-        stride: float | None = None,
-        sampling: Literal["fps", "content"] = "content",
-        mime_type: str = "video/mp4",
-        request_id: str | None = None,
-    ) -> list[VideoWindowEmbedding]: ...
-
-
 class LocalCudaEmbeddingGemma2:
     """In-process `google/embeddinggemma-2` embedder running on local CUDA (bfloat16) or CPU.
 
@@ -430,9 +388,6 @@ class LocalCudaEmbeddingGemma2:
             runtime=self.backend_name,
             dimensions=self.dimensions,
         )
-
-    def audio_space_key(self) -> EmbeddingSpace:
-        return self.space_key()
 
     async def embed_texts_for_audio(
         self,
@@ -968,9 +923,6 @@ class HeylookAneEmbeddingAdapter:
             dimensions=self._effective_dimensions,
         )
 
-    def audio_space_key(self) -> EmbeddingSpace:
-        return self.space_key()
-
     async def embed_texts_for_audio(
         self,
         texts: list[str],
@@ -1237,7 +1189,9 @@ class HeylookAneEmbeddingAdapter:
         if not self._audio_windows_caps:
             # Older server without native audio_windows: single whole-clip embedding.
             vec = await self.embed_audio(wav_bytes, request_id=request_id)
-            _, dur_s = decode_wav_to_16k_f32(wav_bytes)
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                sr = wf.getframerate()
+                dur_s = float(wf.getnframes()) / float(sr) if sr > 0 else 0.0
             return [AudioWindowEmbedding(start_s=0.0, end_s=round(dur_s, 3), embedding=vec)]
         max_s = float(self._audio_windows_caps.get("max_seconds") or 30.0)
         win_s = max(0.5, min(max_s, float(seconds)))
@@ -1423,19 +1377,6 @@ class FailoverEmbedder:
             return fn()
         return EmbeddingSpace(
             model_id="embeddinggemma-2", runtime=self.backend_name, dimensions=self.dimensions
-        )
-
-    def audio_space_key(self) -> EmbeddingSpace:
-        target = (
-            self._primary
-            if (getattr(self._primary, "supports_audio", False) and self._should_try_primary_audio())
-            else self._secondary
-        )
-        fn = getattr(target, "audio_space_key", None) or getattr(target, "space_key", None)
-        if fn is not None:
-            return fn()
-        return EmbeddingSpace(
-            model_id="embeddinggemma-2", runtime=self.audio_backend_name, dimensions=self.dimensions
         )
 
     async def warm(self) -> bool:

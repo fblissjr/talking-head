@@ -6,11 +6,12 @@ import asyncio
 import logging
 import re
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterable
 
+import httpx
 from fastapi import HTTPException
 
-from talking_head.clients.heylook import VOICE_NAME_RE
+from talking_head.clients.heylook import VOICE_NAME_RE, HeylookHTTPStatusError
 from talking_head.orchestrator.services import AppServices
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,67 @@ def build(s: AppServices) -> SimpleNamespace:
             return f"{base}_{str(fallback_sha)[:6]}"
         return name
 
+    def _match_builtin_speaker(voice_name: str, speakers: Iterable[str]) -> str | None:
+        return {s.lower(): s for s in speakers}.get(voice_name.lower())
+
+    async def _register_character_clone_voice(
+        char: dict[str, Any],
+        *,
+        safe_name: str,
+        voice_sha: str,
+        wav_bytes: bytes,
+        ref_text: str,
+        origin: str,
+        register_on_heylook: bool = True,
+    ) -> tuple[str, str | None, Any]:
+        """Register a character's WAV clone on heylook + `registered_voices`."""
+        reg_model: str | None = None
+        reg_resp: Any = None
+        if register_on_heylook and llm.supports_voice_registry:
+            if llm.supports_model_catalog and not llm.cached_model_infos():
+                try:
+                    await llm.list_model_info()
+                except Exception:
+                    pass
+            reg_model = await _resolve_tts_model_for_mode("cloned_voice")
+            if not reg_model:
+                raise HTTPException(
+                    status_code=503,
+                    detail="No voice-cloning TTS model available on heylook",
+                )
+            await _ensure_model_info(reg_model)
+            safe_name = _avoid_builtin_voice_collision(reg_model, safe_name, voice_sha)
+            if repo.is_voice_owned_by_other_character(safe_name, exclude_character_id=char["id"]):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Voice name {safe_name!r} is already owned by another character",
+                )
+            try:
+                reg_resp = await llm.register_voice(
+                    reg_model,
+                    safe_name,
+                    wav_bytes,
+                    ref_text=ref_text,
+                    overwrite=True,
+                )
+            except HeylookHTTPStatusError as exc:
+                status = 503 if exc.status_code == 503 else 502
+                raise HTTPException(
+                    status_code=status, detail=f"heylook register_voice error: {exc}"
+                ) from exc
+            except (httpx.HTTPError, RuntimeError) as exc:
+                raise HTTPException(
+                    status_code=502, detail=f"heylook register_voice failed: {exc}"
+                ) from exc
+            repo.upsert_registered_voice(
+                reg_model,
+                safe_name,
+                source_blob_sha256=voice_sha,
+                ref_text=ref_text,
+                origin=origin,
+            )
+        return safe_name, reg_model, reg_resp
+
     async def _sync_persona_voice(persona: Any) -> tuple[str | None, str]:
         voice_mode = str(getattr(persona, "voice_mode", "custom_voice") or "custom_voice")
         voice_name = str(getattr(persona, "voice", "default") or "default").strip() or "default"
@@ -85,12 +147,14 @@ def build(s: AppServices) -> SimpleNamespace:
             tts_info = llm.get_cached_model_info(target_tts)
             builtin_list = tts_info.audio_builtin_voices if tts_info is not None else []
             if builtin_list:
-                by_lower = {v.lower(): v for v in builtin_list}
-                matched = by_lower.get(voice_name.lower())
+                matched = _match_builtin_speaker(voice_name, builtin_list)
                 if matched:
                     voice_name = matched
                 else:
-                    fallback = by_lower.get((config.tts.voice or "").lower()) or builtin_list[0]
+                    fallback = (
+                        _match_builtin_speaker(config.tts.voice or "", builtin_list)
+                        or builtin_list[0]
+                    )
                     logger.warning(
                         "TTS speaker %r is not offered by %s; falling back to %r",
                         voice_name,
@@ -282,9 +346,9 @@ def build(s: AppServices) -> SimpleNamespace:
             if not vid:
                 return out, None
             _model, speakers, _verified = await _tts_voices_for_mode("custom_voice")
-            by_lower = {s.lower(): s for s in speakers}
-            if vid.lower() in by_lower:
-                out["voice_id"] = by_lower[vid.lower()]
+            matched_speaker = _match_builtin_speaker(vid, speakers)
+            if matched_speaker is not None:
+                out["voice_id"] = matched_speaker
                 return out, None
             clone = repo.find_character_clone(str(char["id"]), vid)
             if clone is None:
@@ -349,9 +413,9 @@ def build(s: AppServices) -> SimpleNamespace:
     return SimpleNamespace(
         _scope_voice_name=_scope_voice_name,
         _avoid_builtin_voice_collision=_avoid_builtin_voice_collision,
+        _match_builtin_speaker=_match_builtin_speaker,
+        _register_character_clone_voice=_register_character_clone_voice,
         _sync_persona_voice=_sync_persona_voice,
-        voice_catalog_timeout_s=voice_catalog_timeout_s,
         _tts_voices_for_mode=_tts_voices_for_mode,
-        _is_generated_clone_name=_is_generated_clone_name,
         _resolve_voice_fields=_resolve_voice_fields,
     )

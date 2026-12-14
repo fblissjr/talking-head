@@ -18,11 +18,13 @@ from talking_head.clients.stt import MockSTTClient
 from talking_head.clients.tts import MockTTSClient
 from talking_head.config import AppConfig, VADConfig
 from talking_head.orchestrator.app import create_orchestrator_app
-from talking_head.orchestrator.decisions_vision import (
-    DecisionsVisionObserver,
+from talking_head.clients.embeddings import (
     FailoverVisionEmbedder,
     HeylookAneEmbeddingAdapter,
     LocalCudaEmbeddingGemma2,
+)
+from talking_head.orchestrator.decisions_vision import (
+    DecisionsVisionObserver,
     VisualDecisionEngine,
 )
 from talking_head.orchestrator.turn_manager import TurnManager

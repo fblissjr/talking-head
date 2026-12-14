@@ -5,7 +5,7 @@ export const MIN_SIDE = 64;
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
-export function sideLimits(w, h) {
+function sideLimits(w, h) {
   const max = Math.min(w, h);
   return { min: Math.min(MIN_SIDE, max), max };
 }

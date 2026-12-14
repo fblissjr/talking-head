@@ -57,10 +57,6 @@ class CleanupPlan:
     # Records still in use whose file is gone: nothing to delete, but the owner should know.
     missing_files: list[str] = field(default_factory=list)
 
-    @property
-    def blob_bytes(self) -> int:
-        return sum(b[2] for b in self.blobs)
-
 
 def _referenced(conn: sqlite3.Connection, skip_jobs: set[str], skip_sessions: set[str]) -> set[str]:
     """Return blob SHA-256 hashes referenced by authoritative FK columns (excluding dropped caches)."""
@@ -176,13 +172,12 @@ def plan_cleanup(
         ).fetchall()
         plan.remote_voices = sorted((str(r[0]), str(r[1])) for r in voice_rows)
 
-    known = {str(r[0]) for r in conn.execute("SELECT rel_path FROM media_blobs")}
+    rel_to_sha = {str(r[1]): str(r[0]) for r in conn.execute("SELECT sha256, rel_path FROM media_blobs")}
     data_dir = blobs_dir.parent
     going = {b[3] for b in plan.blobs}
-    rel_to_sha = {str(r[1]): str(r[0]) for r in conn.execute("SELECT sha256, rel_path FROM media_blobs")}
     plan.missing_files = sorted(
         rel
-        for rel in known
+        for rel in rel_to_sha
         if rel not in going
         and not (data_dir / rel).is_file()
         and not _only_archived_characters_use(conn, rel_to_sha[rel])
@@ -194,7 +189,7 @@ def plan_cleanup(
             for p in blobs_dir.rglob("*")
             if p.is_file()
             and not p.name.startswith(".")
-            and p.relative_to(data_dir).as_posix() not in known
+            and p.relative_to(data_dir).as_posix() not in rel_to_sha
             and p.stat().st_mtime < oldest
         )
     return plan
@@ -203,7 +198,6 @@ def plan_cleanup(
 def drop_rows(conn: sqlite3.Connection, plan: CleanupPlan) -> None:
     """Delete the planned rows; the caller owns the transaction."""
     for job in plan.upload_jobs:
-        conn.execute("DELETE FROM ingest_artifacts WHERE job_id = ?", (job,))
         conn.execute("DELETE FROM ingest_jobs WHERE id = ?", (job,))
     for session in plan.studio_sessions:
         conn.execute("DELETE FROM guided_sessions WHERE id = ?", (session,))
@@ -292,18 +286,9 @@ def report(plan: CleanupPlan) -> list[str]:
 
 
 def _resolve_cli_data_dir(config_path: str | None) -> Path:
-    from talking_head.config import StorageConfig, load_config
+    from talking_head.config import load_config, resolve_data_dir
 
-    cfg = load_config(config_path)
-    env_data_dir = os.environ.get("TALKING_HEAD_DATA_DIR", "").strip()
-    default_data_dir = StorageConfig.model_fields["data_dir"].default
-    if (
-        env_data_dir
-        and cfg.storage.data_dir == default_data_dir
-        and not cfg.is_explicit("storage", "data_dir")
-    ):
-        return Path(env_data_dir)
-    return Path(cfg.storage.data_dir)
+    return resolve_data_dir(load_config(config_path))
 
 
 def _cleanup_remote_voices_cli(
@@ -356,19 +341,21 @@ def main(argv: list[str] | None = None) -> int:
         except IncompatibleSchemaError as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        with db.read_conn() as conn:
-            plan = plan_cleanup(conn, blobs_dir, upload_cache_hours=args.upload_cache_hours)
-        for line in report(plan):
-            print(line)
         if args.delete:
             with db.write_tx() as conn:
                 plan = plan_cleanup(conn, blobs_dir, upload_cache_hours=args.upload_cache_hours)
                 drop_rows(conn, plan)
+            for line in report(plan):
+                print(line)
             remove_files(blobs_dir, plan)
             print("deleted")
             if plan.remote_voices:
                 _cleanup_remote_voices_cli(args.config, plan.remote_voices)
         else:
+            with db.read_conn() as conn:
+                plan = plan_cleanup(conn, blobs_dir, upload_cache_hours=args.upload_cache_hours)
+            for line in report(plan):
+                print(line)
             print("dry run: nothing deleted (pass --delete)")
         return 0
     finally:

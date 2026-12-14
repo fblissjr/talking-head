@@ -15,7 +15,6 @@ from talking_head.audio_dsp import AudioDSPConfig, apply_audio_dsp
 from talking_head.audio_utils import pcm16_to_wav_bytes
 from talking_head.clients.heylook import HeylookHTTPStatusError
 from talking_head.clients.tts import (
-    DECOUPLED_TTS_SAMPLING_KEYS,
     TTS_SAMPLING_CONFIG_KEYS,
     HTTPTTSClient,
 )
@@ -27,7 +26,7 @@ from talking_head.orchestrator.routes.schemas import (
     VoiceDesignRequest,
 )
 from talking_head.orchestrator.services import AppServices
-from talking_head.orchestrator.tts_delivery import resolve_tts_delivery
+from talking_head.orchestrator.tts_delivery import build_tts_stream_kwargs, resolve_tts_delivery
 from talking_head.orchestrator.uploads import _decode_wav_b64
 
 
@@ -39,7 +38,8 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
     clients = s.clients
     _tts_instruct_policy = s.model_info._tts_instruct_policy
     _tts_voices_for_mode = s.voices._tts_voices_for_mode
-    _avoid_builtin_voice_collision = s.voices._avoid_builtin_voice_collision
+    _match_builtin_speaker = s.voices._match_builtin_speaker
+    _register_character_clone_voice = s.voices._register_character_clone_voice
     _request_profile = s.access._request_profile
     _require_admin = s.access._require_admin
     _resolve_tts_model_for_mode = s.model_info._resolve_tts_model_for_mode
@@ -273,48 +273,15 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             )
         raw_name = req.voice_name.strip() or f"{char['slug']}_{voice_sha[:6]}"
         safe_name = _scope_voice_name(char, raw_name, voice_sha, caller)
-
-        reg_model: str | None = None
-        reg_resp: Any = None
-        if req.register_on_heylook and llm.supports_voice_registry:
-            if llm.supports_model_catalog and not llm.cached_model_infos():
-                try:
-                    await llm.list_model_info()
-                except Exception:
-                    pass
-            reg_model = await _resolve_tts_model_for_mode("cloned_voice")
-            if not reg_model:
-                raise HTTPException(
-                    status_code=503,
-                    detail="No voice-cloning TTS model available on heylook",
-                )
-            await _ensure_model_info(reg_model)
-            safe_name = _avoid_builtin_voice_collision(reg_model, safe_name, voice_sha)
-            if repo.is_voice_owned_by_other_character(safe_name, exclude_character_id=char["id"]):
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Voice name {safe_name!r} is already owned by another character",
-                )
-            try:
-                reg_resp = await llm.register_voice(
-                    reg_model,
-                    safe_name,
-                    wav_bytes,
-                    ref_text=req.ref_text.strip(),
-                    overwrite=True,
-                )
-            except HeylookHTTPStatusError as exc:
-                status = 503 if exc.status_code == 503 else 502
-                raise HTTPException(status_code=status, detail=f"heylook register_voice error: {exc}") from exc
-            except (httpx.HTTPError, RuntimeError) as exc:
-                raise HTTPException(status_code=502, detail=f"heylook register_voice failed: {exc}") from exc
-            repo.upsert_registered_voice(
-                reg_model,
-                safe_name,
-                source_blob_sha256=voice_sha,
-                ref_text=req.ref_text.strip(),
-                origin="upload",
-            )
+        safe_name, reg_model, reg_resp = await _register_character_clone_voice(
+            char,
+            safe_name=safe_name,
+            voice_sha=voice_sha,
+            wav_bytes=wav_bytes,
+            ref_text=req.ref_text.strip(),
+            origin="upload",
+            register_on_heylook=bool(req.register_on_heylook),
+        )
 
         updates: dict[str, Any] = {
             "voice_mode": "cloned_voice",
@@ -472,48 +439,15 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             )
         raw_name = req.voice_name.strip() or f"{char['slug']}_vd_{voice_sha[:6]}"
         safe_name = _scope_voice_name(char, raw_name, voice_sha, caller)
-
-        reg_model: str | None = None
-        reg_resp: Any = None
-        if llm.supports_voice_registry:
-            if llm.supports_model_catalog and not llm.cached_model_infos():
-                try:
-                    await llm.list_model_info()
-                except Exception:
-                    pass
-            reg_model = await _resolve_tts_model_for_mode("cloned_voice")
-            if not reg_model:
-                raise HTTPException(
-                    status_code=503,
-                    detail="No voice-cloning TTS model available on heylook",
-                )
-            await _ensure_model_info(reg_model)
-            safe_name = _avoid_builtin_voice_collision(reg_model, safe_name, voice_sha)
-            if repo.is_voice_owned_by_other_character(safe_name, exclude_character_id=char["id"]):
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Voice name {safe_name!r} is already owned by another character",
-                )
-            try:
-                reg_resp = await llm.register_voice(
-                    reg_model,
-                    safe_name,
-                    wav_bytes,
-                    ref_text=sample_text,
-                    overwrite=True,
-                )
-            except HeylookHTTPStatusError as exc:
-                status = 503 if exc.status_code == 503 else 502
-                raise HTTPException(status_code=status, detail=f"heylook register_voice error: {exc}") from exc
-            except (httpx.HTTPError, RuntimeError) as exc:
-                raise HTTPException(status_code=502, detail=f"heylook register_voice failed: {exc}") from exc
-            repo.upsert_registered_voice(
-                reg_model,
-                safe_name,
-                source_blob_sha256=voice_sha,
-                ref_text=sample_text,
-                origin="voice_design",
-            )
+        safe_name, reg_model, reg_resp = await _register_character_clone_voice(
+            char,
+            safe_name=safe_name,
+            voice_sha=voice_sha,
+            wav_bytes=wav_bytes,
+            ref_text=sample_text,
+            origin="voice_design",
+            register_on_heylook=True,
+        )
 
         updates: dict[str, Any] = {
             "voice_mode": "cloned_voice",
@@ -578,8 +512,8 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             if raw_voice != "default" and raw_voice != (config.tts.voice or ""):
                 # A test must not succeed (or fail obscurely) with a voice a call cannot use.
                 _aud_model, speakers, _aud_verified = await _tts_voices_for_mode("custom_voice")
-                by_lower = {s.lower(): s for s in speakers}
-                if speakers and raw_voice.lower() not in by_lower:
+                matched = _match_builtin_speaker(raw_voice, speakers)
+                if speakers and matched is None:
                     whose = "is not" if req.voice_id is not None else "is saved on this character but is not"
                     raise HTTPException(
                         status_code=400,
@@ -588,7 +522,8 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                             "Pick a speaker from the list and save."
                         ),
                     )
-                raw_voice = by_lower.get(raw_voice.lower(), raw_voice)
+                if matched is not None:
+                    raw_voice = matched
             eff_voice = (config.tts.voice or "default") if raw_voice == "default" else raw_voice
         else:
             target_tts, eff_voice = await _sync_persona_voice(persona)
@@ -642,23 +577,17 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
 
         pcm_parts: list[bytes] = []
         sr = config.tts.sample_rate
-        tts_kwargs: dict[str, Any] = {
-            "voice": delivery.voice,
-            "model": delivery.tts_model,
-            "instruct": delivery.instruct,
-            "request_id": f"th-aud-{uuid.uuid4().hex[:8]}",
-        }
-        if delivery.prosody:
-            tts_kwargs["prosody"] = delivery.prosody
-        if isinstance(clients["tts"], HTTPTTSClient):
-            if supported_instruct:
-                tts_kwargs["max_instruct_chars"] = max_instruct_chars
-            if p_ok:
-                tts_kwargs["prosody_bounds"] = (p_lo, p_hi)
-                tts_kwargs["max_prosody_axes"] = p_cap
-            if _tts_strip_decoupled_overrides():
-                tts_kwargs["exclude_sampling_keys"] = DECOUPLED_TTS_SAMPLING_KEYS
-        tts_kwargs.update(delivery.sampling)
+        tts_kwargs = build_tts_stream_kwargs(
+            delivery,
+            request_id=f"th-aud-{uuid.uuid4().hex[:8]}",
+            is_http_client=isinstance(clients["tts"], HTTPTTSClient),
+            supports_instruct=bool(supported_instruct),
+            max_instruct_chars=int(max_instruct_chars),
+            supports_prosody=bool(p_ok),
+            prosody_bounds=(p_lo, p_hi),
+            max_prosody_axes=int(p_cap),
+            strip_decoupled_overrides=_tts_strip_decoupled_overrides(),
+        )
         try:
             async for chunk in clients["tts"].synthesize_stream(sample_text, **tts_kwargs):
                 if chunk.pcm16:

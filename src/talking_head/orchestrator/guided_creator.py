@@ -270,13 +270,72 @@ def build_guided_question_messages(
     return messages
 
 
-def _parse_bool_tag(raw: str, *, default: bool) -> bool:
+def parse_bool_tag(raw: str) -> bool | None:
+    """Parse an explicit boolean XML tag value, or None if unrecognized."""
     low = (raw or "").strip().lower()
     if low in ("true", "yes", "1", "on"):
         return True
     if low in ("false", "no", "0", "off"):
         return False
-    return default
+    return None
+
+
+def parse_float_clamped(
+    raw: str,
+    *,
+    low: float,
+    high: float,
+    digits: int,
+) -> float | None:
+    """Parse a finite float string, clamped to `[low, high]` and rounded to `digits`."""
+    clean = (raw or "").strip()
+    if not clean:
+        return None
+    try:
+        val = float(clean)
+    except ValueError:
+        return None
+    if not math.isfinite(val):
+        return None
+    return round(max(low, min(high, val)), digits)
+
+
+def normalize_tag_slugs(
+    raw_tags: str,
+    *,
+    limit: int = 6,
+    seed: Iterable[str] = (),
+) -> list[str]:
+    """Normalize comma/newline-separated tag text into unique lowercase slugs."""
+    out = list(seed)
+    seen = set(out)
+    for part in re.split(r"[,;\n]+", raw_tags or ""):
+        slug = re.sub(r"[^a-z0-9_-]+", "-", part.strip().lower()).strip("-_")
+        if slug and slug not in seen:
+            seen.add(slug)
+            out.append(slug[:24])
+            if len(out) >= limit:
+                break
+    return out
+
+
+def parse_hook_lines(raw_hooks: str, *, limit: int = 3) -> list[str]:
+    """Parse numbered/bulleted starter-hook lines into clean unique prompts."""
+    hooks: list[str] = []
+    seen: set[str] = set()
+    for line in (raw_hooks or "").splitlines():
+        clean = re.sub(r"^\s*(?:[-*]|\d+[.)\]])\s*", "", line).strip().strip('"')
+        if len(clean) >= 4 and clean.lower() not in seen:
+            seen.add(clean.lower())
+            hooks.append(clean[:140])
+            if len(hooks) >= limit:
+                break
+    return hooks
+
+
+def _parse_bool_tag(raw: str, *, default: bool) -> bool:
+    parsed = parse_bool_tag(raw)
+    return default if parsed is None else parsed
 
 
 def _infer_name(idea: str, name_hint: str, qa_history: list[dict[str, Any]]) -> str:
@@ -346,15 +405,8 @@ def _pick_best_speaker(
 
 
 def _normalize_tags(raw_tags: str, idea: str, qa_history: list[dict[str, Any]]) -> list[str]:
-    out: list[str] = ["guided"]
-    seen: set[str] = {"guided"}
-    for part in re.split(r"[,;\n]+", raw_tags or ""):
-        slug = re.sub(r"[^a-z0-9_-]+", "-", part.strip().lower()).strip("-_")
-        if slug and slug not in seen:
-            seen.add(slug)
-            out.append(slug[:24])
-            if len(out) >= 5:
-                break
+    out = normalize_tag_slugs(raw_tags, limit=5, seed=("guided",))
+    seen = set(out)
     if len(out) < 3:
         stop = {"character", "voice", "caller", "always", "really", "about", "their", "with", "that", "from", "this", "make", "like"}
         combined = " ".join([idea, *(str(q.get("answer") or "") for q in qa_history)]).lower()
@@ -374,15 +426,8 @@ def _normalize_starter_hooks(
     idea: str,
     qa_history: list[dict[str, Any]],
 ) -> list[str]:
-    hooks: list[str] = []
-    seen: set[str] = set()
-    for line in (raw_hooks or "").splitlines():
-        clean = re.sub(r"^\s*(?:[-*]|\d+[.)\]])\s*", "", line).strip().strip('"')
-        if len(clean) >= 4 and clean.lower() not in seen:
-            seen.add(clean.lower())
-            hooks.append(clean[:140])
-            if len(hooks) >= 3:
-                break
+    hooks = parse_hook_lines(raw_hooks, limit=3)
+    seen = {h.lower() for h in hooks}
     answered_snippets = [
         str(q.get("answer") or "").strip()
         for q in qa_history
@@ -425,9 +470,6 @@ def parse_axis_weights(raw: str) -> dict[str, float]:
         if axis and math.isfinite(fv):
             out[axis] = fv
     return out
-
-
-_parse_axis_weights = parse_axis_weights
 
 
 def _infer_prosody_weights(
@@ -589,7 +631,7 @@ def parse_guided_synthesis(
         tts_instruct = ""
         tts_prosody = {}
     else:
-        parsed_prosody = _parse_axis_weights(_extract_tag(text, "tts_prosody"))
+        parsed_prosody = parse_axis_weights(_extract_tag(text, "tts_prosody"))
         tts_prosody = sanitize_prosody_weights(
             parsed_prosody,
             allowed_axes=p_list if p_list else None,
@@ -619,23 +661,15 @@ def parse_guided_synthesis(
     speech_pitch = 0.0
     voice_fx_preset = "none"
     if voice_source not in ("clone", "design"):
-        raw_spd = _extract_tag(text, "speech_speed")
-        if raw_spd:
-            try:
-                spd_f = float(raw_spd)
-                if math.isfinite(spd_f):
-                    speech_speed = round(max(0.75, min(1.35, spd_f)), 2)
-            except ValueError:
-                pass
+        spd_val = parse_float_clamped(_extract_tag(text, "speech_speed"), low=0.75, high=1.35, digits=2)
+        if spd_val is not None:
+            speech_speed = spd_val
 
-        raw_pitch = _extract_tag(text, "speech_pitch_semitones")
-        if raw_pitch:
-            try:
-                p_f = float(raw_pitch)
-                if math.isfinite(p_f):
-                    speech_pitch = round(max(-6.0, min(6.0, p_f)), 1)
-            except ValueError:
-                pass
+        pitch_val = parse_float_clamped(
+            _extract_tag(text, "speech_pitch_semitones"), low=-6.0, high=6.0, digits=1
+        )
+        if pitch_val is not None:
+            speech_pitch = pitch_val
 
         raw_fx = _extract_tag(text, "voice_fx_preset").lower().strip()
         voice_fx_preset = raw_fx if raw_fx in VALID_VOICE_FX else "none"
@@ -643,15 +677,9 @@ def parse_guided_synthesis(
     clue_all = f"{clue_for_voice}\n{tts_instruct}"
 
     llm_temperature: float
-    raw_temp = _extract_tag(text, "llm_temperature")
-    parsed_temp: float | None = None
-    if raw_temp:
-        try:
-            tf = float(raw_temp)
-            if math.isfinite(tf):
-                parsed_temp = round(max(0.3, min(1.3, tf)), 2)
-        except ValueError:
-            pass
+    parsed_temp = parse_float_clamped(
+        _extract_tag(text, "llm_temperature"), low=0.3, high=1.3, digits=2
+    )
     if parsed_temp is not None:
         llm_temperature = parsed_temp
     elif dumb_mode or any(k in clue_all.lower() for k in ("chaotic", "quirky", "absurd", "whirlwind", "goofy")):

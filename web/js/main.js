@@ -562,7 +562,6 @@ setView(activeView);
 
 Promise.all([
   loadProfilesPicker(),
-  loadPersonasDropdown(),
   xrayCtrl.refreshModelsCatalog(),
   xrayCtrl.refreshSystemPresets(),
   xrayCtrl.refreshTelemetryHistory(),

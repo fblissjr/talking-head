@@ -48,6 +48,7 @@ from talking_head.audio_utils import resample_pcm16_to_16k_float32
 from talking_head.config import RendererConfig
 from talking_head.protocol import BoundedIdSet, RenderedFrameEvent, RenderedIdleClipEvent
 from talking_head.renderer.base import AvatarBackend, query_cuda_vram_mb
+from talking_head.vision_geometry import strip_data_url_prefix
 
 logger = logging.getLogger(__name__)
 _W2V_SR = 16000
@@ -1056,7 +1057,7 @@ class FlashHeadLiteBackend(AvatarBackend):
         if portrait_b64 is None and persona_id is None:
             return None
         if portrait_b64:
-            raw = base64.b64decode(portrait_b64.split(",", 1)[-1])
+            raw = base64.b64decode(strip_data_url_prefix(portrait_b64))
             img = Image.open(io.BytesIO(raw)).convert("RGB")
             if self._pipeline is not None:
                 key, _, _ = await asyncio.to_thread(

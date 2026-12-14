@@ -37,7 +37,6 @@ if str(SRC_DIR) not in sys.path:
 from talking_head.db.database import _split_sql_statements  # noqa: E402
 
 MIGRATIONS_DIR = SRC_DIR / "talking_head" / "db" / "migrations"
-DATABASE_PY = SRC_DIR / "talking_head" / "db" / "database.py"
 DEFAULT_DOC_PATH = REPO_ROOT / "docs" / "DATABASE_MODEL.md"
 DEFAULT_DB_PATH = REPO_ROOT / "data" / "talking_head.db"
 

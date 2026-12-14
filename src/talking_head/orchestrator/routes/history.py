@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -16,14 +15,11 @@ from talking_head.orchestrator.routes.schemas import (
 )
 from talking_head.orchestrator.services import AppServices
 
-logger = logging.getLogger(__name__)
-
 
 def register(app: FastAPI, s: AppServices) -> None:
     config = s.config
     repo = s.repo
     calls = s.calls
-    resolved_data_dir = s.resolved_data_dir
     dreamer = s.dreamer
     _scoped_profile_id = s.access._scoped_profile_id
     _is_admin_profile = s.access._is_admin_profile
@@ -139,13 +135,6 @@ def register(app: FastAPI, s: AppServices) -> None:
         target_profile = _scoped_profile_id(request, profile_id)
         return {"jobs": repo.list_dream_jobs(character_id, target_profile)}
 
-    def _unlink_purged_blobs(rel_paths: list[str]) -> None:
-        for rel in rel_paths:
-            try:
-                (resolved_data_dir / rel).unlink(missing_ok=True)
-            except OSError as exc:
-                logger.warning("Failed to unlink purged snapshot %s: %s", rel, exc)
-
     @app.get("/api/sessions")
     async def list_saved_sessions(
         request: Request,
@@ -172,9 +161,7 @@ def register(app: FastAPI, s: AppServices) -> None:
             if str(existing_sess["profile_id"]) != str(caller["id"]):
                 raise HTTPException(status_code=404, detail=f"Session not found: {target_session_id}")
         await _rotate_deleted_live_sessions({target_session_id})
-        res = repo.delete_sessions(session_ids=[target_session_id])
-        _unlink_purged_blobs(res.pop("purged_blob_paths", []))
-        return res
+        return repo.delete_sessions(session_ids=[target_session_id])
 
     @app.delete("/api/sessions")
     async def delete_saved_sessions(
@@ -199,9 +186,7 @@ def register(app: FastAPI, s: AppServices) -> None:
             calls.active_db_session_ids(target_profile, character_id=char_resolved)
         )
         await _rotate_deleted_live_sessions(target_ids)
-        res = repo.delete_sessions(profile_id=target_profile, character_id=character_id)
-        _unlink_purged_blobs(res.pop("purged_blob_paths", []))
-        return res
+        return repo.delete_sessions(profile_id=target_profile, character_id=character_id)
 
     @app.get("/api/telemetry/turns")
     async def list_telemetry_turns(

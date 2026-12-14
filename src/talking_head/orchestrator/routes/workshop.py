@@ -40,9 +40,13 @@ from talking_head.orchestrator.app_presets import (
 )
 from talking_head.orchestrator.guided_creator import (
     build_guided_question_messages,
+    normalize_tag_slugs,
     parse_axis_weights,
+    parse_bool_tag,
+    parse_float_clamped,
     parse_guided_question,
     parse_guided_synthesis,
+    parse_hook_lines,
 )
 from talking_head.orchestrator.routes.schemas import (
     CharacterMirrorRequest,
@@ -473,54 +477,28 @@ def register(app: FastAPI, s: AppServices) -> None:
             else:
                 logger.info("Ignoring unknown drafted TTS speaker %r", raw_voice)
 
-        raw_spd = str(parsed.get("speech_speed") or "").strip()
-        if raw_spd:
-            try:
-                spd_f = float(raw_spd)
-                if math.isfinite(spd_f):
-                    cleaned["speech_speed"] = round(max(0.75, min(1.35, spd_f)), 2)
-            except ValueError:
-                pass
+        spd_val = parse_float_clamped(parsed.get("speech_speed") or "", low=0.75, high=1.35, digits=2)
+        if spd_val is not None:
+            cleaned["speech_speed"] = spd_val
 
-        raw_pitch = str(parsed.get("speech_pitch_semitones") or "").strip()
-        if raw_pitch:
-            try:
-                pitch_f = float(raw_pitch)
-                if math.isfinite(pitch_f):
-                    cleaned["speech_pitch_semitones"] = round(max(-6.0, min(6.0, pitch_f)), 1)
-            except ValueError:
-                pass
+        pitch_val = parse_float_clamped(
+            parsed.get("speech_pitch_semitones") or "", low=-6.0, high=6.0, digits=1
+        )
+        if pitch_val is not None:
+            cleaned["speech_pitch_semitones"] = pitch_val
 
         raw_fx = str(parsed.get("voice_fx_preset") or "").strip().lower()
         if raw_fx in VALID_VOICE_FX:
             cleaned["voice_fx_preset"] = raw_fx
 
-        raw_dumb = str(parsed.get("dumb_mode") or "").strip().lower()
-        if raw_dumb in ("true", "yes", "1"):
-            cleaned["dumb_mode"] = True
-        elif raw_dumb in ("false", "no", "0"):
-            cleaned["dumb_mode"] = False
+        for bool_key in ("dumb_mode", "show_own_portrait", "dynamic_emotion_instruct"):
+            bool_val = parse_bool_tag(parsed.get(bool_key) or "")
+            if bool_val is not None:
+                cleaned[bool_key] = bool_val
 
-        raw_show = str(parsed.get("show_own_portrait") or "").strip().lower()
-        if raw_show in ("true", "yes", "1"):
-            cleaned["show_own_portrait"] = True
-        elif raw_show in ("false", "no", "0"):
-            cleaned["show_own_portrait"] = False
-
-        raw_dyn = str(parsed.get("dynamic_emotion_instruct") or "").strip().lower()
-        if raw_dyn in ("true", "yes", "1"):
-            cleaned["dynamic_emotion_instruct"] = True
-        elif raw_dyn in ("false", "no", "0"):
-            cleaned["dynamic_emotion_instruct"] = False
-
-        raw_temp = str(parsed.get("llm_temperature") or "").strip()
-        if raw_temp:
-            try:
-                temp_f = float(raw_temp)
-                if math.isfinite(temp_f):
-                    cleaned["llm_temperature"] = round(max(0.0, min(2.0, temp_f)), 2)
-            except ValueError:
-                pass
+        temp_val = parse_float_clamped(parsed.get("llm_temperature") or "", low=0.0, high=2.0, digits=2)
+        if temp_val is not None:
+            cleaned["llm_temperature"] = temp_val
 
         if "tts_prosody" in parsed:
             raw_pros = parse_axis_weights(parsed["tts_prosody"])
@@ -534,28 +512,12 @@ def register(app: FastAPI, s: AppServices) -> None:
                 )
 
         if "tags" in parsed:
-            draft_tags: list[str] = []
-            seen_tags: set[str] = set()
-            for part in re.split(r"[,;\n]+", parsed["tags"]):
-                slug_t = re.sub(r"[^a-z0-9_-]+", "-", part.strip().lower()).strip("-_")
-                if slug_t and slug_t not in seen_tags:
-                    seen_tags.add(slug_t)
-                    draft_tags.append(slug_t[:24])
-                    if len(draft_tags) >= 6:
-                        break
+            draft_tags = normalize_tag_slugs(parsed["tags"], limit=6)
             if draft_tags:
                 cleaned["tags"] = draft_tags
 
         if "starter_hooks" in parsed:
-            hooks_out: list[str] = []
-            seen_h: set[str] = set()
-            for line in parsed["starter_hooks"].splitlines():
-                h_clean = re.sub(r"^\s*(?:[-*]|\d+[.)\]])\s*", "", line).strip().strip('"')
-                if len(h_clean) >= 4 and h_clean.lower() not in seen_h:
-                    seen_h.add(h_clean.lower())
-                    hooks_out.append(h_clean[:140])
-                    if len(hooks_out) >= 3:
-                        break
+            hooks_out = parse_hook_lines(parsed["starter_hooks"], limit=3)
             if hooks_out:
                 cleaned["starter_hooks"] = hooks_out
 

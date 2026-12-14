@@ -239,7 +239,6 @@ def build(s: AppServices) -> SimpleNamespace:
         return res
 
     return SimpleNamespace(
-        _cached_mirror_summary=_cached_mirror_summary,
         _resolve_portrait_bytes=_resolve_portrait_bytes,
         _get_or_compute_mirror_description=_get_or_compute_mirror_description,
         _load_character=_load_character,

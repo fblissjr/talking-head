@@ -67,7 +67,7 @@ def snap_dimensions_for_vision(
     # Start from the tightest scale constraint: never upscale above source unless needed for min_pixels.
     target_area = min(src_w * src_h, token_budget * align * align)
     if target_area < pixel_floor:
-        target_area = min(pixel_floor, max(pixel_floor, token_budget * align * align))
+        target_area = pixel_floor
 
     scale = math.sqrt(target_area / float(src_w * src_h))
     if max_edge is not None and max_edge > 0:

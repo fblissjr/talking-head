@@ -32,8 +32,14 @@ from talking_head.clients.heylook import (
     create_llm_client,
 )
 from talking_head.clients.stt import create_stt_client
+from talking_head.clients.embeddings import (
+    FailoverVisionEmbedder,
+    HeylookAneEmbeddingAdapter,
+    LocalCudaEmbeddingGemma2,
+    VisionEmbedder,
+)
 from talking_head.clients.tts import create_tts_client
-from talking_head.config import AppConfig, StorageConfig, load_config
+from talking_head.config import AppConfig, load_config, resolve_data_dir
 from talking_head.db import BlobStore, Database, Repository
 from talking_head.db.cleanup import cleanup_stored_media, delete_remote_voices
 from talking_head.logging_setup import configure_logging, normalize_log_level, uvicorn_log_level
@@ -44,13 +50,7 @@ from talking_head.orchestrator.decisions_audio import (
     DecisionsAudioObserver,
     load_audio_probe_catalog,
 )
-from talking_head.orchestrator.decisions_vision import (
-    FailoverVisionEmbedder,
-    HeylookAneEmbeddingAdapter,
-    LocalCudaEmbeddingGemma2,
-    VisionEmbedder,
-    load_probe_catalog,
-)
+from talking_head.orchestrator.decisions_vision import load_probe_catalog
 from talking_head.orchestrator.dreamer import MemoryDreamer
 from talking_head.orchestrator.routes import admin_sql as admin_sql_routes
 from talking_head.orchestrator.routes import characters as characters_routes
@@ -106,19 +106,7 @@ def create_orchestrator_app(
         temp_data_dir = Path(tempfile.mkdtemp(prefix="talking_head_mock_"))
         resolved_data_dir = temp_data_dir
     else:
-        # TALKING_HEAD_DATA_DIR relocates the *default* data directory only: an explicit
-        # [storage] data_dir key or a non-default value set in code still wins. The test
-        # suite sets it so no test can open the real ./data database.
-        env_data_dir = os.environ.get("TALKING_HEAD_DATA_DIR", "").strip()
-        default_data_dir = StorageConfig.model_fields["data_dir"].default
-        if (
-            env_data_dir
-            and config.storage.data_dir == default_data_dir
-            and not config.is_explicit("storage", "data_dir")
-        ):
-            resolved_data_dir = Path(env_data_dir)
-        else:
-            resolved_data_dir = Path(config.storage.data_dir)
+        resolved_data_dir = resolve_data_dir(config)
 
     # Say which database this process owns. Mock mode normally gets a throwaway one, but an
     # explicit [storage] data_dir wins, and then a "mock" run reads and writes real characters.

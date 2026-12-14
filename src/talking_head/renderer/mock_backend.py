@@ -22,8 +22,9 @@ from typing import AsyncIterator
 import numpy as np
 from PIL import Image, ImageDraw
 
-from talking_head.protocol import RenderedFrameEvent
+from talking_head.protocol import BoundedIdSet, RenderedFrameEvent
 from talking_head.renderer.base import AvatarBackend
+from talking_head.vision_geometry import strip_data_url_prefix
 
 _WIDTH = 432
 _HEIGHT = 768
@@ -63,7 +64,7 @@ class MockAvatarBackend(AvatarBackend):
         self._portrait: Image.Image | None = None
         self._persona_id: str = "dirk"
         self._show_inpaint_box: bool = show_inpaint_box
-        self._aborted: set[str] = set()
+        self._aborted = BoundedIdSet(256)
         self._turn_pts_ms: dict[str, float] = {}
         self._poses: OrderedDict[str, tuple[str, Image.Image | None]] = OrderedDict()
         self._pinned_pose_counts: dict[str, int] = {}
@@ -127,9 +128,7 @@ class MockAvatarBackend(AvatarBackend):
             if not portrait_b64:
                 portrait_img: Image.Image | None = None
             else:
-                # Strip data URI prefix if present
-                raw_b64 = portrait_b64.split(",", 1)[-1]
-                raw = base64.b64decode(raw_b64)
+                raw = base64.b64decode(strip_data_url_prefix(portrait_b64))
                 img = Image.open(io.BytesIO(raw)).convert("RGB")
                 portrait_img = _fit_cover(img, _WIDTH, _HEIGHT)
         else:

@@ -14,7 +14,11 @@ from typing import Any
 import cv2
 import numpy as np
 
-from talking_head.audio_utils import pcm16_to_wav_bytes, resample_pcm16_mono
+from talking_head.audio_utils import (
+    pcm16_to_wav_bytes,
+    resample_pcm16_bytes,
+    resample_pcm16_to_16k_float32,
+)
 from talking_head.clients.embeddings import MIN_AUDIO_PROBE_SECONDS, l2_normalize_rows
 from talking_head.prompts import find_xml_tag
 
@@ -593,7 +597,7 @@ def find_speech_runs(
     from talking_head.orchestrator.vad import SileroVADOnnx
 
     vad = SileroVADOnnx(session, sample_rate=_SPEECH_SR)
-    x = resample_pcm16_mono(pcm16, sample_rate, _SPEECH_SR).astype(np.float32) / 32768.0
+    x = resample_pcm16_to_16k_float32(pcm16, sample_rate)
     frame_s = _SPEECH_FRAME / float(_SPEECH_SR)
     raw: list[tuple[float, float]] = []
     start: float | None = None
@@ -894,19 +898,7 @@ def normalize_voice_wav_bytes_with_stats(wav_bytes: bytes) -> tuple[bytes, dict[
     if n_channels == 1 and not stats["normalized"]:
         return wav_bytes, receipt
 
-    from talking_head.audio_utils import pcm16_to_wav_bytes
-
     return pcm16_to_wav_bytes(norm_pcm, sample_rate=sr, channels=1), receipt
-
-
-def normalize_voice_wav_bytes(wav_bytes: bytes) -> bytes:
-    """Level active speech in a PCM16 WAV upload/recording for cleaner voice cloning.
-
-    Folds stereo PCM16 to mono and applies `normalize_voice_clip_pcm16`. Non-PCM16
-    or unreadable WAV payloads are returned unchanged rather than failing uploads.
-    """
-    out, _meta = normalize_voice_wav_bytes_with_stats(wav_bytes)
-    return out
 
 
 def _finalize_voice_clip(
@@ -1244,7 +1236,7 @@ async def pick_clean_voice_clip_semantic(
     try:
         # Downsample to 16 kHz mono WAV before embedding (matches EmbeddingGemma 2 native audio SR).
         pcm_16k = (
-            resample_pcm16_mono(pcm16[:n_even], sample_rate, 16000).tobytes()
+            resample_pcm16_bytes(pcm16[:n_even], sample_rate, 16000)
             if sample_rate != 16000
             else pcm16[:n_even]
         )

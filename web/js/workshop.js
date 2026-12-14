@@ -780,10 +780,6 @@ export function createWorkshopController({
     ui.tuningSummary.textContent = parts.length ? parts.join(" · ") : "defaults";
   }
 
-  function activeProsodyTtsModel() {
-    return activeVoiceCapabilities().prosodyModel;
-  }
-
   function updateWorkshopProsodyHint(maxAxes = null) {
     if (!ui.ttsProsodyHint) return;
     const effMax =
@@ -1192,9 +1188,21 @@ export function createWorkshopController({
     clearPendingVoice();
     if (ui.presetCreateRow) ui.presetCreateRow.classList.add("hidden");
     lastLookFile = null;
+    if (auditionObjectUrl) {
+      URL.revokeObjectURL(auditionObjectUrl);
+      auditionObjectUrl = null;
+    }
+    if (designObjectUrl) {
+      URL.revokeObjectURL(designObjectUrl);
+      designObjectUrl = null;
+    }
     if (els.wsAuditionAudio) {
       els.wsAuditionAudio.pause();
       els.wsAuditionAudio.classList.add("hidden");
+    }
+    if (ui.designOnFileAudio) {
+      ui.designOnFileAudio.pause();
+      ui.designOnFileAudio.classList.add("hidden");
     }
     const v = char.active_version || {};
     pendingTtsProsody = { ...((v.engine_overrides && v.engine_overrides.tts_prosody) || {}) };
@@ -3330,7 +3338,6 @@ export function createWorkshopController({
           voice_ref_sha256: (media && media.voice_ref_sha256) || undefined,
           voice_ref_text: (media && media.voice_transcript) || "",
           guided_session_id: sessionId || undefined,
-          input_extras: sessionId ? { guided_session_id: sessionId } : undefined,
           raw_idea_text: draft.summary || "",
           change_note: skippedEarly
             ? "Created via Guided Creator (skipped ahead)"

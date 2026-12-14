@@ -63,7 +63,6 @@ _PROMOTED_EXTRAS_KEYS = frozenset(
 # Change notes that mark a character version as a shipped built-in sheet (kept for UX & bundle compat).
 _SEED_NOTE = "Seeded built-in persona"
 _SHEET_UPDATE_NOTE = "Updated built-in character sheet"
-_SHIPPED_SHEET_NOTES = frozenset({_SEED_NOTE, _SHEET_UPDATE_NOTE})
 _SHEET_UPDATE_KEPT_NOTE = "Updated built-in character sheet, kept your other changes"
 _PERSONA_UPDATE_KEPT_NOTE = "Updated built-in character instructions, kept your speaking style"
 
@@ -2333,9 +2332,7 @@ class Repository:
         active_tts_model: str = "",
         active_stt_model: str = "",
         active_renderer: str = "",
-        conversation_engine: str | None = None,
     ) -> None:
-        del conversation_engine
         now = utc_now_iso()
         with self._db.write_tx() as conn:
             conn.execute(
@@ -2640,7 +2637,6 @@ class Repository:
                     "deleted_sessions": 0,
                     "deleted_turns": 0,
                     "deleted_session_ids": [],
-                    "purged_blob_paths": [],
                 }
             placeholders = ", ".join("?" for _ in clean_ids)
             clauses.append(f"id IN ({placeholders})")
@@ -2668,7 +2664,6 @@ class Repository:
                     "deleted_sessions": 0,
                     "deleted_turns": 0,
                     "deleted_session_ids": [],
-                    "purged_blob_paths": [],
                 }
             ph = ", ".join("?" for _ in target_ids)
             turn_count = int(
@@ -2685,7 +2680,6 @@ class Repository:
             "deleted_sessions": len(target_ids),
             "deleted_turns": turn_count,
             "deleted_session_ids": target_ids,
-            "purged_blob_paths": [],
         }
 
     def record_turn(
@@ -2702,10 +2696,8 @@ class Repository:
         status: str,
         abort_reason: str | None,
         metrics: TurnMetrics,
-        vision_blob_sha256: str | None = None,
         vocal_cues: dict[str, Any] | None = None,
     ) -> None:
-        del vision_blob_sha256  # Privacy invariant: webcam frames are never stored on turns.
         now = utc_now_iso()
         vc = vocal_cues or {}
         vocal_cues_json = json.dumps(vc, ensure_ascii=False)

@@ -274,10 +274,121 @@ def build(s: AppServices) -> SimpleNamespace:
 
         return char, _public_preset_sync(info)
 
+    async def _push_character_edit_to_preset(
+        updated: dict[str, Any],
+        *,
+        prev_prompt: str,
+        prev_synced_sha: str,
+        out: dict[str, Any],
+    ) -> None:
+        """Push a saved local prompt edit to its linked heylook preset unless remote diverged."""
+        linked_preset_id = str(updated.get("heylook_preset_id") or "").strip()
+        linked_preset_name = str(updated.get("heylook_preset_name") or "").strip()
+        new_prompt = str((updated.get("active_version") or {}).get("system_prompt") or "")
+        new_hash = _prompt_sha256(new_prompt)
+        should_push = bool(
+            (linked_preset_id or linked_preset_name)
+            and llm.supports_presets
+            and (
+                _normalize_prompt_for_sync(new_prompt) != _normalize_prompt_for_sync(prev_prompt)
+                or (prev_synced_sha and new_hash != prev_synced_sha)
+            )
+        )
+        if not should_push:
+            return
+        try:
+            presets = await llm.list_presets(timeout_seconds=5.0)
+        except Exception as exc:
+            presets = []
+            if not linked_preset_id:
+                cand = None
+            else:
+                out["preset_notice"] = f"Saved locally, but could not sync to heylook preset: {exc}"
+                return
+        if not linked_preset_id:
+            cand = next(
+                (p for p in presets if linked_preset_name and str(p.get("name") or "") == linked_preset_name),
+                None,
+            )
+            out["preset_missing"] = True
+            if cand is not None:
+                out["suggested_preset"] = {
+                    "id": str(cand.get("id") or ""),
+                    "name": str(cand.get("name") or ""),
+                }
+            out["preset_notice"] = (
+                "Saved locally, but the linked heylook preset was not found on heylook. "
+                "Use Relink, Unlink, or Save as new preset."
+            )
+            return
+        preset = next((p for p in presets if str(p.get("id") or "") == linked_preset_id), None)
+        if preset is None:
+            cand = next(
+                (p for p in presets if linked_preset_name and str(p.get("name") or "") == linked_preset_name),
+                None,
+            )
+            suggested = (
+                {"id": str(cand.get("id") or ""), "name": str(cand.get("name") or "")}
+                if cand is not None
+                else None
+            )
+            out["preset_missing"] = True
+            if suggested:
+                out["suggested_preset"] = suggested
+            out["preset_notice"] = (
+                "Saved locally, but the linked heylook preset was not found on heylook. "
+                + (
+                    f'A preset named "{suggested["name"]}" exists if you want to relink it.'
+                    if suggested
+                    else "Unlink it or save as a new preset."
+                )
+            )
+            return
+        remote_prompt = preset.get("system_prompt")
+        has_remote = isinstance(remote_prompt, str) and remote_prompt.strip() != ""
+        remote_changed = (
+            has_remote
+            and _normalize_prompt_for_sync(remote_prompt) != _normalize_prompt_for_sync(prev_prompt)
+            and _normalize_prompt_for_sync(remote_prompt) != _normalize_prompt_for_sync(new_prompt)
+            and (not prev_synced_sha or _prompt_sha256(remote_prompt) != prev_synced_sha)
+        )
+        if remote_changed:
+            out["preset_conflict"] = True
+            out["preset_notice"] = (
+                "Saved locally, but the heylook preset also changed since the last sync. "
+                "Use Pull or Push in the preset box to choose which version to keep."
+            )
+            return
+        try:
+            await llm.update_preset(linked_preset_id, system_prompt=new_prompt, timeout_seconds=5.0)
+            target_name = str(preset.get("name") or linked_preset_name).strip()
+            healed = repo.update_character_preset_link(
+                updated["id"],
+                preset_name=target_name or None,
+                synced_sha256=new_hash,
+            )
+            if healed is not None:
+                out["heylook_preset_name"] = healed["heylook_preset_name"]
+                out["heylook_preset_synced_sha256"] = healed["heylook_preset_synced_sha256"]
+            else:
+                out["heylook_preset_synced_sha256"] = new_hash
+        except HeylookHTTPStatusError as exc:
+            if exc.status_code == 404:
+                out["preset_missing"] = True
+                out["preset_notice"] = (
+                    "Saved locally, but the linked heylook preset was not found on heylook. "
+                    "Unlink it or save as a new preset."
+                )
+            else:
+                out["preset_notice"] = f"Saved locally, but could not sync to heylook preset: {exc}"
+        except Exception as exc:
+            out["preset_notice"] = f"Saved locally, but could not sync to heylook preset: {exc}"
+
     return SimpleNamespace(
         _normalize_prompt_for_sync=_normalize_prompt_for_sync,
         _prompt_sha256=_prompt_sha256,
         _public_preset_sync=_public_preset_sync,
         _inspect_linked_preset_for_character=_inspect_linked_preset_for_character,
         _apply_preset_sync=_apply_preset_sync,
+        _push_character_edit_to_preset=_push_character_edit_to_preset,
     )

@@ -190,7 +190,7 @@ async def _embed_audio_probe_texts(embedder: Any, texts: list[str]) -> np.ndarra
 
 
 class DecisionsAudioObserver:
-    """Stateless-per-turn Tier-1 audio affect observer over `MultimodalEmbedder`."""
+    """Stateless-per-turn Tier-1 audio affect observer over the multimodal embedder."""
 
     def __init__(
         self,

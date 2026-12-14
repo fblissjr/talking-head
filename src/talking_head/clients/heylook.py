@@ -21,12 +21,10 @@ import asyncio
 import hashlib
 import json
 import logging
-import math
 import re
 import ssl
 import time
 import uuid
-from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol, runtime_checkable
@@ -74,12 +72,8 @@ class HeylookModelInfo:
     thinking_default: bool = False
     provider: str = ""
     decoding_mode: str | None = None
-    decoding_runner: str | None = None
     speculative_drafter: str | None = None
-    speculative_in_force: bool | None = None
     cache_reuse: str | None = None
-    prefix_stable: bool | None = None
-    context_length: int | None = None
     sampler_defaults: dict[str, Any] = field(default_factory=dict)
     thinking_depth_values: list[str] = field(default_factory=list)
     thinking_depth_default: str | None = None
@@ -103,20 +97,12 @@ class HeylookModelInfo:
         decoding = engine.get("decoding") if isinstance(engine.get("decoding"), dict) else {}
         spec = engine.get("speculative") if isinstance(engine.get("speculative"), dict) else {}
         cache = engine.get("cache") if isinstance(engine.get("cache"), dict) else {}
-        tmpl = engine.get("template") if isinstance(engine.get("template"), dict) else {}
-        ctx = engine.get("context") if isinstance(engine.get("context"), dict) else {}
         think = engine.get("thinking") if isinstance(engine.get("thinking"), dict) else {}
         depth = think.get("depth") if isinstance(think.get("depth"), dict) else {}
 
-        ctx_len_raw = _fact_value(ctx.get("length"))
-        ctx_len = int(ctx_len_raw) if isinstance(ctx_len_raw, (int, float)) else None
-
         cache_reuse = _fact_value(cache.get("reuse_mode")) or _fact_value(cache.get("reuse_class"))
         spec_drafter = _fact_value(spec.get("drafter"))
-        spec_in_force = _fact_value(spec.get("in_force"))
-        prefix_stable = _fact_value(tmpl.get("prefix_stable"))
         dec_mode = _fact_value(decoding.get("mode"))
-        dec_runner = _fact_value(decoding.get("runner"))
 
         depth_vals_raw = depth.get("values")
         depth_vals = [str(v) for v in depth_vals_raw] if isinstance(depth_vals_raw, list) else []
@@ -153,12 +139,8 @@ class HeylookModelInfo:
             thinking_default=bool(m.get("thinking_default", False)),
             provider=str(m.get("provider") or ""),
             decoding_mode=str(dec_mode) if dec_mode is not None else None,
-            decoding_runner=str(dec_runner) if dec_runner is not None else None,
             speculative_drafter=str(spec_drafter) if spec_drafter else None,
-            speculative_in_force=bool(spec_in_force) if isinstance(spec_in_force, bool) else None,
             cache_reuse=str(cache_reuse) if cache_reuse is not None else None,
-            prefix_stable=bool(prefix_stable) if isinstance(prefix_stable, bool) else None,
-            context_length=ctx_len,
             sampler_defaults=sampler_defaults,
             thinking_depth_values=depth_vals,
             thinking_depth_default=depth_default,

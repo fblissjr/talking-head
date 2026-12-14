@@ -22,13 +22,11 @@ from typing import Any, Awaitable, Callable
 
 from talking_head.audio_dsp import AudioDSPConfig, AudioDSPProcessor
 from talking_head.background import ThrottledWarning
-from talking_head.chunking import SpeechChunker, clean_for_speech, ends_sentence
+from talking_head.chunking import SpeechChunker, ends_sentence
 from talking_head.clients.heylook import UNSET, LLMClient
 from talking_head.clients.renderer_client import RendererClient
 from talking_head.clients.stt import STTClient
 from talking_head.clients.tts import (
-    DECOUPLED_TTS_SAMPLING_KEYS,
-    TTS_OVERRIDE_KEYS,
     HTTPTTSClient,
     TTSClient,
     sanitize_prosody_weights,
@@ -50,6 +48,7 @@ from talking_head.orchestrator.paralinguistic_voice import (
 )
 from talking_head.orchestrator.tts_delivery import (
     TTSDelivery,
+    build_tts_stream_kwargs,
     resolve_tts_delivery as resolve_tts_delivery_plan,
 )
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
@@ -65,6 +64,7 @@ from talking_head.prompts import (
 )
 from talking_head.protocol import (
     DEFAULT_PERSONAS,
+    BoundedIdSet,
     Persona,
     RenderedFrameEvent,
     RenderedIdleClipEvent,
@@ -115,6 +115,7 @@ VOICE_ONLY_PERSONA_FIELDS: frozenset[str] = frozenset(
     {
         "voice",
         "voice_mode",
+        "voice_ref_sha256",
         "voice_ref_text",
         "tts_instruct",
         "tts_overrides",
@@ -416,7 +417,7 @@ class TurnManager:
         self._last_spoken_frame_s: float = 0.0
         self._last_spoken_turn_id: str | None = None
         self._ws_playback_end_s: float = 0.0
-        self._aborted_turn_ids: OrderedDict[str, None] = OrderedDict()
+        self._aborted_turn_ids = BoundedIdSet(32)
         self._persona_dump_cache: dict[str, Any] = self.persona.model_dump()
         self._abort_reason: str | None = None
         self._abort_heard: list[str] = []
@@ -1010,12 +1011,8 @@ class TurnManager:
         self._audio_probe_last_injected.clear()
 
     def _mark_turn_aborted(self, turn_id: str | None) -> None:
-        if not turn_id:
-            return
-        self._aborted_turn_ids[turn_id] = None
-        self._aborted_turn_ids.move_to_end(turn_id)
-        while len(self._aborted_turn_ids) > 32:
-            self._aborted_turn_ids.popitem(last=False)
+        if turn_id:
+            self._aborted_turn_ids.add(turn_id)
 
     async def on_renderer_frame(self, frame: RenderedFrameEvent) -> None:
         """Forward rendered avatar frames (to WebRTC bridge or WS) and record telemetry."""
@@ -2098,34 +2095,30 @@ class TurnManager:
                     last_clause_idx = clause_idx
                     last_clause_text = clause_text
                     metrics.notes["tts_delivery"] = dict(delivery.receipt)
-                    tts_kwargs: dict[str, Any] = {
-                        "voice": delivery.voice,
-                        "model": delivery.tts_model,
-                        "instruct": delivery.instruct,
-                        "request_id": tts_req_id,
-                    }
-                    if delivery.prosody:
-                        tts_kwargs["prosody"] = delivery.prosody
-                    if isinstance(self._tts, HTTPTTSClient):
-                        if self._tts_instruct_policy is not None:
-                            _inst_ok, max_inst_chars = self._tts_instruct_policy(
-                                delivery.tts_model or self.tts_model
-                            )
-                            if _inst_ok:
-                                tts_kwargs["max_instruct_chars"] = max_inst_chars
-                        if self._tts_prosody_policy is not None:
-                            _p_ok, _p_axes, p_lo, p_hi, p_cap = self._tts_prosody_policy(
-                                delivery.tts_model or self.tts_model
-                            )
-                            if _p_ok:
-                                tts_kwargs["prosody_bounds"] = (p_lo, p_hi)
-                                tts_kwargs["max_prosody_axes"] = p_cap
-                        if (
+                    _inst_ok, max_inst_chars = (
+                        self._tts_instruct_policy(delivery.tts_model or self.tts_model)
+                        if self._tts_instruct_policy is not None
+                        else (False, 512)
+                    )
+                    _p_ok, _p_axes, p_lo, p_hi, p_cap = (
+                        self._tts_prosody_policy(delivery.tts_model or self.tts_model)
+                        if self._tts_prosody_policy is not None
+                        else (False, (), -2.0, 2.0, 16)
+                    )
+                    tts_kwargs = build_tts_stream_kwargs(
+                        delivery,
+                        request_id=tts_req_id,
+                        is_http_client=isinstance(self._tts, HTTPTTSClient),
+                        supports_instruct=bool(_inst_ok),
+                        max_instruct_chars=int(max_inst_chars),
+                        supports_prosody=bool(_p_ok),
+                        prosody_bounds=(p_lo, p_hi),
+                        max_prosody_axes=int(p_cap),
+                        strip_decoupled_overrides=bool(
                             self._tts_strip_decoupled_overrides_policy is not None
                             and self._tts_strip_decoupled_overrides_policy()
-                        ):
-                            tts_kwargs["exclude_sampling_keys"] = DECOUPLED_TTS_SAMPLING_KEYS
-                    tts_kwargs.update(delivery.sampling)
+                        ),
+                    )
                     async for audio in self._tts.synthesize_stream(clause_text, **tts_kwargs):
                         last_sample_rate = audio.sample_rate
                         vc = getattr(audio, "voice_cache", None)
@@ -2542,12 +2535,6 @@ class TurnManager:
 
             if proactive_passed:
                 final_status = "passed"
-                if self._active_heylook_req_id:
-                    try:
-                        await self._llm.abort_request(self._active_heylook_req_id)
-                    except Exception as exc:
-                        logger.debug("proactive [PASS] abort_request failed: %s", exc)
-                    self._active_heylook_req_id = None
                 metrics.llm_total_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
                 await tts_queue.put(None)
                 await tts_worker_task
@@ -2570,24 +2557,16 @@ class TurnManager:
                 # The reply ran past the spoken-length cap. Stop generating; what was queued
                 # ends on a sentence and is what the caller hears.
                 metrics.notes["reply_truncated_at_chars"] = spoken_chars
-                if self._active_heylook_req_id:
-                    try:
-                        await self._llm.abort_request(self._active_heylook_req_id)
-                    except Exception as exc:
-                        logger.debug("reply cap abort_request failed: %s", exc)
-                    self._active_heylook_req_id = None
                 await self._emit(
                     {"type": "reply_truncated", "turn_id": turn_id, "spoken_chars": spoken_chars}
                 )
             else:
-                self._active_heylook_req_id = None
                 trailing = chunker.flush()
                 if trailing:
                     await accept_clauses([trailing])
             if not use_chunking and spoken_clauses:
                 await tts_queue.put((clause_idx, " ".join(spoken_clauses), turn_mood))
                 clause_idx += 1
-            self._active_heylook_req_id = None
 
             metrics.llm_total_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
             full_thinking = "".join(assistant_thinking_chunks).strip()

@@ -103,10 +103,13 @@ def resolve_tts_delivery(
 
     active_mood = bool(mood and str(mood).strip().lower() != "neutral" and dynamic_emotion_enabled)
     has_user_standing = bool(user_standing) and bool(eff_prosody)
-    instruct_suppressed_by_prosody = bool(eff_prosody and (active_mood or has_user_standing))
+    suppress_instruct = bool(eff_prosody and (active_mood or has_user_standing))
+    instruct_suppressed_by_prosody = bool(
+        suppress_instruct and supports_instruct and (persona_tts_instruct or "").strip()
+    )
 
     limit = max(1, int(max_instruct_chars or 512))
-    if not supports_instruct or instruct_suppressed_by_prosody:
+    if not supports_instruct or suppress_instruct:
         eff_instruct = ""
     else:
         raw = (persona_tts_instruct or "").strip()

@@ -1,6 +1,6 @@
 # How talking-head works today
 
-last updated: 2026-12-13
+last updated: 2026-12-14
 
 This is the current-state reference: where each process runs, what each feature does and where
 its code is, and how one conversational turn travels through the system. The open issues and
@@ -36,29 +36,30 @@ use that mode.
 | Turn endpointing and barge-in | The app hears when you have finished, lets you pause mid-thought, and lets you interrupt | `orchestrator/vad.py::TurnEndpointDetector` (Silero plus Smart Turn), `TurnManager.abort_active_turn` | `web/js/pcm-worklet.js` (WS mic only) |
 | Room calibration and audio environments | Tune speech detection to the room, or pick headphones, speakers, noisy or hold-to-talk | `orchestrator/vad.py::calibrate_noise_floor`, `orchestrator/call_session.py::_AUDIO_ENV_PRESETS` | `call.js` |
 | Media transport | WebRTC (H.264 over NVENC, Opus, browser echo cancellation), with a WebSocket fallback that schedules JPEG frames against an audio clock ("WS-PTS") | `transport/webrtc.py::MediaSyncBridge`, `WebRTCManager` | `web/js/webrtc.js`, `web/js/audio.js`, `web/pcm-player-worklet.js` |
-| Characters (Workshop) | Create, edit, version, roll back, archive, import and export characters, with a portrait and a voice | `orchestrator/routes/characters.py`, `db/repository.py` | `web/js/workshop.js` |
+| Characters (Workshop) | Create, edit, version (`max_character_versions`, no-op save guard, version delete + orphan prune), roll back, archive, import and export characters, with a portrait and a voice | `orchestrator/routes/characters.py`, `db/repository.py` | `web/js/workshop.js` |
 | Guided creator | Answer multiple-choice questions written by the LLM and get a finished character | `orchestrator/guided_creator.py`, `/api/workshop/guided/*` in `orchestrator/routes/workshop.py` | `web/js/guided_creator.js` |
 | Co-Creator draft | Describe a character idea and get a draft | `/api/workshop/draft` in `orchestrator/routes/workshop.py`, `ingest.py::parse_cocreator_tags` | `workshop.js` |
 | Media ingest | Upload a video, image or audio file and get portrait candidates and a clean clip for voice cloning | `ingest.py` (YuNet finds the face; Hand framing below covers what it misses), `/api/ingest/media` in `orchestrator/routes/workshop.py` | `workshop.js`, `guided_creator.js` |
 | Hand framing | Drag and zoom the portrait square yourself, over the uncut picture | the browser cuts the picture; `orchestrator/routes/characters.py` saves it with its crop record | `crop_dialog.js`, `crop_geometry.js` |
-| Voice | Clone (optionally routed to Base ICL via `[tts] prefer_base_for_clones`), design, audition, per-character TTS sampling overrides (`subtalker_temperature`, `temperature`, `top_k`, `seed`), and speed, pitch and effects | `orchestrator/routes/voices.py` (`/voice`, `/voice-design`, `/audition`), `orchestrator/services/model_info.py`, `audio_dsp.py::AudioDSPProcessor` | `workshop.js` |
-| Expressive voice | Each reply opens with a mood tag, which changes the voice's prosody or style text (auto-gated off on Base ICL clones) | `prompts.py::MoodPrefixParser`, `compose_tts_prosody`, `TurnManager.effective_tts_instruct` | `xray.js`, `workshop.js` (`dynamic_emotion_instruct`) |
+| Voice | Unified expressive `CustomVoice` delivery for built-ins, clones, and VoiceDesign (with `subtalker_temperature = 0.30` on clones and optional `[tts] prefer_base_for_clones`), `acoustics` warnings, audition, per-character TTS sampling overrides, and speed, pitch and effects | `orchestrator/tts_delivery.py::resolve_tts_delivery`, `orchestrator/routes/voices.py` (`/voice`, `/voice-design`, `/audition`), `orchestrator/services/model_info.py`, `audio_dsp.py::AudioDSPProcessor` | `workshop.js` |
+| Expressive voice | Each reply opens with a mood tag (`prosody` on `CustomVoice` with Option-A `instruct` suppression; or `instruct` on non-prosody models), relaxed sentence-level chunks after chunk 1 | `prompts.py::MoodPrefixParser`, `compose_tts_prosody`, `tts_delivery.py::resolve_tts_delivery`, `chunking.py::SpeechChunker` | `xray.js`, `workshop.js` (`dynamic_emotion_instruct`) |
 | Paralinguistic & audio vocal cues | The character notices whispering, speed, animation, laughter, frustration, sadness, excitement, sighs, coughs, applause, or room music; wordless laughs/sighs/claps promote into reaction turns (RMS- and cooldown-gated) and probe margins appear in X-Ray | `orchestrator/paralinguistic_voice.py::ParalinguisticVoiceObserver`, `orchestrator/decisions_audio.py::DecisionsAudioObserver` (EmbeddingGemma 2 audio tower on local CUDA with Mac CoreAI ANE failover, overlapped with STT) | `message_router.js`, `xray.js` (`voice_cues`, `audio_probes`) |
 | Webcam vision | The character sees the caller cheaply, mentions what changes, and routes visual/motion deixis semantically for sharper stills or short clips | `orchestrator/decisions_vision.py::DecisionsVisionObserver` (probes + semantic deixis), `orchestrator/vision_observer.py::SmartVisionObserver` (fallback), `vision_geometry.py` | `call.js` (`webcam_frame`, vision modes), `xray.js` |
 | Show & Tell | Send one high-detail still on demand | `show_and_tell` handler in `orchestrator/call_session.py::CallSession` | `call.js` |
 | Proactive turns | The character speaks unprompted when the scene changes; the model may answer with a pass token to stay silent | `TurnManager.start_proactive_vision_turn`, `prompts.py::build_proactive_cue` | none |
 | Avatar awareness | The character knows what its own portrait looks like ("mirror") | `/mirror` in `orchestrator/routes/workshop.py`, `prompts.py::AVATAR_APPEARANCE_HEADER` | `workshop.js` |
 | Memories ("dreams") | After a conversation (even unsaved), or on request, the character keeps durable facts about this caller; clicking Forget permanently deletes them | `orchestrator/dreamer.py::MemoryDreamer`; `/api/characters/{id}/dream` and `DELETE /api/memories/{id}` in `orchestrator/routes/history.py` | `workshop.js` |
-| Conversation privacy | Conversations stay ephemeral in RAM by default (opt in via **Save chat** or `[storage] save_conversations`); saved conversations can be deleted per-session or in bulk with `PRAGMA secure_delete = ON`; webcam images, audio, and video are never saved | `orchestrator/conversation.py::Conversation`, `orchestrator/call_session.py::CallSession`; `GET/DELETE /api/sessions` and `DELETE /api/sessions/{id}` in `orchestrator/routes/history.py`; `db/database.py` | `call.js`, `workshop.js`, `xray.js` |
+| Conversation privacy | Single v2 SQLite store with `sessions.ephemeral` / `turns.ephemeral` (`1 <-> 0` mid-call promotion via **Save chat**, FTS5 `'optimize'` preventing ephemeral leakage, startup & clean-shutdown purge + `wal_checkpoint(TRUNCATE)`); decoupled anonymous `turn_metrics` kept for telemetry; webcam images, audio, and video never saved | `orchestrator/conversation.py::Conversation`, `orchestrator/call_session.py::CallSession`, `orchestrator/app.py`; `GET/DELETE /api/sessions` and `DELETE /api/sessions/{id}` in `orchestrator/routes/history.py`; `db/database.py` | `call.js`, `workshop.js`, `xray.js` |
 | Dumb AI mode | A call-wide comedy preset that makes any character clueless and gullible, in what it says and how it sounds while preserving voice identity | `prompts.py::DUMB_AI_MODE_RULES`, `DUMB_VOICE_PROSODY` / `DUMB_CLONE_VOICE_PROSODY` (light `amused`, keeps `tts_instruct`), `DUMB_VOICE_SPEED_MULTIPLIER` (`0.94x` pure `atempo` floored at `DUMB_VOICE_SPEED_FLOOR = 0.92`), and decoupled TTS sampling (`DUMB_VOICE_TEMPERATURE` / `DUMB_VOICE_TOP_K` / `DUMB_VOICE_SUBTALKER_TEMPERATURE`, gated on heylook `>= 2.0.425`, deferring to per-character `tts_overrides`) in `TurnManager._run_turn`, `effective_tts_prosody`, and `effective_tts_sampling_overrides` | `call.js`, `xray.js`, `workshop.js` |
 | Banter | Two characters talk to each other for a few rounds while the caller watches | `banter_turn` handler and `_run_banter_relay` in `orchestrator/call_session.py::CallSession` | `call.js` |
 | Soundboard | Play a sound effect; the character can react to it | `soundboard_sfx` handler, `prompts.py::build_sfx_cue` | `web/js/soundboard.js` |
 | Clip recorder | Save a highlight clip of the call, entirely in the browser | none | `web/js/recorder.js` |
 | X-Ray lab | Latency waterfall, live model, sampler and prosody controls, telemetry history | `set_config` handler, `/api/telemetry/turns`, `/api/tune` | `web/js/xray.js` |
 | Runtime tuning | Measure the live stack and write a tuned config overlay | `tuner.py` (`talking-head-tune`), `POST /api/tune` in `orchestrator/routes/system.py` | `xray.js` |
-| heylook preset sync | The app's internal prompts can be edited in heylook's preset UI | `orchestrator/app_presets.py::AppPresetRegistry` | `xray.js` |
-| Profiles and SSO | Family profiles with no login, or identity from a trusted SSO proxy | `auth.py::RequestAuthResolver` | `main.js`, `api.js` |
-| Diagnostics | `talking-head-check` checks every dependency; `talking-head-characters` exports and imports | `doctor.py`, `characters_cli.py` | none |
+| heylook preset sync | The app's 5 internal system prompts sync 3-way with `POST /v1/presets/sync` (`external_key`) and can be edited in heylook's preset UI | `orchestrator/app_presets.py::AppPresetRegistry` | `xray.js` |
+| Profiles and SSO | Family profiles with no login, or identity from a trusted SSO proxy; same-origin CSRF (`403`) & WS CSWSH (`4403`) guards | `auth.py::RequestAuthResolver` (`is_same_origin`, `resolve_profile`) | `main.js`, `api.js` |
+| Admin SQL console | Isolated SQLite debug tab with offline CodeMirror 6 autocomplete, live `v_*` views, Glass-Box presets over `turn_metrics.extra_perf_json`, Heylook NL-to-SQL (`/generate`), and FTS5-aware `set_authorizer` sandbox (double-gated writes) | `db/admin_sql.py`, `orchestrator/routes/admin_sql.py` | `web/js/admin_sql.js`, `web/js/vendor/cm6-sql.bundle.js` |
+| Diagnostics | `talking-head-check` checks every dependency; `talking-head-characters` exports and imports; `talking-head-cleanup` prunes unused blobs and remote voices | `doctor.py`, `characters_cli.py`, `db/cleanup.py` | none |
 
 The database schema is in `db/migrations/*.sql`, applied in order by `db/database.py`.
 
@@ -84,8 +85,9 @@ the index routes and `ws_session`.
 - **Character:** `_load_character` (`orchestrator/services/characters.py`) resolves a database character or a built-in
   into a `LoadedCharacter` keyed by DB `id` (with a one-time slug fallback for older browser `localStorage`).
   `CallSession._apply_character` puts it on the call: persona, voice, portrait and settings.
-- **Conversation:** `orchestrator/conversation.py::Conversation` owns the SQLite session row,
-  RAM ephemeral buffer, mid-call opt-in flush, turn numbering reset, and end-of-call memory pass.
+- **Conversation:** `orchestrator/conversation.py::Conversation` owns the SQLite session row
+  (`ephemeral = 1` by default, promotable mid-call to `0`), ephemeral `session_id` tracking across
+  WS reconnect (`resume_session_id`), turn numbering, and end-of-call memory pass.
   A different character, "New conversation", or disconnect closes the conversation row, runs the
   memory pass for the character being left, and starts a fresh history and row.
 - **In-call changes:** `orchestrator/call_settings.py::resolve_call_settings` combines the

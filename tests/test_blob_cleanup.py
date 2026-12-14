@@ -216,3 +216,41 @@ def test_a_missing_file_of_an_archived_character_is_not_reported(tmp_path: Path)
 
     assert plan.missing_files == []
     assert plan.blobs == []  # archived characters keep their records
+
+
+def test_cleanup_cli_delete_invokes_remote_voice_pruning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from talking_head.db import cleanup as cleanup_mod
+
+    db, blobs, repo = _setup(tmp_path)
+    wav_sha = _put(blobs, "orphan-voice-wav")
+    repo.upsert_registered_voice("custom-tts", "orphan_v", source_blob_sha256=wav_sha, ref_text="hi")
+    _age_everything(db, tmp_path)
+    # `orphan_v` is not referenced by any character_versions row -> becomes an orphan remote voice.
+    db.close()
+
+    cfg_path = tmp_path / "th.toml"
+    cfg_path.write_text(
+        '[heylook]\nbackend = "heylook_messages"\nbase_url = "https://hl.example.test"\n'
+        f'[storage]\ndata_dir = "{tmp_path.as_posix()}"\n',
+        encoding="utf-8",
+    )
+
+    deleted_calls: list[tuple[str, str]] = []
+
+    class _FakeLLM:
+        supports_voice_registry = True
+
+        async def delete_voice(self, model_id: str, voice_name: str) -> dict[str, bool]:
+            deleted_calls.append((model_id, voice_name))
+            return {"deleted": True}
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr("talking_head.clients.heylook.create_llm_client", lambda _cfg: _FakeLLM())
+
+    cleanup_mod.main(["--config", str(cfg_path), "--delete"])
+
+    assert deleted_calls == [("custom-tts", "orphan_v")]

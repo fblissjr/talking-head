@@ -355,7 +355,7 @@
     <section id="view-endpoints" class="hidden">
       <div class="count-bar">
         <span id="api-count">Loading...</span>
-        <span>Upstream `/v1/presets/resolve` and `/v1/presets/sync` are currently unused; preset sync uses CRUD `/v1/presets`.</span>
+        <span>System presets sync via <code>POST /v1/presets/sync</code>; character presets use CRUD <code>/v1/presets</code> (<code>/v1/presets/resolve</code> is unused).</span>
       </div>
       <div style="overflow-x:auto;">
         <table id="api-table">
@@ -632,14 +632,14 @@
     {
       "id": "cue.vision_unchanged_legacy",
       "category": "User-Turn Cues",
-      "status": "dead",
-      "file": "src/talking_head/orchestrator/vision_observer.py:158",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/vision_observer.py",
       "symbol": "SmartVisionObserver.inspect_turn",
-      "assembly": "vision_observer.py:158 -> decisions_vision.py:1271 -> DROPPED at turn_manager.py:1968",
-      "endpoints": ["UI / Local Only"],
-      "field": "NEVER SENT (silently dropped)",
-      "gating": "DEAD: turn_manager.py:1968 requires prefix '[Live camera cues:', so this string is always dropped in pixel_diff / --mock / backoff modes.",
-      "text": "Camera frame unchanged from prior turn; rely on earlier visual context."
+      "assembly": "vision_observer.py -> decisions_vision.py -> turn_manager.py",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[-1].content (prepended line)",
+      "gating": "Resolved in ed9aa16: SmartVisionObserver now emits '[Live camera cues: Camera frame unchanged from prior turn; rely on earlier visual context.]' for pixel_diff / --mock / backoff modes.",
+      "text": "[Live camera cues: Camera frame unchanged from prior turn; rely on earlier visual context.]"
     },
     {
       "id": "cue.caller_voice_acoustic",
@@ -791,7 +791,7 @@
       "status": "mock_only",
       "file": "src/talking_head/orchestrator/services/characters.py:112-115",
       "symbol": "_get_or_compute_mirror_description (mock)",
-      "assembly": "services/characters.py:110-115 -> derived_caches -> build_system_prompt",
+      "assembly": "services/characters.py -> portrait_mirrors -> build_system_prompt",
       "endpoints": ["UI / Local Only"],
       "field": "appearance_summary cache",
       "gating": "Only when config.heylook.backend == 'mock'.",
@@ -978,15 +978,39 @@
       "text": "Hey, how's it going today?\nWhat did you have for breakfast?\nTell me a quick story about a dragon who is afraid of the dark.\nCan you explain how a rainbow forms, in a couple of sentences?\nWhat's your favorite thing about winter?\nOkay, give me three ideas for a rainy afternoon.\nDo you remember what we were just talking about?\nThanks, that's all for now."
     },
     {
+      "id": "util.admin_sql_system",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py",
+      "symbol": "ADMIN_SQL_SYSTEM",
+      "assembly": "routes/admin_sql.py (/api/admin/sql/generate) -> POST /v1/messages",
+      "endpoints": ["POST /v1/messages"],
+      "field": "system (thinking=False, temp=0.1, presence_penalty=0.0, max_tokens=768)",
+      "gating": "Admin-gated NL-to-SQL generation (schema DDL + static examples only; review-only, never auto-runs).",
+      "text": "You are a precise SQLite 3.53 query assistant for talking-head's local database (talking_head.db)..."
+    },
+    {
+      "id": "util.admin_sql_user",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py",
+      "symbol": "build_admin_sql_prompt",
+      "assembly": "routes/admin_sql.py -> extract_sql_from_llm_output()",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[0].content",
+      "gating": "Includes <mode>, <sqlite_schema> (tables + v_* views + extra_perf_json paths), <example_queries>, and <user_request>.",
+      "text": "<mode>read_only|writes_enabled<\/mode>\n<sqlite_schema>...<\/sqlite_schema>\n<example_queries>...<\/example_queries>\n<user_request>{question}<\/user_request>"
+    },
+    {
       "id": "preset.app_system_5",
       "category": "Heylook Presets",
       "status": "active",
-      "file": "src/talking_head/orchestrator/app_presets.py:216-247; db/migrations/004_app_preset_seeds.sql",
+      "file": "src/talking_head/orchestrator/app_presets.py",
       "symbol": "APP_PRESET_SPECS",
-      "assembly": "app.py:241-254 -> app_presets.ensure_synced -> get_prompt_and_params",
-      "endpoints": ["GET/POST/PUT/DELETE /v1/presets", "POST /v1/messages"],
-      "field": "system_prompt & params fetched via GET /v1/presets -> POST /v1/messages",
-      "gating": "backend != 'mock', llm.supports_presets, sync_system_presets (follows auto_tune_runtime=True). Note: /v1/presets/sync and /v1/presets/resolve are unused.",
+      "assembly": "app.py -> POST /v1/presets/sync & GET /v1/presets -> get_prompt_and_params",
+      "endpoints": ["POST /v1/presets/sync", "GET/POST/PUT/DELETE /v1/presets", "POST /v1/messages"],
+      "field": "system_prompt & params synced with external_key + auto_update=True -> POST /v1/messages",
+      "gating": "backend != 'mock', llm.supports_presets, sync_system_presets (b9add32 retired app_preset_seeds table and 004_app_preset_seeds.sql; /v1/presets/resolve unused).",
       "text": "1-way synced presets:\n- character_draft -> 'Talking Head System: Character Draft'\n- character_edit -> 'Talking Head System: Character Edit'\n- character_guided_question -> 'Talking Head System: Character Guided Question'\n- character_guided_synthesize -> 'Talking Head System: Character Guided Synthesize'\n- memory_dream -> 'Talking Head System: Memory Dream'"
     },
     {
@@ -1198,10 +1222,17 @@
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.list_presets (clients/heylook.py:1345)",
+      "method": "HeylookMessagesClient.sync_presets (clients/heylook.py)",
+      "endpoint": "POST /v1/presets/sync",
+      "fields": "3-way sync of external_key, name, system_prompt, params (mode='apply', auto_update=True).",
+      "callers": "app_presets.py (startup & reload)",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.list_presets (clients/heylook.py)",
       "endpoint": "GET /v1/presets",
       "fields": "Retrieves server system_prompt, name, id, params.",
-      "callers": "app_presets.py:361,425, services/presets.py:60, routes/characters.py:292,390,686,707",
+      "callers": "app_presets.py, services/presets.py, routes/characters.py",
       "status": "active"
     },
     {
@@ -1233,11 +1264,11 @@
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.delete_voice (clients/heylook.py:1326)",
+      "method": "HeylookMessagesClient.delete_voice (clients/heylook.py)",
       "endpoint": "DELETE /v1/audio/voices/{model}/{name}",
-      "fields": "Deletes server-side clone voice.",
-      "callers": "tests/test_logging_and_correlation.py:298 only",
-      "status": "dead"
+      "fields": "Deletes orphaned server-side clone voice (`registered_voices`).",
+      "callers": "db/cleanup.py (startup + CLI --delete), routes/characters.py (version delete/auto-prune)",
+      "status": "active"
     },
     {
       "method": "HeylookMessagesClient.embed (clients/heylook.py:1532)",

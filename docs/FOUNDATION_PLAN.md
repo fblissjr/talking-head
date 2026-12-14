@@ -1,6 +1,6 @@
 # Open issues and the plan for a durable core
 
-last updated: 2026-12-12
+last updated: 2026-12-14
 
 This doc tracks the remaining open engineering items, architectural invariants, and deferred
 performance candidates for `talking-head`. For how the system works today, see
@@ -62,7 +62,7 @@ All planned structural foundation steps (Steps 1–6), EmbeddingGemma 2 Phases 2
 ## Latency Invariants (Never Break)
 
 1. **The system prompt is byte-identical across turns** while settings are unchanged (`tests/test_prompt_prefix_stability.py`). Warm and live paths share `TurnManager._build_prompt_bundle()`.
-2. **History trims in blocks**, not one message per turn (`TurnManager._trim_history`). Cue lines stay on the user message, never the system prompt. Retained camera frames stay attached in place.
+2. **Conversation history stays uncapped in Python** (leaving context-window management to `heylook`) while camera frames remain bounded by `[vision].max_retained_media_turns = 2`. Cue lines stay on the user message, never the system prompt.
 3. **One pooled HTTP/2 client per process** (`clients/heylook.py::build_http_async_client`); STT and TTS share it when endpoint/headers match.
 4. **VAD ONNX sessions and the decoded idle-clip cache stay process-wide.**
 5. **Fire-and-forget stays fire-and-forget:** prewarm, speculative warm, idle-clip decode, vision worker, memory pass, and caption clock never block the turn path.
@@ -75,6 +75,5 @@ All planned structural foundation steps (Steps 1–6), EmbeddingGemma 2 Phases 2
 
 ## Remaining Owner / Product Decisions
 
-1. **Dumb voice style & accents**: listen to the current overeager-goofball dumb voice on a character whose style text carries an accent, and decide whether blanking style text for stronger prosody is worth losing the accent.
-2. **B4 (which turns feed memories)**: recommendation stands — keep banter and proactive turns excluded (only normal caller turns extract durable caller facts).
-3. **Camera probe calibration**: collect labeled webcam photos and run `probe_calibration` (instructions in `AGENTS.md`).
+1. **B4 (which turns feed memories)**: recommendation stands — keep banter and proactive turns excluded (only normal caller turns extract durable caller facts).
+2. **Camera probe calibration**: collect labeled webcam photos and run `probe_calibration` (instructions in `AGENTS.md`).

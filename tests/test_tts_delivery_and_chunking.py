@@ -149,6 +149,22 @@ def test_resolve_tts_delivery_option_a_and_dumb_ai_matrix() -> None:
     assert mood_turn.instruct == ""
     assert mood_turn.receipt["instruct_suppressed_by_prosody"] is True
 
+    # Empty persona_tts_instruct reports instruct_suppressed_by_prosody=False (nothing was suppressed).
+    empty_inst_turn = resolve_tts_delivery(
+        tts_model="custom-tts",
+        voice="clone_a",
+        is_clone=True,
+        supports_instruct=True,
+        supports_prosody=True,
+        prosody_axes=axes,
+        persona_tts_instruct="   ",
+        mood="excited",
+        dynamic_emotion_enabled=True,
+    )
+    assert empty_inst_turn.prosody
+    assert empty_inst_turn.instruct == ""
+    assert empty_inst_turn.receipt["instruct_suppressed_by_prosody"] is False
+
     # Dumb AI neutral turn keeps accent/style instruct while applying light amused prosody.
     dumb_builtin = resolve_tts_delivery(
         tts_model="custom-tts",

@@ -484,17 +484,21 @@ def _extract_version_fields_from_inputs(
             llm_ov.get("temperature") if llm_ov else cur.get("llm_temperature")
         )
 
-    # Voice source resolution
+    cur_voice_mode = str(cur.get("voice_mode") or "").strip() or None
+    voice_mode = str(updates.get("voice_mode") or cur_voice_mode or "").strip() or None
+
+    # Voice source resolution: inherit existing voice_source whenever effective voice_mode is unchanged.
     explicit_voice_source = (
         updates.get("voice_source")
         or upd_extras.get("voice_source")
     )
     if "voice_source" in upd_extras and upd_extras["voice_source"] is None:
         explicit_voice_source = None
-    elif explicit_voice_source is None and "voice_mode" not in updates:
+    elif explicit_voice_source is None and (
+        "voice_mode" not in updates or voice_mode == cur_voice_mode
+    ):
         explicit_voice_source = cur.get("voice_source") or merged_extras.get("voice_source")
 
-    voice_mode = str(updates.get("voice_mode") or cur.get("voice_mode") or "").strip() or None
     voice_source = _resolve_voice_source(
         voice_mode=voice_mode,
         raw_voice_source=explicit_voice_source,

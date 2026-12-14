@@ -306,14 +306,41 @@ def _resolve_cli_data_dir(config_path: str | None) -> Path:
     return Path(cfg.storage.data_dir)
 
 
-def main() -> None:
+def _cleanup_remote_voices_cli(
+    config_path: str | None, remote_voices: list[tuple[str, str]]
+) -> None:
+    import asyncio
+
+    from talking_head.clients.heylook import create_llm_client
+    from talking_head.config import load_config
+
+    cfg = load_config(config_path)
+    if cfg.heylook.backend == "mock":
+        return
+
+    async def _run() -> int:
+        llm = create_llm_client(cfg.heylook)
+        try:
+            return await delete_remote_voices(llm, remote_voices)
+        finally:
+            await llm.aclose()
+
+    try:
+        removed = asyncio.run(_run())
+        print(f"deleted {removed} orphaned remote voice(s) on heylook")
+    except Exception as exc:
+        logger.warning("Remote voice cleanup on heylook failed: %s", exc)
+        print(f"warning: remote voice cleanup on heylook failed: {exc}")
+
+
+def main(argv: list[str] | None = None) -> None:
     from talking_head.db.database import Database
 
     parser = argparse.ArgumentParser(description="Remove stored media nothing uses")
     parser.add_argument("--config", default=None, help="Path to talking-head.toml")
     parser.add_argument("--delete", action="store_true", help="Delete; without it, only list")
     parser.add_argument("--upload-cache-hours", type=float, default=UPLOAD_CACHE_HOURS)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     data_dir = _resolve_cli_data_dir(args.config)
     db = Database(data_dir / "talking_head.db")
@@ -329,6 +356,8 @@ def main() -> None:
                 drop_rows(conn, plan)
             remove_files(blobs_dir, plan)
             print("deleted")
+            if plan.remote_voices:
+                _cleanup_remote_voices_cli(args.config, plan.remote_voices)
         else:
             print("dry run: nothing deleted (pass --delete)")
     finally:

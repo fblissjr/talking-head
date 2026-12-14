@@ -177,9 +177,16 @@ describe("filterWorkshopDraftForVoiceSource", () => {
       expect(out.tts_prosody).toEqual({});
       expect(out.tts_instruct).toBeUndefined();
       expect(out.voice).toBeUndefined();
-      expect(out.dynamic_emotion_instruct).toBeUndefined();
+      expect(out.dynamic_emotion_instruct).toBe(true);
       expect(out.voice_design_description).toBe("Playful mid-range voice");
       expect(out.llm_temperature).toBe(0.95);
+
+      const baseOut = filterWorkshopDraftForVoiceSource(sampleDraft, {
+        mode: "draft",
+        selectedSource: source,
+        supportsMood: false,
+      });
+      expect(baseOut.dynamic_emotion_instruct).toBeUndefined();
     }
   });
 

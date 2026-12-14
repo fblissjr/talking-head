@@ -234,7 +234,10 @@ export function resolveWorkshopVoiceCapabilities({
  * (`mode === "edit"` receives `voice_source: "clone"` in `current_character` and
  * still honors explicit user requests to tweak delivery.)
  */
-export function filterWorkshopDraftForVoiceSource(draft, { mode = "draft", selectedSource = "builtin" } = {}) {
+export function filterWorkshopDraftForVoiceSource(
+  draft,
+  { mode = "draft", selectedSource = "builtin", supportsMood = true } = {}
+) {
   const src = draft && typeof draft === "object" ? { ...draft } : {};
   if (mode === "draft" && (selectedSource === "clone" || selectedSource === "design")) {
     src.speech_speed = 1.0;
@@ -243,7 +246,9 @@ export function filterWorkshopDraftForVoiceSource(draft, { mode = "draft", selec
     src.tts_prosody = {};
     delete src.tts_instruct;
     delete src.voice;
-    delete src.dynamic_emotion_instruct;
+    if (!supportsMood) {
+      delete src.dynamic_emotion_instruct;
+    }
   }
   return src;
 }
@@ -2394,7 +2399,11 @@ export function createWorkshopController({
           portrait_b64: pendingPortraitB64 || undefined,
           portrait_sha256: !pendingPortraitB64 ? portraitSha : undefined,
         });
-        const d = filterWorkshopDraftForVoiceSource(res.draft || {}, { mode, selectedSource });
+        const d = filterWorkshopDraftForVoiceSource(res.draft || {}, {
+          mode,
+          selectedSource,
+          supportsMood: activeVoiceCapabilities().supportsMood,
+        });
         const applied = [];
         let touchedDesignDesc = false;
 

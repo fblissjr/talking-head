@@ -374,3 +374,78 @@ def test_smart_vision_observer_unchanged_cue_reaches_turn_manager_user_message()
             await renderer.aclose()
 
     asyncio.run(_run())
+
+
+def test_patch_preserves_voice_source_and_noop_guard_across_clone_and_design(tmp_path: Path) -> None:
+    from talking_head.audio_utils import pcm16_to_wav_bytes
+
+    cfg = AppConfig(storage=StorageConfig(max_character_versions=20)).with_mock_mode()
+    app = create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "vsrc_data")
+
+    with TestClient(app) as client:
+        repo = app.state.services.repo
+        blobs = app.state.services.blobs
+
+        wav = pcm16_to_wav_bytes(b"\x00" * 800, sample_rate=16000)
+        wav_sha = blobs.put_bytes(wav, kind="audio_raw", mime_type="audio/wav", ext="wav")
+
+        # 1. recorded_clone carrying a non-empty voice_design_description must NOT flip to voice_design on PATCH.
+        clone_char = repo.create_character(
+            name="Captain Clone",
+            system_prompt="You are Captain Clone.",
+            tagline="Sea-worthy friend",
+            voice_source="recorded_clone",
+            voice_mode="cloned_voice",
+            voice_id="captain_clone_v1",
+            voice_ref_sha256=wav_sha,
+            voice_design_description="Playful mid-range sea captain voice",
+        )
+        # 2. voice_design with an empty voice_design_description must NOT flip to recorded_clone on PATCH.
+        design_char = repo.create_character(
+            name="Teacher Design",
+            system_prompt="You are Teacher Design.",
+            tagline="Warm teacher",
+            voice_source="voice_design",
+            voice_mode="cloned_voice",
+            voice_id="teacher_vd_v1",
+            voice_ref_sha256=wav_sha,
+            voice_design_description="",
+        )
+
+        # No-op PATCH on clone with design description must keep voice_source="recorded_clone" and mint nothing.
+        noop_clone = client.patch(
+            f"/api/characters/{clone_char['id']}",
+            json={"row_version": clone_char["row_version"], "tagline": "Sea-worthy friend"},
+        )
+        assert noop_clone.status_code == 200, noop_clone.text
+        noop_body = noop_clone.json()
+        assert noop_body["no_changes"] is True
+        assert noop_body["active_version"]["voice_source"] == "recorded_clone"
+        assert noop_body["active_version"]["version_num"] == 1
+
+        # Real edit (e.g. toggling dynamic mood) must preserve voice_source="recorded_clone".
+        mood_clone = client.patch(
+            f"/api/characters/{clone_char['id']}",
+            json={
+                "row_version": noop_body["row_version"],
+                "dynamic_emotion_instruct": True,
+                "change_note": "Enable mood",
+            },
+        )
+        assert mood_clone.status_code == 200, mood_clone.text
+        mood_body = mood_clone.json()
+        assert mood_body["no_changes"] is False
+        assert mood_body["active_version"]["voice_source"] == "recorded_clone"
+        assert mood_body["active_version"]["dynamic_mood_enabled"] is True
+
+        # Edit on voice_design with blank voice_design_prompt must keep voice_source="voice_design".
+        edit_design = client.patch(
+            f"/api/characters/{design_char['id']}",
+            json={
+                "row_version": design_char["row_version"],
+                "tagline": "Still warm teacher",
+                "change_note": "Tagline update",
+            },
+        )
+        assert edit_design.status_code == 200, edit_design.text
+        assert edit_design.json()["active_version"]["voice_source"] == "voice_design"

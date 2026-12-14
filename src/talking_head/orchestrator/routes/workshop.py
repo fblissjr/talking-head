@@ -194,6 +194,15 @@ def register(app: FastAPI, s: AppServices) -> None:
                     pre_gain=audio_pre_gain,
                     **audio_clip_kwargs,
                 )
+            # The file had sound, but nobody talking in it: there is no voice to clone. That is an
+            # answer about the file, not a failure to read it, so the browser can say so.
+            no_speech = not clip_pcm and bool(pcm_audio) and bool(clip_meta.get("no_speech"))
+            if not cands and not clip_pcm and not no_speech:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Could not extract any portrait frames or audio from uploaded file",
+                )
+
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             job_id = repo.record_ingest_job(
                 source_blob_sha256=source_sha,
@@ -274,15 +283,6 @@ def register(app: FastAPI, s: AppServices) -> None:
                 }
                 repo.add_ingest_artifact(job_id, "voice_clip", blob_sha256=voice_sha, payload=voice_info)
 
-            # The file had sound, but nobody talking in it: there is no voice to clone. That is an
-            # answer about the file, not a failure to read it, so the browser can say so.
-            no_speech = voice_info is None and bool(pcm_audio) and bool(clip_meta.get("no_speech"))
-            if not portrait_rows and voice_info is None and not no_speech:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Could not extract any portrait frames or audio from uploaded file",
-                )
-
             return {
                 "job_id": job_id,
                 "source_sha256": source_sha,
@@ -308,6 +308,8 @@ def register(app: FastAPI, s: AppServices) -> None:
         char = repo.get_character(character_id)
         if char is None:
             raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        if body.save and char.get("is_builtin"):
+            _require_admin(request, "Built-in characters can only be edited by admins")
         cur_ver = char.get("active_version") or {}
         try:
             resolved = _resolve_portrait_bytes(
@@ -330,8 +332,6 @@ def register(app: FastAPI, s: AppServices) -> None:
         saved = False
         updated_char: dict[str, Any] | None = None
         if body.save:
-            if char.get("is_builtin"):
-                _require_admin(request, "Built-in characters can only be edited by admins")
             try:
                 updated_char = repo.patch_character(
                     char["id"],
@@ -429,16 +429,22 @@ def register(app: FastAPI, s: AppServices) -> None:
         )
         chunks: list[str] = []
         # Free-form generation (never send response_format)
-        async for ev in llm.stream_turn(
-            system_prompt=draft_system,
-            messages=[{"role": "user", "content": draft_prompt}],
-            image_b64=aligned_portrait_b64,
-            model=active_mid or config.heylook.model or None,
-            request_id=f"th-draft-{uuid.uuid4().hex[:8]}",
-            **draft_stream_kwargs,
-        ):
-            if ev.kind == "text" and ev.text:
-                chunks.append(ev.text)
+        try:
+            async for ev in llm.stream_turn(
+                system_prompt=draft_system,
+                messages=[{"role": "user", "content": draft_prompt}],
+                image_b64=aligned_portrait_b64,
+                model=active_mid or config.heylook.model or None,
+                request_id=f"th-draft-{uuid.uuid4().hex[:8]}",
+                **draft_stream_kwargs,
+            ):
+                if ev.kind == "text" and ev.text:
+                    chunks.append(ev.text)
+        except HeylookHTTPStatusError as exc:
+            status = 503 if exc.status_code == 503 else 502
+            raise HTTPException(status_code=status, detail=f"heylook draft error: {exc}") from exc
+        except (httpx.HTTPError, RuntimeError) as exc:
+            raise HTTPException(status_code=502, detail=f"heylook draft failed: {exc}") from exc
         raw_text = "".join(chunks).strip()
         parsed = parse_cocreator_tags(raw_text, partial=(effective_mode == "edit"))
 
@@ -681,6 +687,13 @@ def register(app: FastAPI, s: AppServices) -> None:
                 detail="Enter an idea, name, portrait, or voice clip before starting guided creation.",
             )
 
+        clean_full_sha = (req.full_frame_sha256 or "").strip() or None
+        if clean_full_sha and blobs.get_metadata(clean_full_sha) is None:
+            raise HTTPException(status_code=400, detail=f"Unknown full-frame blob: {clean_full_sha}")
+        clean_voice_sha = (req.voice_ref_sha256 or "").strip() or None
+        if clean_voice_sha and blobs.get_metadata(clean_voice_sha) is None:
+            raise HTTPException(status_code=400, detail=f"Unknown voice reference blob: {clean_voice_sha}")
+
         active_mid = _active_llm_model_id()
         aligned_portrait_b64, portrait_sha, _raw_bytes = await _align_portrait_for_vlm(
             req.portrait_b64, req.portrait_sha256, active_mid
@@ -696,9 +709,9 @@ def register(app: FastAPI, s: AppServices) -> None:
             seed_idea=req.idea.strip(),
             name_hint=req.name_hint.strip(),
             portrait_sha256=portrait_sha,
-            full_frame_sha256=(req.full_frame_sha256 or "").strip() or None,
+            full_frame_sha256=clean_full_sha,
             portrait_crop=req.portrait_crop or {},
-            voice_ref_sha256=(req.voice_ref_sha256 or "").strip() or None,
+            voice_ref_sha256=clean_voice_sha,
             voice_transcript=req.voice_transcript.strip(),
             use_voice_clip=bool(req.use_voice_clip),
             max_questions=max(1, min(6, int(req.max_questions or 4))),
@@ -909,6 +922,13 @@ def register(app: FastAPI, s: AppServices) -> None:
                     detail="Enter an idea, name, portrait, or voice clip to build a character.",
                 )
 
+        clean_full_sha = (req.full_frame_sha256 or "").strip() or None
+        if clean_full_sha and blobs.get_metadata(clean_full_sha) is None:
+            raise HTTPException(status_code=400, detail=f"Unknown full-frame blob: {clean_full_sha}")
+        clean_voice_sha = (req.voice_ref_sha256 or "").strip() or None
+        if clean_voice_sha and blobs.get_metadata(clean_voice_sha) is None:
+            raise HTTPException(status_code=400, detail=f"Unknown voice reference blob: {clean_voice_sha}")
+
         active_mid = _active_llm_model_id(session.get("model_id") if session else None)
         eff_portrait_b64 = req.portrait_b64
         eff_portrait_sha = (
@@ -927,9 +947,9 @@ def register(app: FastAPI, s: AppServices) -> None:
                 seed_idea=req.idea.strip(),
                 name_hint=req.name_hint.strip(),
                 portrait_sha256=resolved_portrait_sha,
-                full_frame_sha256=(req.full_frame_sha256 or "").strip() or None,
+                full_frame_sha256=clean_full_sha,
                 portrait_crop=req.portrait_crop or {},
-                voice_ref_sha256=(req.voice_ref_sha256 or "").strip() or None,
+                voice_ref_sha256=clean_voice_sha,
                 voice_transcript=req.voice_transcript.strip(),
                 use_voice_clip=bool(req.use_voice_clip),
                 model_id=active_mid or ("mock-mlx-qwen3-vl-8b" if config.heylook.backend == "mock" else None),

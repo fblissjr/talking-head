@@ -438,12 +438,6 @@ class HTTPTTSClient:
                     if self._cfg.ref_text:
                         payload["ref_text"] = self._cfg.ref_text
 
-        # Eagerly flush chunk 1 at ~80 ms (aligned with heylook W1.4 adaptive chunk-1)
-        # then stream ~160 ms steady-state slices so lip-sync starts right away.
-        first_target_bytes = max(2, int(self._cfg.sample_rate * 2 * 0.08))
-        first_target_bytes -= first_target_bytes % 2
-        steady_target_bytes = max(2, int(self._cfg.sample_rate * 2 * 0.16))
-        steady_target_bytes -= steady_target_bytes % 2
         buf = bytearray()
         checked_wav_header = False
         first_emitted = False
@@ -476,7 +470,18 @@ class HTTPTTSClient:
                         f"TTS {self._cfg.base_url}/v1/audio/speech failed "
                         f"({resp.status_code}): {err_text}"
                     )
-                sr = int(resp.headers.get("x-audio-sample-rate", self._cfg.sample_rate))
+                try:
+                    sr = int(resp.headers.get("x-audio-sample-rate") or self._cfg.sample_rate)
+                except (TypeError, ValueError):
+                    sr = self._cfg.sample_rate
+                if sr <= 0:
+                    sr = self._cfg.sample_rate
+                # Eagerly flush chunk 1 at ~80 ms (aligned with heylook W1.4 adaptive chunk-1)
+                # then stream ~160 ms steady-state slices so lip-sync starts right away.
+                first_target_bytes = max(2, int(sr * 2 * 0.08))
+                first_target_bytes -= first_target_bytes % 2
+                steady_target_bytes = max(2, int(sr * 2 * 0.16))
+                steady_target_bytes -= steady_target_bytes % 2
                 voice_cache = (resp.headers.get("x-audio-voice-cache") or "").strip() or None
 
                 async for raw in resp.aiter_bytes():
@@ -652,7 +657,12 @@ class HTTPTTSClient:
         raw = resp.content
         if raw[:4] == b"RIFF":
             return raw
-        sr = int(resp.headers.get("x-audio-sample-rate", self._cfg.sample_rate))
+        try:
+            sr = int(resp.headers.get("x-audio-sample-rate") or self._cfg.sample_rate)
+        except (TypeError, ValueError):
+            sr = self._cfg.sample_rate
+        if sr <= 0:
+            sr = self._cfg.sample_rate
         return pcm16_to_wav_bytes(raw, sample_rate=sr)
 
     async def aclose(self) -> None:
@@ -684,6 +694,7 @@ class MockTTSClient:
         self._inflight_ids: set[str] = set()
         self.aborted_ids: list[str] = []
         self.last_call: dict[str, Any] = {}
+        self.last_wav_call: dict[str, Any] = {}
 
     async def synthesize_stream(
         self,

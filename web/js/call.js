@@ -1067,38 +1067,64 @@ export function createCallController({
             }
           } else {
             const tempStream = await getMedia("microphone", { echoCancellation: false, noiseSuppression: false, channelCount: 1 }, micDeviceId);
-            const ctx = audioCtrl.ensureAudioContext();
-            if (ctx.state === "suspended") await ctx.resume();
-            const src = ctx.createMediaStreamSource(tempStream);
-            const zero = ctx.createGain();
-            zero.gain.value = 0.0;
-            zero.connect(ctx.destination);
             const pcmChunks = [];
             const floatParts = [];
+            let ctx = null;
+            let src = null;
+            let zero = null;
             let node = null;
-            if (ctx.audioWorklet) {
-              if (!micWorkletLoaded) {
-                await ctx.audioWorklet.addModule("/static/pcm-worklet.js");
-                micWorkletLoaded = true;
+            try {
+              ctx = audioCtrl.ensureAudioContext();
+              if (ctx.state === "suspended") await ctx.resume();
+              src = ctx.createMediaStreamSource(tempStream);
+              zero = ctx.createGain();
+              zero.gain.value = 0.0;
+              zero.connect(ctx.destination);
+              if (ctx.audioWorklet) {
+                if (!micWorkletLoaded) {
+                  await ctx.audioWorklet.addModule("/static/pcm-worklet.js");
+                  micWorkletLoaded = true;
+                }
+                node = new AudioWorkletNode(ctx, "pcm16-downsampler");
+                node.port.onmessage = (ev) => pcmChunks.push(new Int16Array(ev.data.slice(0)));
+              } else {
+                node = ctx.createScriptProcessor(4096, 1, 1);
+                node.onaudioprocess = (e) => {
+                  floatParts.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+                };
               }
-              node = new AudioWorkletNode(ctx, "pcm16-downsampler");
-              node.port.onmessage = (ev) => pcmChunks.push(new Int16Array(ev.data.slice(0)));
-            } else {
-              node = ctx.createScriptProcessor(4096, 1, 1);
-              node.onaudioprocess = (e) => {
-                floatParts.push(new Float32Array(e.inputBuffer.getChannelData(0)));
-              };
+              src.connect(node);
+              node.connect(zero);
+              await new Promise((r) => setTimeout(r, 1500));
+            } finally {
+              if (node) {
+                try {
+                  node.disconnect();
+                } catch (_) {}
+              }
+              if (zero) {
+                try {
+                  zero.disconnect();
+                } catch (_) {}
+              }
+              if (src) {
+                try {
+                  src.disconnect();
+                } catch (_) {}
+              }
+              tempStream.getTracks().forEach((t) => t.stop());
             }
-            src.connect(node);
-            node.connect(zero);
-            await new Promise((r) => setTimeout(r, 1500));
-            node.disconnect();
-            zero.disconnect();
-            src.disconnect();
-            tempStream.getTracks().forEach((t) => t.stop());
-            if (pcmChunks.length > 0) {
-              const total = pcmChunks.reduce((acc, a) => acc + a.length, 0);
-              const merged = new Int16Array(total);
+            const totalPcm = pcmChunks.reduce((acc, a) => acc + a.length, 0);
+            const totalF = floatParts.reduce((acc, a) => acc + a.length, 0);
+            if (totalPcm === 0 && totalF === 0) {
+              if (ui.calibrateResult) {
+                ui.calibrateResult.textContent = "No microphone audio captured for calibration. Check your microphone and try again.";
+              }
+              return;
+            }
+            const waitP = waitForRoomCalibrated();
+            if (totalPcm > 0) {
+              const merged = new Int16Array(totalPcm);
               let off = 0;
               for (const c of pcmChunks) {
                 merged.set(c, off);
@@ -1106,7 +1132,6 @@ export function createCallController({
               }
               sendJson({ type: "calibrate_room", pcm16_b64: int16BufferToBase64(merged.buffer), sample_rate: 16000 });
             } else {
-              const totalF = floatParts.reduce((acc, a) => acc + a.length, 0);
               const flat = new Float32Array(totalF);
               let foff = 0;
               for (const p of floatParts) {
@@ -1116,6 +1141,10 @@ export function createCallController({
               sendJson({ type: "calibrate_room", pcm16_b64: downsampleTo16kPcm16(flat, ctx.sampleRate), sample_rate: 16000 });
             }
             logEvent("Sent 1.5s room silence sample for VAD calibration");
+            const ok = await waitP;
+            if (!ok && ui.calibrateResult) {
+              ui.calibrateResult.textContent = "Calibration timed out before the server responded. Try again.";
+            }
           }
         } catch (err) {
           if (ui.calibrateResult) ui.calibrateResult.textContent = explainMediaError(err, "microphone");

@@ -333,8 +333,9 @@ def _cleanup_remote_voices_cli(
         print(f"warning: remote voice cleanup on heylook failed: {exc}")
 
 
-def main(argv: list[str] | None = None) -> None:
-    from talking_head.db.database import Database
+def main(argv: list[str] | None = None) -> int:
+    import sys
+    from talking_head.db.database import Database, IncompatibleSchemaError
 
     parser = argparse.ArgumentParser(description="Remove stored media nothing uses")
     parser.add_argument("--config", default=None, help="Path to talking-head.toml")
@@ -343,9 +344,18 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     data_dir = _resolve_cli_data_dir(args.config)
-    db = Database(data_dir / "talking_head.db")
+    db_file = data_dir / "talking_head.db"
+    if not db_file.is_file():
+        print(f"Database file not found: {db_file}", file=sys.stderr)
+        return 2
+    db = Database(db_file)
     blobs_dir = data_dir / "blobs"
     try:
+        try:
+            db.assert_compatible_schema()
+        except IncompatibleSchemaError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         with db.read_conn() as conn:
             plan = plan_cleanup(conn, blobs_dir, upload_cache_hours=args.upload_cache_hours)
         for line in report(plan):
@@ -360,6 +370,7 @@ def main(argv: list[str] | None = None) -> None:
                 _cleanup_remote_voices_cli(args.config, plan.remote_voices)
         else:
             print("dry run: nothing deleted (pass --delete)")
+        return 0
     finally:
         db.close()
 

@@ -107,6 +107,11 @@ export function createAudioController({ avatarImgEl, videoStatsEl, avatarVideoEl
       nextAudioTime = audioCtx.currentTime;
       if (turnClockOrigin != null) turnClockOrigin += delta;
       for (const f of pendingFrames) f.playAt += delta;
+      for (const cue of captionCues) {
+        if (cue.playAt != null) cue.playAt += delta;
+      }
+      if (captionHideAt != null) captionHideAt += delta;
+      if (turnEnd != null) turnEnd.at += delta;
       ensurePcmPlayer();
     }
     if (audioCtx.state === "suspended") {

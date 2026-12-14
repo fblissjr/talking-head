@@ -18,6 +18,7 @@ Speaks heylook's exact Anthropic-Messages-conformant wire protocol (v2.0.304+):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -589,8 +590,6 @@ def select_best_stt_model(
             score += 20.0
         if "nemotron" in low or "streaming" in low:
             score -= 10.0
-        if m.supports_tts_prosody:
-            score += 10.0
         if m.id in resident_set:
             score += 10.0
         return (score, -idx)

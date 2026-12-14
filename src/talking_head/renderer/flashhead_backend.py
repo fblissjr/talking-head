@@ -432,6 +432,7 @@ class FlashHeadLiteBackend(AvatarBackend):
         self._default_pose_pinned: bool = False
         self._base_initialized: bool = False
         self._gpu_lock = threading.RLock()
+        self._pose_state_lock = threading.Lock()
         self._pin_lock = threading.Lock()
         self._pinned_pose_counts: dict[str, int] = {}
         self.pose_bank_hits: int = 0
@@ -768,9 +769,10 @@ class FlashHeadLiteBackend(AvatarBackend):
             self._idle_bake_state.pop(evict, None)
             self._idle_bake_failures.pop(evict, None)
             self._pose_bake_defer_until.pop(evict, None)
-            self._pose_motion_frames.pop(evict, None)
-            self._pose_last_spoken_s.pop(evict, None)
-            self._pose_pending_reset.discard(evict)
+            with self._pose_state_lock:
+                self._pose_pending_reset.discard(evict)
+                self._pose_motion_frames.pop(evict, None)
+                self._pose_last_spoken_s.pop(evict, None)
             if self._pipeline is not None:
                 for attr in ("cond_image_dict", "cond_image_tensor_dict", "ref_img_latent_dict"):
                     d = getattr(self._pipeline, attr, None)
@@ -1102,14 +1104,15 @@ class FlashHeadLiteBackend(AvatarBackend):
             or pose_key
             or self._active_pose_key
         )
-        if target_key:
-            self._pose_pending_reset.add(target_key)
-            self._pose_motion_frames.pop(target_key, None)
-        if target_key is None or target_key == self._active_pose_key:
-            self._last_live_frame = (
-                (self._pose_bank_images.get(target_key) if target_key else None)
-                or self._portrait
-            )
+        with self._pose_state_lock:
+            if target_key:
+                self._pose_pending_reset.add(target_key)
+                self._pose_motion_frames.pop(target_key, None)
+            if target_key is None or target_key == self._active_pose_key:
+                self._last_live_frame = (
+                    (self._pose_bank_images.get(target_key) if target_key else None)
+                    or self._portrait
+                )
 
     def _encode_rgb(self, img: Image.Image) -> str:
         buf = io.BytesIO()
@@ -1283,20 +1286,24 @@ class FlashHeadLiteBackend(AvatarBackend):
                         else acc.motion_frames
                     )
                 else:
-                    last_spoken = self._pose_last_spoken_s.get(pose_key, 0.0)
-                    need_reset = (pose_key in self._pose_pending_reset) or (
-                        last_spoken > 0.0
-                        and (time.monotonic() - last_spoken) >= self._idle_anchor_reset_s
-                    )
+                    with self._pose_state_lock:
+                        last_spoken = self._pose_last_spoken_s.get(pose_key, 0.0)
+                        need_reset = (pose_key in self._pose_pending_reset) or (
+                            last_spoken > 0.0
+                            and (time.monotonic() - last_spoken) >= self._idle_anchor_reset_s
+                        )
                     if need_reset:
                         self._reset_motion_anchor_sync(pose_key)
-                        self._pose_pending_reset.discard(pose_key)
-                        self._pose_motion_frames.pop(pose_key, None)
-                    elif pose_key in self._pose_motion_frames:
-                        pm = self._pose_motion_frames[pose_key]
-                        self._pipeline.latent_motion_frames = (
-                            pm.clone() if hasattr(pm, "clone") else pm
-                        )
+                        with self._pose_state_lock:
+                            self._pose_pending_reset.discard(pose_key)
+                            self._pose_motion_frames.pop(pose_key, None)
+                    else:
+                        with self._pose_state_lock:
+                            pm = self._pose_motion_frames.get(pose_key)
+                        if pm is not None:
+                            self._pipeline.latent_motion_frames = (
+                                pm.clone() if hasattr(pm, "clone") else pm
+                            )
             elif acc.motion_frames is not None and self._pipeline is not None:
                 self._pipeline.latent_motion_frames = (
                     acc.motion_frames.clone()
@@ -1317,11 +1324,13 @@ class FlashHeadLiteBackend(AvatarBackend):
                     else cur_motion
                 )
                 if pose_key:
-                    self._pose_motion_frames[pose_key] = (
+                    cloned_motion = (
                         cur_motion.clone()
                         if cur_motion is not None and hasattr(cur_motion, "clone")
                         else cur_motion
                     )
+                    with self._pose_state_lock:
+                        self._pose_motion_frames[pose_key] = cloned_motion
         # P4: release `_gpu_lock` before CPU PIL wrapping + JPEG+base64 encoding.
         if preencoded_jpegs is not None:
             return preencoded_jpegs
@@ -1361,6 +1370,7 @@ class FlashHeadLiteBackend(AvatarBackend):
 
         frame_dur_ms = 1000.0 / float(self._tgt_fps)
         want_settle = max(0, min(self._slice_len, int(self._cfg.flashhead_settle_frames)))
+        emitted_turn_final = False
         while True:
             emit_frames, rolling_audio_16k, pcm_slices = acc.pop_chunk(flush=is_final)
             if emit_frames == 0:
@@ -1419,7 +1429,8 @@ class FlashHeadLiteBackend(AvatarBackend):
                 acc.emitted_spoken = True
                 now_spoken = time.monotonic()
                 if acc.pose_key:
-                    self._pose_last_spoken_s[acc.pose_key] = now_spoken
+                    with self._pose_state_lock:
+                        self._pose_last_spoken_s[acc.pose_key] = now_spoken
 
             for f_idx, jpeg_b64 in enumerate(spoken_jpegs):
                 if turn_id in self._aborted:
@@ -1427,6 +1438,9 @@ class FlashHeadLiteBackend(AvatarBackend):
                 pcm_slice = pcm_slices[f_idx] if f_idx < len(pcm_slices) else b""
                 is_last_spoken = f_idx == len(spoken_jpegs) - 1
                 is_chunk_end = is_last_spoken and not has_more and not settle_jpegs
+                is_turn_end = is_final and is_chunk_end and not trailing_settle_follows
+                if is_turn_end:
+                    emitted_turn_final = True
                 yield RenderedFrameEvent(
                     turn_id=turn_id,
                     chunk_index=chunk_index,
@@ -1443,7 +1457,7 @@ class FlashHeadLiteBackend(AvatarBackend):
                     is_idle=False,
                     is_settle=False,
                     is_chunk_final=is_chunk_end,
-                    is_turn_final=(is_final and is_chunk_end and not trailing_settle_follows),
+                    is_turn_final=is_turn_end,
                 )
                 acc.pts_ms += frame_dur_ms
 
@@ -1453,6 +1467,9 @@ class FlashHeadLiteBackend(AvatarBackend):
                     if turn_id in self._aborted:
                         break
                     is_last_settle = s_idx == len(settle_jpegs) - 1
+                    is_turn_end = is_last_settle and not trailing_settle_follows
+                    if is_turn_end:
+                        emitted_turn_final = True
                     yield RenderedFrameEvent(
                         turn_id=turn_id,
                         chunk_index=chunk_index,
@@ -1469,7 +1486,7 @@ class FlashHeadLiteBackend(AvatarBackend):
                         is_idle=False,
                         is_settle=True,
                         is_chunk_final=is_last_settle,
-                        is_turn_final=(is_last_settle and not trailing_settle_follows),
+                        is_turn_final=is_turn_end,
                     )
                     acc.pts_ms += frame_dur_ms
 
@@ -1505,6 +1522,8 @@ class FlashHeadLiteBackend(AvatarBackend):
                 if turn_id in self._aborted:
                     break
                 is_last_settle = s_idx == len(settle_jpegs) - 1
+                if is_last_settle:
+                    emitted_turn_final = True
                 yield RenderedFrameEvent(
                     turn_id=turn_id,
                     chunk_index=chunk_index + 1,
@@ -1524,6 +1543,34 @@ class FlashHeadLiteBackend(AvatarBackend):
                     is_turn_final=is_last_settle,
                 )
                 acc.pts_ms += frame_dur_ms
+
+        if (
+            is_final
+            and turn_id not in self._aborted
+            and acc.emitted_spoken
+            and not emitted_turn_final
+        ):
+            with self._pose_state_lock:
+                frame_img = self._last_live_frame or self._portrait
+            jpeg_b64 = self._encode_rgb(frame_img) if frame_img is not None else ""
+            yield RenderedFrameEvent(
+                turn_id=turn_id,
+                chunk_index=chunk_index,
+                frame_index=0,
+                pts_ms=round(acc.pts_ms, 2),
+                duration_ms=round(frame_dur_ms, 2),
+                jpeg_b64=jpeg_b64,
+                pcm16_b64="",
+                sample_rate=acc.src_sample_rate,
+                render_ms=0.0,
+                fps=float(self._tgt_fps),
+                vram_mb=query_cuda_vram_mb(),
+                backend=self.name,
+                is_idle=False,
+                is_settle=True,
+                is_chunk_final=True,
+                is_turn_final=True,
+            )
 
         if is_final or turn_id in self._aborted:
             self._turn_buffers.pop(turn_id, None)

@@ -6,7 +6,10 @@ import asyncio
 import uuid
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
+
+from talking_head.clients.heylook import HeylookHTTPStatusError
 
 from talking_head.db.admin_sql import (
     ADMIN_SQL_EXAMPLES,
@@ -38,6 +41,7 @@ def register(app: FastAPI, s: AppServices) -> None:
 
     def _bump_memories_revision() -> None:
         repo.memories_revision += 1
+        calls.on_memories_changed()
 
     @app.get("/api/admin/sql/schema")
     async def admin_sql_schema(request: Request) -> dict[str, Any]:
@@ -102,18 +106,24 @@ def register(app: FastAPI, s: AppServices) -> None:
         )
         req_id = f"th-admin-sql-{uuid.uuid4().hex[:10]}"
         chunks: list[str] = []
-        async for ev in llm.stream_turn(
-            system_prompt=ADMIN_SQL_SYSTEM,
-            messages=[{"role": "user", "content": user_prompt}],
-            thinking_enabled=False,
-            reasoning_effort=None,
-            temperature=0.1,
-            presence_penalty=0.0,
-            max_tokens=768,
-            request_id=req_id,
-        ):
-            if ev.kind == "text" and ev.text:
-                chunks.append(ev.text)
+        try:
+            async for ev in llm.stream_turn(
+                system_prompt=ADMIN_SQL_SYSTEM,
+                messages=[{"role": "user", "content": user_prompt}],
+                thinking_enabled=False,
+                reasoning_effort=None,
+                temperature=0.1,
+                presence_penalty=0.0,
+                max_tokens=768,
+                request_id=req_id,
+            ):
+                if ev.kind == "text" and ev.text:
+                    chunks.append(ev.text)
+        except HeylookHTTPStatusError as exc:
+            status = 503 if exc.status_code == 503 else 502
+            raise HTTPException(status_code=status, detail=f"heylook SQL generation error: {exc}") from exc
+        except (httpx.HTTPError, RuntimeError) as exc:
+            raise HTTPException(status_code=502, detail=f"heylook SQL generation failed: {exc}") from exc
         sql = extract_sql_from_llm_output("".join(chunks))
         if not sql:
             raise HTTPException(status_code=502, detail="LLM returned an empty SQL response")

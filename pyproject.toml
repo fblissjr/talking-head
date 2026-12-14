@@ -16,6 +16,7 @@ dependencies = [
     "websockets>=14.0",
     "pydantic>=2.10.0",
     "numpy>=2.0.0",
+    "opencv-python-headless>=4.10.0",
     "Pillow>=11.0.0",
 ]
 
@@ -39,7 +40,6 @@ renderer-cuda = [
     "safetensors>=0.4.5",
     "huggingface-hub>=0.26.0",
     "einops>=0.8.0",
-    "opencv-python-headless>=4.10.0",
     "soundfile>=0.13.0",
     "librosa>=0.11.0",
     "scipy>=1.14.0",
@@ -73,6 +73,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "talking_head.orchestrator" = ["probes/*.json"]
+"talking_head.db" = ["migrations/*.sql"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

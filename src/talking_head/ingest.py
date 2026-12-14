@@ -417,32 +417,35 @@ def extract_audio_pcm16_with_stats(
         # avoid double int16 quantization before post-cut clip normalization.
         resampler = av.AudioResampler(format="flt", layout="mono", rate=target_sr)
 
-        for packet in container.demux(astream):
-            for frame in packet.decode():
-                for out_fr in resampler.resample(frame):
-                    arr = np.asarray(out_fr.to_ndarray(), dtype=np.float32).reshape(-1)
-                    if arr.size == 0:
-                        continue
-                    rem = max_samples - total_samples
-                    if rem <= 0:
+        try:
+            for packet in container.demux(astream):
+                for frame in packet.decode():
+                    for out_fr in resampler.resample(frame):
+                        arr = np.asarray(out_fr.to_ndarray(), dtype=np.float32).reshape(-1)
+                        if arr.size == 0:
+                            continue
+                        rem = max_samples - total_samples
+                        if rem <= 0:
+                            break
+                        if arr.size > rem:
+                            arr = arr[:rem]
+                        collected.append(arr.copy())
+                        total_samples += int(arr.size)
+                    if total_samples >= max_samples:
                         break
-                    if arr.size > rem:
-                        arr = arr[:rem]
-                    collected.append(arr.copy())
-                    total_samples += int(arr.size)
                 if total_samples >= max_samples:
                     break
-            if total_samples >= max_samples:
-                break
 
-        # Flush resampler tail
-        if total_samples < max_samples:
-            for out_fr in resampler.resample(None):
-                arr = np.asarray(out_fr.to_ndarray(), dtype=np.float32).reshape(-1)
-                if arr.size > 0:
-                    rem = max_samples - total_samples
-                    collected.append(arr[:rem].copy())
-                    total_samples += min(int(arr.size), rem)
+            # Flush resampler tail
+            if total_samples < max_samples:
+                for out_fr in resampler.resample(None):
+                    arr = np.asarray(out_fr.to_ndarray(), dtype=np.float32).reshape(-1)
+                    if arr.size > 0:
+                        rem = max_samples - total_samples
+                        collected.append(arr[:rem].copy())
+                        total_samples += min(int(arr.size), rem)
+        except Exception as exc:
+            logger.debug("extract_audio_pcm16 partial decode on %s: %s", media_path, exc)
 
     if not collected:
         return b"", 1.0
@@ -1329,6 +1332,36 @@ async def pick_clean_voice_clip_semantic(
             snapped_end / float(sample_rate),
             len(samples) / float(sample_rate),
         )
+        speech_in_window = sum(max(0.0, min(e, t1) - max(s, t0)) for s, e in runs)
+        if speech_in_window < _MIN_CLIP_SPEECH_S:
+            total_speech = sum(max(0.0, e - s) for s, e in runs)
+            if total_speech < _MIN_CLIP_SPEECH_S:
+                return b"", {
+                    "duration_s": 0.0,
+                    "rms": 0.0,
+                    "speech_ratio": 0.0,
+                    "speech_s": round(total_speech, 2),
+                    "speech_check": "silero",
+                    "no_speech": True,
+                    "source_duration_s": round(total_s, 2),
+                    "pre_gain": round(float(pre_gain), 3),
+                }
+            clip, meta = _pick_clip_by_speech(
+                pcm16[:n_even],
+                samples,
+                runs,
+                sample_rate=sample_rate,
+                min_s=min_s,
+                max_s=max_s,
+                target_s=target_s,
+            )
+            return _finalize_voice_clip(
+                clip,
+                meta,
+                sample_rate=sample_rate,
+                source_duration_s=total_s,
+                pre_gain=pre_gain,
+            )
         snapped_start, snapped_end = int(round(t0 * sample_rate)), int(round(t1 * sample_rate))
 
     final_seg = samples[snapped_start:snapped_end]

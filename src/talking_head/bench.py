@@ -593,6 +593,7 @@ async def run_bench(args: argparse.Namespace, cfg: AppConfig | None = None) -> P
         finally:
             for t in tasks:
                 t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             await ws.close()
 
     turn_rows = [r for r in rows if r["kind"] == "turn" and r.get("status") == "completed"]
@@ -706,9 +707,19 @@ def _progress(row: dict[str, Any]) -> str:
 async def synthesize_set(args: argparse.Namespace) -> list[Path]:
     """Speak each line of `--lines` with heylook's TTS into `--utterances` as WAV files, so the
     set is fixed audio from then on."""
+    from talking_head.clients.heylook import create_llm_client
     from talking_head.clients.tts import create_tts_client
+    from talking_head.tuner import apply_runtime_profile, resolve_runtime_profile
 
     cfg = load_config(args.config)
+    if cfg.heylook.backend != "mock" and cfg.tts.backend == "heylook_audio":
+        llm_client = create_llm_client(cfg.heylook)
+        try:
+            hl_arg = llm_client if llm_client.supports_model_catalog else None
+            prof = await resolve_runtime_profile(cfg, llm=hl_arg)
+            cfg, _applied = apply_runtime_profile(cfg, prof)
+        finally:
+            await llm_client.aclose()
     lines = [
         ln.strip()
         for ln in Path(args.lines).read_text().splitlines()

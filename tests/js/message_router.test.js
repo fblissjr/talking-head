@@ -146,6 +146,7 @@ function makeHarness() {
   const xrayCtrl = {
     configs: [],
     metrics: [],
+    visionTiers: [],
     applyConfigToControls(msg, opts) {
       this.configs.push({ msg, opts });
     },
@@ -157,6 +158,9 @@ function makeHarness() {
     },
     updateMetrics(m) {
       this.metrics.push(m);
+    },
+    updateVisionTier(tier) {
+      this.visionTiers.push(tier);
     },
     refreshTelemetryHistory() {},
     refreshModelsCatalog() {},
@@ -438,5 +442,26 @@ describe("web/js/message_router.js", () => {
       backends: {},
     });
     expect(fallbackCount).toBe(2);
+  });
+
+  test("turn_start and stt_result update vision tier without wiping metrics waterfall", () => {
+    const h = makeHarness();
+    h.route({
+      type: "turn_start",
+      turn_id: "t-vis-1",
+      trigger_kind: "voice",
+      vision_media_tier: "still_ambient",
+    });
+    h.route({
+      type: "stt_result",
+      text: "Look at this.",
+      backend: "heylook",
+      model: "cohere",
+      latency_ms: 42,
+      vision_preview_b64: "CCC",
+      vision_media_tier: "still_detail",
+    });
+    expect(h.xrayCtrl.metrics).toEqual([]);
+    expect(h.xrayCtrl.visionTiers).toEqual(["still_ambient", "still_detail"]);
   });
 });

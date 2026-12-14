@@ -212,7 +212,7 @@ class ActivateVersionRequest(BaseModel):
 class MemoryCreateRequest(BaseModel):
     fact_text: str
     profile_id: str = "family"
-    category: str = "fact"
+    category: Literal["fact", "preference", "event", "inside_joke", "relationship"] = "fact"
     pinned: bool = False
 
 

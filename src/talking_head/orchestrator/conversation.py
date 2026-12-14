@@ -56,6 +56,7 @@ class Conversation:
         dream_tasks: set[asyncio.Task[Any]],
         snapshot_provider: Callable[[], SessionSnapshot],
         on_new_row: Callable[[], None] | None = None,
+        on_memories_added: Callable[[str], None] | None = None,
         dreamed_ephemeral_ids: set[str] | None = None,
     ) -> None:
         self.db_session_id: str = db_session_id
@@ -75,6 +76,7 @@ class Conversation:
         self._dream_tasks = dream_tasks
         self._snapshot = snapshot_provider
         self._on_new_row = on_new_row
+        self._on_memories_added = on_memories_added
 
     def ensure_db_session(self) -> None:
         """Create the SQLite `sessions` row once (`ephemeral=1` unless saving is opted in)."""
@@ -191,7 +193,10 @@ class Conversation:
         self.dreamed_ephemeral_ids.update(str(t) for t in turn_ids if t)
 
     def _schedule_dream(
-        self, *, turns_override: list[dict[str, Any]] | None = None
+        self,
+        *,
+        turns_override: list[dict[str, Any]] | None = None,
+        mark_ephemeral: bool = True,
     ) -> None:
         """Extract memories for the character of the conversation that just ended."""
         snap = self._snapshot()
@@ -217,7 +222,8 @@ class Conversation:
                     turns_override=turns_override,
                 )
                 if (
-                    turns_override
+                    mark_ephemeral
+                    and turns_override
                     and isinstance(res, dict)
                     and not res.get("error")
                     and not res.get("deferred")
@@ -226,6 +232,12 @@ class Conversation:
                     self.mark_ephemeral_dreamed(
                         [str(t.get("id") or "") for t in turns_override]
                     )
+                if (
+                    self._on_memories_added is not None
+                    and isinstance(res, dict)
+                    and int(res.get("added") or 0) > 0
+                ):
+                    self._on_memories_added(dream_char_id)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -237,7 +249,7 @@ class Conversation:
         self._dream_tasks.add(t)
         t.add_done_callback(self._dream_tasks.discard)
 
-    def end(self, *, skip_dream: bool = False) -> None:
+    def end(self, *, skip_dream: bool = False, mark_ephemeral: bool = True) -> None:
         """Close the current conversation row (keeping ephemeral rows until purge) and schedule dreaming."""
         snap = self._snapshot()
         ephemeral_turns: list[dict[str, Any]] | None = None
@@ -251,7 +263,10 @@ class Conversation:
             if self.save_conversations:
                 self._schedule_dream()
             elif ephemeral_turns:
-                self._schedule_dream(turns_override=ephemeral_turns)
+                self._schedule_dream(
+                    turns_override=ephemeral_turns,
+                    mark_ephemeral=mark_ephemeral,
+                )
 
     def begin(self, *, new_db_session_id: str | None = None) -> None:
         """Rotate to a brand-new conversation row and reset per-conversation counters."""

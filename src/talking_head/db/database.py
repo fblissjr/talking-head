@@ -113,6 +113,8 @@ class Database:
     def migrate(self) -> list[int]:
         """Apply numbered forward-only SQL migrations from `migrations/` (v2 epoch)."""
         files = sorted(_MIGRATIONS_DIR.glob("*.sql"))
+        if not files:
+            raise RuntimeError(f"No SQL migration files found in {_MIGRATIONS_DIR}")
         applied_now: list[int] = []
 
         with self.write_tx() as conn:
@@ -187,6 +189,31 @@ class Database:
 
             conn.execute(f"PRAGMA user_version = {int(SCHEMA_EPOCH)};")
         return applied_now
+
+    def assert_compatible_schema(self) -> None:
+        """Raise IncompatibleSchemaError when an existing DB is not at current v2 epoch."""
+        with self.read_conn() as conn:
+            user_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+            existing_tables = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            legacy_found = sorted(existing_tables & LEGACY_V1_TABLES)
+            existing_versions = (
+                sorted(
+                    int(row["version"])
+                    for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+                )
+                if "schema_migrations" in existing_tables
+                else []
+            )
+            if legacy_found or any(v < 200 for v in existing_versions) or user_version != SCHEMA_EPOCH:
+                raise IncompatibleSchemaError(
+                    f"Database {self.db_path} is not at schema epoch {SCHEMA_EPOCH} "
+                    f"(user_version={user_version}, migrations={existing_versions})."
+                )
 
     def wal_checkpoint_truncate(self, *, retries: int = 3) -> tuple[int, int, int]:
         """Truncate the WAL journal and return `(busy, log_frames, checkpointed_frames)`."""

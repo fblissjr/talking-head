@@ -24,7 +24,8 @@ export function createWsClient({
   let manualClose = false;
   let skipResumeOnNextConnect = false;
 
-  async function handleClose() {
+  async function handleClose(closedSock) {
+    if (closedSock !== ws) return;
     onClose?.();
     if (manualClose) {
       manualClose = false;
@@ -33,6 +34,7 @@ export function createWsClient({
     }
     try {
       const probe = await fetch("/api/me", { redirect: "manual", cache: "no-store" });
+      if (closedSock !== ws) return;
       if (probe.status === 401 || probe.status === 403 || probe.type === "opaqueredirect") {
         triggerWsAuthReload();
         return;
@@ -40,12 +42,24 @@ export function createWsClient({
     } catch {
       // Network hiccup; fall through to standard reconnect timer.
     }
+    if (closedSock !== ws) return;
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connect, 1500);
   }
 
   function connect() {
     clearTimeout(reconnectTimer);
+    const prev = ws;
+    if (prev) {
+      prev.onopen = null;
+      prev.onclose = null;
+      prev.onmessage = null;
+      if (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING) {
+        try {
+          prev.close();
+        } catch (_) {}
+      }
+    }
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const pid = typeof getProfileId === "function" ? getProfileId() : "";
     const cid = typeof getCharacterId === "function" ? getCharacterId() : "";
@@ -60,15 +74,18 @@ export function createWsClient({
     if (cid) params.set("character_id", cid);
     if (rid) params.set("resume_session_id", rid);
     const qs = params.toString() ? `?${params}` : "";
-    ws = new WebSocket(`${proto}://${location.host}/ws/session${qs}`);
+    const sock = new WebSocket(`${proto}://${location.host}/ws/session${qs}`);
+    ws = sock;
 
-    ws.onopen = () => {
+    sock.onopen = () => {
+      if (sock !== ws) return;
       onOpen?.();
     };
-    ws.onclose = () => {
-      handleClose();
+    sock.onclose = () => {
+      handleClose(sock);
     };
-    ws.onmessage = (ev) => {
+    sock.onmessage = (ev) => {
+      if (sock !== ws) return;
       const msg = JSON.parse(ev.data);
       onMessage?.(msg);
     };

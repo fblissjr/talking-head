@@ -600,6 +600,8 @@ class TurnEndpointDetector:
                     self._barge_in_ms = 0.0
                     self._barge_in_gap_ms = 0.0
                     self._barge_in_chunks.clear()
+                elif self._onset:
+                    self._speech_ms += max(chunk_ms, self._onset_ms)
                 else:
                     self._speech_ms += chunk_ms
                 self._clear_onset()

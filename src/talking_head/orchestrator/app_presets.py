@@ -447,7 +447,7 @@ class AppPresetRegistry:
             return self.status_list()
 
         self.available = True
-        self.has_synced = True
+        self.has_synced = sync_error is None
         self.last_error = sync_error
 
         for spec in APP_PRESET_SPECS:

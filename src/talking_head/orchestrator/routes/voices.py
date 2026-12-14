@@ -8,10 +8,12 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from talking_head.audio_dsp import AudioDSPConfig, apply_audio_dsp
 from talking_head.audio_utils import pcm16_to_wav_bytes
+from talking_head.clients.heylook import HeylookHTTPStatusError
 from talking_head.clients.tts import (
     DECOUPLED_TTS_SAMPLING_KEYS,
     TTS_SAMPLING_CONFIG_KEYS,
@@ -240,6 +242,11 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             except ValueError as exc:
                 status = 413 if "exceeds maximum" in str(exc) else 400
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
+            if not wav_meta:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Uploaded voice must be a valid PCM16 mono or stereo WAV file",
+                )
             voice_sha = blobs.put_bytes(
                 wav_bytes,
                 kind="audio_isolated",
@@ -259,6 +266,11 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             raise HTTPException(status_code=400, detail="Provide voice_ref_sha256 or wav_b64")
 
         caller = _request_profile(request)
+        if int(char["row_version"]) != int(req.row_version):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Character {char['id']} modified concurrently (expected row_version={req.row_version})",
+            )
         raw_name = req.voice_name.strip() or f"{char['slug']}_{voice_sha[:6]}"
         safe_name = _scope_voice_name(char, raw_name, voice_sha, caller)
 
@@ -278,13 +290,24 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                 )
             await _ensure_model_info(reg_model)
             safe_name = _avoid_builtin_voice_collision(reg_model, safe_name, voice_sha)
-            reg_resp = await llm.register_voice(
-                reg_model,
-                safe_name,
-                wav_bytes,
-                ref_text=req.ref_text.strip(),
-                overwrite=True,
-            )
+            if repo.is_voice_owned_by_other_character(safe_name, exclude_character_id=char["id"]):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Voice name {safe_name!r} is already owned by another character",
+                )
+            try:
+                reg_resp = await llm.register_voice(
+                    reg_model,
+                    safe_name,
+                    wav_bytes,
+                    ref_text=req.ref_text.strip(),
+                    overwrite=True,
+                )
+            except HeylookHTTPStatusError as exc:
+                status = 503 if exc.status_code == 503 else 502
+                raise HTTPException(status_code=status, detail=f"heylook register_voice error: {exc}") from exc
+            except (httpx.HTTPError, RuntimeError) as exc:
+                raise HTTPException(status_code=502, detail=f"heylook register_voice failed: {exc}") from exc
             repo.upsert_registered_voice(
                 reg_model,
                 safe_name,
@@ -402,7 +425,13 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             }
             if isinstance(clients["tts"], HTTPTTSClient):
                 wav_kwargs["max_instruct_chars"] = max(1, int(max_instruct_chars))
-            raw_wav = await clients["tts"].synthesize_wav(sample_text, **wav_kwargs)
+            try:
+                raw_wav = await clients["tts"].synthesize_wav(sample_text, **wav_kwargs)
+            except HeylookHTTPStatusError as exc:
+                status = 503 if exc.status_code == 503 else 502
+                raise HTTPException(status_code=status, detail=f"heylook voice-design error: {exc}") from exc
+            except (httpx.HTTPError, RuntimeError) as exc:
+                raise HTTPException(status_code=502, detail=f"heylook voice-design failed: {exc}") from exc
             wav_bytes, wav_meta = normalize_voice_wav_bytes_with_stats(raw_wav)
         if not req.lock_to_base:
             sample_id = hashlib.sha256(wav_bytes).hexdigest()[:16]
@@ -436,10 +465,15 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             meta=wav_meta or None,
         )
         caller = _request_profile(request)
+        if int(char["row_version"]) != int(req.row_version):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Character {char['id']} modified concurrently (expected row_version={req.row_version})",
+            )
         raw_name = req.voice_name.strip() or f"{char['slug']}_vd_{voice_sha[:6]}"
         safe_name = _scope_voice_name(char, raw_name, voice_sha, caller)
 
-        reg_model = await _resolve_tts_model_for_mode("cloned_voice")
+        reg_model: str | None = None
         reg_resp: Any = None
         if llm.supports_voice_registry:
             if llm.supports_model_catalog and not llm.cached_model_infos():
@@ -447,6 +481,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                     await llm.list_model_info()
                 except Exception:
                     pass
+            reg_model = await _resolve_tts_model_for_mode("cloned_voice")
             if not reg_model:
                 raise HTTPException(
                     status_code=503,
@@ -454,13 +489,24 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
                 )
             await _ensure_model_info(reg_model)
             safe_name = _avoid_builtin_voice_collision(reg_model, safe_name, voice_sha)
-            reg_resp = await llm.register_voice(
-                reg_model,
-                safe_name,
-                wav_bytes,
-                ref_text=sample_text,
-                overwrite=True,
-            )
+            if repo.is_voice_owned_by_other_character(safe_name, exclude_character_id=char["id"]):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Voice name {safe_name!r} is already owned by another character",
+                )
+            try:
+                reg_resp = await llm.register_voice(
+                    reg_model,
+                    safe_name,
+                    wav_bytes,
+                    ref_text=sample_text,
+                    overwrite=True,
+                )
+            except HeylookHTTPStatusError as exc:
+                status = 503 if exc.status_code == 503 else 502
+                raise HTTPException(status_code=status, detail=f"heylook register_voice error: {exc}") from exc
+            except (httpx.HTTPError, RuntimeError) as exc:
+                raise HTTPException(status_code=502, detail=f"heylook register_voice failed: {exc}") from exc
             repo.upsert_registered_voice(
                 reg_model,
                 safe_name,
@@ -613,10 +659,16 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
             if _tts_strip_decoupled_overrides():
                 tts_kwargs["exclude_sampling_keys"] = DECOUPLED_TTS_SAMPLING_KEYS
         tts_kwargs.update(delivery.sampling)
-        async for chunk in clients["tts"].synthesize_stream(sample_text, **tts_kwargs):
-            if chunk.pcm16:
-                sr = chunk.sample_rate
-                pcm_parts.append(chunk.pcm16)
+        try:
+            async for chunk in clients["tts"].synthesize_stream(sample_text, **tts_kwargs):
+                if chunk.pcm16:
+                    sr = chunk.sample_rate
+                    pcm_parts.append(chunk.pcm16)
+        except HeylookHTTPStatusError as exc:
+            status = 503 if exc.status_code == 503 else 502
+            raise HTTPException(status_code=status, detail=f"heylook audition error: {exc}") from exc
+        except (httpx.HTTPError, RuntimeError) as exc:
+            raise HTTPException(status_code=502, detail=f"heylook audition failed: {exc}") from exc
 
         raw_pcm = b"".join(pcm_parts)
         dsp_cfg = AudioDSPConfig(

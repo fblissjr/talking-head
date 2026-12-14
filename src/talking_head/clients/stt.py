@@ -157,6 +157,14 @@ class MockSTTClient:
         self.last_request_id: str | None = None
         self.aborted_request_ids: list[str] = []
 
+    @property
+    def canned_text(self) -> str | None:
+        return self._canned
+
+    @canned_text.setter
+    def canned_text(self, value: str | None) -> None:
+        self._canned = value
+
     async def transcribe(
         self, pcm16: bytes, *, sample_rate: int = 16000, request_id: str | None = None
     ) -> STTResult:

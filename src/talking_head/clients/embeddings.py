@@ -890,20 +890,22 @@ class LocalCudaEmbeddingGemma2:
         _ = request_id
 
     async def aclose(self) -> None:
-        if not self._loaded:
-            return
-        self._model = None
-        self._processor = None
-        self._dense_layers = []
-        self._loaded = False
-        self._audio_loaded = False
-        try:
-            import torch
+        async with self._load_lock:
+            async with self._infer_lock:
+                if not self._loaded:
+                    return
+                self._model = None
+                self._processor = None
+                self._dense_layers = []
+                self._loaded = False
+                self._audio_loaded = False
+                try:
+                    import torch
 
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
 
 class HeylookAneEmbeddingAdapter:
@@ -1381,6 +1383,9 @@ class FailoverEmbedder:
         self._using_secondary: bool = False
         self._primary_permanent_error: bool = False
         self._primary_retry_after: float = 0.0
+        self._audio_using_secondary: bool = False
+        self._audio_primary_permanent_error: bool = False
+        self._audio_primary_retry_after: float = 0.0
         self._active_req_target: dict[str, VisionEmbedder] = {}
 
     @property
@@ -1402,7 +1407,7 @@ class FailoverEmbedder:
 
     @property
     def audio_backend_name(self) -> str:
-        if getattr(self._primary, "supports_audio", False) and self._should_try_primary():
+        if getattr(self._primary, "supports_audio", False) and self._should_try_primary_audio():
             return str(getattr(self._primary, "audio_backend_name", self._primary.backend_name))
         if getattr(self._secondary, "supports_audio", False):
             sec_name = str(
@@ -1423,7 +1428,7 @@ class FailoverEmbedder:
     def audio_space_key(self) -> EmbeddingSpace:
         target = (
             self._primary
-            if (getattr(self._primary, "supports_audio", False) and self._should_try_primary())
+            if (getattr(self._primary, "supports_audio", False) and self._should_try_primary_audio())
             else self._secondary
         )
         fn = getattr(target, "audio_space_key", None) or getattr(target, "space_key", None)
@@ -1471,6 +1476,37 @@ class FailoverEmbedder:
         self._using_secondary = False
         self._primary_retry_after = 0.0
 
+    def _should_try_primary_audio(self) -> bool:
+        if self._audio_primary_permanent_error:
+            return False
+        if not self._audio_using_secondary:
+            return True
+        return time.monotonic() >= self._audio_primary_retry_after
+
+    def _mark_primary_audio_failed(self, exc: Exception) -> None:
+        if isinstance(exc, FileNotFoundError):
+            self._audio_primary_permanent_error = True
+        else:
+            self._audio_primary_retry_after = time.monotonic() + self.primary_retry_cooldown_s
+        if not self._audio_using_secondary:
+            logger.info(
+                "Primary audio embedder (%s) unavailable; failing audio probes over to %s: %s",
+                self._primary.backend_name,
+                self._secondary.backend_name,
+                exc,
+            )
+        self._audio_using_secondary = True
+
+    def _mark_primary_audio_recovered(self) -> None:
+        if self._audio_using_secondary:
+            logger.info(
+                "Primary audio embedder (%s) recovered from %s failover",
+                self._primary.backend_name,
+                self._secondary.backend_name,
+            )
+        self._audio_using_secondary = False
+        self._audio_primary_retry_after = 0.0
+
     async def embed_texts(
         self,
         texts: list[str],
@@ -1515,15 +1551,15 @@ class FailoverEmbedder:
                     pass
             return fn(texts, prompt_name=prompt_name)
 
-        if getattr(self._primary, "supports_audio", False) and self._should_try_primary():
+        if getattr(self._primary, "supports_audio", False) and self._should_try_primary_audio():
             try:
                 out = await _call(self._primary)
-                self._mark_primary_recovered()
+                self._mark_primary_audio_recovered()
                 return out
             except Exception as exc:
                 if is_embed_cancelled_error(exc):
                     raise
-                self._mark_primary_failed(exc)
+                self._mark_primary_audio_failed(exc)
         return await _call(self._secondary)
 
     async def embed_image(
@@ -1583,18 +1619,18 @@ class FailoverEmbedder:
         if (
             primary_audio is not None
             and getattr(self._primary, "supports_audio", False)
-            and self._should_try_primary()
+            and self._should_try_primary_audio()
         ):
             try:
                 if request_id:
                     self._active_req_target[request_id] = self._primary
                 out = await primary_audio(wav_bytes, request_id=request_id)
-                self._mark_primary_recovered()
+                self._mark_primary_audio_recovered()
                 return out
             except Exception as exc:
                 if is_embed_cancelled_error(exc):
                     raise
-                self._mark_primary_failed(exc)
+                self._mark_primary_audio_failed(exc)
             finally:
                 if request_id:
                     self._active_req_target.pop(request_id, None)
@@ -1621,7 +1657,7 @@ class FailoverEmbedder:
         if (
             primary_fn is not None
             and getattr(self._primary, "supports_audio", False)
-            and self._should_try_primary()
+            and self._should_try_primary_audio()
         ):
             try:
                 if request_id:
@@ -1629,12 +1665,12 @@ class FailoverEmbedder:
                 out = await primary_fn(
                     wav_bytes, seconds=seconds, stride=stride, request_id=request_id
                 )
-                self._mark_primary_recovered()
+                self._mark_primary_audio_recovered()
                 return out
             except Exception as exc:
                 if is_embed_cancelled_error(exc):
                     raise
-                self._mark_primary_failed(exc)
+                self._mark_primary_audio_failed(exc)
             finally:
                 if request_id:
                     self._active_req_target.pop(request_id, None)

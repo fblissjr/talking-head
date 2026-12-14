@@ -158,6 +158,7 @@ def rebuild_v2_database(
     warnings: list[str] = []
     missing_blobs: list[str] = []
     carried_blobs: dict[str, str] = {}
+    db: Database | None = None
 
     try:
         db = Database(staging / "talking_head.db")
@@ -637,6 +638,7 @@ def rebuild_v2_database(
                 )
             }
         db.close()
+        db = None
 
         summary = {
             "dry_run": dry_run,
@@ -670,6 +672,11 @@ def rebuild_v2_database(
             shutil.rmtree(old_tmp, ignore_errors=True)
         return summary
     except BaseException:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
         shutil.rmtree(staging, ignore_errors=True)
         raise
     finally:

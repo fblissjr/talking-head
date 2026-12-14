@@ -42,6 +42,7 @@ case "$CMD" in
     DEBUG_ARGS_ORCH=()
     ORCH_HOST="$HOST"
     ORCH_PORT="$PORT"
+    IN_PROCESS_RENDERER=0
     EXTRA_ORCH_ARGS=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
@@ -79,6 +80,7 @@ case "$CMD" in
           shift
           ;;
         --in-process-renderer)
+          IN_PROCESS_RENDERER=1
           EXTRA_ORCH_ARGS+=("$1")
           shift
           ;;
@@ -120,18 +122,31 @@ case "$CMD" in
     trap cleanup INT TERM EXIT
 
     DISPLAY_URL="${UI_URL:-http://${EFF_HOST}:${EFF_PORT}}"
-    echo "Starting FlashHead renderer (${CFG_REN_HOST}:${CFG_REN_PORT}) + talking-head (${EFF_HOST}:${EFF_PORT})..."
-    echo "Config: ${CONFIG}  |  UI: ${DISPLAY_URL}  (Ctrl+C stops both)"
+    if [[ "$IN_PROCESS_RENDERER" -eq 1 ]]; then
+      echo "Starting talking-head with in-process renderer (${EFF_HOST}:${EFF_PORT})..."
+      echo "Config: ${CONFIG}  |  UI: ${DISPLAY_URL}  (Ctrl+C stops)"
+    else
+      echo "Starting FlashHead renderer (${CFG_REN_HOST}:${CFG_REN_PORT}) + talking-head (${EFF_HOST}:${EFF_PORT})..."
+      echo "Config: ${CONFIG}  |  UI: ${DISPLAY_URL}  (Ctrl+C stops both)"
+    fi
     if [[ ${#DEBUG_ARGS_ORCH[@]} -gt 0 ]]; then
-      echo "Debug logging -> logs/renderer.log & logs/orchestrator.log"
+      if [[ "$IN_PROCESS_RENDERER" -eq 1 ]]; then
+        echo "Debug logging -> logs/orchestrator.log"
+      else
+        echo "Debug logging -> logs/renderer.log & logs/orchestrator.log"
+      fi
     fi
     echo
 
-    "$VENV_BIN/talking-head-renderer" --config "$CONFIG" ${DEBUG_ARGS_REN[@]+"${DEBUG_ARGS_REN[@]}"} &
-    REN_PID=$!
+    if [[ "$IN_PROCESS_RENDERER" -eq 0 ]]; then
+      "$VENV_BIN/talking-head-renderer" --config "$CONFIG" ${DEBUG_ARGS_REN[@]+"${DEBUG_ARGS_REN[@]}"} &
+      REN_PID=$!
+    fi
     "$VENV_BIN/talking-head" --config "$CONFIG" ${DEBUG_ARGS_ORCH[@]+"${DEBUG_ARGS_ORCH[@]}"} ${EXTRA_ORCH_ARGS[@]+"${EXTRA_ORCH_ARGS[@]}"} &
     ORCH_PID=$!
-    if [[ "${BASH_VERSINFO[0]:-0}" -gt 4 || ( "${BASH_VERSINFO[0]:-0}" -eq 4 && "${BASH_VERSINFO[1]:-0}" -ge 3 ) ]]; then
+    if [[ "$IN_PROCESS_RENDERER" -eq 1 ]]; then
+      wait "$ORCH_PID"
+    elif [[ "${BASH_VERSINFO[0]:-0}" -gt 4 || ( "${BASH_VERSINFO[0]:-0}" -eq 4 && "${BASH_VERSINFO[1]:-0}" -ge 3 ) ]]; then
       wait -n
     else
       wait
@@ -201,10 +216,11 @@ case "$CMD" in
 Usage: ./run.sh [command] [options...]
 
 Commands:
-  start [--host IP] [--port N] [--config FILE] [--debug]
+  start [--host IP] [--port N] [--config FILE] [--debug] [--in-process-renderer]
                    Start FlashHead renderer + orchestrator (default; Ctrl+C stops both).
                    --host / --port override [orchestrator] host/port in CONFIG.
                    --debug logs DEBUG output to logs/renderer.log & logs/orchestrator.log.
+                   --in-process-renderer runs the renderer inside orchestrator without spawning a second daemon.
   check|doctor     Run stack health check (LLM, STT, streaming TTS, renderer, tune sync).
   tune [args...]   Re-probe live heylook latency/vision/TTS -> talking-head.tuned.toml
                    (forwards flags such as --model, --no-probe-vision, --no-probe-tts, --dry-run).

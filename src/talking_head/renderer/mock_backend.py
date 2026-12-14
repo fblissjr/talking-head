@@ -208,7 +208,37 @@ class MockAvatarBackend(AvatarBackend):
         samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
         if len(samples) == 0:
             if is_final:
-                self._turn_pts_ms.pop(turn_id, None)
+                pts_ms = self._turn_pts_ms.pop(turn_id, None)
+                if pts_ms is not None and turn_id not in self._aborted:
+                    frame_dur_ms = 1000.0 / float(self._fps)
+                    pid, portrait = self._resolve_pose(pose_key)
+                    img, bbox = self._draw_frame(
+                        mouth_open=0.0,
+                        breath_phase=(pts_ms / 1000.0) * 2.2,
+                        blink=False,
+                        speaking=False,
+                        persona_id=pid,
+                        portrait=portrait,
+                    )
+                    yield RenderedFrameEvent(
+                        turn_id=turn_id,
+                        chunk_index=chunk_index,
+                        frame_index=0,
+                        pts_ms=round(pts_ms, 2),
+                        duration_ms=round(frame_dur_ms, 2),
+                        jpeg_b64=_encode_jpeg_b64(img, self._jpeg_quality),
+                        pcm16_b64="",
+                        sample_rate=sample_rate,
+                        render_ms=0.5,
+                        fps=float(self._fps),
+                        vram_mb=0.0,
+                        backend=self.name,
+                        is_idle=False,
+                        is_settle=True,
+                        is_chunk_final=True,
+                        is_turn_final=True,
+                        inpaint_bbox=bbox if self._show_inpaint_box else None,
+                    )
             return
 
         samples_per_frame = max(1, int(round(sample_rate / self._fps)))

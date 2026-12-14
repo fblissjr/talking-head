@@ -506,9 +506,17 @@ def _extract_version_fields_from_inputs(
     )
     if voice_source in ("builtin", "external"):
         # Clearing clone-only annotations when switching to built-in/external unless re-set explicitly.
-        if "voice_mode" in updates and "voice_design_prompt" not in updates and "voice_design_description" not in upd_extras:
-            if updates["voice_mode"] == "custom_voice":
-                voice_design_prompt = ""
+        if (
+            "voice_design_prompt" not in updates
+            and "voice_design_description" not in updates
+            and "voice_design_description" not in upd_extras
+            and (
+                updates.get("voice_source") in ("builtin", "external")
+                or upd_extras.get("voice_source") in ("builtin", "external")
+                or updates.get("voice_mode") == "custom_voice"
+            )
+        ):
+            voice_design_prompt = ""
 
     custom_extras = _clean_custom_extras(merged_extras)
 
@@ -1241,6 +1249,7 @@ class Repository:
         origin: str = "user_edit",
         portrait_crop: dict[str, Any] | None = None,
         full_frame_sha256: str | None = None,
+        replace_poses: list[tuple[str, str, int]] | None = None,
         force_new_version: bool = False,
     ) -> dict[str, Any]:
         """Field-scoped character update producing a new immutable character_version when content changes."""
@@ -1256,17 +1265,20 @@ class Repository:
         # Character-level metadata
         next_tags = updates.get("tags", current.get("tags", []))
         next_memory_enabled = int(bool(updates.get("memory_enabled", current.get("memory_enabled", True))))
-        if "heylook_preset_id" in updates:
+        has_preset_id = "heylook_preset_id" in updates
+        if has_preset_id:
             raw_pid = updates["heylook_preset_id"]
             next_preset_id = (str(raw_pid).strip() or None) if raw_pid is not None else None
         else:
             next_preset_id = current.get("heylook_preset_id")
-        if "heylook_preset_name" in updates:
+        has_preset_name = "heylook_preset_name" in updates
+        if has_preset_name:
             raw_pname = updates["heylook_preset_name"]
             next_preset_name = (str(raw_pname).strip() or None) if raw_pname is not None else None
         else:
             next_preset_name = current.get("heylook_preset_name")
-        if "heylook_preset_synced_sha256" in updates:
+        has_preset_sha = "heylook_preset_synced_sha256" in updates
+        if has_preset_sha:
             raw_psha = updates["heylook_preset_synced_sha256"]
             next_preset_sha = (str(raw_psha).strip() or None) if raw_psha is not None else None
         else:
@@ -1288,12 +1300,23 @@ class Repository:
         next_portrait = fields["primary_portrait_sha256"]
         portrait_changed = next_portrait != cur_ver.get("primary_portrait_sha256")
         next_poses_map: dict[str, tuple[str, dict[str, Any] | str, int]] = {}
-        for pkey, bsha, crop_obj, sorder in cur_poses_raw:
-            if not next_portrait and pkey == "default":
-                continue
-            if pkey == "full_frame" and portrait_changed and not full_frame_sha256:
-                continue
-            next_poses_map[pkey] = (bsha, crop_obj, sorder)
+        if replace_poses is None:
+            for pkey, bsha, crop_obj, sorder in cur_poses_raw:
+                if not next_portrait and pkey == "default":
+                    continue
+                if pkey == "full_frame" and portrait_changed and not full_frame_sha256:
+                    continue
+                next_poses_map[pkey] = (bsha, crop_obj, sorder)
+        else:
+            cur_poses_by_key = {pkey: (bsha, crop_obj, sorder) for pkey, bsha, crop_obj, sorder in cur_poses_raw}
+            if next_portrait and "default" in cur_poses_by_key:
+                next_poses_map["default"] = cur_poses_by_key["default"]
+            for pkey, psha, sorder in replace_poses:
+                if pkey == "default":
+                    continue
+                prev = cur_poses_by_key.get(pkey)
+                crop_obj = prev[1] if (prev is not None and prev[0] == psha) else {}
+                next_poses_map[pkey] = (psha, crop_obj, sorder)
 
         if next_portrait:
             if portrait_crop:
@@ -1377,15 +1400,19 @@ class Repository:
         char_meta_changed = (
             list(next_tags or []) != list(current.get("tags") or [])
             or next_memory_enabled != int(bool(current.get("memory_enabled", True)))
-            or next_preset_id != current.get("heylook_preset_id")
-            or next_preset_name != current.get("heylook_preset_name")
-            or next_preset_sha != current.get("heylook_preset_synced_sha256")
+            or (has_preset_id and next_preset_id != current.get("heylook_preset_id"))
+            or (has_preset_name and next_preset_name != current.get("heylook_preset_name"))
+            or (has_preset_sha and next_preset_sha != current.get("heylook_preset_synced_sha256"))
         )
 
         no_op = not content_changed and not char_meta_changed
         with self._db.write_tx() as conn:
             lock_row = conn.execute(
-                "SELECT row_version FROM characters WHERE id = ?",
+                """
+                SELECT row_version, heylook_preset_id, heylook_preset_name, heylook_preset_synced_sha256
+                FROM characters
+                WHERE id = ?
+                """,
                 (char_pk,),
             ).fetchone()
             if lock_row is None:
@@ -1394,6 +1421,10 @@ class Repository:
                 raise ConflictError(
                     f"Character {char_pk} modified concurrently (expected row_version={row_version})"
                 )
+
+            eff_preset_id = next_preset_id if has_preset_id else lock_row["heylook_preset_id"]
+            eff_preset_name = next_preset_name if has_preset_name else lock_row["heylook_preset_name"]
+            eff_preset_sha = next_preset_sha if has_preset_sha else lock_row["heylook_preset_synced_sha256"]
 
             if no_op:
                 pass
@@ -1412,9 +1443,9 @@ class Repository:
                     RETURNING *
                     """,
                     (
-                        next_preset_id,
-                        next_preset_name,
-                        next_preset_sha,
+                        eff_preset_id,
+                        eff_preset_name,
+                        eff_preset_sha,
                         json.dumps(next_tags),
                         next_memory_enabled,
                         now,
@@ -1509,9 +1540,9 @@ class Repository:
                     (
                         fields["name"],
                         new_ver_id,
-                        next_preset_id,
-                        next_preset_name,
-                        next_preset_sha,
+                        eff_preset_id,
+                        eff_preset_name,
+                        eff_preset_sha,
                         json.dumps(next_tags),
                         next_memory_enabled,
                         now,
@@ -3626,10 +3657,12 @@ class Repository:
                 str(p["pose_key"]): str(p["blob_sha256"])
                 for p in (active_existing.get("poses") or [])
             }
-            poses_match = all(
-                hashlib.sha256(pbytes).hexdigest() == existing_poses.get(pkey)
+            existing_non_default = {k: v for k, v in existing_poses.items() if k != "default"}
+            imported_non_default = {
+                pkey: hashlib.sha256(pbytes).hexdigest()
                 for pkey, pbytes, _, _ in pose_entries
-            )
+            }
+            poses_match = imported_non_default == existing_non_default
             unchanged = (
                 poses_match
                 and name.strip() == str(existing_ver.get("name") or "").strip()
@@ -3659,6 +3692,7 @@ class Repository:
                 and (
                     ver_origin not in _PERSONA_BASELINE_ORIGINS
                     or str(existing_ver.get("origin") or "") in _SHEET_BASELINE_ORIGINS
+                    or ver_origin == str(existing_ver.get("origin") or "")
                 )
             )
             if unchanged:
@@ -3731,12 +3765,22 @@ class Repository:
                 updates["voice_ref_text"] = voice_ref_text
             if extras:
                 updates["extras"] = extras
+            persisted_poses: list[tuple[str, str, int]] = []
+            for idx, (pose_key, pose_bytes, mime, ext) in enumerate(pose_entries, start=1):
+                try:
+                    pose_sha = self._blobs.put_bytes(pose_bytes, kind="pose", mime_type=mime, ext=ext)
+                    persisted_poses.append((pose_key, pose_sha, idx))
+                except Exception as exc:
+                    msg = f"Pose restore failed for {pose_key}: {exc}"
+                    logger.warning("Bundle pose warning for %s: %s", slug, msg)
+                    warnings.append(msg)
             char = self.patch_character(
                 active_existing["id"],
                 row_version=int(active_existing["row_version"]),
                 updates=updates,
                 change_note=change_note,
                 origin=ver_origin,
+                replace_poses=persisted_poses,
             )
             action = "updated"
         else:
@@ -3772,16 +3816,16 @@ class Repository:
             )
             action = "created"
 
-        ver_id = char.get("active_version_id")
-        if ver_id and pose_entries:
-            for idx, (pose_key, pose_bytes, mime, ext) in enumerate(pose_entries, start=1):
-                try:
-                    pose_sha = self._blobs.put_bytes(pose_bytes, kind="pose", mime_type=mime, ext=ext)
-                    self.upsert_character_pose(ver_id, pose_key, pose_sha, sort_order=idx)
-                except Exception as exc:
-                    msg = f"Pose restore failed for {pose_key}: {exc}"
-                    logger.warning("Bundle pose warning for %s: %s", slug, msg)
-                    warnings.append(msg)
+            ver_id = char.get("active_version_id")
+            if ver_id and pose_entries:
+                for idx, (pose_key, pose_bytes, mime, ext) in enumerate(pose_entries, start=1):
+                    try:
+                        pose_sha = self._blobs.put_bytes(pose_bytes, kind="pose", mime_type=mime, ext=ext)
+                        self.upsert_character_pose(ver_id, pose_key, pose_sha, sort_order=idx)
+                    except Exception as exc:
+                        msg = f"Pose restore failed for {pose_key}: {exc}"
+                        logger.warning("Bundle pose warning for %s: %s", slug, msg)
+                        warnings.append(msg)
 
         if include_memories:
             try:

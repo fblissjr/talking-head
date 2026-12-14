@@ -172,11 +172,18 @@ def register(app: FastAPI, s: AppServices) -> None:
             heylook_preset_name=req.heylook_preset_name,
         )
         if req.guided_session_id and req.guided_session_id.strip():
-            repo.update_guided_session(
-                req.guided_session_id.strip(),
-                status="completed",
-                target_character_id=created["id"],
-            )
+            gsid = req.guided_session_id.strip()
+            gsess = repo.get_guided_session(gsid)
+            if gsess is not None and (
+                config.auth.mode != "trusted_proxy"
+                or _is_admin_profile(caller)
+                or str(gsess.get("profile_id") or "") == str(caller["id"])
+            ):
+                repo.update_guided_session(
+                    gsid,
+                    status="completed",
+                    target_character_id=created["id"],
+                )
         out = repo.get_character(created["id"], profile_id=str(caller["id"])) or created
         out["voice_notice"] = voice_notice
         return out
@@ -592,6 +599,8 @@ def register(app: FastAPI, s: AppServices) -> None:
             extras_patch["voice_design_description"] = req.voice_design_description.strip()
         if req.dynamic_emotion_instruct is not None:
             extras_patch["dynamic_emotion_instruct"] = bool(req.dynamic_emotion_instruct)
+        elif "dynamic_emotion_instruct" in req.model_fields_set:
+            updates["dynamic_mood_enabled"] = None
         if extras_patch:
             updates["extras"] = extras_patch
         existing_ver = existing.get("active_version") or {}
@@ -669,11 +678,18 @@ def register(app: FastAPI, s: AppServices) -> None:
             if version_created:
                 prune_res = await _prune_character_versions(updated["id"])
             if req.guided_session_id and req.guided_session_id.strip():
-                repo.update_guided_session(
-                    req.guided_session_id.strip(),
-                    status="completed",
-                    target_character_id=updated["id"],
-                )
+                gsid = req.guided_session_id.strip()
+                gsess = repo.get_guided_session(gsid)
+                if gsess is not None and (
+                    config.auth.mode != "trusted_proxy"
+                    or _is_admin_profile(caller)
+                    or str(gsess.get("profile_id") or "") == str(caller["id"])
+                ):
+                    repo.update_guided_session(
+                        gsid,
+                        status="completed",
+                        target_character_id=updated["id"],
+                    )
             out = repo.get_character(updated["id"], profile_id=str(caller["id"])) or updated
             out["voice_notice"] = voice_notice
             out["version_created"] = version_created

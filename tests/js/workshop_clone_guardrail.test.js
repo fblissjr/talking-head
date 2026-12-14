@@ -6,6 +6,7 @@ import {
   hasWorkshopFormChanges,
   hasWorkshopTtsOverridesDiff,
   readWorkshopTtsOverrides,
+  referenceKindOf,
   resolveWorkshopVoiceCapabilities,
 } from "../../web/js/workshop.js";
 
@@ -434,5 +435,28 @@ describe("hasWorkshopTtsOverridesDiff & hasWorkshopFormChanges", () => {
         starter_hooks: ["Need a book?", "Want tea?"],
       })
     ).toBe(true);
+  });
+});
+
+describe("referenceKindOf", () => {
+  test("preserves designed classification after switching to Built-in while keeping clone priority", () => {
+    expect(
+      referenceKindOf({
+        voice_mode: "custom_voice",
+        voice_id: "vivian",
+        voice_ref_sha256: "abc123",
+        voice_design_description: "Warm confident teacher",
+      })
+    ).toBe("design");
+
+    expect(
+      referenceKindOf({
+        voice_mode: "cloned_voice",
+        voice_id: "captain_123456",
+        voice_ref_sha256: "def456",
+        voice_design_description: "Drafted caption kept alongside clone",
+        extras: { voice_source: "recording" },
+      })
+    ).toBe("clone");
   });
 });

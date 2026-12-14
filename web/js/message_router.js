@@ -236,7 +236,7 @@ export function createMessageRouter({
           }
         };
         renderVisionPreview(msg.vision_preview_b64, msg.vision_media_meta);
-        xrayCtrl.updateMetrics({ vision_media_tier: msg.vision_media_tier });
+        xrayCtrl.updateVisionTier?.(msg.vision_media_tier);
         xrayCtrl.logEvent(
           `turn_start ${msg.turn_id} (${msg.trigger_kind || "turn"}${msg.vision_media_tier && msg.vision_media_tier !== "none" ? ", " + msg.vision_media_tier : ""}${msg.vision_reason ? ", " + msg.vision_reason : ""})`
         );
@@ -269,7 +269,7 @@ export function createMessageRouter({
             else els.wireVisionMeta.classList.add("hidden");
           }
           if (msg.vision_media_tier) {
-            xrayCtrl.updateMetrics({ vision_media_tier: msg.vision_media_tier });
+            xrayCtrl.updateVisionTier?.(msg.vision_media_tier);
           }
         }
         xrayCtrl.updateCallerAcoustics(msg);

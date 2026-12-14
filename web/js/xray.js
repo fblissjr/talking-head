@@ -59,6 +59,11 @@ export function createXrayController({
     valEl.textContent = `${Math.round(ms)} ms`;
   }
 
+  function updateVisionTier(tier) {
+    if (!els.chipVisionTier) return;
+    els.chipVisionTier.textContent = tier && tier !== "none" ? tier : "--";
+  }
+
   function updateMetrics(m) {
     if (!m) return;
     const scale = Math.max(1200, m.e2e_first_frame_ms || 0, m.llm_total_ms || 0);
@@ -86,10 +91,7 @@ export function createXrayController({
     } else {
       els.chipCache.textContent = "--";
     }
-    if (els.chipVisionTier) {
-      const tier = m.vision_media_tier && m.vision_media_tier !== "none" ? m.vision_media_tier : "--";
-      els.chipVisionTier.textContent = tier;
-    }
+    updateVisionTier(m.vision_media_tier);
     els.chipRenderMs.textContent = m.renderer_avg_frame_ms != null ? `${m.renderer_avg_frame_ms} ms` : "--";
     els.chipVram.textContent = m.renderer_vram_mb != null ? `${Math.round(m.renderer_vram_mb)} MiB` : "CPU/mock";
   }
@@ -1128,8 +1130,10 @@ export function createXrayController({
         const a = document.createElement("a");
         a.href = url;
         a.download = `talking-head-trace-${Date.now()}.json`;
+        document.body.appendChild(a);
         a.click();
-        URL.revokeObjectURL(url);
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       });
     }
   }
@@ -1137,6 +1141,7 @@ export function createXrayController({
   return {
     logEvent,
     updateMetrics,
+    updateVisionTier,
     updateCallerAcoustics,
     applyConfigToControls,
     refreshModelsCatalog,

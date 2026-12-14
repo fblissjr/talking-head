@@ -800,9 +800,7 @@ class TurnManager:
             eff_reasoning,
             prefix_sig,
         ) = self._build_prompt_bundle()
-        warm_messages = (
-            self._history_with_media_limit(self._prior_media_budget()) if self.history else []
-        )
+        warm_messages = list(self.history) if self.history else []
         sig = (*prefix_sig, len(self.history))
         req_id = f"th-prewarm-{uuid.uuid4().hex[:8]}"
         self._prewarm_req_id = req_id
@@ -1276,6 +1274,7 @@ class TurnManager:
                     block["text"] = text
         else:
             entry["content"] = text
+        self.last_assistant_reply = text_after_mood_tag(text)[0].strip() if text else ""
         self._last_reply_entry = None
 
     def restore_history(self, turns: list[dict[str, Any]]) -> int:
@@ -1718,11 +1717,7 @@ class TurnManager:
                         warm_messages.append({"role": "user", "content": ""})
                         warm_open_user = True
                     else:
-                        warm_messages = (
-                            self._history_with_media_limit(self._prior_media_budget())
-                            if self.history
-                            else []
-                        )
+                        warm_messages = list(self.history) if self.history else []
                         warm_open_user = False
 
                     async def _do_warm() -> Any:
@@ -2724,8 +2719,23 @@ class TurnManager:
             metrics.e2e_turn_ms = round((time.perf_counter() - self._turn_t0) * 1000.0, 1)
             metrics.notes["error"] = err_msg[:400]
             logger.exception("turn_error turn=%s: %s", turn_id, err_msg)
-            if tts_worker_task is not None and not tts_worker_task.done():
-                tts_worker_task.cancel()
+            if tts_worker_task is not None:
+                if not tts_worker_task.done():
+                    tts_worker_task.cancel()
+                try:
+                    await tts_worker_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if hasattr(self._tts, "abort_active"):
+                try:
+                    await self._tts.abort_active(prefix=f"th-{turn_id}-tts-")
+                except Exception as abort_exc:
+                    logger.debug("turn_error tts abort_active failed: %s", abort_exc)
+            if metrics.tts_chunks > 0:
+                try:
+                    await self._renderer.abort(turn_id)
+                except Exception as abort_exc:
+                    logger.debug("turn_error renderer abort failed: %s", abort_exc)
             if self._active_heylook_req_id:
                 try:
                     await self._llm.abort_request(self._active_heylook_req_id)

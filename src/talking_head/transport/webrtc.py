@@ -423,7 +423,9 @@ class MediaSyncBridge:
             # resampler delay once on arrival, never enqueue silence, and never extend clocks.
             if len(self._audio_remainder) > 0 or self._audio_resampler is not None:
                 tail_48k = (
-                    self._resample_stream_pcm16(b"", frame.sample_rate or 24000, flush=True)
+                    self._resample_stream_pcm16(
+                        b"", frame.sample_rate or self._default_sample_rate, flush=True
+                    )
                     if self._audio_resampler is not None
                     else np.zeros(0, dtype=np.int16)
                 )
@@ -760,30 +762,34 @@ class WebRTCManager:
                 if state in ("failed", "closed"):
                     await self.close_session(session_id)
 
-        # Apply remote SDP first so aiortc binds tracks onto the browser's exact m-lines
-        await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=offer_type))
-        pc.addTrack(AvatarAudioTrack(bridge))
-        pc.addTrack(AvatarVideoTrack(bridge))
-        if encoder_name == "h264_nvenc":
-            try:
-                caps = RTCRtpSender.getCapabilities("video").codecs
-                h264_first = [c for c in caps if c.mimeType.lower() == "video/h264"] + [
-                    c for c in caps if c.mimeType.lower() != "video/h264"
-                ]
-                for transceiver in pc.getTransceivers():
-                    if transceiver.kind == "video" and h264_first:
-                        transceiver.setCodecPreferences(h264_first)
-            except Exception as exc:
-                logger.debug("WebRTC H264 codec preference skipped: %s", exc)
-        answer = await pc.createAnswer()
-        await pc.setLocalDescription(answer)
+        try:
+            # Apply remote SDP first so aiortc binds tracks onto the browser's exact m-lines
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=offer_type))
+            pc.addTrack(AvatarAudioTrack(bridge))
+            pc.addTrack(AvatarVideoTrack(bridge))
+            if encoder_name == "h264_nvenc":
+                try:
+                    caps = RTCRtpSender.getCapabilities("video").codecs
+                    h264_first = [c for c in caps if c.mimeType.lower() == "video/h264"] + [
+                        c for c in caps if c.mimeType.lower() != "video/h264"
+                    ]
+                    for transceiver in pc.getTransceivers():
+                        if transceiver.kind == "video" and h264_first:
+                            transceiver.setCodecPreferences(h264_first)
+                except Exception as exc:
+                    logger.debug("WebRTC H264 codec preference skipped: %s", exc)
+            answer = await pc.createAnswer()
+            await pc.setLocalDescription(answer)
 
-        # Wait briefly for LAN host ICE gathering to complete (non-trickle SDP answer)
-        deadline = time.monotonic() + 2.0
-        while pc.iceGatheringState != "complete" and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
+            # Wait briefly for LAN host ICE gathering to complete (non-trickle SDP answer)
+            deadline = time.monotonic() + 2.0
+            while pc.iceGatheringState != "complete" and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
 
-        return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
+            return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
+        except BaseException:
+            await self.close_session(session_id)
+            raise
 
     async def close_session(self, session_id: str) -> None:
         for task in self._mic_tasks.pop(session_id, []):

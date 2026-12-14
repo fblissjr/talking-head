@@ -204,7 +204,9 @@ def register(app: FastAPI, s: AppServices) -> None:
         }
 
     @app.get("/api/profile")
-    async def get_profile(refresh: bool = False) -> dict[str, Any]:
+    async def get_profile(request: Request, refresh: bool = False) -> dict[str, Any]:
+        if refresh:
+            _require_admin(request, "Only admins may refresh the live runtime profile")
         prof: RuntimeProfile | None = runtime_state.get("profile")
         if prof is None or refresh:
             hl_client = llm if llm.supports_model_catalog else None

@@ -78,7 +78,10 @@ def export_telemetry(
     label: str = "telemetry",
     out_dir: Path | None = None,
 ) -> tuple[dict[str, Any], Path | None]:
-    conn = sqlite3.connect(str(db_path), isolation_level=None, timeout=5.0)
+    resolved_db = db_path.resolve()
+    if not resolved_db.is_file():
+        raise FileNotFoundError(f"Telemetry database not found: {resolved_db}")
+    conn = sqlite3.connect(f"file:{resolved_db}?mode=ro", uri=True, isolation_level=None, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON;")
     try:
@@ -96,7 +99,6 @@ def export_telemetry(
     completed = [r for r in rows if r["status"] == "completed"]
     caller_kinds = {"voice", "text", "ptt"}
     caller_turns = [r for r in completed if r["trigger_kind"] in caller_kinds]
-    resolved_db = db_path.resolve()
     record = {
         "kind": "turn_telemetry_export",
         "exported_at": datetime.now(UTC).isoformat(timespec="seconds"),

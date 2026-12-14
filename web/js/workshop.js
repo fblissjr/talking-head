@@ -111,13 +111,18 @@ function savedSourceOf(v) {
 }
 
 /** What the stored reference audio is: a recording ("clone"), a designed sample ("design"), or null. */
-function referenceKindOf(v) {
+export function referenceKindOf(v) {
   if (!v) return null;
-  const tagged = v.extras && v.extras.voice_source;
-  if (tagged === "description") return "design";
-  if (tagged === "recording") return "clone";
-  // Versions saved before the source was recorded: designed voices carry "_vd_" in their name.
+  const tagged = (v.extras && v.extras.voice_source) || v.voice_source;
+  if (tagged === "description" || tagged === "voice_design") return "design";
+  if (tagged === "recording" || tagged === "recorded_clone") return "clone";
+  // Versions saved before the source was recorded: designed voices carry "_vd_" in their name,
+  // and stashed designed voices switched to Built-in retain voice_design_description.
   if (v.voice_mode === "cloned_voice" && /_vd_/.test(v.voice_id || "")) return "design";
+  const designDesc = String(
+    v.voice_design_description ?? (v.extras && v.extras.voice_design_description) ?? ""
+  ).trim();
+  if (v.voice_ref_sha256 && designDesc) return "design";
   if (v.voice_ref_sha256) return "clone";
   return v.voice_mode === "cloned_voice" ? "clone" : null;
 }

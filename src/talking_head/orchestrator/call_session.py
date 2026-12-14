@@ -207,6 +207,7 @@ class CallSession:
             dream_tasks=services.dream_tasks,
             snapshot_provider=self._snapshot,
             on_new_row=self._on_new_conversation_row,
+            on_memories_added=lambda cid: services.calls.on_memories_changed(cid),
             dreamed_ephemeral_ids=services.calls.dreamed_ephemeral_turn_ids,
         )
         self.manager: TurnManager | None = None  # initialized in `_init_runtime()`
@@ -547,7 +548,7 @@ class CallSession:
         if self.conversation.recorded_turns > 0:
             old_ephemeral = not self.conversation.save_conversations
             old_sid = self.conversation.db_session_id
-            self.conversation.end()
+            self.conversation.end(mark_ephemeral=not old_ephemeral)
             self.conversation.begin()
             if old_ephemeral and old_sid:
                 try:
@@ -572,6 +573,7 @@ class CallSession:
             return False
         if self._banter_task is not None and not self._banter_task.done():
             return False
+        self._cancel_reflex_revert()
         load = await self._s.characters._load_character(char_id, model_id=self.manager.model)
         if load is None:
             return False
@@ -678,6 +680,7 @@ class CallSession:
                             if (
                                 self.disconnected
                                 or self.character_id != char_id_snap
+                                or self.portrait_sha256 != sha_snap
                                 or self.custom_portrait_b64
                             ):
                                 return
@@ -1021,7 +1024,14 @@ class CallSession:
 
             while True:
                 raw = await self._ws.receive_text()
-                msg = json.loads(raw)
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    await self.emit({"type": "error", "message": "Invalid JSON WebSocket message"})
+                    continue
+                if not isinstance(msg, dict):
+                    await self.emit({"type": "error", "message": "WebSocket payload must be a JSON object"})
+                    continue
                 await self._handle_message(msg)
         except WebSocketDisconnect as exc:
             if exc.code == 1012:
@@ -1155,7 +1165,11 @@ class CallSession:
             await self.manager.start_audio_turn(pcm, sample_rate=16000, trigger_kind="ptt")
 
     async def _handle_start_calibrate_room(self, msg: dict[str, Any]) -> None:
-        dur_ms = max(400, min(5000, int(msg.get("duration_ms") or 1500)))
+        try:
+            raw_dur = int(msg.get("duration_ms") or 1500)
+        except (TypeError, ValueError):
+            raw_dur = 1500
+        dur_ms = max(400, min(5000, raw_dur))
         self._cal_target_bytes = int(16000 * 2 * (dur_ms / 1000.0))
         self._cal_buf.clear()
         self._cal_active = True
@@ -1168,7 +1182,13 @@ class CallSession:
                 {"type": "error", "message": "Invalid or oversized calibrate_room payload"}
             )
             return
-        sr = int(msg.get("sample_rate") or 16000)
+        try:
+            sr = int(msg.get("sample_rate") or 16000)
+        except (TypeError, ValueError):
+            await self.emit({"type": "error", "message": "Invalid calibrate_room sample_rate"})
+            return
+        if sr <= 0:
+            sr = 16000
         if pcm and sr != 16000:
             pcm = resample_pcm16_bytes(pcm, sr, 16000)
         cal = calibrate_noise_floor(pcm, sample_rate=16000)
@@ -1247,7 +1267,11 @@ class CallSession:
         mgr = self.manager
         partner_id = str(msg.get("partner_character_id") or "").strip()
         topic = str(msg.get("topic") or "").strip()
-        rounds = max(1, min(4, int(msg.get("rounds") or 2)))
+        try:
+            raw_rounds = int(msg.get("rounds") or 2)
+        except (TypeError, ValueError):
+            raw_rounds = 2
+        rounds = max(1, min(4, raw_rounds))
         partner_char = s.repo.get_character(partner_id) if partner_id else None
         partner_persona = s.repo.to_persona(partner_char["id"]) if partner_char else None
         host_id = self.character_id or mgr.persona.id
@@ -1258,6 +1282,7 @@ class CallSession:
             await self.emit({"type": "error", "message": "Pick a different co-host character for banter"})
             return
 
+        self._cancel_reflex_revert()
         await self._cancel_banter()
         partner_load = await s.characters._load_character(partner_char["id"], model_id=mgr.model)
         if partner_load is None:
@@ -1693,14 +1718,20 @@ class CallSession:
                     {"type": "error", "message": f"Failed to load TTS model {new_tts}: {exc}"}
                 )
             tts_info = await s.model_info._ensure_model_info(new_tts)
-            if (
-                tts_info is not None
-                and mgr.tts_voice
-                and mgr.tts_voice != "default"
-                and mgr.tts_voice not in tts_info.audio_voices
-            ):
-                mgr.tts_voice = "default"
-                self._call_overrides.set("tts_voice", "default")
+            if tts_info is not None and mgr.tts_voice and mgr.tts_voice != "default":
+                if tts_info.audio_voices:
+                    by_lower = {v.lower(): v for v in tts_info.audio_voices}
+                    matched_voice = by_lower.get(mgr.tts_voice.lower())
+                    if matched_voice is not None:
+                        mgr.tts_voice = matched_voice
+                        if self._call_overrides.is_set("tts_voice"):
+                            self._call_overrides.set("tts_voice", matched_voice)
+                    else:
+                        mgr.tts_voice = "default"
+                        self._call_overrides.set("tts_voice", "default")
+                else:
+                    mgr.tts_voice = "default"
+                    self._call_overrides.set("tts_voice", "default")
 
     async def _apply_llm_model_switch(self, msg: dict[str, Any]) -> None:
         assert self.manager is not None

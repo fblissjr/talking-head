@@ -663,7 +663,10 @@ def execute_admin_sql(
             conn.execute("COMMIT;")
             in_tx = False
 
-            if "character_memories" in auth_state["touched_tables"] and on_memories_mutated is not None:
+            if (
+                auth_state["touched_tables"] & {"character_memories", "characters"}
+                and on_memories_mutated is not None
+            ):
                 on_memories_mutated()
 
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)

@@ -151,28 +151,39 @@ def register(app: FastAPI, s: AppServices) -> None:
             )
 
             def _extract_sync() -> tuple[list[dict[str, Any]], bytes]:
-                cands = extract_portrait_candidates(
-                    tmp_path,
-                    framing=clean_framing,
-                    max_candidates=8 if use_semantic_ingest else 4,
+                cands = (
+                    []
+                    if src_kind == "audio_raw"
+                    else extract_portrait_candidates(
+                        tmp_path,
+                        framing=clean_framing,
+                        max_candidates=8 if use_semantic_ingest else 4,
+                    )
                 )
-                pcm_audio = extract_audio_pcm16(tmp_path, target_sr=target_sr)
+                pcm_audio = (
+                    b""
+                    if src_kind == "portrait"
+                    else extract_audio_pcm16(tmp_path, target_sr=target_sr)
+                )
                 return cands, pcm_audio
 
             cands, pcm_audio = await asyncio.to_thread(_extract_sync)
+            clip_pcm: bytes = b""
+            clip_meta: dict[str, Any] = {}
             if use_semantic_ingest:
                 if cands:
                     cands = await rerank_portrait_candidates(
                         cands, shared_vision_embedder, max_keep=4
                     )
-                clip_pcm, clip_meta = await pick_clean_voice_clip_semantic(
-                    pcm_audio,
-                    shared_vision_embedder,
-                    sample_rate=target_sr,
-                    silero_path=config.vad.silero_onnx_path,
-                    **audio_clip_kwargs,
-                )
-            else:
+                if pcm_audio:
+                    clip_pcm, clip_meta = await pick_clean_voice_clip_semantic(
+                        pcm_audio,
+                        shared_vision_embedder,
+                        sample_rate=target_sr,
+                        silero_path=config.vad.silero_onnx_path,
+                        **audio_clip_kwargs,
+                    )
+            elif pcm_audio:
                 clip_pcm, clip_meta = await asyncio.to_thread(
                     pick_clean_voice_clip,
                     pcm_audio,

@@ -652,3 +652,30 @@ async def test_bounded_media_retention_matches_warm_cache_and_live_turns_token_f
         await renderer.aclose()
 
 
+def test_prepare_aligned_jpeg_b64_with_meta_reports_passthrough_vs_resized() -> None:
+    from talking_head.vision_geometry import prepare_aligned_jpeg_b64_with_meta
+
+    # Already patch-aligned 672x384 RGB JPEG (21*12 = 252 tokens) -> zero-reencode passthrough
+    aligned_in = _make_rgb_jpeg_b64(672, 384, (90, 120, 150))
+    out_pass, meta_pass = prepare_aligned_jpeg_b64_with_meta(
+        aligned_in, max_tokens=260, patch_align_px=32, min_pixels=65536
+    )
+    assert out_pass == aligned_in
+    assert meta_pass["passthrough"] is True
+    assert meta_pass["resized"] is False
+    assert meta_pass["width"] == 672
+    assert meta_pass["height"] == 384
+    assert meta_pass["est_tokens"] == 252
+
+    # Unaligned 640x360 JPEG -> resized to 32px grid, passthrough=False
+    unaligned_in = _make_rgb_jpeg_b64(640, 360, (90, 120, 150))
+    out_res, meta_res = prepare_aligned_jpeg_b64_with_meta(
+        unaligned_in, max_tokens=260, patch_align_px=32, min_pixels=65536
+    )
+    assert out_res != unaligned_in
+    assert meta_res["passthrough"] is False
+    assert meta_res["resized"] is True
+    assert meta_res["width"] % 32 == 0
+    assert meta_res["height"] % 32 == 0
+
+

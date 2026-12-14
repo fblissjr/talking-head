@@ -224,13 +224,50 @@ def apply_display_rotation(bgr: np.ndarray, rotation: float | None) -> np.ndarra
     return bgr
 
 
+def _load_image_bgr(path: Path) -> np.ndarray | None:
+    """Decode a still image with EXIF-transpose and neutral-backdrop alpha compositing.
+
+    Avoids `cv2.imread(..., IMREAD_COLOR)` dropping transparency channels without compositing,
+    which turns transparent PNG/WebP backdrops black or exposes uninitialized RGB under alpha=0.
+    """
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(path) as opened:
+            img = ImageOps.exif_transpose(opened)
+            has_alpha = img.mode in ("RGBA", "LA") or (
+                img.mode == "P" and "transparency" in img.info
+            )
+            if has_alpha:
+                rgba = img.convert("RGBA")
+                backdrop = Image.new("RGBA", rgba.size, (128, 128, 128, 255))
+                rgb = Image.alpha_composite(backdrop, rgba).convert("RGB")
+            else:
+                rgb = img.convert("RGB")
+            arr = np.asarray(rgb, dtype=np.uint8)
+        if arr.ndim == 3 and arr.shape[2] == 3 and arr.size > 0:
+            return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    except Exception as exc:
+        logger.debug("Pillow decode failed for %s (%s); falling back to cv2.imread", path, exc)
+    return cv2.imread(str(path), cv2.IMREAD_COLOR)
+
+
 def _score_frame(bgr: np.ndarray) -> tuple[float, tuple[int, int, int, int] | None, float]:
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    mean_luma = float(np.mean(gray))
+    face = detect_primary_face(bgr)
+    if face is not None:
+        h, w = gray.shape[:2]
+        fx, fy, fw, fh = face
+        x0, y0 = max(0, fx), max(0, fy)
+        x1, y1 = min(w, fx + fw), min(h, fy + fh)
+        roi = gray[y0:y1, x0:x1]
+        region = roi if roi.size >= 64 else gray
+    else:
+        region = gray
+    sharpness = float(cv2.Laplacian(region, cv2.CV_64F).var())
+    mean_luma = float(np.mean(region))
     # Penalize extreme under/over-exposure
     exposure_penalty = abs(mean_luma - 128.0) / 128.0
-    face = detect_primary_face(bgr)
     face_bonus = 250.0 if face is not None else 0.0
     score = math.log1p(max(0.0, sharpness)) * 25.0 + face_bonus - exposure_penalty * 20.0
     return score, face, round(sharpness, 1)
@@ -246,7 +283,7 @@ def extract_portrait_candidates(
     """Extract & score portrait candidates from an image or video file using OpenCV / PyAV."""
     suffix = media_path.suffix.lower()
     if suffix in (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
-        bgr = cv2.imread(str(media_path), cv2.IMREAD_COLOR)
+        bgr = _load_image_bgr(media_path)
         if bgr is None:
             return []
         _, face, sharpness = _score_frame(bgr)
@@ -687,6 +724,82 @@ def _pick_clip_by_speech(
     }
 
 
+def _normalize_voice_clip_with_stats(
+    pcm16: bytes,
+    *,
+    sample_rate: int = 24000,
+    target_rms: float = 0.125,
+    peak_ceiling: float = 0.89,
+    max_gain: float = 10.0,
+) -> tuple[bytes, dict[str, Any]]:
+    """Normalize active speech in mono PCM16 and return `(pcm16, receipt_stats)`."""
+    n_even = len(pcm16) - (len(pcm16) % 2)
+    if n_even < 4 or sample_rate <= 0:
+        return (pcm16[:n_even] if n_even else b""), {
+            "gain_db": 0.0,
+            "normalized": False,
+            "rms_before": 0.0,
+            "rms_after": 0.0,
+        }
+
+    arr = np.frombuffer(pcm16[:n_even], dtype="<i2").astype(np.float32) / 32768.0
+    in_rms = float(np.sqrt(np.mean(arr * arr))) if arr.size > 0 else 0.0
+    arr = arr - float(np.mean(arr))
+
+    frame_len = max(1, int(round(sample_rate * 0.025)))
+    n_frames = arr.size // frame_len
+    if n_frames >= 4:
+        frames = arr[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_ac = frames - np.mean(frames, axis=1, keepdims=True)
+        frame_rms = np.sqrt(np.mean(frame_ac * frame_ac, axis=1) + 1e-12)
+        peak_rms = float(np.max(frame_rms))
+        if peak_rms < 1e-4:
+            return pcm16[:n_even], {
+                "gain_db": 0.0,
+                "normalized": False,
+                "rms_before": round(in_rms, 4),
+                "rms_after": round(in_rms, 4),
+            }
+        noise_floor = float(np.percentile(frame_rms, 15))
+        active_thresh = min(peak_rms * 0.5, max(noise_floor * 2.5, peak_rms * 0.12))
+        active_mask = frame_rms >= active_thresh
+        if np.any(active_mask):
+            active_rms = float(np.sqrt(np.mean(frame_rms[active_mask] ** 2) + 1e-12))
+        else:
+            active_rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
+    else:
+        active_rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
+
+    peak = float(np.max(np.abs(arr)))
+    if active_rms < 0.002 or peak <= 0.0:
+        return pcm16[:n_even], {
+            "gain_db": 0.0,
+            "normalized": False,
+            "rms_before": round(in_rms, 4),
+            "rms_after": round(in_rms, 4),
+        }
+
+    gain = min(target_rms / active_rms, max_gain, peak_ceiling / peak)
+    if 0.95 <= gain <= 1.05:
+        return pcm16[:n_even], {
+            "gain_db": 0.0,
+            "normalized": False,
+            "rms_before": round(in_rms, 4),
+            "rms_after": round(in_rms, 4),
+        }
+
+    scaled = np.clip(np.round(arr * gain * 32768.0), -32768.0, 32767.0).astype("<i2")
+    out_arr = scaled.astype(np.float32) / 32768.0
+    out_rms = float(np.sqrt(np.mean(out_arr * out_arr))) if out_arr.size > 0 else 0.0
+    gain_db = round(20.0 * math.log10(max(gain, 1e-6)), 1)
+    return scaled.tobytes(), {
+        "gain_db": gain_db,
+        "normalized": True,
+        "rms_before": round(in_rms, 4),
+        "rms_after": round(out_rms, 4),
+    }
+
+
 def normalize_voice_clip_pcm16(
     pcm16: bytes,
     *,
@@ -703,42 +816,14 @@ def normalize_voice_clip_pcm16(
     toward ~-18 dBFS under a -1 dBFS peak ceiling with a +20 dB gain cap so
     near-silent clips are never boosted into loud hiss.
     """
-    n_even = len(pcm16) - (len(pcm16) % 2)
-    if n_even < 4 or sample_rate <= 0:
-        return pcm16[:n_even] if n_even else b""
-
-    arr = np.frombuffer(pcm16[:n_even], dtype="<i2").astype(np.float32) / 32768.0
-    arr = arr - float(np.mean(arr))
-
-    frame_len = max(1, int(round(sample_rate * 0.025)))
-    n_frames = arr.size // frame_len
-    if n_frames >= 4:
-        frames = arr[: n_frames * frame_len].reshape(n_frames, frame_len)
-        frame_ac = frames - np.mean(frames, axis=1, keepdims=True)
-        frame_rms = np.sqrt(np.mean(frame_ac * frame_ac, axis=1) + 1e-12)
-        peak_rms = float(np.max(frame_rms))
-        if peak_rms < 1e-4:
-            return pcm16[:n_even]
-        noise_floor = float(np.percentile(frame_rms, 15))
-        active_thresh = min(peak_rms * 0.5, max(noise_floor * 2.5, peak_rms * 0.12))
-        active_mask = frame_rms >= active_thresh
-        if np.any(active_mask):
-            active_rms = float(np.sqrt(np.mean(frame_rms[active_mask] ** 2) + 1e-12))
-        else:
-            active_rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
-    else:
-        active_rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
-
-    peak = float(np.max(np.abs(arr)))
-    if active_rms < 0.002 or peak <= 0.0:
-        return pcm16[:n_even]
-
-    gain = min(target_rms / active_rms, max_gain, peak_ceiling / peak)
-    if 0.95 <= gain <= 1.05:
-        return pcm16[:n_even]
-
-    scaled = np.clip(np.round(arr * gain * 32768.0), -32768.0, 32767.0).astype("<i2")
-    return scaled.tobytes()
+    norm, _stats = _normalize_voice_clip_with_stats(
+        pcm16,
+        sample_rate=sample_rate,
+        target_rms=target_rms,
+        peak_ceiling=peak_ceiling,
+        max_gain=max_gain,
+    )
+    return norm
 
 
 def normalize_voice_wav_bytes(wav_bytes: bytes) -> bytes:
@@ -787,15 +872,23 @@ def _finalize_voice_clip(
     meta: dict[str, Any],
     *,
     sample_rate: int,
+    source_duration_s: float | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
+    extra: dict[str, Any] = {}
+    if source_duration_s is not None:
+        extra["source_duration_s"] = round(float(source_duration_s), 2)
     if not clip:
-        return clip, meta
-    norm = normalize_voice_clip_pcm16(clip, sample_rate=sample_rate)
-    if norm is clip or not norm:
-        return norm, meta
-    arr = np.frombuffer(norm, dtype="<i2").astype(np.float32) / 32768.0
-    out_rms = float(np.sqrt(np.mean(arr * arr))) if arr.size > 0 else 0.0
-    return norm, {**meta, "rms": round(out_rms, 4)}
+        return clip, ({**meta, **extra} if extra else meta)
+    norm, stats = _normalize_voice_clip_with_stats(clip, sample_rate=sample_rate)
+    out_meta = {
+        **meta,
+        **extra,
+        "gain_db": stats["gain_db"],
+        "normalized": stats["normalized"],
+    }
+    if stats["normalized"]:
+        out_meta["rms"] = stats["rms_after"]
+    return norm, out_meta
 
 
 def pick_clean_voice_clip(
@@ -815,6 +908,7 @@ def pick_clean_voice_clip(
     clip is the loudest pause-aligned window, as before (`speech_check` is "off").
     """
     n_even = len(pcm16) - (len(pcm16) % 2)
+    source_duration_s = (n_even / 2.0) / float(sample_rate) if (n_even > 0 and sample_rate > 0) else 0.0
     if n_even >= 200:
         runs = find_speech_runs(pcm16[:n_even], sample_rate=sample_rate, silero_path=silero_path)
         if runs is not None:
@@ -828,11 +922,18 @@ def pick_clean_voice_clip(
                 max_s=max_s,
                 target_s=target_s,
             )
-            return _finalize_voice_clip(clip, meta, sample_rate=sample_rate)
+            return _finalize_voice_clip(
+                clip, meta, sample_rate=sample_rate, source_duration_s=source_duration_s
+            )
     clip, meta = _pick_clip_by_energy(
         pcm16, sample_rate=sample_rate, min_s=min_s, max_s=max_s, target_s=target_s
     )
-    return _finalize_voice_clip(clip, {**meta, "speech_check": "off"}, sample_rate=sample_rate)
+    return _finalize_voice_clip(
+        clip,
+        {**meta, "speech_check": "off"},
+        sample_rate=sample_rate,
+        source_duration_s=source_duration_s,
+    )
 
 
 def _pick_clip_by_energy(
@@ -1187,6 +1288,7 @@ async def pick_clean_voice_clip_semantic(
             "speech_check": speech_check,
         },
         sample_rate=sample_rate,
+        source_duration_s=total_s,
     )
 
 

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   describeCloneDeliveryOverrides,
   filterWorkshopDraftForVoiceSource,
+  formatVoiceIngestReceipt,
   readWorkshopTtsOverrides,
   resolveWorkshopVoiceCapabilities,
 } from "../../web/js/workshop.js";
@@ -272,5 +273,35 @@ describe("readWorkshopTtsOverrides", () => {
       temperature: 2,
       top_k: 2048,
     });
+  });
+});
+
+describe("formatVoiceIngestReceipt", () => {
+  test("shows trimmed duration, gain, and quiet-source warning above +12 dB", () => {
+    const text = formatVoiceIngestReceipt(
+      {
+        duration_s: 9.3,
+        source_duration_s: 12.5,
+        gain_db: 18.5,
+        normalized: true,
+      },
+      "clone.m4a"
+    );
+    expect(text).toBe(
+      "kept 9.3 s of 12.5 s · gain +18.5 dB (quiet source — re-record closer if noisy) · from clone.m4a"
+    );
+  });
+
+  test("shows clean duration and level unchanged when passthrough without trimming", () => {
+    const text = formatVoiceIngestReceipt(
+      {
+        duration_s: 8.4,
+        source_duration_s: 8.5,
+        gain_db: 0.0,
+        normalized: false,
+      },
+      "voice.wav"
+    );
+    expect(text).toBe("8.4 s · level unchanged · from voice.wav");
   });
 });

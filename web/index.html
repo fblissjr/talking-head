@@ -890,7 +890,10 @@
             <div class="wire-title">1. Raw STT Transcript + VLM Snapshot Sent</div>
             <div class="wire-stt-row">
               <div class="wire-body mono" id="wire-stt">Waiting for speech or text...</div>
-              <img id="wire-vision-img" class="vision-thumb hidden" alt="Webcam frame sent to VLM" />
+              <div class="vision-preview-wrap">
+                <img id="wire-vision-img" class="vision-thumb hidden" alt="Webcam frame sent to VLM" />
+                <span id="wire-vision-meta" class="mono muted vision-meta hidden"></span>
+              </div>
             </div>
           </div>
 

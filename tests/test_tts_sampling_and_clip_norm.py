@@ -425,3 +425,125 @@ def test_character_create_patch_tts_overrides_and_voice_upload_normalization(tmp
         rms = float(np.sqrt(np.mean(arr * arr)))
         assert 0.09 <= rms <= 0.14
 
+
+def test_ingest_transparent_png_alpha_face_sharpness_and_receipt_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+    import talking_head.ingest as ingest_mod
+
+    # 1. Transparent PNG with bright-green garbage RGB under alpha=0 must composite onto neutral gray
+    rgba = np.zeros((128, 128, 4), dtype=np.uint8)
+    rgba[:, :, :3] = (0, 255, 0)  # hidden bright green where alpha == 0
+    rgba[32:96, 32:96, :] = (200, 120, 80, 255)  # opaque center patch
+    png_path = tmp_path / "avatar_alpha.png"
+    Image.fromarray(rgba, mode="RGBA").save(png_path)
+    bgr = ingest_mod._load_image_bgr(png_path)
+    assert bgr is not None
+    # Corner pixel (alpha=0) is neutral gray (128, 128, 128), NOT black or hidden green
+    assert tuple(int(c) for c in bgr[4, 4]) == (128, 128, 128)
+    # Center opaque pixel preserves RGB=(200, 120, 80) -> BGR=(80, 120, 200)
+    assert tuple(int(c) for c in bgr[64, 64]) == (80, 120, 200)
+
+    # 2. _score_frame measures sharpness inside the detected face_box rather than sharp background
+    face_box = (80, 80, 80, 80)
+    monkeypatch.setattr(ingest_mod, "detect_primary_face", lambda _bgr: face_box)
+    # Frame A: sharp checkerboard inside face_box, flat smooth background
+    frame_sharp_face = np.full((240, 240, 3), 128, dtype=np.uint8)
+    yy, xx = np.indices((80, 80))
+    checker = (((xx // 4) + (yy // 4)) % 2 * 180 + 40).astype(np.uint8)
+    frame_sharp_face[80:160, 80:160, :] = checker[:, :, None]
+
+    # Frame B: blurry flat face_box, ultra-sharp checkerboard background
+    frame_sharp_bg = np.full((240, 240, 3), 128, dtype=np.uint8)
+    yy2, xx2 = np.indices((240, 240))
+    bg_checker = (((xx2 // 2) + (yy2 // 2)) % 2 * 200 + 25).astype(np.uint8)
+    frame_sharp_bg[:, :, :] = bg_checker[:, :, None]
+    frame_sharp_bg[80:160, 80:160, :] = 128
+
+    score_a, _, sharp_a = ingest_mod._score_frame(frame_sharp_face)
+    score_b, _, sharp_b = ingest_mod._score_frame(frame_sharp_bg)
+    assert sharp_a > sharp_b * 10.0
+    assert score_a > score_b
+
+    # 3. pick_clean_voice_clip populates receipt metadata (source_duration_s, gain_db, normalized)
+    sr = 24000
+    t = np.arange(int(12.0 * sr), dtype=np.float32) / sr
+    quiet_pcm = np.clip(np.round(0.025 * np.sin(2.0 * np.pi * 220.0 * t) * 32767.0), -32768, 32767).astype("<i2").tobytes()
+    _clip_q, meta_q = pick_clean_voice_clip(quiet_pcm, sample_rate=sr, max_s=8.0, target_s=8.0)
+    assert meta_q["source_duration_s"] == pytest.approx(12.0, abs=0.05)
+    assert meta_q["normalized"] is True
+    assert meta_q["gain_db"] > 12.0
+
+    # Already-leveled clip stays passthrough (gain_db == 0.0, normalized == False)
+    leveled_pcm = np.clip(np.round(0.175 * np.sin(2.0 * np.pi * 220.0 * t[: int(5.0 * sr)]) * 32767.0), -32768, 32767).astype("<i2").tobytes()
+    _clip_l, meta_l = pick_clean_voice_clip(leveled_pcm, sample_rate=sr)
+    assert meta_l["source_duration_s"] == pytest.approx(5.0, abs=0.05)
+    assert meta_l["normalized"] is False
+    assert meta_l["gain_db"] == 0.0
+
+
+def test_ingest_media_skips_redundant_demux_for_pure_audio_and_pure_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import talking_head.orchestrator.routes.workshop as workshop_route
+    from PIL import Image
+    from talking_head.audio_utils import pcm16_to_wav_bytes
+
+    portrait_calls = 0
+    audio_calls = 0
+    orig_portrait = workshop_route.extract_portrait_candidates
+    orig_audio = workshop_route.extract_audio_pcm16
+
+    def _spy_portrait(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal portrait_calls
+        portrait_calls += 1
+        return orig_portrait(*args, **kwargs)
+
+    def _spy_audio(*args: Any, **kwargs: Any) -> bytes:
+        nonlocal audio_calls
+        audio_calls += 1
+        return orig_audio(*args, **kwargs)
+
+    monkeypatch.setattr(workshop_route, "extract_portrait_candidates", _spy_portrait)
+    monkeypatch.setattr(workshop_route, "extract_audio_pcm16", _spy_audio)
+
+    app = create_orchestrator_app(
+        AppConfig().with_mock_mode(),
+        in_process_renderer=True,
+        data_dir=tmp_path / "data",
+    )
+    with TestClient(app) as client:
+        # Pure image upload -> must NOT invoke extract_audio_pcm16
+        img_buf = io.BytesIO()
+        Image.new("RGB", (256, 256), (110, 130, 150)).save(img_buf, format="PNG")
+        r_img = client.post(
+            "/api/ingest/media",
+            params={"filename": "photo.png", "transcribe": "false"},
+            content=img_buf.getvalue(),
+        )
+        assert r_img.status_code == 200
+        assert portrait_calls == 1
+        assert audio_calls == 0
+
+        # Pure WAV upload -> must NOT invoke extract_portrait_candidates
+        sr = 24000
+        t = np.arange(int(3.0 * sr), dtype=np.float32) / sr
+        wav = pcm16_to_wav_bytes(
+            np.clip(np.round(0.08 * np.sin(2.0 * np.pi * 220.0 * t) * 32767.0), -32768, 32767).astype("<i2").tobytes(),
+            sample_rate=sr,
+        )
+        r_aud = client.post(
+            "/api/ingest/media",
+            params={"filename": "voice.wav", "transcribe": "false"},
+            content=wav,
+        )
+        assert r_aud.status_code == 200
+        assert portrait_calls == 1
+        assert audio_calls == 1
+        vc = r_aud.json()["voice_clip"]
+        assert vc["source_duration_s"] == pytest.approx(3.0, abs=0.05)
+        assert "gain_db" in vc
+        assert "normalized" in vc
+

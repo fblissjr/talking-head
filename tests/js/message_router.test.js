@@ -1,11 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { createMessageRouter } from "../../web/js/message_router.js";
+import { createMessageRouter, formatVisionMediaMeta } from "../../web/js/message_router.js";
 
 function makeClassList() {
   const set = new Set();
   return {
     add: (...xs) => xs.forEach((x) => set.add(x)),
     remove: (...xs) => xs.forEach((x) => set.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) {
+        if (set.has(x)) set.delete(x);
+        else set.add(x);
+      } else if (force) set.add(x);
+      else set.delete(x);
+    },
     contains: (x) => set.has(x),
   };
 }
@@ -56,6 +63,7 @@ function makeHarness() {
     chipClauses: makeFakeEl(),
     chipMood: makeFakeEl(),
     wireVisionImg: makeFakeEl(),
+    wireVisionMeta: makeFakeEl(),
     frameBadge: makeFakeEl(),
   };
   const log = [];
@@ -328,5 +336,41 @@ describe("web/js/message_router.js", () => {
     h.route({ type: "error", message: "model overloaded" });
     expect(h.notices).toEqual(["That reply failed: model overloaded"]);
     expect(h.audioCtrl.inFlight).toBe(false);
+  });
+
+  test("formats and displays VLM wire-vision receipt on turn_start and post-STT deixis upgrade", () => {
+    expect(
+      formatVisionMediaMeta({ width: 672, height: 384, est_tokens: 252, passthrough: true, frames: 1 })
+    ).toBe("672×384 · 252 tok · passthrough");
+    expect(
+      formatVisionMediaMeta({ width: 384, height: 224, est_tokens: 168, passthrough: false, resized: true, frames: 4 })
+    ).toBe("384×224 ×4 · 168 tok · resized");
+
+    const h = makeHarness();
+    h.route({
+      type: "turn_start",
+      turn_id: "v-1",
+      trigger_kind: "voice",
+      vision_preview_b64: "AAA",
+      vision_media_meta: { width: 672, height: 384, est_tokens: 252, passthrough: true, frames: 1 },
+    });
+    expect(h.els.wireVisionImg.classList.contains("hidden")).toBe(false);
+    expect(h.els.wireVisionMeta.classList.contains("hidden")).toBe(false);
+    expect(h.els.wireVisionMeta.textContent).toBe("672×384 · 252 tok · passthrough");
+
+    // Post-STT deixis upgrade refreshes preview and meta label
+    h.route({
+      type: "stt_result",
+      turn_id: "v-1",
+      text: "Look closely at this",
+      backend: "heylook_audio",
+      model: "cohere",
+      latency_ms: 85,
+      vision_preview_b64: "BBB",
+      vision_media_tier: "still_detail",
+      vision_media_meta: { width: 576, height: 448, est_tokens: 252, passthrough: false, resized: true, frames: 1 },
+    });
+    expect(h.els.wireVisionImg.src).toBe("data:image/jpeg;base64,BBB");
+    expect(h.els.wireVisionMeta.textContent).toBe("576×448 · 252 tok · resized");
   });
 });

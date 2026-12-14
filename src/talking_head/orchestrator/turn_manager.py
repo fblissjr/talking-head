@@ -1486,13 +1486,14 @@ class TurnManager:
             pro_video_frames: list[str] = []
             pro_img = self._fresh_detail_webcam_b64()
             pro_tier = "still_detail" if pro_img else "none"
+            pro_meta: dict[str, Any] | None = None
             if (
                 proactive_escalate_media == "video_burst"
                 and self.allow_video_bursts
                 and self.vision_geometry.supports_video
                 and isinstance(self.vision_observer, DecisionsVisionObserver)
             ):
-                aligned_burst, _ = self.vision_observer.collect_aligned_video_burst(
+                aligned_burst, _, burst_meta = self.vision_observer.collect_aligned_video_burst_with_meta(
                     self.vision_geometry,
                     max_frames=self.video_burst_max_frames,
                     max_tokens=self.video_burst_max_tokens,
@@ -1502,8 +1503,9 @@ class TurnManager:
                     pro_video_frames = aligned_burst
                     pro_img = None
                     pro_tier = "video_burst"
+                    pro_meta = burst_meta
             elif pro_img and isinstance(self.vision_observer, DecisionsVisionObserver):
-                pro_img = DecisionsVisionObserver._safe_align_jpeg(
+                pro_img, pro_meta = DecisionsVisionObserver._safe_align_jpeg_with_meta(
                     pro_img,
                     max_tokens=self.detail_vision_max_tokens,
                     geometry=self.vision_geometry,
@@ -1519,6 +1521,7 @@ class TurnManager:
                 attach_video_fps=self.video_burst_fps,
                 media_tier=pro_tier,
                 cues=list(proactive_cues or []),
+                media_meta=pro_meta,
             )
         else:
             vision_decision = await self._inspect_vision_turn(
@@ -1552,25 +1555,28 @@ class TurnManager:
         )
 
         preview_b64 = image_b64 or (video_frames_b64[-1] if video_frames_b64 else "")
+        if vision_decision.media_meta:
+            metrics.notes["vision_media_meta"] = dict(vision_decision.media_meta)
         turn_clock = self._turn_clocks.get(turn_id)
         if turn_clock is not None:
             turn_clock.turn_start_at = time.perf_counter()
-        await self._emit(
-            {
-                "type": "turn_start",
-                "turn_id": turn_id,
-                "persona": dict(self._persona_dump_cache),
-                "trigger_kind": trigger_kind,
-                "thinking_enabled": self.thinking_enabled,
-                "vision_attached": metrics.vision_attached,
-                "vision_media_tier": metrics.vision_media_tier,
-                "vision_mode": self.vision_mode,
-                "vision_reason": vision_decision.reason,
-                "vision_cues": list(vision_decision.cues or []),
-                "chunking_enabled": use_chunking,
-                "vision_preview_b64": preview_b64,
-            }
-        )
+        turn_start_ev: dict[str, Any] = {
+            "type": "turn_start",
+            "turn_id": turn_id,
+            "persona": dict(self._persona_dump_cache),
+            "trigger_kind": trigger_kind,
+            "thinking_enabled": self.thinking_enabled,
+            "vision_attached": metrics.vision_attached,
+            "vision_media_tier": metrics.vision_media_tier,
+            "vision_mode": self.vision_mode,
+            "vision_reason": vision_decision.reason,
+            "vision_cues": list(vision_decision.cues or []),
+            "chunking_enabled": use_chunking,
+            "vision_preview_b64": preview_b64,
+        }
+        if vision_decision.media_meta:
+            turn_start_ev["vision_media_meta"] = dict(vision_decision.media_meta)
+        await self._emit(turn_start_ev)
 
         tts_queue: asyncio.Queue[tuple[int, str, str] | None] = asyncio.Queue()
         tts_worker_task: asyncio.Task[None] | None = None
@@ -1852,6 +1858,7 @@ class TurnManager:
                 # If the caller used visual or motion deixis ("does my hair look messy?",
                 # "am I nodding?", "look at this") during speech, upgrade cues-only / ambient
                 # attachment to a detail still or motion video burst via EmbeddingGemma 2.
+                deixis_upgraded = False
                 if (
                     user_text
                     and not is_non_speech_reaction
@@ -1890,6 +1897,9 @@ class TurnManager:
                         video_fps = float(vision_decision.attach_video_fps or self.video_burst_fps)
                         metrics.vision_attached = bool(image_b64 or video_frames_b64)
                         metrics.vision_media_tier = vision_decision.media_tier
+                        if vision_decision.media_meta:
+                            metrics.notes["vision_media_meta"] = dict(vision_decision.media_meta)
+                        deixis_upgraded = True
                 stt_ev: dict[str, Any] = {
                     "type": "stt_result",
                     "turn_id": turn_id,
@@ -1899,6 +1909,13 @@ class TurnManager:
                     "model": stt_res.model,
                     "merged": bool(carry_text),
                 }
+                if deixis_upgraded:
+                    upgraded_preview = image_b64 or (video_frames_b64[-1] if video_frames_b64 else "")
+                    if upgraded_preview:
+                        stt_ev["vision_preview_b64"] = upgraded_preview
+                        stt_ev["vision_media_tier"] = metrics.vision_media_tier
+                        if vision_decision.media_meta:
+                            stt_ev["vision_media_meta"] = dict(vision_decision.media_meta)
                 if voice_obs.acoustics:
                     stt_ev["acoustics"] = dict(voice_obs.acoustics)
                 if caller_voice_cues:

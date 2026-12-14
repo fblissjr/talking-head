@@ -702,6 +702,14 @@ select:disabled {
   gap: 10px;
 }
 
+.vision-preview-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
 .vision-thumb {
   width: 84px;
   height: auto;
@@ -710,6 +718,12 @@ select:disabled {
   border-radius: 6px;
   border: 1px solid var(--blue);
   flex-shrink: 0;
+}
+
+.vision-meta {
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .wire-thinking {

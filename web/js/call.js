@@ -622,6 +622,10 @@ export function createCallController({
       setCamUi(false);
       els.webcamVideo.classList.add("hidden");
       els.wireVisionImg.classList.add("hidden");
+      if (els.wireVisionMeta) {
+        els.wireVisionMeta.textContent = "";
+        els.wireVisionMeta.classList.add("hidden");
+      }
       if (els.visionToggle) els.visionToggle.checked = false;
       if (els.visionModeSelect) els.visionModeSelect.value = "off";
       sendJson({ type: "set_config", vision_enabled: false, vision_mode: "off" });

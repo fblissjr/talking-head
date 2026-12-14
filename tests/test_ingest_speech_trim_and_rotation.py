@@ -125,12 +125,15 @@ def test_real_silero_hears_no_speech_in_a_steady_tone() -> None:
 
 
 def test_ingest_route_passes_the_configured_silero_model(tmp_path: Path, monkeypatch: Any) -> None:
+    from talking_head.audio_utils import pcm16_to_wav_bytes
     from talking_head.orchestrator import app as app_module
     from talking_head.orchestrator.routes import workshop
 
     seen: list[str | None] = []
 
-    def recording_picker(pcm16: bytes, *, sample_rate: int, silero_path: str | None = None):
+    def recording_picker(
+        pcm16: bytes, *, sample_rate: int, silero_path: str | None = None, **_kwargs: Any
+    ):
         seen.append(silero_path)
         return b"", {"duration_s": 0.0, "rms": 0.0, "speech_ratio": 0.0, "no_speech": True}
 
@@ -138,11 +141,9 @@ def test_ingest_route_passes_the_configured_silero_model(tmp_path: Path, monkeyp
     cfg = AppConfig().with_mock_mode()
     cfg.vad.silero_onnx_path = "models/vad/silero_vad.onnx"
     app = app_module.create_orchestrator_app(cfg, in_process_renderer=True, data_dir=tmp_path / "data")
-    img = np.full((240, 320, 3), 120, np.uint8)
-    ok, jpg = cv2.imencode(".jpg", img)
-    assert ok
+    wav = pcm16_to_wav_bytes(b"\x00\x01" * SR, sample_rate=SR)
     with TestClient(app) as client:
-        res = client.post("/api/ingest/media?filename=still.jpg", content=jpg.tobytes())
+        res = client.post("/api/ingest/media?filename=clip.wav&transcribe=false", content=wav)
     assert res.status_code == 200
     assert seen == ["models/vad/silero_vad.onnx"]
 

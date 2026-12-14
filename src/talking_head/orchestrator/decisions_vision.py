@@ -37,7 +37,7 @@ from talking_head.interfaces import VisionDecision
 from talking_head.orchestrator.vision_observer import SmartVisionObserver
 from talking_head.vision_geometry import (
     VisionGeometry,
-    prepare_aligned_jpeg_b64,
+    prepare_aligned_jpeg_b64_with_meta,
     strip_data_url_prefix,
 )
 
@@ -899,6 +899,50 @@ class DecisionsVisionObserver:
         indices = np.linspace(0, len(recent) - 1, cap).round().astype(int).tolist()
         return [recent[i] for i in indices]
 
+    def collect_aligned_video_burst_with_meta(
+        self,
+        geometry: VisionGeometry,
+        *,
+        now: float | None = None,
+        max_frames: int | None = None,
+        max_tokens: int | None = None,
+        max_edge: int | None = None,
+    ) -> tuple[list[str], str | None, dict[str, Any] | None]:
+        """Collect recent ring frames, align them for VLM video-burst attachment, and summarize meta."""
+        burst = self.get_ring_frames(
+            max_frames=self.video_burst_max_frames if max_frames is None else max_frames,
+            now=now,
+        )
+        if len(burst) < 2:
+            return [], None, None
+        tok_cap = self.video_burst_max_tokens if max_tokens is None else max_tokens
+        edge_cap = self.video_burst_max_edge if max_edge is None else max_edge
+        aligned: list[str] = []
+        metas: list[dict[str, Any]] = []
+        for f in burst:
+            a, m = self._safe_align_jpeg_with_meta(
+                f, max_tokens=tok_cap, geometry=geometry, max_edge=edge_cap
+            )
+            aligned.append(a)
+            if m:
+                metas.append(m)
+        summary_meta: dict[str, Any] | None = None
+        if metas:
+            last_m = metas[-1]
+            temporal = max(1, int(geometry.temporal_patch_size or 2))
+            per_frame_tok = int(last_m.get("est_tokens") or 0)
+            total_tok = per_frame_tok * max(1, (len(aligned) + temporal - 1) // temporal)
+            summary_meta = {
+                "width": int(last_m["width"]),
+                "height": int(last_m["height"]),
+                "est_tokens": total_tok,
+                "passthrough": all(bool(m.get("passthrough")) for m in metas),
+                "resized": any(bool(m.get("resized")) for m in metas),
+                "patch_align_px": int(last_m.get("patch_align_px") or geometry.patch_align_px),
+                "frames": len(aligned),
+            }
+        return aligned, burst[-1], summary_meta
+
     def collect_aligned_video_burst(
         self,
         geometry: VisionGeometry,
@@ -913,19 +957,14 @@ class DecisionsVisionObserver:
         Returns `(aligned_frames, last_raw_jpeg_b64)`; returns `([], None)` when fewer than
         2 frames are available in the ring buffer.
         """
-        burst = self.get_ring_frames(
-            max_frames=self.video_burst_max_frames if max_frames is None else max_frames,
+        aligned, last_raw, _meta = self.collect_aligned_video_burst_with_meta(
+            geometry,
             now=now,
+            max_frames=max_frames,
+            max_tokens=max_tokens,
+            max_edge=max_edge,
         )
-        if len(burst) < 2:
-            return [], None
-        tok_cap = self.video_burst_max_tokens if max_tokens is None else max_tokens
-        edge_cap = self.video_burst_max_edge if max_edge is None else max_edge
-        aligned = [
-            self._safe_align_jpeg(f, max_tokens=tok_cap, geometry=geometry, max_edge=edge_cap)
-            for f in burst
-        ]
-        return aligned, burst[-1]
+        return aligned, last_raw
 
     async def process_frame(
         self,
@@ -1058,16 +1097,16 @@ class DecisionsVisionObserver:
             return obs
 
     @staticmethod
-    def _safe_align_jpeg(
+    def _safe_align_jpeg_with_meta(
         jpeg_b64: str,
         *,
         max_tokens: int,
         geometry: VisionGeometry,
         max_edge: int | None = None,
-    ) -> str:
-        """Patch-align JPEG bytes; preserve synthetic test payloads verbatim if not real JPEG."""
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Patch-align JPEG bytes and return `(aligned_b64, meta)`; preserve synthetic test payloads."""
         try:
-            aligned, _w, _h, _tok = prepare_aligned_jpeg_b64(
+            aligned, meta = prepare_aligned_jpeg_b64_with_meta(
                 jpeg_b64,
                 max_tokens=max_tokens,
                 patch_align_px=geometry.patch_align_px,
@@ -1076,10 +1115,28 @@ class DecisionsVisionObserver:
                 max_edge=max_edge,
                 quality=85,
             )
-            return aligned
+            meta["frames"] = 1
+            return aligned, meta
         except Exception as exc:
             _align_failed(exc)
-            return strip_data_url_prefix(jpeg_b64)
+            return strip_data_url_prefix(jpeg_b64), None
+
+    @staticmethod
+    def _safe_align_jpeg(
+        jpeg_b64: str,
+        *,
+        max_tokens: int,
+        geometry: VisionGeometry,
+        max_edge: int | None = None,
+    ) -> str:
+        """Patch-align JPEG bytes; preserve synthetic test payloads verbatim if not real JPEG."""
+        aligned, _meta = DecisionsVisionObserver._safe_align_jpeg_with_meta(
+            jpeg_b64,
+            max_tokens=max_tokens,
+            geometry=geometry,
+            max_edge=max_edge,
+        )
+        return aligned
 
     @staticmethod
     def _regex_deixis(user_text: str) -> DeixisDecision:
@@ -1168,7 +1225,9 @@ class DecisionsVisionObserver:
             has_detail_deixis = resolved_deixis.kind == "detail"
             if force_detail or has_detail_deixis or has_motion_deixis:
                 if allow_video and has_motion_deixis:
-                    aligned_burst, last_raw = self.collect_aligned_video_burst(geom, now=ts)
+                    aligned_burst, last_raw, burst_meta = self.collect_aligned_video_burst_with_meta(
+                        geom, now=ts
+                    )
                     if aligned_burst:
                         self.mark_vlm_sent(now=ts, jpeg_b64=last_raw)
                         return VisionDecision(
@@ -1177,8 +1236,9 @@ class DecisionsVisionObserver:
                             attach_video_fps=video_burst_fps,
                             media_tier="video_burst",
                             reason="motion_deixis_video_burst",
+                            media_meta=burst_meta,
                         )
-                aligned = self._safe_align_jpeg(
+                aligned, img_meta = self._safe_align_jpeg_with_meta(
                     detail_src, max_tokens=detail_max_tokens, geometry=geom
                 )
                 self.mark_vlm_sent(now=ts, jpeg_b64=detail_src)
@@ -1186,6 +1246,7 @@ class DecisionsVisionObserver:
                     attach_image_b64=aligned,
                     media_tier="still_detail",
                     reason="show_and_tell_forced" if force_detail else "visual_deixis_detail",
+                    media_meta=img_meta,
                 )
             dec = await self._fallback.inspect_turn(
                 latest_jpeg_b64=detail_src if norm_mode == "show_and_tell" else ambient_src,
@@ -1195,7 +1256,7 @@ class DecisionsVisionObserver:
             )
             if dec.attach_image_b64:
                 tok_budget = detail_max_tokens if norm_mode == "show_and_tell" else ambient_max_tokens
-                aligned = self._safe_align_jpeg(
+                aligned, img_meta = self._safe_align_jpeg_with_meta(
                     dec.attach_image_b64, max_tokens=tok_budget, geometry=geom
                 )
                 return VisionDecision(
@@ -1203,6 +1264,7 @@ class DecisionsVisionObserver:
                     visual_summary=dec.visual_summary,
                     reason=dec.reason,
                     media_tier="still_detail" if norm_mode == "show_and_tell" else "still_ambient",
+                    media_meta=img_meta,
                 )
             return VisionDecision(
                 attach_image_b64=None,
@@ -1257,7 +1319,9 @@ class DecisionsVisionObserver:
         # 1) Motion burst escalation (zero-MP4 2-4 frames when supported by heylook + Qwen4).
         want_video = allow_video and (has_motion_deixis or obs.escalate_media == "video_burst")
         if want_video:
-            aligned_burst, last_raw = self.collect_aligned_video_burst(geom, now=ts)
+            aligned_burst, last_raw, burst_meta = self.collect_aligned_video_burst_with_meta(
+                geom, now=ts
+            )
             if aligned_burst:
                 self.mark_vlm_sent(now=ts, jpeg_b64=last_raw)
                 motion_reason = (
@@ -1273,6 +1337,7 @@ class DecisionsVisionObserver:
                     attach_video_fps=video_burst_fps,
                     media_tier="video_burst",
                     cues=cues,
+                    media_meta=burst_meta,
                 )
 
         # 2) Detail still escalation (Show & Tell, explicit button, visual deixis, or salient prop).
@@ -1283,7 +1348,7 @@ class DecisionsVisionObserver:
             or has_motion_deixis
             or obs.escalate_media in ("still_detail", "video_burst")
         ):
-            aligned = self._safe_align_jpeg(
+            aligned, img_meta = self._safe_align_jpeg_with_meta(
                 detail_src, max_tokens=detail_max_tokens, geometry=geom
             )
             self.mark_vlm_sent(now=ts, jpeg_b64=detail_src)
@@ -1305,6 +1370,7 @@ class DecisionsVisionObserver:
                 reason=why,
                 media_tier="still_detail",
                 cues=cues,
+                media_meta=img_meta,
             )
 
         # 3) First VLM frame, large semantic delta, or periodic heartbeat -> compact ambient still.
@@ -1314,7 +1380,7 @@ class DecisionsVisionObserver:
             or scene_delta >= self._engine.semantic_diff_threshold
             or elapsed_vlm >= self.heartbeat_s
         ):
-            aligned = self._safe_align_jpeg(
+            aligned, img_meta = self._safe_align_jpeg_with_meta(
                 ambient_src, max_tokens=ambient_max_tokens, geometry=geom
             )
             self.mark_vlm_sent(now=ts, jpeg_b64=ambient_src)
@@ -1330,6 +1396,7 @@ class DecisionsVisionObserver:
                 reason=why,
                 media_tier="still_ambient",
                 cues=cues,
+                media_meta=img_meta,
             )
 
         # 4) Routine static scene -> cues-only text on user turn (0 image tokens, full KV cache hit).

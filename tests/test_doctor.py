@@ -26,6 +26,23 @@ def test_resample_pcm16_24k_to_16k() -> None:
     assert 0.4 < float(np.max(np.abs(out))) < 0.6
 
 
+def test_bandlimited_resample_rejects_above_nyquist_aliasing_and_keeps_chunk_edges_clean() -> None:
+    # 11 kHz sine at 24 kHz is above the 8 kHz Nyquist limit of 16 kHz.
+    # Unfiltered linear interpolation folds it to 5 kHz at ~0.50 RMS; polyphase resampling rejects it.
+    t = np.arange(24000, dtype=np.float32) / 24000.0
+    hi_pcm = (np.sin(2.0 * np.pi * 11000.0 * t) * 20000.0).astype("<i2").tobytes()
+    out_hi = resample_pcm16_to_16k_float32(hi_pcm, sample_rate=24000)
+    assert len(out_hi) == 16000
+    alias_rms = float(np.sqrt(np.mean(out_hi * out_hi)))
+    assert alias_rms < 0.01
+
+    # Short 40 ms constant DC chunk (960 @ 24k -> 640 @ 16k) must have no edge dip/ringing.
+    dc_pcm = (np.ones(960, dtype="<i2") * 12000).tobytes()
+    out_dc = resample_pcm16_to_16k_float32(dc_pcm, sample_rate=24000)
+    assert len(out_dc) == 640
+    assert float(np.max(out_dc) - np.min(out_dc)) < 0.005
+
+
 def test_pushd_restores_cwd(tmp_path: Path) -> None:
     orig = Path.cwd()
     with _pushd(tmp_path):

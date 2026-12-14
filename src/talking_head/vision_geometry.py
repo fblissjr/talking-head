@@ -129,7 +129,7 @@ def strip_data_url_prefix(b64_or_data_url: str) -> str:
     return raw
 
 
-def prepare_aligned_jpeg_b64(
+def prepare_aligned_jpeg_b64_with_meta(
     raw_or_b64: bytes | str,
     *,
     max_tokens: int = 144,
@@ -138,14 +138,15 @@ def prepare_aligned_jpeg_b64(
     max_pixels: int | None = None,
     max_edge: int | None = None,
     quality: int = 85,
-) -> tuple[str, int, int, int]:
+) -> tuple[str, dict[str, Any]]:
     """Decode bytes/base64, EXIF-transpose, snap to `patch_align_px`, and encode clean JPEG.
 
     Zero-reencode fast path: when the input is already an unrotated RGB JPEG whose dimensions
     already equal the snapped `(tw, th)` target, returns the original JPEG bytes verbatim
-    with zero double-JPEG generation loss.
+    with zero double-JPEG generation loss (`passthrough=True`).
 
-    Returns `(raw_b64, width, height, est_tokens)`.
+    Returns `(raw_b64, meta)` where `meta` contains `width`, `height`, `est_tokens`,
+    `passthrough`, `resized`, `source_width`, `source_height`, and `patch_align_px`.
     """
     if isinstance(raw_or_b64, str):
         clean_b64 = strip_data_url_prefix(raw_or_b64)
@@ -156,6 +157,7 @@ def prepare_aligned_jpeg_b64(
     if not raw_bytes:
         raise ValueError("Empty image payload")
 
+    align = max(1, int(patch_align_px))
     with Image.open(io.BytesIO(raw_bytes)) as opened:
         try:
             orient = int(opened.getexif().get(274, 1))
@@ -166,27 +168,70 @@ def prepare_aligned_jpeg_b64(
                 opened.width,
                 opened.height,
                 max_tokens=max_tokens,
-                patch_align_px=patch_align_px,
+                patch_align_px=align,
                 min_pixels=min_pixels,
                 max_pixels=max_pixels,
                 max_edge=max_edge,
             )
             if (opened.width, opened.height) == (tw, th):
                 out_b64 = clean_b64 or base64.b64encode(raw_bytes).decode("ascii")
-                return out_b64, tw, th, tokens
+                return out_b64, {
+                    "width": tw,
+                    "height": th,
+                    "est_tokens": tokens,
+                    "passthrough": True,
+                    "resized": False,
+                    "source_width": opened.width,
+                    "source_height": opened.height,
+                    "patch_align_px": align,
+                }
         img = ImageOps.exif_transpose(opened)
         rgb = img.convert("RGB")
+        src_w, src_h = rgb.width, rgb.height
         tw, th, tokens = snap_dimensions_for_vision(
-            rgb.width,
-            rgb.height,
+            src_w,
+            src_h,
             max_tokens=max_tokens,
-            patch_align_px=patch_align_px,
+            patch_align_px=align,
             min_pixels=min_pixels,
             max_pixels=max_pixels,
             max_edge=max_edge,
         )
-        if (rgb.width, rgb.height) != (tw, th):
+        resized = (src_w, src_h) != (tw, th)
+        if resized:
             rgb = rgb.resize((tw, th), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         rgb.save(buf, format="JPEG", quality=max(50, min(95, int(quality))), optimize=True)
-    return base64.b64encode(buf.getvalue()).decode("ascii"), tw, th, tokens
+    return base64.b64encode(buf.getvalue()).decode("ascii"), {
+        "width": tw,
+        "height": th,
+        "est_tokens": tokens,
+        "passthrough": False,
+        "resized": resized,
+        "source_width": src_w,
+        "source_height": src_h,
+        "patch_align_px": align,
+    }
+
+
+def prepare_aligned_jpeg_b64(
+    raw_or_b64: bytes | str,
+    *,
+    max_tokens: int = 144,
+    patch_align_px: int = 32,
+    min_pixels: int = 65536,
+    max_pixels: int | None = None,
+    max_edge: int | None = None,
+    quality: int = 85,
+) -> tuple[str, int, int, int]:
+    """Backwards-compatible wrapper returning `(raw_b64, width, height, est_tokens)`."""
+    out_b64, meta = prepare_aligned_jpeg_b64_with_meta(
+        raw_or_b64,
+        max_tokens=max_tokens,
+        patch_align_px=patch_align_px,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+        max_edge=max_edge,
+        quality=quality,
+    )
+    return out_b64, int(meta["width"]), int(meta["height"]), int(meta["est_tokens"])

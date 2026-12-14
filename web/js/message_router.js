@@ -1,6 +1,24 @@
 // Server-to-browser WebSocket message dispatch extracted from `main.js` so message ordering
 // and state transitions can be tested directly under `bun test` without a browser DOM.
 
+export function formatVisionMediaMeta(meta) {
+  if (!meta || typeof meta !== "object") return "";
+  const w = Number(meta.width);
+  const h = Number(meta.height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return "";
+  const frames = Number(meta.frames);
+  const dim = Number.isFinite(frames) && frames > 1 ? `${w}×${h} ×${frames}` : `${w}×${h}`;
+  const parts = [dim];
+  const tok = Number(meta.est_tokens);
+  if (Number.isFinite(tok) && tok > 0) parts.push(`${tok} tok`);
+  if (meta.passthrough === true) {
+    parts.push("passthrough");
+  } else if (meta.passthrough === false) {
+    parts.push(meta.resized === false ? "re-encoded" : "resized");
+  }
+  return parts.join(" · ");
+}
+
 export function createMessageRouter({
   state,
   els,
@@ -182,12 +200,25 @@ export function createMessageRouter({
           els.chipClauses.textContent = "0";
           if (els.chipMood) els.chipMood.textContent = "--";
         }
-        if (msg.vision_preview_b64) {
-          els.wireVisionImg.src = `data:image/jpeg;base64,${msg.vision_preview_b64}`;
-          els.wireVisionImg.classList.remove("hidden");
-        } else {
-          els.wireVisionImg.classList.add("hidden");
-        }
+        const renderVisionPreview = (previewB64, mediaMeta) => {
+          if (previewB64) {
+            els.wireVisionImg.src = `data:image/jpeg;base64,${previewB64}`;
+            els.wireVisionImg.classList.remove("hidden");
+            if (els.wireVisionMeta) {
+              const label = formatVisionMediaMeta(mediaMeta);
+              els.wireVisionMeta.textContent = label;
+              if (label) els.wireVisionMeta.classList.remove("hidden");
+              else els.wireVisionMeta.classList.add("hidden");
+            }
+          } else {
+            els.wireVisionImg.classList.add("hidden");
+            if (els.wireVisionMeta) {
+              els.wireVisionMeta.textContent = "";
+              els.wireVisionMeta.classList.add("hidden");
+            }
+          }
+        };
+        renderVisionPreview(msg.vision_preview_b64, msg.vision_media_meta);
         xrayCtrl.updateMetrics({ vision_media_tier: msg.vision_media_tier });
         xrayCtrl.logEvent(
           `turn_start ${msg.turn_id} (${msg.trigger_kind || "turn"}${msg.vision_media_tier && msg.vision_media_tier !== "none" ? ", " + msg.vision_media_tier : ""}${msg.vision_reason ? ", " + msg.vision_reason : ""})`
@@ -211,6 +242,19 @@ export function createMessageRouter({
             ? ` · voice: ${msg.voice_cues.join(", ")}`
             : "";
         els.wireStt.textContent = `${msg.text}  [${msg.backend}/${msg.model} · ${msg.latency_ms} ms${vCues}]`;
+        if (msg.vision_preview_b64) {
+          els.wireVisionImg.src = `data:image/jpeg;base64,${msg.vision_preview_b64}`;
+          els.wireVisionImg.classList.remove("hidden");
+          if (els.wireVisionMeta) {
+            const label = formatVisionMediaMeta(msg.vision_media_meta);
+            els.wireVisionMeta.textContent = label;
+            if (label) els.wireVisionMeta.classList.remove("hidden");
+            else els.wireVisionMeta.classList.add("hidden");
+          }
+          if (msg.vision_media_tier) {
+            xrayCtrl.updateMetrics({ vision_media_tier: msg.vision_media_tier });
+          }
+        }
         xrayCtrl.updateCallerAcoustics(msg);
         xrayCtrl.logEvent(`STT (${msg.latency_ms} ms): "${msg.text}"${vCues}`);
         break;

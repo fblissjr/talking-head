@@ -124,6 +124,7 @@ const els = {
   rmsFill: $("rms-fill"),
   wireStt: $("wire-stt"),
   wireVisionImg: $("wire-vision-img"),
+  wireVisionMeta: $("wire-vision-meta"),
   wireThinking: $("wire-thinking"),
   wireSpoken: $("wire-spoken"),
   clauseList: $("clause-list"),

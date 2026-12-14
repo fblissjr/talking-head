@@ -26,6 +26,7 @@ class VisionDecision:
         reason: str = "",
         media_tier: str = "none",
         cues: list[str] | dict[str, Any] | None = None,
+        media_meta: dict[str, Any] | None = None,
     ) -> None:
         self.attach_image_b64 = attach_image_b64
         self.attach_video_frames_b64 = list(attach_video_frames_b64) if attach_video_frames_b64 else None
@@ -33,6 +34,7 @@ class VisionDecision:
         self.visual_summary = visual_summary
         self.reason = reason
         self.media_tier = media_tier
+        self.media_meta: dict[str, Any] | None = dict(media_meta) if media_meta else None
         if isinstance(cues, dict):
             self.cues: list[str] = [str(k) for k, v in cues.items() if v]
         elif cues:

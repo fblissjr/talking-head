@@ -486,3 +486,63 @@ def test_layer1_origin_csrf_cswsh_rbac_and_privacy_masks(tmp_path: Path) -> None
     with TestClient(local_app) as client:
         prof_body = client.get("/api/profile").json()
         assert prof_body["tuned_path"] == "talking-head.tuned.toml"
+
+
+def test_is_same_origin_allows_tls_reverse_proxy_in_local_mode_and_blocks_bad_ports(
+    tmp_path: Path,
+) -> None:
+    app = _make_local_app(tmp_path)
+    with TestClient(app) as client:
+        # TLS-terminating reverse proxy forwarding plain HTTP with Host=<host> and Origin=https://<host>
+        ok_http = client.post(
+            "/api/admin/sql/query",
+            headers={"Host": "app.example.test", "Origin": "https://app.example.test"},
+            json={"sql": "SELECT 1"},
+        )
+        assert ok_http.status_code == 200
+
+        with client.websocket_connect(
+            "/ws/session",
+            headers={"Host": "app.example.test", "Origin": "https://app.example.test"},
+        ) as ws:
+            hello = ws.receive_json()
+            assert hello["type"] == "session_ready"
+
+        # Non-standard port on Origin -> 403
+        assert (
+            client.post(
+                "/api/admin/sql/query",
+                headers={"Host": "app.example.test", "Origin": "https://app.example.test:9999"},
+                json={"sql": "SELECT 1"},
+            ).status_code
+            == 403
+        )
+
+        # Explicit Host port must still match Origin port -> 403 on mismatch
+        assert (
+            client.post(
+                "/api/admin/sql/query",
+                headers={"Host": "app.example.test:8765", "Origin": "https://app.example.test"},
+                json={"sql": "SELECT 1"},
+            ).status_code
+            == 403
+        )
+
+        # Foreign hostname -> 403
+        assert (
+            client.post(
+                "/api/admin/sql/query",
+                headers={"Host": "app.example.test", "Origin": "https://evil.example.test"},
+                json={"sql": "SELECT 1"},
+            ).status_code
+            == 403
+        )
+
+        # WebSocket non-standard port -> 4403
+        with pytest.raises(WebSocketDisconnect) as exc_bad_port:
+            with client.websocket_connect(
+                "/ws/session",
+                headers={"Host": "app.example.test", "Origin": "https://app.example.test:9999"},
+            ):
+                pass
+        assert exc_bad_port.value.code == 4403

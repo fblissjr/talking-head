@@ -183,14 +183,22 @@ class RequestAuthResolver:
         if not exp.hostname or orig.hostname.lower() != exp.hostname.lower():
             return False
 
-        raw_scheme = ""
-        if trusted_proxy_verified:
-            raw_scheme = (conn.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
-        if not raw_scheme:
-            url_scheme = (getattr(getattr(conn, "url", None), "scheme", "") or "").lower()
-            raw_scheme = "https" if url_scheme in ("https", "wss") else "http"
-        exp_scheme = "https" if raw_scheme in ("https", "wss") else "http"
-
         orig_port = orig.port or (443 if orig.scheme == "https" else 80)
-        exp_port = exp.port or (443 if exp_scheme == "https" else 80)
-        return orig_port == exp_port
+        if exp.port is not None or trusted_proxy_verified:
+            raw_scheme = ""
+            if trusted_proxy_verified:
+                raw_scheme = (conn.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+            if not raw_scheme:
+                url_scheme = (getattr(getattr(conn, "url", None), "scheme", "") or "").lower()
+                raw_scheme = "https" if url_scheme in ("https", "wss") else "http"
+            exp_scheme = "https" if raw_scheme in ("https", "wss") else "http"
+            exp_port = exp.port or (443 if exp_scheme == "https" else 80)
+            return orig_port == exp_port
+
+        # In auth.mode="none" behind a TLS-terminating reverse proxy (e.g. Caddy forwarding to
+        # plain HTTP), Host has no port while Origin uses https default port 443.
+        return (
+            orig.port is None
+            or (orig.scheme == "https" and orig.port == 443)
+            or (orig.scheme == "http" and orig.port == 80)
+        )

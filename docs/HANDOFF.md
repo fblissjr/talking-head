@@ -39,21 +39,20 @@ same-origin/privacy security hardening, and Admin SQLite debug console with Heyl
   with cross-character `LOWER(voice_id)` remote voice orphan cleanup, Studio no-op save guard +
   stale `designSample` fix + iOS `input`/`change` sync + `selectCharacter` guard, and
   `SmartVisionObserver` `[Live camera cues: ...]` prefix fix.
-- **Commit 3b (Admin SQL Tab, Heylook NL-to-SQL & Layer 1 Hardening)** — offline CodeMirror 6
-  SQLite console (`web/js/vendor/cm6-sql.bundle.js`), live schema sidebar, 4 Glass-Box Quick-Query
-  chips over `turn_metrics.extra_perf_json`, Heylook NL-to-SQL (`POST /api/admin/sql/generate` with
-  `calls.any_busy()` 409 guard & `max_tokens=768`), isolated FTS5-aware `set_authorizer` sandbox
-  (`src/talking_head/db/admin_sql.py`) + `[storage].admin_sql_allow_write = false` double-gate,
-  same-origin HTTP/WS CSRF/CSWSH guard (`auth.py` `is_same_origin`), masked ephemeral `session_id`,
-  404 on deleting ephemeral sessions, basename-only `tuned_path`, and non-admin URL hiding in
-  `trusted_proxy` mode.
+- `2fa5b60` (+ hotfix): **Commit 3b (Admin SQL Tab, Heylook NL-to-SQL & Layer 1 Hardening)** —
+  offline CodeMirror 6 SQLite console (`web/js/vendor/cm6-sql.bundle.js`), live schema sidebar,
+  4 Glass-Box Quick-Query chips over `turn_metrics.extra_perf_json`, Heylook NL-to-SQL
+  (`POST /api/admin/sql/generate` with `calls.any_busy()` 409 guard & `max_tokens=768`), isolated
+  FTS5-aware `set_authorizer` sandbox (`src/talking_head/db/admin_sql.py`) +
+  `[storage].admin_sql_allow_write = false` double-gate, same-origin HTTP/WS CSRF/CSWSH guard
+  (`auth.py` `is_same_origin`, supporting TLS reverse-proxy `Host` without port in `auth.mode = "none"`),
+  masked ephemeral `session_id`, 404 on deleting ephemeral sessions, basename-only `tuned_path`,
+  and non-admin URL hiding in `trusted_proxy` mode.
 
-### Verified Test Suite (at `a37282e`)
-- **Python (`pytest`)**: `540/540` core sandbox tests (~30 s) + `33/33` CUDA/NVENC/Silero/YuNet/bench
-  tests (**`573/573`** total, `0` failed, `0` skipped).
-- **Browser JS (`bun test tests/js/`)**: **`50/50`** passing across 8 files (`179 expect()` calls,
-  ~69 ms).
-- **Total**: **`623/623`** passing.
+### Verified Test Suite (at Round 2 completion)
+- **Python (`pytest`)**: `603 passed, 4 skipped` (`--ignore=tests/test_bench.py`, sandboxed;
+  `34.80 s`) plus `8/8` passing in `tests/test_bench.py` (loopback HTTP/WS).
+- **Browser JS (`bun test tests/js/`)**: **`61/61`** passing across 10 files (`245 expect()` calls).
 
 ### Verified Paired Live Benchmark (`heylook 2.0.417`, 3 repeats + barge-in, `dirk`)
 Comparing `bench/results/2026-12-12-cb093cf-bench-before-app-split.json` (pre-split `app.py`)

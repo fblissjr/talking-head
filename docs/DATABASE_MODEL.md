@@ -1,6 +1,6 @@
 # Talking Head SQLite Database Model & Architecture Audit
 
-> **Living schema & architectural reference** for `data/talking_head.db` (v2 clean-slate schema in `migrations/200_v2_schema.sql`, `PRAGMA user_version = 2`).  
+> **Living schema & architectural reference** for `data/talking_head.db` (v2 clean-slate schema in `migrations/200_v2_schema.sql` + `201_index_cleanup.sql`, `PRAGMA user_version = 2`).  
 > Sections inside `<!-- BEGIN AUTO-GENERATED: ... -->` markers are deterministically rebuilt from `src/talking_head/db/migrations/*.sql` via [`scripts/build_db_model_doc.py`](../scripts/build_db_model_doc.py).
 
 <!-- BEGIN AUTO-GENERATED: SCHEMA_OVERVIEW -->
@@ -18,8 +18,8 @@
 # Verify docs/DATABASE_MODEL.md has zero schema drift (CI / pre-commit check)
 .venv/bin/python scripts/build_db_model_doc.py --check
 
-# Compare any two schema migration versions (e.g., 0 -> 200)
-.venv/bin/python scripts/build_db_model_doc.py --diff-versions 0 200
+# Compare any two schema migration versions (e.g., 200 -> 201 or 0 -> 201)
+.venv/bin/python scripts/build_db_model_doc.py --diff-versions 200 201
 
 # Compare the last N versions of a character (read-only, flags no-op saves)
 .venv/bin/python scripts/build_db_model_doc.py --diff-character dirk --limit 5
@@ -44,7 +44,7 @@ Implemented in [`src/talking_head/db/database.py`](../src/talking_head/db/databa
 - **Operational Concurrency Notes**:
   - `read_conn()` runs in autocommit (no explicit `BEGIN`), so multi-statement reads such as `Repository.get_character()` can observe a concurrent writer commit between statements.
   - Most `Repository` calls in async routes and `CallSession` run on the event loop; long background writes (`cleanup_stored_media()`, bulk bundle import) hold `_write_lock` while executing.
-  - Note on WAL `mode=ro`: Opening a cleanly closed WAL database (`write_ver=2, read_ver=2` without a `-shm` file) with `file:...?mode=ro` fails with `OperationalError` because SQLite cannot create `-shm` on a read-only handle. Read-only inspection tools (`scripts/build_db_model_doc.py`) instead open normally with `PRAGMA query_only = ON` + a C-layer `set_authorizer` whitelist.
+  - Note on WAL `mode=ro`: Opening a cleanly closed WAL database (`write_ver=2, read_ver=2` without a `-shm` file) with `file:...?mode=ro` fails with `OperationalError` because SQLite cannot create `-shm` on a read-only handle. Read-only inspection and query tools ([`scripts/build_db_model_doc.py`](../scripts/build_db_model_doc.py), [`src/talking_head/db/admin_sql.py`](../src/talking_head/db/admin_sql.py)) instead open normally with `PRAGMA query_only = ON` + a C-layer `set_authorizer` whitelist.
 
 ---
 
@@ -1579,18 +1579,18 @@ The clean-slate v2 schema consolidates legacy `001`–`007` into five explicit o
 1. **Authoritative Local Domain** (`profiles`, `media_blobs`, `characters`, `character_versions`, `character_poses`, `character_memories` + `memories_fts`):
    - **Promoted Studio & Voice Columns on `character_versions`**: `voice_source` (`builtin | recorded_clone | voice_design | external`), `tts_instruct`, `tts_prosody_json`, `tts_sampling_json`, `dynamic_mood_enabled`, `voice_design_prompt`, `appearance_summary`, `show_own_portrait`, `dumb_mode`, `llm_temperature`. Legacy `voice_mode`, `extras`, and `engine_overrides` dicts are hydrated in Python (`Repository._hydrate_version_row()`) and SQL (`v_active_characters`, `v_character_version_history`).
    - **Typed Provenance & Content Hash Dedup**: `character_versions.origin` replaces English `change_note` prefix matching for built-in baseline tracking (`builtin_seed`, `builtin_update`, `builtin_update_kept_other`, `builtin_update_kept_style`, `user_edit`, `voice_clone`, `voice_design`, `bundle_import`, `preset_sync`, `mirror_pass`, `voice_repair`), paired with `content_sha256` (over all versioned fields, poses, and voice refs) so identical saves are no-ops and character metadata updates (`tags`, `memory_enabled`, preset links) update `characters` in place without minting versions.
-   - **Media Header Metadata**: `media_blobs.{mime_type, width, height, duration_ms, sample_rate}` are populated at write time by header-only inspection in `BlobStore._probe_media_headers()` (`PIL` + stdlib `wave`), with duplicate same-SHA extension writes skipped when the backing file already exists.
+   - **Media Header Metadata**: `media_blobs.{mime_type, width, height, duration_ms, sample_rate}` are populated at write time by header-only inspection in `blobs._probe_media_headers()` (`PIL` + stdlib `wave`), with duplicate same-SHA extension writes skipped when the backing file already exists.
    - **Simplified Input Provenance**: `input_kind`, `raw_idea_text`, and `guided_session_id` live as lightweight columns on `characters`, removing the separate `character_inputs` table.
 2. **Privacy-Gated Transcripts** (`sessions`, `turns`, `turns_fts`):
    - Both `sessions` and `turns` carry `ephemeral` (`0 | 1`). Five `turns_fts` triggers (`AI`, `AD`, `AU_saved`, `AU_promote`, `AU_demote`) ensure ephemeral turns never enter `turns_fts` until `Repository.promote_session_to_saved()` promotes the session atomically.
-   - `Repository.purge_ephemeral_sessions()` deletes `ephemeral = 1` sessions (cascading `turns`) on both startup and clean shutdown, immediately followed by checked `PRAGMA wal_checkpoint(TRUNCATE)`. Explicit deletes (`delete_sessions()`, `delete_memory()`) execute `INSERT INTO ... VALUES('rebuild')` to purge inverted FTS5 tombstones.
+   - `Repository.purge_ephemeral_sessions()` deletes `ephemeral = 1` sessions (cascading `turns`) on both startup and clean shutdown, immediately followed by checked `PRAGMA wal_checkpoint(TRUNCATE)`. Explicit session deletes (`delete_sessions()`) and demotes (`demote_session_to_ephemeral()`) execute `INSERT INTO turns_fts(turns_fts) VALUES('optimize')` so inverted FTS5 tombstones compact without scanning `ephemeral = 1` rows from `turns` (while explicit saved `delete_memory()` rebuilds `memories_fts`, and Admin SQL writes run `'optimize'`).
 3. **Anonymous Telemetry** (`turn_metrics`, decoupled from `turns`):
    - Surrogate PK `id` with `ON DELETE SET NULL` FKs (`turn_id`, `session_id`, `profile_id`, `character_id`, `character_version_id`) and stamped context (`seq_num`, `trigger_kind`, `status`, `abort_reason`, `session_ephemeral`, active models, `transport_mode`, `tts_voice_source`, `tts_voice_cache`, `tts_prosody_active`, `tts_mood_tag`) so `v_turn_perf` and `scripts/export_turn_telemetry.py` keep full performance/KV-cache visibility across ephemeral purges.
 4. **Disposable Local Workflows** (`dream_jobs`, `ingest_jobs`, `ingest_artifacts`, `guided_sessions`, `memory_embeddings`):
    - `Repository.reap_stale_workflows()` runs at startup to mark orphaned `running` `dream_jobs` as `failed` and stale unfinished `guided_sessions` (>24 h) as `abandoned`.
    - `ingest_artifacts` stores derived frames (`full_frame_<idx>` as its own row alongside `frame_<idx>` and `audio`) with authoritative FK links instead of hiding SHAs only inside JSON payloads.
 5. **Remote Heylook Projection** (`registered_voices`, `portrait_mirrors` + `POST /v1/presets/sync`):
-   - Replaces polymorphic `derived_caches` with typed `registered_voices` and `portrait_mirrors` (`ON DELETE CASCADE` on `media_blobs.sha256`). `cleanup.py` plans doomed `remote_voices` (excluding any voice still referenced by `character_versions`) before dropping rows and issues best-effort offline-safe `DELETE /v1/audio/voices/{model}/{name}` after commit.
+   - Replaces polymorphic `derived_caches` with typed `registered_voices` and `portrait_mirrors` (`ON DELETE CASCADE` on `media_blobs.sha256`). Before dropping blobs or deleting/pruning character versions, `cleanup.py` and `repository.py` exclude any voice still referenced by surviving `character_versions` (`LOWER(cv.voice_id) = LOWER(rv.voice_name)`) across models and issue best-effort, deduplicated, 404-tolerant `DELETE /v1/audio/voices/{model}/{name}` after commit.
    - Replaces `app_preset_seeds` with server-side `POST /v1/presets/sync` (`external_key = "talking-head/system/<key>"`), preventing fresh-wipe lock traps and falling back to `/v1/presets` on older servers.
 6. **Canonical SQL Views**: `v_active_characters`, `v_character_version_history`, `v_turn_perf`, `v_storage_footprint`, and `v_active_memories` provide single-source-of-truth read shapes for reporting, debugging, and SQL tooling.
 
@@ -1604,7 +1604,7 @@ Every primary multi-table join used by [`src/talking_head/db/repository.py`](../
 |---|---|---|---|
 | Character Catalog & Active Sheet | `characters c` LEFT JOIN `character_versions v` (`v.id = c.active_version_id`) / `v_active_characters` | Load characters with active sheet, promoted voice columns, and built-in status | `src/talking_head/db/repository.py` (`list_characters`, `get_character`, `seed_defaults`) |
 | Memory Lookup & Dedup | `character_memories m` INNER JOIN `memory_embeddings e` (`e.memory_id = m.id`) | Retrieve active profile-scoped facts oldest-first (`pinned DESC, created_at ASC, id ASC`) and scoped float32 vectors | `src/talking_head/db/repository.py` (`list_memories`, `list_memory_embeddings`) |
-| Voice Ownership & Cleanup | `registered_voices rv` vs `character_versions cv` (`cv.voice_id = rv.voice_name`) | Verify shared clone ownership and collect orphaned `remote_voices` before blob deletion | `src/talking_head/db/repository.py`, `src/talking_head/db/cleanup.py` (`plan_cleanup`) |
+| Voice Ownership & Cleanup | `registered_voices rv` vs `character_versions cv` (`LOWER(cv.voice_id) = LOWER(rv.voice_name)`) | Verify shared clone ownership and collect orphaned `remote_voices` before blob/version deletion | `src/talking_head/db/repository.py`, `src/talking_head/db/cleanup.py` (`plan_cleanup`) |
 | Conversations & FTS5 Search | `sessions s` + `turns t` + `turns_fts` (`ephemeral = 0`) | Saved conversation listing and profile-scoped FTS5 search without ephemeral residue | `src/talking_head/db/repository.py` (`list_sessions`, `search_turns`) |
 | Turn Telemetry & X-Ray | `turn_metrics m` LEFT JOIN `turns t` (`t.id = m.turn_id AND t.ephemeral = 0`) / `v_turn_perf` | Render X-Ray turn history and read-only telemetry export even after ephemeral purge | `src/talking_head/db/repository.py` (`list_recent_turns`), `scripts/export_turn_telemetry.py` |
 | End-of-Call Dreaming | `turns t` JOIN `sessions s` LEFT JOIN `character_versions cv` | Fetch undreamed caller turns attributed via `COALESCE(cv.character_id, s.character_id)` | `src/talking_head/db/repository.py` (`list_undreamed_turns`) |
@@ -1617,7 +1617,7 @@ Every primary multi-table join used by [`src/talking_head/db/repository.py`](../
 When `data/` is absent and `talking-head` starts cleanly:
 
 1. **Data Directory Init (`src/talking_head/orchestrator/app.py`)**: Creates `data/` and `data/blobs/`, opens `Database` (WAL + `secure_delete = ON`), and initializes `BlobStore`.
-2. **Schema Migration (`db.migrate()`)**: Applies `200_v2_schema.sql`, records row `200` in `schema_migrations`, creates the 5 canonical SQL views and 8 triggers, and sets `PRAGMA user_version = 2`.
+2. **Schema Migration (`db.migrate()`)**: Applies `200_v2_schema.sql` and `201_index_cleanup.sql`, records rows `[200, 201]` in `schema_migrations`, creates the 5 canonical SQL views and 8 triggers, and sets `PRAGMA user_version = 2`.
 3. **Default Seeding (`repo.seed_defaults()`)**:
    - **`profiles` (1 row)**: `id='family'`, `display_name='Family'`, `role='admin'`, `prefs_json='{}'`.
    - **`characters` (5 rows), `character_versions` (5 rows)**: Seeded from `DEFAULT_PERSONAS` in [`src/talking_head/protocol.py`](../src/talking_head/protocol.py) (`dirk`, `teacher`, `interviewer`, `babushka`, `skeptic`) with `origin='builtin_seed'`, `input_kind='builtin'`, and canonical `content_sha256`.

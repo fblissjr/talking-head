@@ -1,10 +1,10 @@
 # talking-head
 
-last updated: 2026-12-12
+last updated: 2026-12-14
 
 An inspectable, low-latency, two-machine talking-head avatar pipeline that puts the entire **VAD -> STT (+ live audio cues) -> LLM (+ semantic vision/deixis) -> Streaming TTS -> GPU Face Renderer** loop behind a live **"Behind the Curtain" X-Ray HUD**.
 
-Built to pair an **Apple Silicon Mac** running [`heylookitsanllm`](https://github.com/fblissjr/heylookitsanllm) (`v2.0.356+`, MLX LLM/VLM + isolated audio STT/TTS worker + non-evicting CoreAI ANE embeddings) with a **Linux RTX 4090 CUDA box** running **SoulX-FlashHead-1.3B Lite** and local CUDA **EmbeddingGemma 2** perception.
+Built to pair an **Apple Silicon Mac** running [`heylookitsanllm`](https://github.com/fblissjr/heylookitsanllm) (`v2.0.431+`, MLX LLM/VLM + isolated audio STT/TTS worker + non-evicting CoreAI ANE embeddings) with a **Linux RTX 4090 CUDA box** running **SoulX-FlashHead-1.3B Lite** and local CUDA **EmbeddingGemma 2** perception.
 
 ---
 
@@ -38,10 +38,11 @@ TORCHINDUCTOR_FX_GRAPH_CACHE=1 .venv/bin/talking-head-renderer --config talking-
 ```
 
 Open the UI (`http://127.0.0.1:8765` locally, or `https://<your-subdomain>` over LAN):
-- **Call**: switch characters via the Cast Strip. The call bar under the portrait has **Mic**, **Camera**, **Sound**, **Stop talking**, and **Settings**. Mic and Camera require `localhost` or HTTPS; muting the mic keeps the call open. **Settings** holds microphone, speaker, and camera pickers (speaker selection where the browser supports it; Safari/iOS use system output), volume, listening presets (`speakers`, `headphones`, `noisy`, `ptt`), and **Measure room noise**. **New conversation** resets the chat; conversations stay ephemeral in RAM unless **Save chat** is toggled on (durable memories still extract automatically, and webcam media is never written to disk).
-- **Workshop**: create/edit SQLite-versioned characters, use the **Guided Creator** or **Co-Creator** draft, clone/design/audition voices, roll back snapshots, and export/import `character.toml` bundles.
+- **Call**: switch characters via the Cast Strip. The call bar under the portrait has **Mic**, **Camera**, **Sound**, **Stop talking**, and **Settings**. Mic and Camera require `localhost` or HTTPS; muting the mic keeps the call open. **Settings** holds microphone, speaker, and camera pickers (speaker selection where the browser supports it; Safari/iOS use system output), volume, listening presets (`speakers`, `headphones`, `noisy`, `ptt`), and **Measure room noise**. **New conversation** resets the chat; conversations stay ephemeral in SQLite (`ephemeral = 1`, purged on startup & clean shutdown) unless **Save chat** promotes them (durable memories still extract automatically, and webcam media is never written to disk).
+- **Workshop**: create/edit SQLite-versioned characters (`max_character_versions`, no-op save guard, version delete), use the **Guided Creator** or **Co-Creator** draft, clone/design/audition expressive unified `CustomVoice` voices (with `acoustics` diagnostics), roll back snapshots, and export/import `character.toml` bundles.
   - Uploading a photo or video crops portraits around the face via OpenCV YuNet (`face_detection_yunet_2026may.onnx` in `models/yunet/` or `TALKING_HEAD_YUNET_MODEL`), rotates phone videos upright from display metadata, and trims cloned voice clips to Silero-detected speech. For puppets or cartoons, **Adjust framing** lets you drag and zoom the crop square manually over the full source image.
-- **X-Ray Lab**: inspect live latency waterfalls, correlated `th-<turn_id>-*` traces, KV cache outcomes, vocal/vision cues, live model/sampler/prosody controls, and SQLite Turn History.
+- **Admin**: isolated SQLite debug console with offline CodeMirror 6 autocomplete, live `v_*` views, Glass-Box telemetry presets, Heylook NL-to-SQL (`/api/admin/sql/generate`), and `set_authorizer` read-only default (`[storage].admin_sql_allow_write`).
+- **X-Ray Lab**: inspect live latency waterfalls, correlated `th-<turn_id>-*` traces, KV cache outcomes, vocal/vision cues, live model/sampler/prosody controls, and Turn History.
 - **Barge-in**: click **Stop talking** or speak over the avatar to cut it off mid-sentence.
 
 ### Tuning, Health Checks & Benchmarking
@@ -208,4 +209,6 @@ bun test tests/js/
 Documentation:
 - [`docs/SYSTEM_MAP.md`](docs/SYSTEM_MAP.md) — Current-state architecture: topology, features, turn pipeline, and caching.
 - [`docs/FOUNDATION_PLAN.md`](docs/FOUNDATION_PLAN.md) — Open engineering backlog, latency invariants, and owner decisions.
+- [`docs/DATABASE_MODEL.md`](docs/DATABASE_MODEL.md) — SQLite v2 schema, auto-generated ERD/DDL/diffs (`scripts/build_db_model_doc.py`), join paths, and fresh-wipe seeding.
+- [`docs/PROMPT_TRACEABILITY.md`](docs/PROMPT_TRACEABILITY.md) — Prompt & Heylook API traceability ([interactive viewer](docs/prompt_traceability.html)).
 - [`AGENTS.md`](AGENTS.md) — Working map and practical TODOs for coding sessions.

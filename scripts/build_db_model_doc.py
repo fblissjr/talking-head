@@ -11,7 +11,7 @@ Modes:
 Examples:
     .venv/bin/python scripts/build_db_model_doc.py --write
     .venv/bin/python scripts/build_db_model_doc.py --check
-    .venv/bin/python scripts/build_db_model_doc.py --diff-versions 1 7
+    .venv/bin/python scripts/build_db_model_doc.py --diff-versions 200 201
     .venv/bin/python scripts/build_db_model_doc.py --diff-character dirk --limit 5
     .venv/bin/python scripts/build_db_model_doc.py --inspect-db
 """

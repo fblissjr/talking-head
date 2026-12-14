@@ -441,12 +441,12 @@
       "id": "sys.memory_header",
       "category": "System Prompt",
       "status": "active",
-      "file": "src/talking_head/prompts.py:156-159,49",
-      "symbol": "MEMORY_HEADER / MAX_MEMORY_FACTS",
-      "assembly": "CallSession._memories_for_turn (call_session.py:318) -> TurnManager._build_prompt_bundle (turn_manager.py:769) -> prompts.py:488-490",
+      "file": "src/talking_head/prompts.py:48,162-164",
+      "symbol": "MEMORY_HEADER",
+      "assembly": "CallSession._memories_for_turn -> TurnManager._build_prompt_bundle -> prompts.py:495-496",
       "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
       "field": "system",
-      "gating": "character.memory_enabled and non-empty active character_memories (capped at 12 facts).",
+      "gating": "character.memory_enabled and non-empty active character_memories (all active facts included oldest-first; 12-fact cap removed in 467f554).",
       "text": "What you remember about this caller from earlier calls. Use it naturally when it is relevant; do not recite it.\n- {fact_1}\n- ..."
     },
     {
@@ -674,7 +674,7 @@
       "assembly": "decisions_audio.py:432-434 -> turn_manager.py:1829-1852, 1979-1980",
       "endpoints": ["POST /v1/messages"],
       "field": "messages[-1].content (promoted to full user_text)",
-      "gating": "Empty STT + probe non_speech_cue + active RMS >= 0.032 + 12.0s cooldown.",
+      "gating": "Empty STT + probe non_speech_cue + active RMS >= 0.018 (turn_manager.py:261) + 12.0s cooldown.",
       "text": "[Caller laughed] | [Caller sighed] | [Caller clapped]"
     },
     {
@@ -885,9 +885,9 @@
       "id": "util.guided_synthesize_system",
       "category": "Background / Utility LLM",
       "status": "active",
-      "file": "src/talking_head/prompts.py:1004-1055,962",
+      "file": "src/talking_head/prompts.py:1010-1061,968",
       "symbol": "CHARACTER_GUIDED_SYNTHESIZE_SYSTEM",
-      "assembly": "app_presets.py:236-240 -> routes/workshop.py:952,981",
+      "assembly": "app_presets.py -> routes/workshop.py (/api/workshop/guided/{session_id}/synthesize)",
       "endpoints": ["POST /v1/messages", "GET/POST/PUT/DELETE /v1/presets"],
       "field": "system (min_tokens=1300)",
       "gating": "POST /api/workshop/guided/{session_id}/synthesize; overridable via heylook preset 'Talking Head System: Character Guided Synthesize'.",
@@ -897,12 +897,12 @@
       "id": "util.guided_synthesize_user",
       "category": "Background / Utility LLM",
       "status": "active",
-      "file": "src/talking_head/prompts.py:1129-1241",
+      "file": "src/talking_head/prompts.py:1135-1247",
       "symbol": "build_guided_synthesize_prompt",
-      "assembly": "routes/workshop.py:964-977, 982",
+      "assembly": "routes/workshop.py (/api/workshop/guided/{session_id}/synthesize)",
       "endpoints": ["POST /v1/messages"],
       "field": "messages[0].content (with optional portrait image)",
-      "gating": "Guided Creator synthesize endpoint.",
+      "gating": "Guided Creator POST /api/workshop/guided/{session_id}/synthesize.",
       "text": "Synthesize a complete Character Studio profile from everything below. Populate EVERY XML tag.\n\n<idea>...<\/idea>\n<guided_answers>...<\/guided_answers>\n<available_speakers>...<\/available_speakers>\n[21-tag XML checklist]"
     },
     {
@@ -933,12 +933,12 @@
       "id": "util.memory_dream_user",
       "category": "Background / Utility LLM",
       "status": "active",
-      "file": "src/talking_head/prompts.py:940-956; dreamer.py:342-352",
+      "file": "src/talking_head/prompts.py:946-965; dreamer.py:342-360",
       "symbol": "build_memory_dream_prompt",
-      "assembly": "dreamer.py:342-357, 385",
+      "assembly": "dreamer.py:342-360",
       "endpoints": ["POST /v1/messages"],
       "field": "messages[0].content",
-      "gating": "Same as util.memory_dream_system (up to 25 known memories, last 30 turns).",
+      "gating": "Same as util.memory_dream_system (all active known memories + all undreamed call turns; 25/30 slice caps removed in 467f554).",
       "text": "Character: {character_name}.\n\nOutput format — one entry per line (or only `<none/>` if nothing new):\n<memory category=\"fact|preference|event|inside_joke|relationship\">...<\/memory>\n\nKnown memories:\n{existing_lines}\n\nTranscript:\n{transcript_lines}"
     },
     {
@@ -1065,13 +1065,13 @@
       "id": "tts.voice_design_sample",
       "category": "TTS Instruct / Prosody",
       "status": "active",
-      "file": "src/talking_head/orchestrator/routes/voices.py:278-287",
+      "file": "src/talking_head/orchestrator/routes/voices.py:324-336",
       "symbol": "_expand_voice_design_sample",
-      "assembly": "routes/voices.py:328-341, 374-380 -> synthesize_wav & register_voice",
+      "assembly": "routes/voices.py -> synthesize_wav & register_voice",
       "endpoints": ["POST /v1/audio/speech", "POST /v1/audio/voices"],
       "field": "input (speech) & ref_text (voices)",
-      "gating": "VoiceDesign endpoint when sample_text omitted, expand_short_sample=True, or <48 chars on lock.",
-      "text": "Hey there! It's {name} — so glad you called. Pull up a chair, settle in, and tell me what you've been up to today — I've got plenty of stories to share, and I'd love to hear yours too!"
+      "gating": "VoiceDesign endpoint when sample_text omitted, expand_short_sample=True, or <48 chars on lock (2 branches: <60 vs 60..119 chars).",
+      "text": "Default: Hey there! It's {name}, so glad you called.\n<60 chars appends: \" Pull up a chair, settle in, and tell me what you've been up to today — I've got plenty of time, and I'd love to hear all about it!\"\n60..119 chars appends: \" Pull up a chair and tell me what you've been up to today!\""
     },
     {
       "id": "tts.audition_fallback",
@@ -1173,129 +1173,195 @@
       "id": "web.quick_new_fallback",
       "category": "Frontend & Mocks",
       "status": "active",
-      "file": "web/js/workshop.js:2563",
+      "file": "web/js/workshop.js:2709",
       "symbol": "#ws-new-form submit fallback",
-      "assembly": "workshop.js:2563 -> POST /api/characters",
+      "assembly": "workshop.js -> POST /api/characters",
       "endpoints": ["UI / Local Only", "POST /v1/messages"],
       "field": "system_prompt",
       "gating": "Used when Quick New character has no idea or /api/workshop/draft fails.",
       "text": "You are ${name}.${idea ? ` ${idea}` : \"\"}"
     },
     {
+      "id": "web.admin_sql_nl",
+      "category": "Frontend & Mocks",
+      "status": "active",
+      "file": "web/js/admin_sql.js:512-539; web/index.html:724",
+      "symbol": "#admin-sql-nl-input / generateSqlFromPrompt",
+      "assembly": "web/js/admin_sql.js -> POST /api/admin/sql/generate -> util.admin_sql_*",
+      "endpoints": ["POST /v1/messages"],
+      "field": "user NL request -> generated SQL in CodeMirror 6 editor",
+      "gating": "Admin tab only; generated SQL is staged for review and never auto-executed.",
+      "text": "Ask Heylook to write SQL (e.g. show the last 5 versions of dirk)..."
+    },
+    {
+      "id": "web.ws_reconnect_resume",
+      "category": "Frontend & Mocks",
+      "status": "active",
+      "file": "web/js/ws.js",
+      "symbol": "createWsClient / resume_session_id",
+      "assembly": "web/js/ws.js -> WS /ws/session?profile_id=...&character_id=...&resume_session_id=...",
+      "endpoints": ["UI / Local Only"],
+      "field": "WS query parameter resume_session_id",
+      "gating": "Sent on automatic reconnects unless clearResume is requested (switch/reset/profile change).",
+      "text": "Resumes the open Conversation and ephemeral/saved SQLite session without duplicating opening greetings."
+    },
+    {
       "id": "web.html_placeholders_15",
       "category": "Frontend & Mocks",
       "status": "active",
-      "file": "web/index.html:92,193,197,261,323,353,373,395,399,502,522,639,987,991,1069",
-      "symbol": "15 HTML input/textarea placeholder strings",
+      "file": "web/index.html:93,194,198,262,324,354,374,396,400,497,524,644,724",
+      "symbol": "HTML input/textarea placeholder strings",
       "assembly": "Static HTML attributes in web/index.html",
       "endpoints": ["UI / Local Only"],
       "field": "DOM placeholder",
       "gating": "Visual hints only; never submitted unless typed by user.",
-      "text": "Includes #ws-new-idea ('A cheerful pirate astrophysicist...'), #ws-voice-desc ('An older woman with a gentle Scottish accent...'), #ws-tts-instruct ('Warm and unhurried, with a dry sense of humour'), #gd-idea ('A cheeky clockwork owl librarian...'), etc."
+      "text": "Includes #ws-new-idea ('A cheerful pirate astrophysicist...'), #ws-voice-desc ('An older woman with a gentle Scottish accent...'), #ws-tts-instruct ('Warm and unhurried, with a dry sense of humour'), #admin-sql-nl-input, #gd-idea, etc."
     },
     {
       "id": "mock.heylook_and_stt",
       "category": "Frontend & Mocks",
       "status": "mock_only",
-      "file": "src/talking_head/clients/heylook.py:2116-2214; src/talking_head/clients/stt.py:167-169",
+      "file": "src/talking_head/clients/heylook.py:2185-2377; src/talking_head/clients/stt.py:168-185",
       "symbol": "MockHeylookClient.stream_turn / MockSTTClient.transcribe",
       "assembly": "--mock mode & pytest suites",
       "endpoints": ["UI / Local Only"],
       "field": "Simulated SSE / transcript",
-      "gating": "Active only in --mock mode / tests. Coverage gap: dirk, skeptic, th-draft-, th-dream- hit generic fallback.",
-      "text": "Mock <think> trace, vision guess note, 3 th-guided-q-* XML turns, th-guided-syn-* Captain Ember XML, 3 persona templates (teacher, babushka, interviewer), and MockSTTClient 'Testing voice input number {n}...'."
+      "gating": "Active only in --mock mode / tests. Coverage gap: dirk, skeptic, th-draft-, th-dream- hit generic fallback (th-admin-sql- handled).",
+      "text": "Mock <think> trace, vision guess note, th-admin-sql-* SELECT stub, 3 th-guided-q-* XML turns, th-guided-syn-* Captain Ember XML, 3 persona templates (teacher, babushka, interviewer), and MockSTTClient 'Testing voice input number {n}...'."
     }
   ],
   "endpoints": [
     {
-      "method": "HeylookMessagesClient.stream_turn (clients/heylook.py:1685)",
+      "method": "HeylookMessagesClient.stream_turn (clients/heylook.py:1720)",
       "endpoint": "POST /v1/messages",
       "fields": "Sends system, messages (w/ Turn-0 prefill & media), samplers, thinking, reasoning_effort; streams thinking/text/performance.",
-      "callers": "turn_manager.py:2327, dreamer.py:383, services/characters.py:125, routes/workshop.py:419,605,980, tuner.py:1020",
+      "callers": "turn_manager.py, dreamer.py, services/characters.py, routes/workshop.py, routes/admin_sql.py, tuner.py",
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.warm_cache (clients/heylook.py:1595)",
+      "method": "HeylookMessagesClient.warm_cache (clients/heylook.py:1630)",
       "endpoint": "POST /v1/cache/warm",
       "fields": "Sends system, messages, open_final_user_turn (no stream/layer_contrast).",
-      "callers": "turn_manager.py:814, 1670",
+      "callers": "turn_manager.py",
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.sync_presets (clients/heylook.py)",
+      "method": "HeylookMessagesClient.abort_request / end_reasoning (clients/heylook.py:1890,1901)",
+      "endpoint": "DELETE /v1/requests/{id} & POST /v1/requests/{id}/reasoning-end",
+      "fields": "Cooperative cancellation on barge-in/pass/cap or early closing of runaway CoT reasoning.",
+      "callers": "turn_manager.py, dreamer.py, embeddings.py",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.sync_presets (clients/heylook.py:1424)",
       "endpoint": "POST /v1/presets/sync",
       "fields": "3-way sync of external_key, name, system_prompt, params (mode='apply', auto_update=True).",
       "callers": "app_presets.py (startup & reload)",
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.list_presets (clients/heylook.py)",
+      "method": "HeylookMessagesClient.list_presets (clients/heylook.py:1350)",
       "endpoint": "GET /v1/presets",
       "fields": "Retrieves server system_prompt, name, id, params.",
       "callers": "app_presets.py, services/presets.py, routes/characters.py",
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.create_preset / update_preset / delete_preset (heylook.py:1354-1417)",
+      "method": "HeylookMessagesClient.create_preset / update_preset / delete_preset (heylook.py:1359-1423)",
       "endpoint": "POST /v1/presets, PUT/DELETE /v1/presets/{id}",
       "fields": "Sends name, system_prompt, params (update omits params; delete is rollback-only).",
-      "callers": "app_presets.py:400,516, services/presets.py:226, routes/characters.py:460,498,754",
+      "callers": "app_presets.py, services/presets.py, routes/characters.py",
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.list_model_info (clients/heylook.py:1197)",
+      "method": "HeylookMessagesClient.get_capabilities (clients/heylook.py:1154)",
+      "endpoint": "GET /v1/capabilities",
+      "fields": "Reads server_version and server capability flags.",
+      "callers": "tuner.py, doctor.py",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.get_system_metrics / get_resident_models (heylook.py:1166,1178)",
+      "endpoint": "GET /v1/system/metrics",
+      "fields": "Reads resident models, memory usage, and Metal stats.",
+      "callers": "tuner.py, doctor.py",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.get_performance_profile (clients/heylook.py:1188)",
+      "endpoint": "GET /v1/performance/profile/{time_range}",
+      "fields": "Reads server-side latency/throughput profile summary.",
+      "callers": "tuner.py",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.load_model / ensure_model_loaded (heylook.py:1221,1273)",
+      "endpoint": "POST /v1/models/{id}/load",
+      "fields": "Pre-loads LLM or sidecar model (?warm=true optional).",
+      "callers": "tuner.py, orchestrator/app.py",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.plan_image_sizes (clients/heylook.py:1454)",
+      "endpoint": "POST /v1/models/{id}/image-plan",
+      "fields": "Computes token-aligned pixel target sizes for active VLM.",
+      "callers": "tuner.py, services/model_info.py",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.list_model_info (clients/heylook.py:1201)",
       "endpoint": "GET /v1/models",
       "fields": "Reads embedding.prompts, audio voices/prosody/limits, supports_system_media, thinking.depth.",
-      "callers": "embeddings.py:1005, tuner.py:714, doctor.py:102,334, services/model_info.py:55,180, routes/system.py:105",
+      "callers": "embeddings.py, tuner.py, doctor.py, services/model_info.py, routes/system.py",
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.list_models (clients/heylook.py:1212)",
+      "method": "HeylookMessagesClient.list_models (clients/heylook.py:1216)",
       "endpoint": "GET /v1/models",
       "fields": "Returns chat model IDs.",
-      "callers": "tests/test_doctor.py:174 only",
+      "callers": "tests/test_doctor.py only",
       "status": "dead"
     },
     {
-      "method": "HeylookMessagesClient.register_voice (clients/heylook.py:1285)",
+      "method": "HeylookMessagesClient.register_voice (clients/heylook.py:1289)",
       "endpoint": "POST /v1/audio/voices",
       "fields": "Multipart file (WAV), model, name, overwrite, ref_text.",
-      "callers": "routes/voices.py:192,374, services/voices.py:115",
+      "callers": "routes/voices.py, services/voices.py",
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.delete_voice (clients/heylook.py)",
+      "method": "HeylookMessagesClient.delete_voice (clients/heylook.py:1331)",
       "endpoint": "DELETE /v1/audio/voices/{model}/{name}",
       "fields": "Deletes orphaned server-side clone voice (`registered_voices`).",
       "callers": "db/cleanup.py (startup + CLI --delete), routes/characters.py (version delete/auto-prune)",
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.embed (clients/heylook.py:1532)",
+      "method": "HeylookMessagesClient.embed (clients/heylook.py:1567)",
       "endpoint": "POST /v1/embeddings",
       "fields": "Sends input[*] content + prompt_name (text only); media items omit prompt_name.",
-      "callers": "clients/embeddings.py:1105..1259",
+      "callers": "clients/embeddings.py",
       "status": "active"
     },
     {
-      "method": "embed_video_windows (clients/embeddings.py:351,874,1287,1654)",
+      "method": "embed_video_windows (clients/embeddings.py)",
       "endpoint": "POST /v1/embeddings",
       "fields": "Video window embeddings.",
       "callers": "None anywhere in src/ or tests/",
       "status": "dead"
     },
     {
-      "method": "HTTPTTSClient.synthesize_stream / synthesize_wav (clients/tts.py:345,539)",
+      "method": "HTTPTTSClient.synthesize_stream / synthesize_wav (clients/tts.py:464,645)",
       "endpoint": "POST /v1/audio/speech",
       "fields": "Sends input, voice, instruct, prosody, language, sampling overrides, ref_audio/ref_text (include_ref_audio=True on synthesize_wav is dead).",
-      "callers": "turn_manager.py:2070, routes/voices.py:333,512, bench.py:725",
+      "callers": "turn_manager.py, routes/voices.py, bench.py",
       "status": "active"
     },
     {
-      "method": "probe_tts_stream (clients/tts.py:820)",
+      "method": "probe_tts_stream (clients/tts.py:994)",
       "endpoint": "POST /v1/audio/speech + DELETE /v1/requests/{id}",
       "fields": "Hardcoded input: 'Hello there.'",
-      "callers": "doctor.py:192, tuner.py:1184",
+      "callers": "doctor.py, tuner.py",
       "status": "active"
     },
     {

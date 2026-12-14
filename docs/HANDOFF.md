@@ -11,12 +11,9 @@ locations see [`SYSTEM_MAP.md`](SYSTEM_MAP.md); for invariants and deferred item
 
 ## 1. Current Verified State (`main`)
 
-Round 2 (clean-slate v2 SQLite DB, unified expressive `CustomVoice` delivery, uncapped live-call
-history & single SQLite ephemeral lifecycle, character version caps & Studio fixes, Layer 1
-same-origin/privacy security hardening, and Admin SQLite debug console with Heylook NL-to-SQL) is
-**complete, verified, and landed on `main`**.
+Round 2 + post-Round-2 hardening, dead-code/duplication cleanup, index migration (`201_index_cleanup.sql`), and documentation sync are **complete, verified, and landed on `main`**.
 
-### Recent Commit Arc (Round 2: `ceb07af` -> Commit 3b)
+### Recent Commit Arc (Round 2 & Cleanup: `ceb07af` -> `4355449` + Commit 3 docs sync)
 - `ceb07af`: Traceability, database model docs, and generator/tooling docs (`DATABASE_MODEL.md`,
   `PROMPT_TRACEABILITY.md`, `prompt_traceability.html`, `build_db_model_doc.py`).
 - `b9add32`: **Commit 1 (v2 DB Foundation)** — clean-slate v2 schema (`200_v2_schema.sql`),
@@ -49,10 +46,12 @@ same-origin/privacy security hardening, and Admin SQLite debug console with Heyl
   masked ephemeral `session_id`, 404 on deleting ephemeral sessions, basename-only `tuned_path`,
   and non-admin URL hiding in `trusted_proxy` mode.
 
-### Verified Test Suite (at Round 2 completion)
-- **Python (`pytest`)**: `603 passed, 4 skipped` (`--ignore=tests/test_bench.py`, sandboxed;
-  `34.80 s`) plus `8/8` passing in `tests/test_bench.py` (loopback HTTP/WS).
-- **Browser JS (`bun test tests/js/`)**: **`61/61`** passing across 10 files (`245 expect()` calls).
+- `9c1b920`: **Commit 1 (Hardening & Correctness Fixes)** — packaged `opencv-python-headless` core dep + `migrations/*.sql`, fail-closed `Database.migrate()` / `assert_compatible_schema()`, pose-only bundle versioning, Admin SQL `characters` memory-revision trigger, missing DB guards in `cleanup.py`/`export_turn_telemetry.py`, mid-turn renderer abort teardown, TTS model-switch case-insensitive/base reset, guided-session FK/ownership checks, `webrtc.py` `handle_offer` rollback, WS reconnect/mic/JSON hardening, and `tests/test_round2_hardening.py`.
+- `4355449`: **Commit 2 (Dead Code Cleanup, Deduplication & Index Migration `201`)** — added `201_index_cleanup.sql` (`idx_registered_voices_name_lower`, `idx_dream_jobs_lookup`, dropped redundant indexes), deleted orphaned `setup_4090_flashhead.sh`, centralized `resolve_data_dir()`, deduplicated preset push (`services/presets.py`), voice registration (`services/voices.py`), TTS kwargs/payloads (`tts_delivery.py`, `clients/tts.py`), XML field coercions (`guided_creator.py`), tuner vision plan sizing & live `heylook.timeout_seconds` apply (`tuner.py`), JS ObjectURL cleanup & boot `/api/models` + `/api/personas` dedup, and synced `talking-head.example.toml` (`thinking_budget_tokens = 128` + all `AppConfig` keys).
+
+### Verified Test Suite (at Cleanup Completion)
+- **Python (`pytest`)**: `616 passed, 3 skipped` (`--ignore=tests/test_bench.py`, sandboxed; `35.00 s` on `4355449`).
+- **Browser JS (`bun test tests/js/`)**: **`63/63`** passing across 10 files (`251 expect()` calls).
 
 ### Verified Paired Live Benchmark (`heylook 2.0.417`, 3 repeats + barge-in, `dirk`)
 Comparing `bench/results/2026-12-12-cb093cf-bench-before-app-split.json` (pre-split `app.py`)
@@ -78,11 +77,12 @@ regression.)*
   VRAM) + `talking-head` orchestrator (local CUDA `embeddinggemma-2` vision + audio tower with
   ample VRAM headroom, ~16 GiB free when ComfyUI is unloaded). Local daemons are currently
   **stopped** (4090 idle, `23.7 GiB` free).
-- **Mac box (`heylook v2.0.431+`, Apple M2 Ultra)**: serves LLM (`Qwen4-35B-A3B-MLX-8bit-e4bit` +
+- **Mac box (`heylook v2.0.434`, Apple M2 Ultra)**: serves LLM (`Qwen4-35B-A3B-MLX-8bit-e4bit` +
   fused-MoE MTP drafter), ANE STT (`cohere-transcribe-2.0-nano_q8_ane`), Qwen3-TTS (`CustomVoice`
-  with Track 1 unified `data/voices/`, conditioned speaker embeddings, `prosody_axes`, and
-  `VoiceDesign`), and Track 2 non-evicting Vision/Audio/Interleaved ANE (`embeddinggemma-2-ane`).
-- **Local `talking-head.toml` & `talking-head.tuned.toml` summary**:
+  with Track 1 unified `data/voices/`, `owner_app` attribution, conditioned speaker embeddings,
+  `prosody_axes`, and `VoiceDesign`), and Track 2 non-evicting Vision/Audio/Interleaved ANE (`embeddinggemma-2-ane`).
+- **Local `data/talking_head.db` & `talking-head.toml`**:
+  - Live local `data/talking_head.db` migrated cleanly to `[200, 201]`.
   - `prefer_base_for_clones = false` (unified `CustomVoice` delivery; `subtalker_temperature = 0.30`
     injected only on clones while Talker & LLM sampling defer to `heylook` checkpoint defaults).
   - `[storage].max_character_versions = 20`, `[storage].admin_sql_allow_write = false`.

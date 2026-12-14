@@ -825,6 +825,8 @@ class CallSession:
             tts_instruct_policy=s.model_info._tts_instruct_policy,
             tts_prosody_policy=s.model_info._tts_prosody_policy,
             tts_decoupled_sampling_policy=s.model_info._tts_decoupled_sampling_policy,
+            tts_strip_decoupled_overrides_policy=s.model_info._tts_strip_decoupled_overrides,
+            config_tts_subtalker_temperature=cfg.tts.subtalker_temperature,
             max_tokens=cfg.heylook.max_tokens,
             temperature=cfg.heylook.temperature,
             top_p=cfg.heylook.top_p,
@@ -1406,6 +1408,7 @@ class CallSession:
                 mgr.min_p = None
                 mgr.presence_penalty = None
                 mgr.layer_contrast = None
+                mgr.max_tokens = None
 
         if "thinking_enabled" in msg:
             mgr.thinking_enabled = bool(msg["thinking_enabled"])

@@ -83,8 +83,8 @@ class HeylookConfig(BaseModel):
     # text arrives, call POST /v1/requests/{id}/reasoning-end to close thinking gracefully.
     thinking_max_wait_seconds: float | None = None
     # Optional sampler overrides; None omits the field so heylook's 4-layer sampler cascade applies.
-    # Keep max_tokens generous (safety ceiling, not a style hint) so TTS never clips mid-sentence.
-    max_tokens: int | None = 512
+    # Optional output token ceiling (leave unset so heylook/model defaults and max_spoken_chars govern).
+    max_tokens: int | None = None
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None

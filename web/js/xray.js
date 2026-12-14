@@ -331,10 +331,14 @@ export function createXrayController({
       els.samplerMinP.placeholder = sd.min_p != null ? `auto (${sd.min_p})` : "auto";
       els.samplerPresencePenalty.placeholder =
         sd.presence_penalty != null ? `auto (${sd.presence_penalty})` : "auto";
+      if (els.samplerMaxTokens) {
+        els.samplerMaxTokens.placeholder = sd.max_tokens != null ? `auto (${sd.max_tokens})` : "auto";
+      }
     } else {
       els.llmModelHint.textContent = "";
       els.samplerLayerContrast.disabled = false;
       els.layerContrastField.classList.remove("is-disabled");
+      if (els.samplerMaxTokens) els.samplerMaxTokens.placeholder = "auto";
     }
 
     const activeEffort = currentConfig.reasoning_effort || "";

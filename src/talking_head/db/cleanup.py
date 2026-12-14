@@ -168,7 +168,7 @@ def plan_cleanup(
             WHERE rv.source_blob_sha256 IN ({ph})
               AND NOT EXISTS (
                   SELECT 1 FROM character_versions cv
-                  WHERE cv.voice_id = rv.voice_name
+                  WHERE LOWER(cv.voice_id) = LOWER(rv.voice_name)
                     AND cv.voice_source IN ('recorded_clone', 'voice_design')
               )
             """,
@@ -234,11 +234,18 @@ async def delete_remote_voices(llm: Any, remote_voices: list[tuple[str, str]]) -
     if delete_fn is None:
         return 0
     removed = 0
+    seen_names: set[str] = set()
     for tts_model, voice_name in remote_voices:
+        key = str(voice_name or "").strip().lower()
+        if not key or key in seen_names:
+            continue
+        seen_names.add(key)
         try:
             await delete_fn(tts_model, voice_name)
             removed += 1
         except Exception as exc:
+            if getattr(exc, "status_code", None) == 404:
+                continue
             logger.warning(
                 "Could not delete orphaned remote voice %s on %s (continuing): %s",
                 voice_name,

@@ -44,8 +44,35 @@ def build(s: AppServices) -> SimpleNamespace:
     llm = s.llm
     runtime_state = s.runtime_state
 
+    caps_probed = False
+
+    def _raw_server_version() -> str | None:
+        prof_now: RuntimeProfile | None = runtime_state.get("profile")
+        raw = getattr(prof_now, "server_version", None) if prof_now is not None else None
+        if raw and str(raw).strip():
+            return str(raw).strip()
+        fallback = getattr(llm, "server_version", None)
+        return str(fallback).strip() if isinstance(fallback, str) and fallback.strip() else None
+
     async def _ensure_model_info(model_id: str | None) -> Any | None:
         """Return cached `HeylookModelInfo` for `model_id`, refreshing `/v1/models` once on miss."""
+        nonlocal caps_probed
+        if (
+            not caps_probed
+            and _raw_server_version() is None
+            and config.tts.backend == "heylook_audio"
+            and llm.supports_model_catalog
+            and callable(getattr(llm, "get_capabilities", None))
+        ):
+            caps_probed = True
+            try:
+                caps = await llm.get_capabilities()
+                if isinstance(caps, dict) and isinstance(caps.get("server_version"), str):
+                    ver_s = caps["server_version"].strip()
+                    if ver_s:
+                        llm.server_version = ver_s
+            except Exception as exc:
+                logger.debug("Lazy capabilities refresh failed: %s", exc)
         if not model_id or not llm.supports_model_catalog:
             return None
         info = llm.get_cached_model_info(model_id)
@@ -217,14 +244,21 @@ def build(s: AppServices) -> SimpleNamespace:
         """Fail-closed check for heylook >= 2.0.425 (`top_k` & `subtalker_temperature`)."""
         if config.tts.backend != "heylook_audio":
             return False
-        prof_now: RuntimeProfile | None = runtime_state.get("profile")
-        if prof_now is None:
-            return False
-        ver = parse_server_version(getattr(prof_now, "server_version", None))
+        ver = parse_server_version(_raw_server_version())
         if ver is None:
             return False
         padded = ver + (0,) * max(0, 3 - len(ver))
         return padded[:3] >= DECOUPLED_TTS_SAMPLING_MIN_VERSION
+
+    def _tts_strip_decoupled_overrides() -> bool:
+        """True only when connected to a verified pre-2.0.425 `heylook_audio` server."""
+        if config.tts.backend != "heylook_audio":
+            return False
+        ver = parse_server_version(_raw_server_version())
+        if ver is None:
+            return False
+        padded = ver + (0,) * max(0, 3 - len(ver))
+        return padded[:3] < DECOUPLED_TTS_SAMPLING_MIN_VERSION
 
     return SimpleNamespace(
         _ensure_model_info=_ensure_model_info,
@@ -237,4 +271,5 @@ def build(s: AppServices) -> SimpleNamespace:
         _tts_instruct_policy=_tts_instruct_policy,
         _tts_prosody_policy=_tts_prosody_policy,
         _tts_decoupled_sampling_policy=_tts_decoupled_sampling_policy,
+        _tts_strip_decoupled_overrides=_tts_strip_decoupled_overrides,
     )

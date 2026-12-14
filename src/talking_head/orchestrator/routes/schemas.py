@@ -128,6 +128,8 @@ class VoiceDesignRequest(BaseModel):
     expand_short_sample: bool = False
     # Optional deterministic seed for reproducible VoiceDesign previews (heylook v2.0.424+).
     seed: int | None = Field(default=None, ge=0, le=4294967294)
+    # When True, reset non-neutral delivery DSP / style / prosody overrides on lock.
+    reset_delivery_overrides: bool = False
 
 
 class WorkshopDraftRequest(BaseModel):

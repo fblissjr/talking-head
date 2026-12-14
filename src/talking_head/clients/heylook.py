@@ -1155,6 +1155,7 @@ class HeylookMessagesClient:
         self._warmed_model: str | None = None
         self._model_meta: dict[str, HeylookModelInfo] = {}
         self._cache_warm_supported: bool | None = None
+        self.server_version: str | None = None
 
     def shared_client_for(self, base_url: str, headers: dict[str, str]) -> httpx.AsyncClient | None:
         """Return the pooled client if endpoint and auth headers match heylook's client."""
@@ -1174,14 +1175,24 @@ class HeylookMessagesClient:
         if resp.status_code >= 400:
             raise self._format_http_error("/v1/capabilities", resp.status_code, resp.text)
         body = resp.json()
-        return body if isinstance(body, dict) else {}
+        if isinstance(body, dict):
+            ver = body.get("server_version")
+            if isinstance(ver, str) and ver.strip():
+                self.server_version = ver.strip()
+            return body
+        return {}
 
     async def get_system_metrics(self) -> dict[str, Any]:
         resp = await self._client.get("/v1/system/metrics", timeout=10.0)
         if resp.status_code >= 400:
             raise self._format_http_error("/v1/system/metrics", resp.status_code, resp.text)
         body = resp.json()
-        return body if isinstance(body, dict) else {}
+        if isinstance(body, dict):
+            ver = body.get("server_version")
+            if isinstance(ver, str) and ver.strip():
+                self.server_version = ver.strip()
+            return body
+        return {}
 
     async def get_resident_models(self) -> list[str]:
         try:
@@ -1315,6 +1326,7 @@ class HeylookMessagesClient:
             "model": model_id,
             "name": clean_name,
             "overwrite": "true" if overwrite else "false",
+            "owner_app": "talking-head",
         }
         if ref_text.strip():
             data["ref_text"] = ref_text.strip()

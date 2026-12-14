@@ -19,7 +19,10 @@ import numpy as np
 from talking_head.clients.embeddings import EmbeddingSpace, l2_normalize_rows
 from talking_head.clients.heylook import LLMClient
 from talking_head.db.repository import NotFoundError, Repository
-from talking_head.orchestrator.app_presets import translate_preset_params_for_stream_turn
+from talking_head.orchestrator.app_presets import (
+    resolve_xml_default_max_tokens,
+    translate_preset_params_for_stream_turn,
+)
 from talking_head.prompts import MEMORY_DREAM_SYSTEM, build_memory_dream_prompt
 
 logger = logging.getLogger(__name__)
@@ -363,12 +366,19 @@ class MemoryDreamer:
                 if custom_system:
                     dream_system = custom_system
                 dream_params = custom_params or {}
+            dream_max_tokens = resolve_xml_default_max_tokens(
+                self._llm,
+                model_id,
+                config_max_tokens=None,
+                min_tokens=256,
+                preset_params=dream_params,
+            )
             dream_stream_kwargs = translate_preset_params_for_stream_turn(
                 dream_params,
                 preset_label="Talking Head System: Memory Dream",
                 default_thinking_enabled=False,
                 default_thinking_budget=self._default_thinking_budget,
-                default_max_tokens=256,
+                default_max_tokens=dream_max_tokens,
                 min_max_tokens=128,
                 max_max_tokens=2048,
                 default_temperature=0.2,

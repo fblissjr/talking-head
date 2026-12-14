@@ -163,20 +163,22 @@ describe("filterWorkshopDraftForVoiceSource", () => {
     llm_temperature: 0.95,
   };
 
-  test("neutralizes delivery overrides on Rewrite from scratch (draft) for cloned characters", () => {
-    const out = filterWorkshopDraftForVoiceSource(sampleDraft, {
-      mode: "draft",
-      selectedSource: "clone",
-    });
-    expect(out.speech_speed).toBe(1.0);
-    expect(out.speech_pitch_semitones).toBe(0.0);
-    expect(out.voice_fx_preset).toBe("none");
-    expect(out.tts_prosody).toEqual({});
-    expect(out.tts_instruct).toBeUndefined();
-    expect(out.voice).toBeUndefined();
-    expect(out.dynamic_emotion_instruct).toBeUndefined();
-    expect(out.voice_design_description).toBe("Playful mid-range voice");
-    expect(out.llm_temperature).toBe(0.95);
+  test("neutralizes delivery overrides on Rewrite from scratch (draft) for cloned and designed characters", () => {
+    for (const source of ["clone", "design"]) {
+      const out = filterWorkshopDraftForVoiceSource(sampleDraft, {
+        mode: "draft",
+        selectedSource: source,
+      });
+      expect(out.speech_speed).toBe(1.0);
+      expect(out.speech_pitch_semitones).toBe(0.0);
+      expect(out.voice_fx_preset).toBe("none");
+      expect(out.tts_prosody).toEqual({});
+      expect(out.tts_instruct).toBeUndefined();
+      expect(out.voice).toBeUndefined();
+      expect(out.dynamic_emotion_instruct).toBeUndefined();
+      expect(out.voice_design_description).toBe("Playful mid-range voice");
+      expect(out.llm_temperature).toBe(0.95);
+    }
   });
 
   test("preserves drafted delivery overrides for built-in characters and Edit with AI requests", () => {

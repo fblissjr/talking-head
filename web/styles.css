@@ -535,6 +535,15 @@ select:disabled {
   cursor: pointer;
 }
 
+.toggle.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+}
+
 @supports not (accent-color: auto) {
   input[type="checkbox"] {
     appearance: none;

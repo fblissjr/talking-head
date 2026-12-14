@@ -35,6 +35,7 @@ from talking_head.ingest import (
     rerank_portrait_candidates,
 )
 from talking_head.orchestrator.app_presets import (
+    resolve_xml_default_max_tokens,
     translate_preset_params_for_stream_turn,
 )
 from talking_head.orchestrator.guided_creator import (
@@ -406,9 +407,15 @@ def register(app: FastAPI, s: AppServices) -> None:
         except Exception as exc:
             logger.debug("Lazy system preset sync on draft failed: %s", exc)
 
-        # Both drafting and surgical edits need room beyond the short live-call token cap.
-        draft_max_tokens = max(min_tokens, int(config.heylook.max_tokens or 0))
+        # Let heylook govern max_tokens unless config sets an explicit ceiling or model default is too low.
         draft_system, draft_params = app_presets.get_prompt_and_params(preset_key)
+        draft_max_tokens = resolve_xml_default_max_tokens(
+            llm,
+            active_mid or config.heylook.model or None,
+            config_max_tokens=config.heylook.max_tokens,
+            min_tokens=min_tokens,
+            preset_params=draft_params,
+        )
         draft_stream_kwargs = translate_preset_params_for_stream_turn(
             draft_params,
             preset_label=preset_label,
@@ -574,8 +581,15 @@ def register(app: FastAPI, s: AppServices) -> None:
         except Exception as exc:
             logger.debug("Lazy system preset sync on guided question failed: %s", exc)
 
-        q_max_tokens = max(CHARACTER_GUIDED_QUESTION_MIN_TOKENS, int(config.heylook.max_tokens or 0))
+        active_mid = _active_llm_model_id(session.get("model_id"))
         q_system, q_params = app_presets.get_prompt_and_params("character_guided_question")
+        q_max_tokens = resolve_xml_default_max_tokens(
+            llm,
+            active_mid or config.heylook.model or None,
+            config_max_tokens=config.heylook.max_tokens,
+            min_tokens=CHARACTER_GUIDED_QUESTION_MIN_TOKENS,
+            preset_params=q_params,
+        )
         q_kwargs = translate_preset_params_for_stream_turn(
             q_params,
             preset_label="Talking Head System: Character Guided Question",
@@ -603,7 +617,6 @@ def register(app: FastAPI, s: AppServices) -> None:
             aligned_portrait_b64=aligned_portrait_b64,
             max_questions=int(session.get("max_questions") or 4),
         )
-        active_mid = _active_llm_model_id(session.get("model_id"))
         chunks: list[str] = []
         try:
             async for ev in llm.stream_turn(
@@ -950,10 +963,14 @@ def register(app: FastAPI, s: AppServices) -> None:
         except Exception as exc:
             logger.debug("Lazy system preset sync on guided synthesize failed: %s", exc)
 
-        syn_max_tokens = max(
-            CHARACTER_GUIDED_SYNTHESIZE_MIN_TOKENS, int(config.heylook.max_tokens or 0)
-        )
         syn_system, syn_params = app_presets.get_prompt_and_params("character_guided_synthesize")
+        syn_max_tokens = resolve_xml_default_max_tokens(
+            llm,
+            active_mid or config.heylook.model or None,
+            config_max_tokens=config.heylook.max_tokens,
+            min_tokens=CHARACTER_GUIDED_SYNTHESIZE_MIN_TOKENS,
+            preset_params=syn_params,
+        )
         syn_kwargs = translate_preset_params_for_stream_turn(
             syn_params,
             preset_label="Talking Head System: Character Guided Synthesize",

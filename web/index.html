@@ -570,6 +570,7 @@
                       <input type="checkbox" id="ws-dynamic-mood" />
                       <span>Dynamic mood acting</span>
                     </label>
+                    <small class="field-hint hidden" id="ws-dynamic-mood-hint"></small>
                     <label class="field ws-temp-field">
                       <span>LLM temperature <small class="field-hint">blank = server auto</small></span>
                       <input type="number" id="ws-llm-temperature" min="0" max="2" step="0.05" placeholder="auto" />
@@ -584,11 +585,11 @@
                   </div>
                   <div class="prosody-panel" id="ws-tts-overrides-block">
                     <div class="prosody-panel-head">
-                      <span>TTS Sampling Overrides <small class="field-hint">blank = inherit config [tts]</small></span>
+                      <span>TTS Sampling Overrides <small class="field-hint">blank = auto / config [tts]</small></span>
                       <button type="button" class="btn btn-ghost btn-xs" id="ws-tts-overrides-reset-btn">Clear</button>
                     </div>
                     <div class="param-grid param-grid-4">
-                      <label class="field" title="Code Predictor temperature (codebooks 1..15). 0.75 keeps Base ICL lively; 0.25 tightens CustomVoice clone timbre.">
+                      <label class="field" title="Code Predictor temperature (codebooks 1..15). CustomVoice clones default to 0.30 when blank.">
                         <span>Subtalker temp</span>
                         <input type="number" id="ws-tts-subtalker-temp" min="0" max="2" step="0.05" placeholder="config" />
                       </label>
@@ -833,7 +834,7 @@
                 <label class="field"><span>Min-P</span><input type="number" id="sampler-min-p" min="0" max="1" step="0.01" placeholder="auto" /></label>
                 <label class="field"><span>Presence</span><input type="number" id="sampler-presence-penalty" min="0" max="2" step="0.05" placeholder="auto" /></label>
                 <label class="field" id="layer-contrast-field"><span>Layer Contrast</span><input type="number" id="sampler-layer-contrast" min="0" max="2" step="0.05" placeholder="off" /></label>
-                <label class="field"><span>Max Tokens</span><input type="number" id="sampler-max-tokens" min="16" max="8192" step="32" placeholder="512" /></label>
+                <label class="field"><span>Max Tokens</span><input type="number" id="sampler-max-tokens" min="16" max="8192" step="32" placeholder="auto" /></label>
               </div>
               <div class="param-grid param-grid-3" id="thinking-params-row">
                 <label class="field"><span>Reasoning Effort</span><select id="reasoning-effort-select"></select></label>

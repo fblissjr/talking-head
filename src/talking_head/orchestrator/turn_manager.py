@@ -46,23 +46,19 @@ from talking_head.orchestrator.paralinguistic_voice import (
     ParalinguisticVoiceObserver,
     VoiceCueObservation,
 )
+from talking_head.orchestrator.tts_delivery import (
+    TTSDelivery,
+    resolve_tts_delivery as resolve_tts_delivery_plan,
+)
 from talking_head.orchestrator.vision_observer import VISION_MODES, SmartVisionObserver
 from talking_head.prompts import (
-    DUMB_CLONE_VOICE_PROSODY,
-    DUMB_VOICE_INSTRUCT,
-    DUMB_VOICE_PROSODY,
     DUMB_VOICE_SPEED_FLOOR,
     DUMB_VOICE_SPEED_MULTIPLIER,
-    DUMB_VOICE_SUBTALKER_TEMPERATURE,
-    DUMB_VOICE_TEMPERATURE,
-    DUMB_VOICE_TOP_K,
     PROACTIVE_PASS_TOKEN,
     MoodPrefixParser,
     build_avatar_portrait_label,
     build_proactive_cue,
     build_system_prompt,
-    compose_tts_instruct,
-    compose_tts_prosody,
     text_after_mood_tag,
 )
 from talking_head.protocol import (
@@ -276,6 +272,8 @@ class TurnManager:
         tts_instruct_policy: Callable[[str | None], tuple[bool, int]] | None = None,
         tts_prosody_policy: Callable[[str | None], tuple[bool, list[str], float, float, int]] | None = None,
         tts_decoupled_sampling_policy: Callable[[], bool] | None = None,
+        tts_strip_decoupled_overrides_policy: Callable[[], bool] | None = None,
+        config_tts_subtalker_temperature: float | None = None,
         tts_prosody: dict[str, float] | None = None,
         max_tokens: int | None = UNSET,
         temperature: float | None = UNSET,
@@ -347,6 +345,8 @@ class TurnManager:
         self._tts_instruct_policy = tts_instruct_policy
         self._tts_prosody_policy = tts_prosody_policy
         self._tts_decoupled_sampling_policy = tts_decoupled_sampling_policy
+        self._tts_strip_decoupled_overrides_policy = tts_strip_decoupled_overrides_policy
+        self._config_tts_subtalker_temperature = config_tts_subtalker_temperature
         self.tts_prosody: dict[str, float] = sanitize_prosody_weights(tts_prosody) if tts_prosody else {}
         self.max_tokens = max_tokens
         self.temperature = temperature
@@ -892,58 +892,72 @@ class TurnManager:
             )
         return speed
 
-    def effective_tts_sampling_overrides(self) -> dict[str, Any]:
-        """Per-clause TTS sampling kwargs merged onto `synthesize_stream`.
+    def resolve_tts_delivery(
+        self,
+        tts_model: str | None = None,
+        *,
+        voice: str | None = None,
+        is_clone: bool | None = None,
+        mood: str | None = None,
+    ) -> TTSDelivery:
+        """Resolve effective `(instruct, prosody, sampling, receipt)` via the shared pure helper."""
+        eff_model = tts_model or self.tts_model
+        eff_voice = voice if voice is not None else self.effective_voice()
+        eff_clone = self._active_voice_is_clone() if is_clone is None else bool(is_clone)
+        if self._tts_instruct_policy is not None:
+            supports_instruct, max_instruct_chars = self._tts_instruct_policy(eff_model)
+        else:
+            supports_instruct, max_instruct_chars = (True, 512)
+        if self._tts_prosody_policy is not None:
+            supports_prosody, axes, lo, hi, cap = self._tts_prosody_policy(eff_model)
+        else:
+            supports_prosody, axes, lo, hi, cap = (False, [], -2.0, 2.0, 16)
+        decoupled_ok = (
+            bool(self._tts_decoupled_sampling_policy())
+            if self._tts_decoupled_sampling_policy is not None
+            else False
+        )
+        strip_decoupled = (
+            bool(self._tts_strip_decoupled_overrides_policy())
+            if self._tts_strip_decoupled_overrides_policy is not None
+            else False
+        )
+        return resolve_tts_delivery_plan(
+            tts_model=eff_model,
+            voice=eff_voice,
+            is_clone=eff_clone,
+            supports_instruct=bool(supports_instruct),
+            max_instruct_chars=int(max_instruct_chars),
+            supports_prosody=bool(supports_prosody and axes),
+            prosody_axes=axes,
+            prosody_bounds=(lo, hi),
+            max_prosody_axes=int(cap),
+            decoupled_sampling_ok=decoupled_ok,
+            strip_decoupled_overrides=strip_decoupled,
+            persona_tts_instruct=self.persona.tts_instruct or "",
+            standing_prosody=self.tts_prosody,
+            persona_tts_overrides=self.persona.tts_overrides,
+            config_tts_subtalker_temperature=self._config_tts_subtalker_temperature,
+            mood=mood,
+            dynamic_emotion_enabled=bool(self.dynamic_emotion_instruct),
+            dumb_mode=bool(self.dumb_mode),
+        )
 
-        When `dumb_mode` is active, applies decoupled Talker / Code Predictor defaults
-        (`temperature=1.0`, plus `top_k=50` and `subtalker_temperature=0.50` when the
-        connected heylook server is verified `>= 2.0.425` — fail-closed for `extra='forbid'`).
-        Overrides global `[tts]` config defaults and defers only to explicit per-character
-        `persona.tts_overrides`.
-        """
-        overrides: dict[str, Any] = {}
-        if self.dumb_mode:
-            overrides["temperature"] = DUMB_VOICE_TEMPERATURE
-            decoupled_ok = (
-                bool(self._tts_decoupled_sampling_policy())
-                if self._tts_decoupled_sampling_policy is not None
-                else False
-            )
-            if decoupled_ok:
-                overrides["top_k"] = DUMB_VOICE_TOP_K
-                overrides["subtalker_temperature"] = DUMB_VOICE_SUBTALKER_TEMPERATURE
-        for opt_key in TTS_OVERRIDE_KEYS:
-            if (
-                opt_key in self.persona.tts_overrides
-                and self.persona.tts_overrides[opt_key] is not None
-            ):
-                overrides[opt_key] = self.persona.tts_overrides[opt_key]
-        return overrides
+    def effective_tts_sampling_overrides(
+        self,
+        tts_model: str | None = None,
+        *,
+        voice: str | None = None,
+        is_clone: bool | None = None,
+    ) -> dict[str, Any]:
+        """Per-clause TTS sampling kwargs merged onto `synthesize_stream`."""
+        return self.resolve_tts_delivery(tts_model, voice=voice, is_clone=is_clone).sampling
 
     def effective_tts_prosody(
-        self, tts_model: str | None = None, *, mood: str | None = None
+        self, tts_model: str | None = None, *, mood: str | None = None, is_clone: bool | None = None
     ) -> dict[str, float]:
         """Return sanitized `prosody` axis weights for the active TTS model (empty if unsupported)."""
-        if self._tts_prosody_policy is None:
-            return {}
-        supported, axes, lo, hi, cap = self._tts_prosody_policy(tts_model or self.tts_model)
-        if not supported or not axes:
-            return {}
-        standing = dict(self.tts_prosody)
-        if self.dumb_mode:
-            dumb_layer = (
-                DUMB_CLONE_VOICE_PROSODY if self._active_voice_is_clone() else DUMB_VOICE_PROSODY
-            )
-            for axis, weight in dumb_layer.items():
-                standing[axis] = standing.get(axis, 0.0) + weight
-        return compose_tts_prosody(
-            mood if self.supports_dynamic_emotion(tts_model) else None,
-            overrides=standing,
-            allowed_axes=axes,
-            weight_min=lo,
-            weight_max=hi,
-            max_axes=cap,
-        )
+        return self.resolve_tts_delivery(tts_model, is_clone=is_clone, mood=mood).prosody
 
     def supports_dynamic_emotion(self, tts_model: str | None = None) -> bool:
         """True when per-reply vocal mood steering is enabled and supported by the active TTS model."""
@@ -957,44 +971,10 @@ class TurnManager:
         return True
 
     def effective_tts_instruct(
-        self, tts_model: str | None = None, *, mood: str | None = None
+        self, tts_model: str | None = None, *, mood: str | None = None, is_clone: bool | None = None
     ) -> str:
-        """Return capability-gated, trimmed TTS style cue ('' when blank or unsupported).
-
-        When the active model supports zero-prefix-miss `tts_prosody` (heylook v2.0.353+):
-        - Suppress `instruct` (return `""`) when `effective_tts_prosody(tts_model, mood=mood)`
-          is non-empty AND either a non-neutral per-turn mood is steering delivery or an opposing
-          delivery axis (`whisper`, `stern`, `sigh`) is strongly active (>= 0.5).
-        - On neutral turns (including `dumb_mode`, which uses a light `amused` prosody nudge
-          plus decoupled Talker sampling + `atempo`), keep `persona.tts_instruct` intact so
-          accent and character voice direction remain preserved.
-        Falls back to `compose_tts_instruct` when `tts_prosody` is unavailable; there, dumb
-        mode appends `DUMB_VOICE_INSTRUCT` to the character's style text instead.
-        """
-        eff_prosody = self.effective_tts_prosody(tts_model, mood=mood)
-        if eff_prosody:
-            active_mood = bool(
-                mood and mood != "neutral" and self.supports_dynamic_emotion(tts_model)
-            )
-            opposing_axis = any(
-                float(eff_prosody.get(ax, 0.0)) >= 0.5 for ax in ("whisper", "stern", "sigh")
-            )
-            if active_mood or opposing_axis:
-                return ""
-        raw = (self.persona.tts_instruct or "").strip()
-        if self.dumb_mode and not self.supports_tts_prosody(tts_model):
-            # Only where prosody can't carry the dumb voice: on a prosody model the style text
-            # stays the character's own or blank, never rewritten (FOUNDATION_PLAN invariant 9).
-            raw = f"{raw.rstrip(' .')}. {DUMB_VOICE_INSTRUCT}" if raw else DUMB_VOICE_INSTRUCT
-        max_chars = 512
-        if self._tts_instruct_policy is not None:
-            supported, max_chars = self._tts_instruct_policy(tts_model or self.tts_model)
-            if not supported:
-                return ""
-        limit = max(1, int(max_chars))
-        if mood and self.supports_dynamic_emotion(tts_model) and not self.supports_tts_prosody(tts_model):
-            return compose_tts_instruct(raw, mood, max_chars=limit)
-        return raw[:limit] if raw else ""
+        """Return capability-gated, trimmed TTS style cue ('' when suppressed by prosody or unsupported)."""
+        return self.resolve_tts_delivery(tts_model, is_clone=is_clone, mood=mood).instruct
 
     async def _drain_llm_tail(self, stream: Any, metrics: TurnMetrics) -> None:
         """Read what heylook sends after an abort: its usage and cache result, for the record.
@@ -2034,10 +2014,7 @@ class TurnManager:
                     clause_idx: int,
                     clause_text: str,
                     *,
-                    voice: str,
-                    model: str | None,
-                    instruct: str,
-                    prosody: dict[str, float] | None = None,
+                    delivery: TTSDelivery,
                     attempt: int,
                 ) -> None:
                     nonlocal last_sample_rate, turn_dsp, turn_dsp_sr, last_clause_idx, last_clause_text
@@ -2046,27 +2023,30 @@ class TurnManager:
                     metrics.heylook_tts_req_ids.append(tts_req_id)
                     last_clause_idx = clause_idx
                     last_clause_text = clause_text
+                    metrics.notes["tts_delivery"] = dict(delivery.receipt)
                     tts_kwargs: dict[str, Any] = {
-                        "voice": voice,
-                        "model": model,
-                        "instruct": instruct,
+                        "voice": delivery.voice,
+                        "model": delivery.tts_model,
+                        "instruct": delivery.instruct,
                         "request_id": tts_req_id,
                     }
-                    if prosody:
-                        tts_kwargs["prosody"] = prosody
+                    if delivery.prosody:
+                        tts_kwargs["prosody"] = delivery.prosody
                     if isinstance(self._tts, HTTPTTSClient):
                         if self._tts_instruct_policy is not None:
-                            _inst_ok, max_inst_chars = self._tts_instruct_policy(model or self.tts_model)
+                            _inst_ok, max_inst_chars = self._tts_instruct_policy(
+                                delivery.tts_model or self.tts_model
+                            )
                             if _inst_ok:
                                 tts_kwargs["max_instruct_chars"] = max_inst_chars
                         if self._tts_prosody_policy is not None:
                             _p_ok, _p_axes, p_lo, p_hi, p_cap = self._tts_prosody_policy(
-                                model or self.tts_model
+                                delivery.tts_model or self.tts_model
                             )
                             if _p_ok:
                                 tts_kwargs["prosody_bounds"] = (p_lo, p_hi)
                                 tts_kwargs["max_prosody_axes"] = p_cap
-                    tts_kwargs.update(self.effective_tts_sampling_overrides())
+                    tts_kwargs.update(delivery.sampling)
                     async for audio in self._tts.synthesize_stream(clause_text, **tts_kwargs):
                         last_sample_rate = audio.sample_rate
                         vc = getattr(audio, "voice_cache", None)
@@ -2109,17 +2089,15 @@ class TurnManager:
                     if use_mood_steering:
                         clause_ev["mood"] = clause_mood
                     await self._emit(clause_ev)
-                    voice, model, instruct, prosody = self._tts_target(
+                    delivery = self._tts_target(
                         mood=clause_mood if use_mood_steering else None
                     )
+                    voice, model = delivery.voice, delivery.tts_model
                     try:
                         await speak(
                             clause_idx,
                             clause_text,
-                            voice=voice,
-                            model=model,
-                            instruct=instruct,
-                            prosody=prosody,
+                            delivery=delivery,
                             attempt=0,
                         )
                         self._tts_failures.pop((model, voice), None)  # this voice works
@@ -2162,18 +2140,17 @@ class TurnManager:
                                 "message": str(exc),
                             }
                         )
+                        fb_delivery = self.resolve_tts_delivery(
+                            fb_model,
+                            voice=fb_voice,
+                            is_clone=False,
+                            mood=clause_mood if use_mood_steering else None,
+                        )
                         try:
                             await speak(
                                 clause_idx,
                                 clause_text,
-                                voice=fb_voice,
-                                model=fb_model,
-                                instruct=self.effective_tts_instruct(
-                                    fb_model, mood=clause_mood if use_mood_steering else None
-                                ),
-                                prosody=self.effective_tts_prosody(
-                                    fb_model, mood=clause_mood if use_mood_steering else None
-                                ),
+                                delivery=fb_delivery,
                                 attempt=1,
                             )
                         except asyncio.CancelledError:
@@ -2218,6 +2195,7 @@ class TurnManager:
             )
             clause_idx = 0
             spoken_chars = 0
+            raw_text_chars = 0
             reply_truncated = False
             assistant_thinking_chunks: list[str] = []
             assistant_chunks: list[str] = []
@@ -2241,13 +2219,14 @@ class TurnManager:
                     }
                 )
 
-            async def queue_clauses(ready_clauses: list[str]) -> bool:
-                """Hand clauses to TTS; returns True once the spoken-length cap is reached."""
+            async def accept_clauses(ready_clauses: list[str]) -> bool:
+                """Collect speakable clauses, enqueue immediately when chunking, and enforce max_spoken_chars."""
                 nonlocal clause_idx, spoken_chars
                 cap = self.max_spoken_chars
                 for ready in ready_clauses:
-                    await tts_queue.put((clause_idx, ready, turn_mood))
-                    clause_idx += 1
+                    if use_chunking:
+                        await tts_queue.put((clause_idx, ready, turn_mood))
+                        clause_idx += 1
                     spoken_clauses.append(ready)
                     spoken_chars += len(ready)
                     if cap > 0 and (
@@ -2275,7 +2254,7 @@ class TurnManager:
             turn_mood_announced = False
 
             async def _handle_stream_text(raw_delta: str, *, flush_parser: bool = False) -> bool:
-                nonlocal turn_mood, turn_mood_announced
+                nonlocal turn_mood, turn_mood_announced, raw_text_chars
                 if self._abort_reason is not None:
                     return False
                 clean_delta = mood_parser.flush() if flush_parser else mood_parser.push(raw_delta)
@@ -2317,11 +2296,18 @@ class TurnManager:
                         )
                 if not clean_delta:
                     return False
+                raw_text_chars += len(clean_delta)
                 assistant_chunks.append(clean_delta)
                 await self._emit(
                     {"type": "llm_text", "turn_id": turn_id, "delta": clean_delta}
                 )
-                if use_chunking and await queue_clauses(chunker.push(clean_delta)):
+                if await accept_clauses(chunker.push(clean_delta)):
+                    return True
+                runaway_cap = max(self.max_spoken_chars * 4, 1600) if self.max_spoken_chars > 0 else 0
+                if runaway_cap > 0 and raw_text_chars >= runaway_cap:
+                    trailing = chunker.flush()
+                    if trailing:
+                        await accept_clauses([trailing])
                     return True
                 return False
             llm_stream = self._llm.stream_turn(
@@ -2510,17 +2496,14 @@ class TurnManager:
                 await self._emit(
                     {"type": "reply_truncated", "turn_id": turn_id, "spoken_chars": spoken_chars}
                 )
-            elif use_chunking:
+            else:
                 self._active_heylook_req_id = None
                 trailing = chunker.flush()
                 if trailing:
-                    await queue_clauses([trailing])
-            else:
-                self._active_heylook_req_id = None
-                # "Bad SaaS Mode": wait until the full LLM response finishes before starting TTS
-                whole = clean_for_speech("".join(assistant_chunks))
-                if whole:
-                    await queue_clauses([whole])
+                    await accept_clauses([trailing])
+            if not use_chunking and spoken_clauses:
+                await tts_queue.put((clause_idx, " ".join(spoken_clauses), turn_mood))
+                clause_idx += 1
             self._active_heylook_req_id = None
 
             metrics.llm_total_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
@@ -2809,27 +2792,20 @@ class TurnManager:
             return None
         return fb_model, fb_voice
 
-    def _tts_target(
-        self, *, mood: str | None = None
-    ) -> tuple[str, str | None, str, dict[str, float]]:
-        """`(voice, model, instruct, prosody)` for the next clause."""
+    def _tts_target(self, *, mood: str | None = None) -> TTSDelivery:
+        """Resolved `TTSDelivery` for the next clause (falls back cleanly when primary voice failed)."""
         voice, model = self.effective_voice(), self.tts_model
         if self._tts_failed_key == (model, voice):
             fallback = self._tts_fallback_target(model, voice)
             if fallback is not None:
                 # This voice already failed in this turn; do not pay for it again per clause.
-                return (
-                    fallback[1],
+                return self.resolve_tts_delivery(
                     fallback[0],
-                    self.effective_tts_instruct(fallback[0], mood=mood),
-                    self.effective_tts_prosody(fallback[0], mood=mood),
+                    voice=fallback[1],
+                    is_clone=False,
+                    mood=mood,
                 )
-        return (
-            voice,
-            model,
-            self.effective_tts_instruct(mood=mood),
-            self.effective_tts_prosody(mood=mood),
-        )
+        return self.resolve_tts_delivery(model, voice=voice, mood=mood)
 
     async def _announce_clause(
         self, turn_id: str, clause_idx: int, text: str, start_ms: float

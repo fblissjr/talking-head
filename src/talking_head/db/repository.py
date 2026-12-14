@@ -1894,7 +1894,7 @@ class Repository:
                 JOIN character_versions cv ON cv.id = c.active_version_id
                 WHERE c.archived_at IS NULL
                   AND c.id != ?
-                  AND cv.voice_id = ?
+                  AND LOWER(cv.voice_id) = LOWER(?)
                   AND cv.voice_source IN ('recorded_clone', 'voice_design')
                 LIMIT 1
                 """,
@@ -1938,7 +1938,7 @@ class Repository:
                 SELECT 1 FROM character_versions
                 WHERE character_id != ?
                   AND voice_source IN ('recorded_clone', 'voice_design')
-                  AND voice_id = ?
+                  AND LOWER(voice_id) = LOWER(?)
                 LIMIT 1
                 """,
                 (exclude_character_id, voice_id),
@@ -1959,7 +1959,7 @@ class Repository:
                 FROM character_versions
                 WHERE character_id = ?
                   AND voice_source IN ('recorded_clone', 'voice_design')
-                  AND voice_id = ?
+                  AND LOWER(voice_id) = LOWER(?)
                 ORDER BY version_num DESC
                 LIMIT 1
                 """,
@@ -1974,7 +1974,7 @@ class Repository:
                 """
                 SELECT rv.source_blob_sha256, rv.ref_text
                 FROM registered_voices rv
-                WHERE rv.voice_name = ?
+                WHERE LOWER(rv.voice_name) = LOWER(?)
                   AND rv.source_blob_sha256 IN (
                       SELECT voice_ref_sha256 FROM character_versions
                       WHERE character_id = ? AND voice_ref_sha256 IS NOT NULL
@@ -2028,10 +2028,10 @@ class Repository:
             row = conn.execute(
                 """
                 SELECT 1 FROM character_versions
-                WHERE voice_source IN ('recorded_clone', 'voice_design') AND voice_id = ?
+                WHERE voice_source IN ('recorded_clone', 'voice_design') AND LOWER(voice_id) = LOWER(?)
                 UNION ALL
                 SELECT 1 FROM registered_voices
-                WHERE voice_name = ?
+                WHERE LOWER(voice_name) = LOWER(?)
                 LIMIT 1
                 """,
                 (voice_id, voice_id),
@@ -3910,6 +3910,13 @@ class Repository:
         with self._db.write_tx() as conn:
             conn.execute(
                 """
+                DELETE FROM registered_voices
+                WHERE tts_model = ? AND LOWER(voice_name) = LOWER(?) AND voice_name != ?
+                """,
+                (tts_model, voice_name, voice_name),
+            )
+            conn.execute(
+                """
                 INSERT INTO registered_voices(
                     tts_model, voice_name, source_blob_sha256, ref_text,
                     origin, status, created_at, last_used_at
@@ -3949,7 +3956,7 @@ class Repository:
     def delete_registered_voice(self, tts_model: str, voice_name: str) -> bool:
         with self._db.write_tx() as conn:
             cur = conn.execute(
-                "DELETE FROM registered_voices WHERE tts_model = ? AND voice_name = ?",
+                "DELETE FROM registered_voices WHERE tts_model = ? AND LOWER(voice_name) = LOWER(?)",
                 (tts_model, voice_name),
             )
         return int(cur.rowcount or 0) > 0

@@ -1045,12 +1045,12 @@ a valid speaker ID as the built-in choice/fallback, never `default`).
 age, accent, pitch, texture, pacing) suitable for VoiceDesign—always populated even if \
 `voice_source` is `builtin` or `clone`.
 - <tts_instruct>: One sentence telling a voice actor how to deliver lines (pace, energy, \
-warmth, cadence, mood)—leave blank or subtle when `voice_source` is `clone` so the cloned \
-recording stays recognizable; always populate for `builtin` and `design`.
-- <speech_speed>: Number between `0.75` and `1.35` (`1.0` if neutral pace fits best; keep `1.0` when `voice_source` is `clone`).
-- <speech_pitch_semitones>: Number between `-6.0` and `6.0` (`0.0` if neutral pitch fits best; always `0.0` when `voice_source` is `clone` because pitch shift alters vocal formants).
-- <voice_fx_preset>: One of `none`, `warm`, `radio`, `robot`, `phone`, `whisper` (keep `none` when `voice_source` is `clone` unless explicitly asked).
-- <tts_prosody>: Comma-separated `axis=weight` pairs from `<available_prosody_axes>` setting a subtle standing vocal baseline in `-0.6..0.6` (e.g. `warm=0.3, energetic=0.3`), or `none` if no axes are listed or when `voice_source` is `clone`. Keep correlated pairs (`warm+amused`, `warm+tender`, `whisper+tender`) combined `<= 0.65`.
+warmth, cadence, mood)—leave blank when `voice_source` is `clone` or `design` (the reference \
+clip already anchors delivery), and omit or use instead of `<tts_prosody>` for `builtin`.
+- <speech_speed>: Number between `0.75` and `1.35` (`1.0` if neutral pace fits best; keep `1.0` when `voice_source` is `clone` or `design`).
+- <speech_pitch_semitones>: Number between `-6.0` and `6.0` (`0.0` if neutral pitch fits best; always `0.0` when `voice_source` is `clone` or `design` because pitch shift alters vocal formants).
+- <voice_fx_preset>: One of `none`, `warm`, `radio`, `robot`, `phone`, `whisper` (keep `none` when `voice_source` is `clone` or `design` unless explicitly asked).
+- <tts_prosody>: Comma-separated `axis=weight` pairs from `<available_prosody_axes>` setting a subtle standing vocal baseline in `-0.6..0.6` (e.g. `warm=0.3, energetic=0.3`), or `none` when `<tts_instruct>` already steers `builtin`, when no axes are listed, or when `voice_source` is `clone` or `design`. Keep correlated pairs (`warm+amused`, `warm+tender`, `whisper+tender`) combined `<= 0.65`.
 - <llm_temperature>: Sampling temperature in `0.4..1.2` tailored to this character (`0.7` grounded/serious, `0.85..0.95` lively/conversational, `1.0..1.1` quirky/chaotic).
 - <dynamic_emotion_instruct>: `true` or `false` (`true` for expressive characters that benefit from per-reply vocal mood acting; `false` for deadpan/monotone characters).
 - <tags>: Comma-separated 2-4 concise lowercase tags (e.g. `pirate, space, bedtime, storytelling`).

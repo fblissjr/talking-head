@@ -147,6 +147,7 @@ class TTSClient(Protocol):
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
         seed: int | None = None,
+        inherit_config_sampling: bool = True,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -176,6 +177,7 @@ class TTSClient(Protocol):
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
         seed: int | None = None,
+        inherit_config_sampling: bool = True,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -324,6 +326,7 @@ class HTTPTTSClient:
         repetition_penalty: float | None,
         streaming_interval: float | None,
         seed: int | None,
+        inherit_config: bool = True,
     ) -> None:
         explicit = {
             "temperature": temperature,
@@ -336,7 +339,9 @@ class HTTPTTSClient:
             "seed": seed,
         }
         for key in TTS_SAMPLING_CONFIG_KEYS:
-            val = explicit[key] if explicit[key] is not None else getattr(self._cfg, key, None)
+            val = explicit[key]
+            if val is None and inherit_config:
+                val = getattr(self._cfg, key, None)
             if val is not None:
                 payload[key] = val
         if streaming_interval is not None:
@@ -361,6 +366,7 @@ class HTTPTTSClient:
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
         seed: int | None = None,
+        inherit_config_sampling: bool = True,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -404,6 +410,7 @@ class HTTPTTSClient:
                 repetition_penalty=repetition_penalty,
                 streaming_interval=streaming_interval,
                 seed=seed,
+                inherit_config=inherit_config_sampling,
             )
             if eff_voice == "default":
                 ref_audio = self._get_ref_audio()
@@ -556,6 +563,7 @@ class HTTPTTSClient:
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
         seed: int | None = None,
+        inherit_config_sampling: bool = True,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -598,6 +606,7 @@ class HTTPTTSClient:
                 repetition_penalty=repetition_penalty,
                 streaming_interval=streaming_interval,
                 seed=seed,
+                inherit_config=inherit_config_sampling,
             )
             if include_ref_audio:
                 ref_audio = self._get_ref_audio()
@@ -674,6 +683,7 @@ class MockTTSClient:
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
         seed: int | None = None,
+        inherit_config_sampling: bool = True,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
@@ -767,10 +777,12 @@ class MockTTSClient:
         repetition_penalty: float | None = None,
         streaming_interval: float | None = None,
         seed: int | None = None,
+        inherit_config_sampling: bool = True,
         max_instruct_chars: int | None = None,
         prosody_bounds: tuple[float, float] | None = None,
         max_prosody_axes: int | None = None,
     ) -> bytes:
+        del inherit_config_sampling
         self.last_wav_call = {
             "text": text,
             "voice": voice,

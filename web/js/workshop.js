@@ -235,7 +235,7 @@ export function resolveWorkshopVoiceCapabilities({
  */
 export function filterWorkshopDraftForVoiceSource(draft, { mode = "draft", selectedSource = "builtin" } = {}) {
   const src = draft && typeof draft === "object" ? { ...draft } : {};
-  if (mode === "draft" && selectedSource === "clone") {
+  if (mode === "draft" && (selectedSource === "clone" || selectedSource === "design")) {
     src.speech_speed = 1.0;
     src.speech_pitch_semitones = 0.0;
     src.voice_fx_preset = "none";
@@ -401,6 +401,7 @@ export function createWorkshopController({
     starterHooks: byId("ws-starter-hooks"),
     metaSummary: byId("ws-meta-summary"),
     dynamicMood: byId("ws-dynamic-mood"),
+    dynamicMoodHint: byId("ws-dynamic-mood-hint"),
     llmTemperature: byId("ws-llm-temperature"),
     tuningSummary: byId("ws-tuning-summary"),
     ttsProsodyBlock: byId("ws-tts-prosody-block"),
@@ -693,10 +694,20 @@ export function createWorkshopController({
 
   function updateWorkshopProsodyHint(maxAxes = null) {
     if (!ui.ttsProsodyHint) return;
+    const effMax =
+      maxAxes != null
+        ? maxAxes
+        : (Number(ui.ttsProsodySliders?.dataset.maxAxes || 0) || null);
     const txt = formatAxisWeightsSummary(pendingTtsProsody);
     const activeCount = Object.keys(pendingTtsProsody || {}).length;
-    const capNote = maxAxes && activeCount >= maxAxes ? ` (max ${maxAxes})` : "";
-    ui.ttsProsodyHint.textContent = txt ? `${txt}${capNote}` : "neutral (0)";
+    const capNote = effMax && activeCount >= effMax ? ` (max ${effMax})` : "";
+    const styleActive = !!(
+      els.wsTtsInstruct &&
+      !els.wsTtsInstruct.disabled &&
+      els.wsTtsInstruct.value.trim()
+    );
+    const supNote = activeCount > 0 && styleActive ? " · suppresses Speaking Style" : "";
+    ui.ttsProsodyHint.textContent = txt ? `${txt}${capNote}${supNote}` : "neutral (0)";
   }
 
   function renderWorkshopProsodySliders() {
@@ -704,11 +715,16 @@ export function createWorkshopController({
     if (ui.dynamicMood) {
       ui.dynamicMood.disabled = !caps.supportsMood;
       const toggleLabel = ui.dynamicMood.closest(".toggle");
+      const disabledReason = "Unsupported on active voice model (e.g. Base ICL)";
       if (toggleLabel) {
         toggleLabel.classList.toggle("is-disabled", !caps.supportsMood);
         toggleLabel.title = caps.supportsMood
           ? "Lets compatible voices pick a per-reply vocal mood (laughing, excited, whispered, etc.)"
-          : "Unsupported on the active voice model (e.g. Base ICL)";
+          : disabledReason;
+      }
+      if (ui.dynamicMoodHint) {
+        ui.dynamicMoodHint.textContent = caps.supportsMood ? "" : disabledReason;
+        ui.dynamicMoodHint.classList.toggle("hidden", caps.supportsMood);
       }
     }
     if (!ui.ttsProsodyBlock || !ui.ttsProsodySliders) return;
@@ -727,6 +743,9 @@ export function createWorkshopController({
     const maxAxes = Number.isFinite(Number(ttsInfo.max_prosody_axes)) && Number(ttsInfo.max_prosody_axes) > 0
       ? Number(ttsInfo.max_prosody_axes)
       : null;
+    if (ui.ttsProsodySliders) {
+      ui.ttsProsodySliders.dataset.maxAxes = maxAxes != null ? String(maxAxes) : "";
+    }
     const nextKey = `${axes.join(",")}|${minW}|${maxW}|${maxAxes ?? ""}`;
     if ((ui.ttsProsodySliders.dataset.axesKey || "") !== nextKey) {
       ui.ttsProsodySliders.dataset.axesKey = nextKey;
@@ -1402,10 +1421,11 @@ export function createWorkshopController({
 
   function renderCloneGuardrail() {
     if (!ui.cloneGuardrail) return;
-    if (!selectedChar || selectedSource !== "clone") {
+    if (!selectedChar || (selectedSource !== "clone" && selectedSource !== "design")) {
       ui.cloneGuardrail.classList.add("hidden");
       return;
     }
+    const caps = activeVoiceCapabilities();
     const info = describeCloneDeliveryOverrides({
       speed: parseFloat(els.wsSpeed.value) || 1.0,
       pitch: els.wsPitch ? parseFloat(els.wsPitch.value) || 0.0 : 0.0,
@@ -1413,8 +1433,8 @@ export function createWorkshopController({
       ttsInstruct: els.wsTtsInstruct ? els.wsTtsInstruct.value : "",
       ttsProsody: pendingTtsProsody,
       dumbMode: !!(els.wsDumbMode && els.wsDumbMode.checked),
-      supportsStyle: !!(voiceCatalog.clone && voiceCatalog.clone.supports_style),
-      supportsProsody: cloneModelSupportsProsody(),
+      supportsStyle: caps.supportsStyle,
+      supportsProsody: caps.supportsProsody,
     });
     ui.cloneGuardrail.classList.toggle("hidden", !info.message);
     if (ui.cloneGuardrailText) ui.cloneGuardrailText.textContent = info.message;
@@ -1747,6 +1767,7 @@ export function createWorkshopController({
       els.wsTtsInstruct.addEventListener("input", () => {
         markDirty();
         renderCloneGuardrail();
+        updateWorkshopProsodyHint();
       });
     }
     if (ui.tags) {

@@ -695,11 +695,15 @@ async def test_standing_prosody_preserves_instruct_on_neutral_turns_and_suppress
     )
     mgr._tts_prosody_policy = lambda _m: (True, list(DEFAULT_PROSODY_AXES), -2.0, 2.0, 16)
     try:
+        # Option A: standing prosody suppresses instruct even for warm weights to prevent
+        # heylook's 44% stacked L2 damping; clearing standing prosody restores instruct on neutral turns.
         mgr.tts_prosody = {"warm": 0.4}
-        assert mgr.effective_tts_instruct(mood="neutral") == "Bright warm storyteller"
+        assert mgr.effective_tts_instruct(mood="neutral") == ""
         assert mgr.effective_tts_instruct(mood="excited") == ""
         mgr.tts_prosody = {"whisper": 0.6}
         assert mgr.effective_tts_instruct(mood="neutral") == ""
+        mgr.tts_prosody = {}
+        assert mgr.effective_tts_instruct(mood="neutral") == "Bright warm storyteller"
     finally:
         await renderer.aclose()
 
@@ -770,7 +774,7 @@ def test_audition_forwards_and_gates_tts_prosody(tmp_path: Path) -> None:
         assert tts_client.last_call["prosody"] == {"warm": 0.6, "whisper": 0.7}
         assert tts_client.last_call["instruct"] == ""
 
-        # 3. Non-opposing prosody forwards both prosody and instruct together.
+        # 3. Option A: any active prosody suppresses instruct (prevents 44% stacked L2 damping).
         r_warm = client.post(
             "/api/characters/dirk/audition",
             json={
@@ -783,7 +787,7 @@ def test_audition_forwards_and_gates_tts_prosody(tmp_path: Path) -> None:
         )
         assert r_warm.status_code == 200
         assert tts_client.last_call["prosody"] == {"warm": 0.6}
-        assert tts_client.last_call["instruct"] == "Warm and relaxed"
+        assert tts_client.last_call["instruct"] == ""
 
         # 4. Explicit empty dict `{}` overrides a saved persona.tts_prosody on unsaved audition.
         cur = client.get("/api/characters/dirk").json()

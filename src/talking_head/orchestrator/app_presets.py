@@ -197,6 +197,29 @@ def translate_preset_params_for_stream_turn(
     return out
 
 
+def resolve_xml_default_max_tokens(
+    llm: Any,
+    model_id: str | None,
+    *,
+    config_max_tokens: int | None,
+    min_tokens: int,
+    preset_params: dict[str, Any] | None = None,
+) -> int | None:
+    """Resolve `default_max_tokens` for structured XML calls without clipping when config omits a cap."""
+    if config_max_tokens is not None:
+        return max(min_tokens, int(config_max_tokens))
+    if isinstance(preset_params, dict) and preset_params.get("enable_thinking") is True:
+        return min_tokens
+    get_fn = getattr(llm, "get_cached_model_info", None)
+    if callable(get_fn) and model_id:
+        info = get_fn(model_id)
+        sd = getattr(info, "sampler_defaults", None) or {}
+        model_max = sd.get("max_tokens") if isinstance(sd, dict) else None
+        if isinstance(model_max, int) and not isinstance(model_max, bool) and 0 < model_max < min_tokens:
+            return min_tokens
+    return None
+
+
 @dataclass(frozen=True)
 class AppPresetSpec:
     key: str

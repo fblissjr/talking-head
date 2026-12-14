@@ -569,15 +569,21 @@ def parse_guided_synthesis(
     else:
         voice_source = "builtin"
 
-    tts_instruct = _extract_tag(text, "tts_instruct")
+    raw_tts_instruct = _extract_tag(text, "tts_instruct")
+    tts_instruct = raw_tts_instruct
     voice_design_description = _extract_tag(text, "voice_design_description")
-    if voice_source == "clone":
-        # Keep cloned recordings recognizable: preserve a voice description for fallback/reference,
-        # but default delivery overrides (pitch/speed/FX/prosody/style) to neutral so the LLM
-        # cannot silently formant-shift or steer over the real recording.
+    if voice_source in ("clone", "design"):
+        # Keep cloned and VoiceDesign takes recognizable: preserve a physical description for
+        # fallback/reference, while defaulting delivery overrides (pitch/speed/FX/prosody/style)
+        # to neutral so CustomVoice locking isn't formant-shifted or overwritten.
         if not voice_design_description:
             hint = KNOWN_TTS_SPEAKER_HINTS.get(voice.lower(), "warm, expressive conversational voice")
-            voice_design_description = tts_instruct or f"Natural {hint} matching the uploaded recording."
+            desc_suffix = (
+                "matching the uploaded recording."
+                if voice_source == "clone"
+                else "matching the character."
+            )
+            voice_design_description = tts_instruct or f"Natural {hint} {desc_suffix}"
         tts_instruct = ""
     else:
         if not tts_instruct and voice_design_description:
@@ -591,7 +597,7 @@ def parse_guided_synthesis(
     speech_speed = 1.0
     speech_pitch = 0.0
     voice_fx_preset = "none"
-    if voice_source != "clone":
+    if voice_source not in ("clone", "design"):
         raw_spd = _extract_tag(text, "speech_speed")
         if raw_spd:
             try:
@@ -616,7 +622,7 @@ def parse_guided_synthesis(
     clue_all = f"{clue_for_voice}\n{tts_instruct}"
     p_lo, p_hi, p_cap = prosody_bounds
     p_list = [str(a).strip() for a in (prosody_axes or ()) if str(a).strip()]
-    if voice_source == "clone":
+    if voice_source in ("clone", "design"):
         tts_prosody = {}
     else:
         parsed_prosody = _parse_axis_weights(_extract_tag(text, "tts_prosody"))
@@ -627,7 +633,7 @@ def parse_guided_synthesis(
             weight_max=min(p_hi, 1.0),
             max_axes=p_cap,
         )
-        if not tts_prosody and p_list:
+        if not tts_prosody and not raw_tts_instruct and p_list:
             tts_prosody = _infer_prosody_weights(
                 clue_all, p_list, weight_min=p_lo, weight_max=p_hi, max_axes=p_cap
             )

@@ -623,10 +623,10 @@ def test_guided_creator_works_end_to_end_in_mock_mode_and_enforces_builtin_rbac(
 
 
 def test_guided_synthesis_infers_prosody_when_omitted_on_advertised_axes() -> None:
+    # When both <tts_instruct> and <tts_prosody> are omitted on a built-in speaker, infer prosody.
     syn = parse_guided_synthesis(
-        "<name>Sheldon</name><system_prompt>You are Sheldon, a nervous green turtle in a bear suit.</system_prompt>"
-        "<tts_instruct>Eager, jittery, and playful.</tts_instruct>",
-        idea="A nervous turtle pretending to be a bear",
+        "<name>Sheldon</name><system_prompt>You are Sheldon, a nervous green turtle in a bear suit.</system_prompt>",
+        idea="A nervous jittery playful turtle pretending to be a bear",
         available_speakers=["ryan", "aiden"],
         prosody_axes=["warm", "energetic", "urgent", "amused", "whisper", "tender", "sigh", "stern"],
         prosody_bounds=(-2.0, 2.0, 8),
@@ -635,6 +635,18 @@ def test_guided_synthesis_infers_prosody_when_omitted_on_advertised_axes() -> No
     assert set(syn["tts_prosody"]).issubset({"warm", "energetic", "urgent", "amused", "whisper", "tender", "sigh", "stern"})
     assert 0.3 <= syn["llm_temperature"] <= 1.3
     assert isinstance(syn["dynamic_emotion_instruct"], bool)
+
+    # Option A: providing <tts_instruct> without <tts_prosody> must not auto-infer stacked prosody.
+    syn_with_instruct = parse_guided_synthesis(
+        "<name>Sheldon</name><system_prompt>You are Sheldon, a nervous green turtle in a bear suit.</system_prompt>"
+        "<tts_instruct>Eager, jittery, and playful.</tts_instruct>",
+        idea="A nervous turtle pretending to be a bear",
+        available_speakers=["ryan", "aiden"],
+        prosody_axes=["warm", "energetic", "urgent", "amused", "whisper", "tender", "sigh", "stern"],
+        prosody_bounds=(-2.0, 2.0, 8),
+    )
+    assert syn_with_instruct["tts_prosody"] == {}
+    assert syn_with_instruct["tts_instruct"] == "Eager, jittery, and playful."
 
 
 def test_guided_derive_badge_skips_synthetic_guided_tag() -> None:

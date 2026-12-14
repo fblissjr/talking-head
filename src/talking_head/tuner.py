@@ -1008,9 +1008,9 @@ async def _probe_turn(
             budget = cfg_budget
         else:
             model_default = 0
-            cached_fn = getattr(client, "cached_model_infos", None)
-            if callable(cached_fn):
-                meta = cached_fn().get(model)
+            get_fn = getattr(client, "get_cached_model_info", None)
+            if callable(get_fn):
+                meta = get_fn(model)
                 raw_def = (getattr(meta, "sampler_defaults", None) or {}).get("thinking_budget_tokens")
                 if isinstance(raw_def, int) and not isinstance(raw_def, bool) and raw_def > 0:
                     model_default = raw_def

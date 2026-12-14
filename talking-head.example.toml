@@ -66,8 +66,8 @@ thinking_budget_tokens = 256
 # min_p = 0.05
 # presence_penalty = 0.0
 # layer_contrast = 0.0
-# Safety ceiling on generated tokens, not a style control.
-max_tokens = 512
+# Optional output token ceiling (leave commented so heylook/model defaults and max_spoken_chars govern).
+# max_tokens = 512
 # Per-turn streaming and model-load timeouts (leave commented so `talking-head-tune` can raise
 # them automatically for larger/slower models in `talking-head.tuned.toml`; uncomment to pin).
 # timeout_seconds = 30.0
@@ -116,13 +116,11 @@ prefer_base_for_clones = false
 ref_audio_path = ""
 ref_text = ""
 # Optional Qwen3-TTS Talker & Code Predictor sampling controls (heylook v2.0.424+/v2.0.425+).
-# Leave commented to use model defaults (and stay compatible with older heylook servers).
-# Tip for Base ICL vs CustomVoice texture vs timbre lock on codebooks 1..15:
-#   - Base ICL clones (`prefer_base_for_clones = true`): `temperature = 0.7`, `top_k = 30`,
-#     `subtalker_temperature = 0.75` keeps lively, natural acoustic texture (ref_codes + vocoder
-#     priming already lock speaker identity).
-#   - CustomVoice x_vector_only clones: cooler `subtalker_temperature = 0.25` curbs timbre drift
-#     (or `0.0` for greedy A/B rendering).
+# Leave Talker knobs commented so Qwen3-TTS runs at checkpoint defaults (`temperature = 0.9`,
+# `top_k = 50`, `top_p = 1.0`, `repetition_penalty = 1.05`).
+#   - CustomVoice clones automatically default `subtalker_temperature = 0.30` when blank to lock
+#     timbre on codebooks 1..15 while keeping Talker prosody expressive.
+#   - Base ICL clones (`prefer_base_for_clones = true`): leave commented to use native 0.9 / 50.
 # Leave `seed` commented in live conversation so repeated phrases stay natural; set it for A/B tests.
 # temperature = 0.7
 # top_k = 30

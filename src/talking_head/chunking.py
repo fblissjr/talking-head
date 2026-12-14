@@ -159,10 +159,10 @@ class SpeechChunker:
                 self._buffer = buf[m.end() :]
                 return piece
 
-        # 2. For the VERY FIRST chunk (or long run-on sentences), split on clause punctuation.
-        threshold = self._first_chunk_min_chars if not self._emitted_any else self._min_chars
-        if len(buf) >= threshold:
-            cm = _CLAUSE_END.search(buf, pos=threshold // 2)
+        # 2. For the VERY FIRST chunk, split on clause punctuation so TTFA stays low;
+        # chunks 2+ wait for a full sentence boundary for natural prosody.
+        if not self._emitted_any and len(buf) >= self._first_chunk_min_chars:
+            cm = _CLAUSE_END.search(buf, pos=self._first_chunk_min_chars // 2)
             if cm:
                 piece = buf[: cm.end()]
                 self._buffer = buf[cm.end() :]
@@ -170,6 +170,16 @@ class SpeechChunker:
 
         # 3. Hard ceiling so a punctuation-free rant never stalls TTS indefinitely.
         if len(buf) >= self._max_chars:
+            cm = None
+            for match in _CLAUSE_END.finditer(buf):
+                if match.end() <= self._max_chars:
+                    cm = match
+                else:
+                    break
+            if cm is not None and cm.end() > 0:
+                piece = buf[: cm.end()]
+                self._buffer = buf[cm.end() :].lstrip()
+                return piece
             split_at = buf.rfind(" ", 0, self._max_chars)
             if split_at == -1:
                 split_at = self._max_chars

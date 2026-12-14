@@ -48,13 +48,24 @@ def build(s: AppServices) -> SimpleNamespace:
     def _avoid_builtin_voice_collision(
         tts_model_id: str | None, name: str, fallback_sha: str
     ) -> str:
-        """Suffix clone name if it collides with a built-in speaker (CustomVoice v2.0.351 rejects 422)."""
-        if not llm.supports_model_catalog or not tts_model_id:
+        """Suffix clone name if it collides with a built-in speaker on any cached TTS model."""
+        if not llm.supports_model_catalog:
             return name
-        info = llm.get_cached_model_info(tts_model_id)
-        if info is None:
-            return name
-        builtin_lower = {v.lower() for v in info.audio_builtin_voices}
+        builtin_lower: set[str] = set()
+        cached_fn = getattr(llm, "cached_model_infos", None)
+        if callable(cached_fn):
+            raw_infos = cached_fn() or ()
+            infos = raw_infos.values() if isinstance(raw_infos, dict) else raw_infos
+            for m_info in infos:
+                builtin_lower.update(
+                    v.lower() for v in (getattr(m_info, "audio_builtin_voices", None) or ())
+                )
+        if tts_model_id:
+            info = llm.get_cached_model_info(tts_model_id)
+            if info is not None:
+                builtin_lower.update(
+                    v.lower() for v in (getattr(info, "audio_builtin_voices", None) or ())
+                )
         if name.lower() in builtin_lower:
             return f"{name}_{str(fallback_sha)[:6]}"
         return name
@@ -106,9 +117,14 @@ def build(s: AppServices) -> SimpleNamespace:
             safe_name = _avoid_builtin_voice_collision(
                 target_tts, safe_name, str(persona.voice_ref_sha256)
             )
-            if safe_name in known_voices:
-                voice_name = safe_name
-            elif voice_name not in known_voices:
+            known_by_lower = {v.lower(): v for v in known_voices}
+            matched_safe = known_by_lower.get(safe_name.lower())
+            matched_voice = known_by_lower.get(voice_name.lower())
+            if matched_safe is not None:
+                voice_name = matched_safe
+            elif matched_voice is not None:
+                voice_name = matched_voice
+            else:
                 wav_bytes = blobs.read_bytes(str(persona.voice_ref_sha256))
                 if wav_bytes:
                     try:

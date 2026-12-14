@@ -1644,6 +1644,13 @@ dialog::backdrop {
   color: var(--muted);
 }
 
+.ws-version-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .file-btn.is-disabled {
   opacity: 0.5;
   cursor: not-allowed;

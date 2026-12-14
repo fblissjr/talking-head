@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from fastapi import HTTPException
 from pydantic import BaseModel
 
+from talking_head.db.cleanup import delete_remote_voices
 from talking_head.orchestrator.services import AppServices
 from talking_head.orchestrator.uploads import _decode_data_url, _ext_for_mime
 from talking_head.prompts import AVATAR_MIRROR_SYSTEM, build_avatar_mirror_prompt
@@ -224,10 +225,23 @@ def build(s: AppServices) -> SimpleNamespace:
             logger.debug("Guided creator portrait alignment skipped: %s", exc)
             return None, sha, raw_bytes
 
+    async def _prune_character_versions(char_id: str) -> dict[str, Any]:
+        """Auto-prune oldest unprotected versions past `[storage].max_character_versions`."""
+        max_vers = int(getattr(config.storage, "max_character_versions", 20))
+        res = repo.prune_versions(
+            char_id,
+            max_versions=max_vers,
+            protected_version_ids=s.calls.active_character_version_ids(char_id),
+        )
+        if res["orphaned_remote_voices"]:
+            await delete_remote_voices(llm, res["orphaned_remote_voices"])
+        return res
+
     return SimpleNamespace(
         _cached_mirror_summary=_cached_mirror_summary,
         _resolve_portrait_bytes=_resolve_portrait_bytes,
         _get_or_compute_mirror_description=_get_or_compute_mirror_description,
         _load_character=_load_character,
         _align_portrait_for_vlm=_align_portrait_for_vlm,
+        _prune_character_versions=_prune_character_versions,
     )

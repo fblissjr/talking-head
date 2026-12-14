@@ -314,6 +314,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         updated["registered_model"] = reg_model
+        await s.characters._prune_character_versions(char["id"])
         updated["voice_notice"] = await _build_clone_voice_notice(
             updated,
             reg_model=reg_model,
@@ -495,6 +496,7 @@ def register(app: FastAPI, s: AppServices) -> Callable[..., Any]:
         updated["design_model"] = design_model
         updated["registered_model"] = reg_model
         updated["kept_previewed_sample"] = kept_previewed_sample
+        await s.characters._prune_character_versions(char["id"])
         updated["voice_notice"] = await _build_clone_voice_notice(
             updated,
             reg_model=reg_model,

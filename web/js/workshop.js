@@ -5,6 +5,7 @@ import {
   createCharacter,
   createCharacterMemory,
   createCharacterPreset,
+  deleteCharacterVersion,
   deleteMemory,
   deleteSavedSession,
   deleteSavedSessions,
@@ -307,6 +308,85 @@ export function readWorkshopTtsOverrides({
   return { patch, audition, summaryParts };
 }
 
+/**
+ * True when the Studio TTS sampling inputs differ from the character's saved `engine_overrides.qwen3_tts`.
+ */
+export function hasWorkshopTtsOverridesDiff(savedQtts = {}, currentPatch = {}) {
+  const saved = savedQtts && typeof savedQtts === "object" ? savedQtts : {};
+  const patch = currentPatch && typeof currentPatch === "object" ? currentPatch : {};
+  for (const key of ["subtalker_temperature", "temperature", "top_k", "seed"]) {
+    const rawSaved = saved[key];
+    const sVal = rawSaved == null || rawSaved === "" ? null : Number(rawSaved);
+    const rawCur = patch[key];
+    const cVal = rawCur == null || rawCur === "" ? null : Number(rawCur);
+    if (sVal == null && cVal == null) continue;
+    if (sVal == null || cVal == null) return true;
+    if (Math.abs(sVal - cVal) > 1e-4) return true;
+  }
+  return false;
+}
+
+/**
+ * Fallback diff against `selectedChar` so mobile autofill/dictation or missed input events never silently drop edits.
+ */
+export function hasWorkshopFormChanges(savedChar, form = {}) {
+  if (!savedChar || !savedChar.active_version) return false;
+  const v = savedChar.active_version;
+  const normList = (arr) =>
+    (Array.isArray(arr) ? arr : [])
+      .map((x) => String(x || "").trim())
+      .filter(Boolean);
+  const eqList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+  if (String(form.name || "").trim() !== String(v.name || "").trim()) return true;
+  if (String(form.tagline || "").trim() !== String(v.tagline || "").trim()) return true;
+  if (String(form.greeting || "").trim() !== String(v.greeting || "").trim()) return true;
+  if (String(form.badge || "").trim() !== String(v.badge || "").trim()) return true;
+  if (String(form.system_prompt ?? "") !== String(v.system_prompt ?? "")) return true;
+  if (Boolean(form.dumb_mode) !== Boolean(v.extras && v.extras.dumb_mode)) return true;
+  const savedApp = String(v.appearance_summary || (v.extras && v.extras.appearance_summary) || "").trim();
+  if (String(form.appearance_summary || "").trim() !== savedApp) return true;
+  const savedShowOwn =
+    v.show_own_portrait != null
+      ? Boolean(v.show_own_portrait)
+      : !(v.extras && v.extras.show_own_portrait === false);
+  if (Boolean(form.show_own_portrait ?? true) !== savedShowOwn) return true;
+  const savedDesc = String(
+    (v.extras && v.extras.voice_design_description) ?? (savedSourceOf(v) === "design" ? v.tts_instruct || "" : "")
+  ).trim();
+  if (String(form.voice_design_description || "").trim() !== savedDesc) return true;
+  if (String(form.tts_instruct || "").trim() !== String(v.tts_instruct || "").trim()) return true;
+  if (Math.abs((Number(form.speech_speed) || 1.0) - (Number(v.speech_speed) || 1.0)) > 1e-4) return true;
+  if (Math.abs((Number(form.speech_pitch_semitones) || 0.0) - (Number(v.speech_pitch_semitones) || 0.0)) > 1e-4) return true;
+  if (String(form.voice_fx_preset || "none") !== String(v.voice_fx_preset || "none")) return true;
+  if (!eqList(normList(form.tags), normList(savedChar.tags))) return true;
+  if (!eqList(normList(form.starter_hooks), normList(v.starter_hooks))) return true;
+
+  const savedTemp =
+    v.engine_overrides && v.engine_overrides.llm && v.engine_overrides.llm.temperature != null
+      ? Number(v.engine_overrides.llm.temperature)
+      : null;
+  const curTemp = form.llm_temperature != null ? Number(form.llm_temperature) : null;
+  if ((savedTemp == null) !== (curTemp == null)) return true;
+  if (savedTemp != null && curTemp != null && Math.abs(savedTemp - curTemp) > 1e-4) return true;
+
+  if (typeof form.dynamic_emotion_instruct === "boolean") {
+    const savedDyn = !!(v.extras && v.extras.dynamic_emotion_instruct);
+    if (form.dynamic_emotion_instruct !== savedDyn) return true;
+  }
+
+  const savedProsody = (v.engine_overrides && v.engine_overrides.tts_prosody) || {};
+  const curProsody = form.tts_prosody || {};
+  const pKeys = new Set([...Object.keys(savedProsody), ...Object.keys(curProsody)]);
+  for (const k of pKeys) {
+    if (Math.abs((Number(savedProsody[k]) || 0) - (Number(curProsody[k]) || 0)) > 1e-3) return true;
+  }
+
+  const savedQtts = (v.engine_overrides && v.engine_overrides.qwen3_tts) || {};
+  if (hasWorkshopTtsOverridesDiff(savedQtts, form.tts_overrides)) return true;
+  return false;
+}
+
 export function createWorkshopController({
   els,
   sendJson,
@@ -443,6 +523,8 @@ export function createWorkshopController({
   let ttsOverridesTouched = false;
   let activateOnNextSave = false;
   let pendingGuidedRebuildSessionId = null;
+  let selectSeq = 0;
+  let saving = false;
 
   // ── Status ────────────────────────────────────────────────────────────
 
@@ -792,6 +874,7 @@ export function createWorkshopController({
           renderCloneGuardrail();
           markDirty();
         });
+        input.addEventListener("change", () => input.dispatchEvent(new Event("input")));
         row.append(name, input, valSpan);
         ui.ttsProsodySliders.appendChild(row);
       });
@@ -999,7 +1082,7 @@ export function createWorkshopController({
     }
     const targetId = selectId || (hasSelected ? selectedChar.id : null) || (catalog[0] && catalog[0].id);
     if (targetId) {
-      await selectCharacter(targetId);
+      await selectCharacter(targetId, { preserveIfDirty: !selectId });
     } else {
       selectedChar = null;
       fieldsDirty = false;
@@ -1083,8 +1166,11 @@ export function createWorkshopController({
     designSample = null;
   }
 
-  async function selectCharacter(charId) {
+  async function selectCharacter(charId, { preserveIfDirty = false } = {}) {
+    const seq = ++selectSeq;
     const char = await fetchCharacter(charId, { checkPreset: true });
+    if (seq !== selectSeq) return;
+    if (preserveIfDirty && selectedChar && selectedChar.id === charId && isDirty()) return;
     lastPresetSync = char.preset_sync || null;
     selectedChar = char;
     fieldsDirty = false;
@@ -1187,6 +1273,7 @@ export function createWorkshopController({
     renderDeliverySummary();
     renderDirty();
     await Promise.all([loadVersions(char.id), loadMemories(char.id), loadConversations(char.id)]);
+    if (seq !== selectSeq) return;
     if (char.preset_sync && char.preset_sync.warning) {
       setStatus(char.preset_sync.warning, "warn");
     } else {
@@ -1708,6 +1795,8 @@ export function createWorkshopController({
       text.append(head, note);
       row.appendChild(text);
       if (!v.is_active) {
+        const actions = document.createElement("div");
+        actions.className = "ws-version-actions";
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "btn btn-ghost btn-sm";
@@ -1729,7 +1818,28 @@ export function createWorkshopController({
             setStatus(`Could not restore that version: ${explain(err)}`, "error");
           }
         });
-        row.appendChild(btn);
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-ghost btn-sm";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", async () => {
+          const ok = await confirmAction({
+            title: `Delete version ${v.version_num}?`,
+            message: `Permanently delete version ${v.version_num} (${v.change_note || "Edit"}) from ${selectedChar.display_name}?`,
+            confirmLabel: "Delete version",
+          });
+          if (!ok) return;
+          try {
+            await deleteCharacterVersion(selectedChar.id, v.id);
+            await loadVersions(selectedChar.id);
+            setStatus(`Deleted version ${v.version_num}.`, "ok");
+            logEvent(`Deleted v${v.version_num} of ${selectedChar.display_name}`);
+          } catch (err) {
+            setStatus(`Could not delete that version: ${explain(err)}`, "error");
+          }
+        });
+        actions.append(btn, delBtn);
+        row.appendChild(actions);
       } else {
         const tag = document.createElement("span");
         tag.className = "pill";
@@ -1743,7 +1853,7 @@ export function createWorkshopController({
   // ── Events ────────────────────────────────────────────────────────────
 
   function bindEvents() {
-    // Plain form fields: anything typed here is kept by Save.
+    // Plain form fields: bind both input + change so iOS autofill/dictation always dirties cleanly.
     [
       els.wsName,
       els.wsTagline,
@@ -1751,34 +1861,54 @@ export function createWorkshopController({
       els.wsBadge,
       els.wsSystemPrompt,
       els.wsAppearanceSummary,
-      ui.voiceDesc,
     ].forEach((el) => {
-      if (el) el.addEventListener("input", markDirty);
+      if (!el) return;
+      el.addEventListener("input", markDirty);
+      el.addEventListener("change", markDirty);
     });
+    if (ui.voiceDesc) {
+      const onVoiceDescChange = () => {
+        markDirty();
+        if (designSample && ui.voiceDesc.value.trim() !== designSample.description) {
+          designSample = null;
+          renderVoice();
+        }
+      };
+      ui.voiceDesc.addEventListener("input", onVoiceDescChange);
+      ui.voiceDesc.addEventListener("change", onVoiceDescChange);
+    }
     if (els.wsTtsInstruct) {
-      els.wsTtsInstruct.addEventListener("input", () => {
+      const onStyleChange = () => {
         markDirty();
         renderCloneGuardrail();
         updateWorkshopProsodyHint();
-      });
+      };
+      els.wsTtsInstruct.addEventListener("input", onStyleChange);
+      els.wsTtsInstruct.addEventListener("change", onStyleChange);
     }
     if (ui.tags) {
-      ui.tags.addEventListener("input", () => {
+      const onTagsChange = () => {
         markDirty();
         renderMetaSummary();
-      });
+      };
+      ui.tags.addEventListener("input", onTagsChange);
+      ui.tags.addEventListener("change", onTagsChange);
     }
     if (ui.starterHooks) {
-      ui.starterHooks.addEventListener("input", () => {
+      const onHooksChange = () => {
         markDirty();
         renderMetaSummary();
-      });
+      };
+      ui.starterHooks.addEventListener("input", onHooksChange);
+      ui.starterHooks.addEventListener("change", onHooksChange);
     }
     if (ui.llmTemperature) {
-      ui.llmTemperature.addEventListener("input", () => {
+      const onTempChange = () => {
         markDirty();
         renderTuningSummary();
-      });
+      };
+      ui.llmTemperature.addEventListener("input", onTempChange);
+      ui.llmTemperature.addEventListener("change", onTempChange);
     }
     if (ui.dynamicMood) {
       ui.dynamicMood.addEventListener("change", () => {
@@ -1788,13 +1918,14 @@ export function createWorkshopController({
       });
     }
     [ui.ttsSubtalkerTemp, ui.ttsTemperature, ui.ttsTopK, ui.ttsSeed].forEach((el) => {
-      if (el) {
-        el.addEventListener("input", () => {
-          ttsOverridesTouched = true;
-          markDirty();
-          renderTuningSummary();
-        });
-      }
+      if (!el) return;
+      const onTtsOvChange = () => {
+        ttsOverridesTouched = true;
+        markDirty();
+        renderTuningSummary();
+      };
+      el.addEventListener("input", onTtsOvChange);
+      el.addEventListener("change", onTtsOvChange);
     });
     if (ui.ttsOverridesResetBtn) {
       ui.ttsOverridesResetBtn.addEventListener("click", () => {
@@ -1883,10 +2014,12 @@ export function createWorkshopController({
     }
     [els.wsSpeed, els.wsPitch, els.wsVoiceFx].forEach((el) => {
       if (!el) return;
-      el.addEventListener("input", () => {
+      const onDeliveryChange = () => {
         markDirty();
         renderDeliverySummary();
-      });
+      };
+      el.addEventListener("input", onDeliveryChange);
+      el.addEventListener("change", onDeliveryChange);
     });
     if (ui.speaker) ui.speaker.addEventListener("change", renderPendingVoice);
 
@@ -2604,15 +2737,20 @@ export function createWorkshopController({
     }
 
     els.wsSaveBtn.addEventListener("click", async () => {
-      if (!selectedChar) return;
+      if (!selectedChar || saving) return;
       if (!els.wsName.value.trim()) {
         setStatus("A character needs a name before it can be saved.", "warn");
         els.wsName.focus();
         return;
       }
+      saving = true;
       els.wsSaveBtn.disabled = true;
       setStatus("Saving...", "busy");
       try {
+        const ttsOv = readCurrentTtsOverrides();
+        const savedVer = activeVersion();
+        const savedQtts = (savedVer.engine_overrides && savedVer.engine_overrides.qwen3_tts) || {};
+        const includeTtsOverrides = ttsOverridesTouched || hasWorkshopTtsOverridesDiff(savedQtts, ttsOv.patch);
         const payload = {
           row_version: selectedChar.row_version,
           name: els.wsName.value.trim(),
@@ -2624,6 +2762,7 @@ export function createWorkshopController({
           appearance_summary: els.wsAppearanceSummary ? els.wsAppearanceSummary.value.trim() : undefined,
           show_own_portrait: els.wsShowOwnPortrait ? !!els.wsShowOwnPortrait.checked : true,
           voice_design_description: ui.voiceDesc ? ui.voiceDesc.value.trim() : undefined,
+          tts_instruct: els.wsTtsInstruct ? els.wsTtsInstruct.value.trim() : "",
           tags: parseTagsInput(),
           starter_hooks: parseStarterHooksInput(),
           tts_prosody: { ...pendingTtsProsody },
@@ -2633,41 +2772,40 @@ export function createWorkshopController({
           voice_fx_preset: els.wsVoiceFx ? els.wsVoiceFx.value : "none",
           change_note: "Workshop save",
         };
-        const savedDynMood = activeVersion().extras && activeVersion().extras.dynamic_emotion_instruct;
+        const savedDynMood = savedVer.extras && savedVer.extras.dynamic_emotion_instruct;
         if (ui.dynamicMood && (dynamicMoodTouched || typeof savedDynMood === "boolean")) {
           payload.dynamic_emotion_instruct = !!ui.dynamicMood.checked;
         }
-        if (ttsOverridesTouched) {
-          payload.tts_overrides = readCurrentTtsOverrides().patch;
+        if (includeTtsOverrides) {
+          payload.tts_overrides = ttsOv.patch;
         }
         const plan = plannedVoiceChange();
         if (selectedSource === "builtin") {
           payload.voice_mode = "custom_voice";
           payload.voice_id = (ui.speaker && ui.speaker.value) || "default";
-          payload.tts_instruct = els.wsTtsInstruct.value.trim();
         } else if (plan.kind === "switch") {
           payload.voice_mode = "cloned_voice";
           payload.change_note = `Workshop save, switched to the ${plan.label} voice`;
-          if (voiceCatalog.clone.supports_style) {
-            payload.tts_instruct = els.wsTtsInstruct.value.trim();
-          }
-        } else if (voiceCatalog.clone.supports_style) {
-          payload.tts_instruct = els.wsTtsInstruct.value.trim();
-        }
-        if (
-          selectedSource !== "builtin" &&
-          (plan.kind === "none" || plan.kind === "missing") &&
-          savedSourceOf(activeVersion()) === "builtin"
-        ) {
-          // Another source tab is open but the voice stays built-in: an edit to the speaking
-          // style made on the built-in tab is still part of this save.
-          payload.tts_instruct = els.wsTtsInstruct.value.trim();
         }
         if (pendingPortraitB64) payload.portrait_b64 = pendingPortraitB64;
         if (pendingPortraitSha) payload.primary_portrait_sha256 = pendingPortraitSha;
         if (pendingFullFrameSha) payload.full_frame_sha256 = pendingFullFrameSha;
         if (pendingPortraitCrop) payload.portrait_crop = pendingPortraitCrop;
         if (pendingGuidedRebuildSessionId) payload.guided_session_id = pendingGuidedRebuildSessionId;
+
+        const formChanged =
+          fieldsDirty ||
+          hasWorkshopFormChanges(selectedChar, {
+            ...payload,
+            tts_overrides: ttsOv.patch,
+          });
+        const prevDesignDesc = String(
+          (savedVer.extras && savedVer.extras.voice_design_description) ??
+            (savedSourceOf(savedVer) === "design" ? savedVer.tts_instruct || "" : "")
+        ).trim();
+        const designDescChanged =
+          selectedSource === "design" &&
+          String(payload.voice_design_description || "").trim() !== prevDesignDesc;
 
         // Cloning and keeping a designed sample register audio with the speech server, so
         // each is its own request after the form is saved. When only the voice changed, the
@@ -2677,7 +2815,7 @@ export function createWorkshopController({
         let updated = selectedChar;
         let savedFields = false;
         const shouldActivateAfterSave = activateOnNextSave;
-        if (!needsVoiceStep || fieldsDirty || hasPortrait) {
+        if (!needsVoiceStep || formChanged || hasPortrait) {
           updated = await patchCharacter(selectedChar.id, payload);
           savedFields = true;
           fieldsDirty = false;
@@ -2687,7 +2825,16 @@ export function createWorkshopController({
           pendingGuidedRebuildSessionId = null;
           clearPendingMedia();
           lastLookFile = null;
-          logEvent(`Saved ${updated.display_name} v${updated.active_version?.version_num}`);
+          if (!updated.no_changes) {
+            logEvent(`Saved ${updated.display_name} v${updated.active_version?.version_num}`);
+          }
+        }
+
+        if (savedFields && updated.no_changes && !needsVoiceStep) {
+          selectedChar = updated;
+          renderDirty();
+          setStatus("No changes to save.", "ok");
+          return;
         }
 
         let voiceError = "";
@@ -2777,6 +2924,11 @@ export function createWorkshopController({
             `Saved as ${version}. The sample had expired on the server, so a new take was generated and kept. Press "Test voice" to hear it.`,
             "warn"
           );
+        } else if (designDescChanged && !needsVoiceStep) {
+          setStatus(
+            `Saved as ${version}. Voice description saved — press "Generate a sample" and Save again to lock a new voice take.`,
+            "ok"
+          );
         } else if (plan.kind === "missing") {
           setStatus(`Saved as ${version}. ${plan.note}`, "warn");
         } else if (plan.kind !== "none") {
@@ -2787,6 +2939,7 @@ export function createWorkshopController({
       } catch (err) {
         setStatus(`Not saved: ${explain(err)}`, "error");
       } finally {
+        saving = false;
         els.wsSaveBtn.disabled = false;
       }
     });

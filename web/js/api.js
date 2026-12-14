@@ -151,6 +151,13 @@ export function activateCharacterVersion(characterId, versionId, rowVersion) {
   );
 }
 
+export function deleteCharacterVersion(characterId, versionId) {
+  return reqJson(
+    `/api/characters/${encodeURIComponent(characterId)}/versions/${encodeURIComponent(versionId)}`,
+    { method: "DELETE" }
+  );
+}
+
 function filenameFromDisposition(resp, fallback) {
   const raw = resp.headers.get("Content-Disposition") || "";
   const m = raw.match(/filename="([^"]+)"/i);

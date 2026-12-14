@@ -341,6 +341,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                     origin="mirror_pass",
                 )
                 saved = True
+                await s.characters._prune_character_versions(char["id"])
                 await _sync_live_sessions_for_character(char["id"])
             except ConflictError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc

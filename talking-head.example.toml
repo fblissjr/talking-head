@@ -236,6 +236,8 @@ flashhead_settle_frames = 8
 # Set true here or toggle "Save chat" during a call to persist transcripts.
 # Webcam images, audio, and video are never saved to disk.
 save_conversations = false
+# Maximum saved versions kept per character (0 = unlimited; active, live-call, and baseline seeds are kept).
+max_character_versions = 20
 
 [auth]
 # "none" = local family profile switcher; "trusted_proxy" = read identity from Caddy + Authelia forward_auth headers.

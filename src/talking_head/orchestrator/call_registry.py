@@ -117,6 +117,19 @@ class CallRegistry:
             for sess in self._sessions.values()
         )
 
+    def active_character_version_ids(self, character_id: str) -> set[str]:
+        """Return `character_version_id`s currently pinned by connected live calls for `character_id`."""
+        clean_cid = str(character_id or "").strip()
+        if not clean_cid:
+            return set()
+        out: set[str] = set()
+        for sess in self._sessions.values():
+            if str(getattr(sess, "character_id", "") or "") == clean_cid:
+                vid = getattr(sess, "character_version_id", None)
+                if vid:
+                    out.add(str(vid))
+        return out
+
     async def close_all(self, *, code: int = 1012, reason: str = "server_shutdown") -> None:
         """Close every active call WebSocket concurrently before lifespan teardown."""
         coros = []

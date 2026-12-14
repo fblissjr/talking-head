@@ -210,6 +210,7 @@ def build(s: AppServices) -> SimpleNamespace:
                 }
             if notify_sessions:
                 await _sync_live_sessions_for_character(char["id"])
+            await s.characters._prune_character_versions(updated["id"])
             return updated, {
                 "status": "in_sync",
                 "synced": True,

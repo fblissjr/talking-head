@@ -155,6 +155,6 @@ class SmartVisionObserver:
 
         return VisionDecision(
             attach_image_b64=None,
-            visual_summary="Camera frame unchanged from prior turn; rely on earlier visual context.",
+            visual_summary="[Live camera cues: Camera frame unchanged from prior turn; rely on earlier visual context.]",
             reason=f"kv_reuse_unchanged:{diff:.3f}",
         )

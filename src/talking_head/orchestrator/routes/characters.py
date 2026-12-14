@@ -20,6 +20,7 @@ from talking_head.clients.tts import (
     sanitize_tts_overrides,
 )
 from talking_head.db import ConflictError, NotFoundError
+from talking_head.db.cleanup import delete_remote_voices
 from talking_head.db.bundles import (
     MAX_IMPORT_ZIP_BYTES,
     BundleError,
@@ -59,6 +60,8 @@ def register(app: FastAPI, s: AppServices) -> None:
     _normalize_prompt_for_sync = s.presets._normalize_prompt_for_sync
     _prompt_sha256 = s.presets._prompt_sha256
     _apply_preset_sync = s.presets._apply_preset_sync
+    _prune_character_versions = s.characters._prune_character_versions
+    calls = s.calls
 
     @app.get("/api/characters")
     async def list_characters(include_archived: bool = False) -> dict[str, Any]:
@@ -277,6 +280,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                             await _sync_persona_voice(persona)
                     except Exception as exc:
                         logger.warning("Post-import voice registration failed for %s: %s", char_id, exc)
+                await _prune_character_versions(char_id)
                 await _sync_live_sessions_for_character(char_id)
         return summary
 
@@ -422,6 +426,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                 updates=updates,
                 change_note=f"Linked heylook preset ({preset_name})",
             )
+            await _prune_character_versions(updated["id"])
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         out = repo.get_character(updated["id"], profile_id=str(caller["id"])) or updated
@@ -493,6 +498,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                 updates=updates,
                 change_note=f"Saved & linked heylook preset ({created.get('name') or preset_name})",
             )
+            await _prune_character_versions(updated["id"])
         except Exception as exc:
             # Best-effort cleanup of newly created remote preset so no orphan remains on local failure.
             try:
@@ -647,6 +653,8 @@ def register(app: FastAPI, s: AppServices) -> None:
                 status_code=400, detail=f"Unknown full-frame blob: {req.full_frame_sha256}"
             )
         try:
+            prev_ver_id = existing.get("active_version_id")
+            prev_row_ver = int(existing["row_version"])
             updated = repo.patch_character(
                 character_id,
                 row_version=req.row_version,
@@ -655,6 +663,11 @@ def register(app: FastAPI, s: AppServices) -> None:
                 portrait_crop=req.portrait_crop,
                 full_frame_sha256=req.full_frame_sha256,
             )
+            version_created = updated.get("active_version_id") != prev_ver_id
+            no_changes = (not version_created) and int(updated["row_version"]) == prev_row_ver
+            prune_res: dict[str, Any] = {"pruned_version_ids": []}
+            if version_created:
+                prune_res = await _prune_character_versions(updated["id"])
             if req.guided_session_id and req.guided_session_id.strip():
                 repo.update_guided_session(
                     req.guided_session_id.strip(),
@@ -663,6 +676,9 @@ def register(app: FastAPI, s: AppServices) -> None:
                 )
             out = repo.get_character(updated["id"], profile_id=str(caller["id"])) or updated
             out["voice_notice"] = voice_notice
+            out["version_created"] = version_created
+            out["no_changes"] = no_changes
+            out["pruned_versions"] = len(prune_res.get("pruned_version_ids") or [])
             linked_preset_id = str(updated.get("heylook_preset_id") or "").strip()
             linked_preset_name = str(updated.get("heylook_preset_name") or "").strip()
             new_prompt = str((updated.get("active_version") or {}).get("system_prompt") or "")
@@ -778,7 +794,8 @@ def register(app: FastAPI, s: AppServices) -> None:
                         out["preset_notice"] = (
                             f"Saved locally, but could not sync to heylook preset: {exc}"
                         )
-            await _sync_live_sessions_for_character(updated["id"])
+            if not no_changes:
+                await _sync_live_sessions_for_character(updated["id"])
             return out
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -853,6 +870,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                     change_note=f"Voice repaired after restoring v{ver.get('version_num')}",
                     origin="voice_repair",
                 )
+                await _prune_character_versions(activated["id"])
             activated["voice_notice"] = voice_notice
             restored_prompt = str((activated.get("active_version") or {}).get("system_prompt") or "")
             prompt_changed = _normalize_prompt_for_sync(restored_prompt) != _normalize_prompt_for_sync(prev_prompt)
@@ -918,6 +936,33 @@ def register(app: FastAPI, s: AppServices) -> None:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.delete("/api/characters/{character_id}/versions/{version_id}")
+    async def delete_character_version(
+        character_id: str, version_id: str, request: Request
+    ) -> dict[str, Any]:
+        existing = repo.get_character(character_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Character not found: {character_id}")
+        if existing.get("is_builtin"):
+            _require_admin(request, "Built-in character version deletion requires admin role")
+        try:
+            res = repo.delete_version(
+                existing["id"],
+                version_id,
+                protected_version_ids=calls.active_character_version_ids(existing["id"]),
+            )
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        removed_remote = await delete_remote_voices(llm, res["orphaned_remote_voices"])
+        return {
+            "deleted": True,
+            "version_id": version_id,
+            "remaining_versions": res["remaining_versions"],
+            "removed_remote_voices": removed_remote,
+        }
 
     @app.get("/api/characters/{character_id}/export.zip")
     async def export_character_zip(

@@ -296,6 +296,9 @@ class StorageConfig(BaseModel):
     # Set true here or toggle "Save chat" during a call to persist transcripts to SQLite.
     # Webcam images, audio, and video are never saved to disk.
     save_conversations: bool = False
+    # Maximum immutable character_versions retained per character (0 = unlimited; active, live-call,
+    # and built-in seed versions are always protected).
+    max_character_versions: int = Field(default=20, ge=0, le=1000)
     # At app start, delete stored media nothing uses (`db/cleanup.py`).
     cleanup_on_start: bool = True
 

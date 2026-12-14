@@ -1599,6 +1599,162 @@ class Repository:
                 raise ConflictError(f"Conflict activating version for {character_id}")
         return self.get_character(char["id"])  # type: ignore[return-value]
 
+    @staticmethod
+    def _collect_and_delete_orphaned_registered_voices_in_tx(
+        conn: sqlite3.Connection, candidate_voice_names: set[str]
+    ) -> list[tuple[str, str]]:
+        """Remove `registered_voices` rows no longer referenced by ANY surviving character version."""
+        clean = {
+            str(v).strip().lower()
+            for v in candidate_voice_names
+            if str(v or "").strip() and str(v).strip().lower() != "default"
+        }
+        if not clean:
+            return []
+        surviving = {
+            str(r["vlow"])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT LOWER(voice_id) AS vlow
+                FROM character_versions
+                WHERE voice_source IN ('recorded_clone', 'voice_design')
+                  AND trim(voice_id) != ''
+                """
+            ).fetchall()
+        }
+        orphan_lowers = sorted(clean - surviving)
+        if not orphan_lowers:
+            return []
+        ph = ", ".join("?" for _ in orphan_lowers)
+        rows = conn.execute(
+            f"SELECT tts_model, voice_name FROM registered_voices WHERE LOWER(voice_name) IN ({ph})",
+            orphan_lowers,
+        ).fetchall()
+        orphaned = [(str(r["tts_model"]), str(r["voice_name"])) for r in rows]
+        if orphaned:
+            conn.execute(
+                f"DELETE FROM registered_voices WHERE LOWER(voice_name) IN ({ph})",
+                orphan_lowers,
+            )
+        return orphaned
+
+    def delete_version(
+        self,
+        character_id: str,
+        version_id: str,
+        *,
+        protected_version_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Delete a non-active, unpinned character version and report orphaned remote voices."""
+        char = self.get_character(character_id)
+        if char is None:
+            raise NotFoundError(f"Character not found: {character_id}")
+        char_pk = str(char["id"])
+        protected = {str(v) for v in (protected_version_ids or set()) if v}
+        with self._db.write_tx() as conn:
+            crow = conn.execute(
+                "SELECT active_version_id FROM characters WHERE id = ?",
+                (char_pk,),
+            ).fetchone()
+            if crow is None:
+                raise NotFoundError(f"Character not found: {character_id}")
+            active_vid = str(crow["active_version_id"] or "")
+            vrow = conn.execute(
+                "SELECT id, voice_source, voice_id FROM character_versions WHERE id = ? AND character_id = ?",
+                (version_id, char_pk),
+            ).fetchone()
+            if vrow is None:
+                raise NotFoundError(f"Version {version_id} not found for {character_id}")
+            total_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM character_versions WHERE character_id = ?",
+                    (char_pk,),
+                ).fetchone()[0]
+            )
+            if total_count <= 1:
+                raise ConflictError("Cannot delete the only version of a character.")
+            if version_id == active_vid:
+                raise ConflictError("Cannot delete the active version; restore another version first.")
+            if version_id in protected:
+                raise ConflictError("Cannot delete a version currently in use by an active call.")
+
+            candidates: set[str] = set()
+            if str(vrow["voice_source"] or "") in ("recorded_clone", "voice_design") and vrow["voice_id"]:
+                candidates.add(str(vrow["voice_id"]))
+            conn.execute(
+                "DELETE FROM character_versions WHERE id = ? AND character_id = ?",
+                (version_id, char_pk),
+            )
+            orphaned = self._collect_and_delete_orphaned_registered_voices_in_tx(conn, candidates)
+        return {
+            "deleted": True,
+            "version_id": version_id,
+            "remaining_versions": total_count - 1,
+            "orphaned_remote_voices": orphaned,
+        }
+
+    def prune_versions(
+        self,
+        character_id: str,
+        *,
+        max_versions: int,
+        protected_version_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Trim oldest unprotected versions past `max_versions` (`<= 0` disables pruning)."""
+        limit = int(max_versions)
+        if limit <= 0:
+            return {"pruned_version_ids": [], "orphaned_remote_voices": []}
+        with self._db.write_tx() as conn:
+            crow = conn.execute(
+                "SELECT id, active_version_id, is_builtin FROM characters WHERE id = ? OR slug = ?",
+                (character_id, character_id),
+            ).fetchone()
+            if crow is None:
+                return {"pruned_version_ids": [], "orphaned_remote_voices": []}
+            char_pk = str(crow["id"])
+            rows = conn.execute(
+                """
+                SELECT id, version_num, origin, voice_source, voice_id
+                FROM character_versions
+                WHERE character_id = ?
+                ORDER BY version_num DESC, rowid DESC
+                """,
+                (char_pk,),
+            ).fetchall()
+            if len(rows) <= limit:
+                return {"pruned_version_ids": [], "orphaned_remote_voices": []}
+
+            protected = {str(v) for v in (protected_version_ids or set()) if v}
+            if crow["active_version_id"]:
+                protected.add(str(crow["active_version_id"]))
+            if int(crow["is_builtin"] or 0):
+                for r in reversed(rows):
+                    if str(r["origin"] or "") == "builtin_seed":
+                        protected.add(str(r["id"]))
+                        break
+
+            excess = len(rows) - limit
+            to_delete: list[sqlite3.Row] = []
+            for r in reversed(rows):
+                if len(to_delete) >= excess:
+                    break
+                if str(r["id"]) in protected:
+                    continue
+                to_delete.append(r)
+            if not to_delete:
+                return {"pruned_version_ids": [], "orphaned_remote_voices": []}
+
+            pruned_ids = [str(r["id"]) for r in to_delete]
+            candidates = {
+                str(r["voice_id"])
+                for r in to_delete
+                if str(r["voice_source"] or "") in ("recorded_clone", "voice_design") and r["voice_id"]
+            }
+            ph = ", ".join("?" for _ in pruned_ids)
+            conn.execute(f"DELETE FROM character_versions WHERE id IN ({ph})", pruned_ids)
+            orphaned = self._collect_and_delete_orphaned_registered_voices_in_tx(conn, candidates)
+        return {"pruned_version_ids": pruned_ids, "orphaned_remote_voices": orphaned}
+
     def archive_character(self, character_id: str, *, row_version: int) -> None:
         char = self.get_character(character_id)
         if char is None:

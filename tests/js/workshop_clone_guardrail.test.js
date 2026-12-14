@@ -3,6 +3,8 @@ import {
   describeCloneDeliveryOverrides,
   filterWorkshopDraftForVoiceSource,
   formatVoiceIngestReceipt,
+  hasWorkshopFormChanges,
+  hasWorkshopTtsOverridesDiff,
   readWorkshopTtsOverrides,
   resolveWorkshopVoiceCapabilities,
 } from "../../web/js/workshop.js";
@@ -310,5 +312,120 @@ describe("formatVoiceIngestReceipt", () => {
   test("handles saved blobs that only have duration_s (reopened older clones)", () => {
     expect(formatVoiceIngestReceipt({ duration_s: 9.3 })).toBe("9.3 s");
     expect(formatVoiceIngestReceipt(null)).toBe("");
+  });
+});
+
+describe("hasWorkshopTtsOverridesDiff & hasWorkshopFormChanges", () => {
+  test("detects numeric, 0.0, and cleared TTS sampling overrides cleanly", () => {
+    expect(
+      hasWorkshopTtsOverridesDiff(
+        { subtalker_temperature: 0.0, temperature: 0.9, top_k: 50, seed: 42 },
+        { subtalker_temperature: 0, temperature: 0.9, top_k: 50, seed: 42 }
+      )
+    ).toBe(false);
+    expect(
+      hasWorkshopTtsOverridesDiff(
+        { subtalker_temperature: 0.0 },
+        { subtalker_temperature: null, temperature: null, top_k: null, seed: null }
+      )
+    ).toBe(true);
+    expect(
+      hasWorkshopTtsOverridesDiff(
+        {},
+        { subtalker_temperature: 0.0, temperature: null, top_k: null, seed: null }
+      )
+    ).toBe(true);
+  });
+
+  test("detects Studio form edits without input event and returns false when unchanged", () => {
+    const savedChar = {
+      id: "c-1",
+      tags: ["witty", "owl"],
+      active_version: {
+        name: "Bram",
+        tagline: "Night librarian",
+        greeting: "Hoo goes there?",
+        badge: "OWL · LIVE",
+        system_prompt: "You are Bram.",
+        appearance_summary: "Brown owl with spectacles.",
+        show_own_portrait: true,
+        voice_mode: "cloned_voice",
+        voice_id: "bram_vd_123456",
+        tts_instruct: "Gentle, measured pace.",
+        speech_speed: 1.0,
+        speech_pitch_semitones: 0.0,
+        voice_fx_preset: "none",
+        starter_hooks: ["Need a book?"],
+        engine_overrides: {
+          llm: { temperature: 0.8 },
+          tts_prosody: { warm: 0.4 },
+          qwen3_tts: { subtalker_temperature: 0.3 },
+        },
+        extras: {
+          dumb_mode: false,
+          voice_source: "description",
+          voice_design_description: "Deep velvety baritone with Scottish lilt",
+          dynamic_emotion_instruct: true,
+        },
+      },
+    };
+    const sameForm = {
+      name: "Bram",
+      tagline: "Night librarian",
+      greeting: "Hoo goes there?",
+      badge: "OWL · LIVE",
+      system_prompt: "You are Bram.",
+      dumb_mode: false,
+      appearance_summary: "Brown owl with spectacles.",
+      show_own_portrait: true,
+      voice_design_description: "Deep velvety baritone with Scottish lilt",
+      tts_instruct: "Gentle, measured pace.",
+      speech_speed: 1.0,
+      speech_pitch_semitones: 0.0,
+      voice_fx_preset: "none",
+      tags: ["witty", "owl"],
+      starter_hooks: ["Need a book?"],
+      llm_temperature: 0.8,
+      dynamic_emotion_instruct: true,
+      tts_prosody: { warm: 0.4 },
+      tts_overrides: { subtalker_temperature: 0.3, temperature: null, top_k: null, seed: null },
+    };
+    expect(hasWorkshopFormChanges(savedChar, sameForm)).toBe(false);
+    expect(
+      hasWorkshopFormChanges(savedChar, {
+        ...sameForm,
+        voice_design_description: "Crisp tenor with dry amusement",
+      })
+    ).toBe(true);
+    expect(
+      hasWorkshopFormChanges(savedChar, {
+        ...sameForm,
+        tts_instruct: "",
+      })
+    ).toBe(true);
+    expect(
+      hasWorkshopFormChanges(savedChar, {
+        ...sameForm,
+        voice_fx_preset: "warm",
+      })
+    ).toBe(true);
+    expect(
+      hasWorkshopFormChanges(savedChar, {
+        ...sameForm,
+        tts_prosody: { warm: 0.7 },
+      })
+    ).toBe(true);
+    expect(
+      hasWorkshopFormChanges(savedChar, {
+        ...sameForm,
+        tags: ["witty"],
+      })
+    ).toBe(true);
+    expect(
+      hasWorkshopFormChanges(savedChar, {
+        ...sameForm,
+        starter_hooks: ["Need a book?", "Want tea?"],
+      })
+    ).toBe(true);
   });
 });

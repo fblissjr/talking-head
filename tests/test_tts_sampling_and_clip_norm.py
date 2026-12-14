@@ -494,20 +494,20 @@ def test_ingest_media_skips_redundant_demux_for_pure_audio_and_pure_image(
     portrait_calls = 0
     audio_calls = 0
     orig_portrait = workshop_route.extract_portrait_candidates
-    orig_audio = workshop_route.extract_audio_pcm16
+    orig_audio = workshop_route.extract_audio_pcm16_with_stats
 
     def _spy_portrait(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
         nonlocal portrait_calls
         portrait_calls += 1
         return orig_portrait(*args, **kwargs)
 
-    def _spy_audio(*args: Any, **kwargs: Any) -> bytes:
+    def _spy_audio(*args: Any, **kwargs: Any) -> tuple[bytes, float]:
         nonlocal audio_calls
         audio_calls += 1
         return orig_audio(*args, **kwargs)
 
     monkeypatch.setattr(workshop_route, "extract_portrait_candidates", _spy_portrait)
-    monkeypatch.setattr(workshop_route, "extract_audio_pcm16", _spy_audio)
+    monkeypatch.setattr(workshop_route, "extract_audio_pcm16_with_stats", _spy_audio)
 
     app = create_orchestrator_app(
         AppConfig().with_mock_mode(),
@@ -515,7 +515,7 @@ def test_ingest_media_skips_redundant_demux_for_pure_audio_and_pure_image(
         data_dir=tmp_path / "data",
     )
     with TestClient(app) as client:
-        # Pure image upload -> must NOT invoke extract_audio_pcm16
+        # Pure image upload -> must NOT invoke extract_audio_pcm16_with_stats
         img_buf = io.BytesIO()
         Image.new("RGB", (256, 256), (110, 130, 150)).save(img_buf, format="PNG")
         r_img = client.post(
@@ -527,11 +527,12 @@ def test_ingest_media_skips_redundant_demux_for_pure_audio_and_pure_image(
         assert portrait_calls == 1
         assert audio_calls == 0
 
-        # Pure WAV upload -> must NOT invoke extract_portrait_candidates
+        # Quiet pure WAV upload (amp=0.025 -> RMS ~0.0177, needs ~+17 dB total boost across
+        # stage-1 float32 pre-gain + stage-2 post-cut normalization) -> reports full end-to-end gain_db
         sr = 24000
         t = np.arange(int(3.0 * sr), dtype=np.float32) / sr
         wav = pcm16_to_wav_bytes(
-            np.clip(np.round(0.08 * np.sin(2.0 * np.pi * 220.0 * t) * 32767.0), -32768, 32767).astype("<i2").tobytes(),
+            np.clip(np.round(0.025 * np.sin(2.0 * np.pi * 220.0 * t) * 32767.0), -32768, 32767).astype("<i2").tobytes(),
             sample_rate=sr,
         )
         r_aud = client.post(
@@ -544,6 +545,27 @@ def test_ingest_media_skips_redundant_demux_for_pure_audio_and_pure_image(
         assert audio_calls == 1
         vc = r_aud.json()["voice_clip"]
         assert vc["source_duration_s"] == pytest.approx(3.0, abs=0.05)
-        assert "gain_db" in vc
-        assert "normalized" in vc
+        assert vc["normalized"] is True
+        assert 15.0 <= vc["gain_db"] <= 20.1
+
+        # Saving that ingested clip onto a character exposes persisted voice_ref_meta on reopen
+        created = client.post(
+            "/api/characters",
+            json={"name": "Receipt Tester", "system_prompt": "Be concise."},
+        ).json()
+        reg = client.post(
+            f"/api/characters/{created['id']}/voice",
+            json={
+                "row_version": created["row_version"],
+                "voice_ref_sha256": vc["voice_ref_sha256"],
+                "ref_text": "Hello test.",
+                "register_on_heylook": False,
+            },
+        )
+        assert reg.status_code == 200
+        reopened = client.get(f"/api/characters/{created['id']}").json()
+        ref_meta = reopened["active_version"].get("voice_ref_meta") or {}
+        assert ref_meta["duration_s"] == pytest.approx(vc["duration_s"], abs=0.05)
+        assert ref_meta["gain_db"] == pytest.approx(vc["gain_db"], abs=0.1)
+        assert ref_meta["normalized"] is True
 

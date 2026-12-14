@@ -304,4 +304,9 @@ describe("formatVoiceIngestReceipt", () => {
     );
     expect(text).toBe("8.4 s · level unchanged · from voice.wav");
   });
+
+  test("handles saved blobs that only have duration_s (reopened older clones)", () => {
+    expect(formatVoiceIngestReceipt({ duration_s: 9.3 })).toBe("9.3 s");
+    expect(formatVoiceIngestReceipt(null)).toBe("");
+  });
 });

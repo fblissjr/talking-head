@@ -27,7 +27,7 @@ from talking_head.ingest import (
     AUDIO_UPLOAD_CLIP_TARGET_S,
     FRAMING_MODES,
     MAX_UPLOAD_BYTES,
-    extract_audio_pcm16,
+    extract_audio_pcm16_with_stats,
     extract_portrait_candidates,
     parse_cocreator_tags,
     pick_clean_voice_clip,
@@ -150,7 +150,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                 else {}
             )
 
-            def _extract_sync() -> tuple[list[dict[str, Any]], bytes]:
+            def _extract_sync() -> tuple[list[dict[str, Any]], bytes, float]:
                 cands = (
                     []
                     if src_kind == "audio_raw"
@@ -160,14 +160,14 @@ def register(app: FastAPI, s: AppServices) -> None:
                         max_candidates=8 if use_semantic_ingest else 4,
                     )
                 )
-                pcm_audio = (
-                    b""
+                pcm_audio, pre_gain = (
+                    (b"", 1.0)
                     if src_kind == "portrait"
-                    else extract_audio_pcm16(tmp_path, target_sr=target_sr)
+                    else extract_audio_pcm16_with_stats(tmp_path, target_sr=target_sr)
                 )
-                return cands, pcm_audio
+                return cands, pcm_audio, pre_gain
 
-            cands, pcm_audio = await asyncio.to_thread(_extract_sync)
+            cands, pcm_audio, audio_pre_gain = await asyncio.to_thread(_extract_sync)
             clip_pcm: bytes = b""
             clip_meta: dict[str, Any] = {}
             if use_semantic_ingest:
@@ -181,6 +181,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                         shared_vision_embedder,
                         sample_rate=target_sr,
                         silero_path=config.vad.silero_onnx_path,
+                        pre_gain=audio_pre_gain,
                         **audio_clip_kwargs,
                     )
             elif pcm_audio:
@@ -189,6 +190,7 @@ def register(app: FastAPI, s: AppServices) -> None:
                     pcm_audio,
                     sample_rate=target_sr,
                     silero_path=config.vad.silero_onnx_path,
+                    pre_gain=audio_pre_gain,
                     **audio_clip_kwargs,
                 )
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)

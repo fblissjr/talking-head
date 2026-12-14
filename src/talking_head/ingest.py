@@ -384,13 +384,18 @@ def extract_portrait_candidates(
     return out
 
 
-def extract_audio_pcm16(
+def extract_audio_pcm16_with_stats(
     media_path: Path,
     *,
     target_sr: int = 24000,
     max_seconds: float = MAX_DECODE_SECONDS,
-) -> bytes:
-    """Decode first audio stream from MP4/MOV/WAV/M4A into mono PCM16 bytes at `target_sr`."""
+) -> tuple[bytes, float]:
+    """Decode first audio stream from MP4/MOV/WAV/M4A into mono PCM16 bytes at `target_sr`.
+
+    Returns `(pcm16, pre_gain_factor)`. Gentle float32 pre-gain (up to 4x / +12 dB) preserves
+    int16 precision and Silero VAD sensitivity on quiet recordings; returning `pre_gain_factor`
+    lets post-cut normalization enforce the combined +20 dB ceiling and report true total `gain_db`.
+    """
     import av  # type: ignore[import-not-found]
 
     max_samples = int(round(target_sr * max_seconds))
@@ -401,12 +406,12 @@ def extract_audio_pcm16(
         container = av.open(str(media_path))
     except Exception as exc:
         logger.debug("extract_audio_pcm16 failed opening %s: %s", media_path, exc)
-        return b""
+        return b"", 1.0
 
     with container:
         astreams = [s for s in container.streams if s.type == "audio"]
         if not astreams:
-            return b""
+            return b"", 1.0
         astream = astreams[0]
         # Resample in float32 and quantize to int16 once after scaling so quiet recordings
         # avoid double int16 quantization before post-cut clip normalization.
@@ -440,16 +445,30 @@ def extract_audio_pcm16(
                     total_samples += min(int(arr.size), rem)
 
     if not collected:
-        return b""
+        return b"", 1.0
     pcm = np.concatenate(collected).astype(np.float32)
     peak = float(np.max(np.abs(pcm))) if pcm.size else 0.0
     # Gentle normalization (-3 dBFS ceiling) so quiet clips register cleanly without clipping
     floor = 64.0 / 32768.0
     ceil = 23000.0 / 32768.0
+    pre_gain = 1.0
     if floor < peak < ceil:
-        gain = min(4.0, ceil / peak)
-        pcm = pcm * gain
-    return np.clip(np.round(pcm * 32768.0), -32768.0, 32767.0).astype("<i2").tobytes()
+        pre_gain = float(min(4.0, ceil / peak))
+        pcm = pcm * pre_gain
+    return np.clip(np.round(pcm * 32768.0), -32768.0, 32767.0).astype("<i2").tobytes(), pre_gain
+
+
+def extract_audio_pcm16(
+    media_path: Path,
+    *,
+    target_sr: int = 24000,
+    max_seconds: float = MAX_DECODE_SECONDS,
+) -> bytes:
+    """Decode first audio stream from MP4/MOV/WAV/M4A into mono PCM16 bytes at `target_sr`."""
+    pcm, _pre_gain = extract_audio_pcm16_with_stats(
+        media_path, target_sr=target_sr, max_seconds=max_seconds
+    )
+    return pcm
 
 
 def _compute_speech_stats(seg: np.ndarray, sub_win: int) -> tuple[float, float, float, float]:
@@ -736,6 +755,7 @@ def _normalize_voice_clip_with_stats(
     n_even = len(pcm16) - (len(pcm16) % 2)
     if n_even < 4 or sample_rate <= 0:
         return (pcm16[:n_even] if n_even else b""), {
+            "gain_factor": 1.0,
             "gain_db": 0.0,
             "normalized": False,
             "rms_before": 0.0,
@@ -755,6 +775,7 @@ def _normalize_voice_clip_with_stats(
         peak_rms = float(np.max(frame_rms))
         if peak_rms < 1e-4:
             return pcm16[:n_even], {
+                "gain_factor": 1.0,
                 "gain_db": 0.0,
                 "normalized": False,
                 "rms_before": round(in_rms, 4),
@@ -773,6 +794,7 @@ def _normalize_voice_clip_with_stats(
     peak = float(np.max(np.abs(arr)))
     if active_rms < 0.002 or peak <= 0.0:
         return pcm16[:n_even], {
+            "gain_factor": 1.0,
             "gain_db": 0.0,
             "normalized": False,
             "rms_before": round(in_rms, 4),
@@ -782,6 +804,7 @@ def _normalize_voice_clip_with_stats(
     gain = min(target_rms / active_rms, max_gain, peak_ceiling / peak)
     if 0.95 <= gain <= 1.05:
         return pcm16[:n_even], {
+            "gain_factor": 1.0,
             "gain_db": 0.0,
             "normalized": False,
             "rms_before": round(in_rms, 4),
@@ -793,6 +816,7 @@ def _normalize_voice_clip_with_stats(
     out_rms = float(np.sqrt(np.mean(out_arr * out_arr))) if out_arr.size > 0 else 0.0
     gain_db = round(20.0 * math.log10(max(gain, 1e-6)), 1)
     return scaled.tobytes(), {
+        "gain_factor": float(gain),
         "gain_db": gain_db,
         "normalized": True,
         "rms_before": round(in_rms, 4),
@@ -826,17 +850,13 @@ def normalize_voice_clip_pcm16(
     return norm
 
 
-def normalize_voice_wav_bytes(wav_bytes: bytes) -> bytes:
-    """Level active speech in a PCM16 WAV upload/recording for cleaner voice cloning.
-
-    Folds stereo PCM16 to mono and applies `normalize_voice_clip_pcm16`. Non-PCM16
-    or unreadable WAV payloads are returned unchanged rather than failing uploads.
-    """
+def normalize_voice_wav_bytes_with_stats(wav_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Level active speech in a PCM16 WAV upload/recording and return `(wav_bytes, receipt_meta)`."""
     import io
     import wave
 
     if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
-        return wav_bytes
+        return wav_bytes, {}
     try:
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
             n_channels = wf.getnchannels()
@@ -844,27 +864,46 @@ def normalize_voice_wav_bytes(wav_bytes: bytes) -> bytes:
             sr = wf.getframerate()
             raw_frames = wf.readframes(wf.getnframes())
     except (wave.Error, EOFError, ValueError):
-        return wav_bytes
+        return wav_bytes, {}
 
     if sampwidth != 2 or n_channels not in (1, 2) or sr <= 0 or len(raw_frames) < 4:
-        return wav_bytes
+        return wav_bytes, {}
 
     if n_channels == 2:
         n_even = len(raw_frames) - (len(raw_frames) % 4)
         if n_even < 4:
-            return wav_bytes
+            return wav_bytes, {}
         stereo = np.frombuffer(raw_frames[:n_even], dtype="<i2").reshape(-1, 2).astype(np.float32)
         mono_pcm = np.clip(np.round(stereo.mean(axis=1)), -32768.0, 32767.0).astype("<i2").tobytes()
     else:
         mono_pcm = raw_frames
 
-    norm_pcm = normalize_voice_clip_pcm16(mono_pcm, sample_rate=sr)
-    if n_channels == 1 and norm_pcm is mono_pcm:
-        return wav_bytes
+    dur_s = round((len(mono_pcm) / 2.0) / float(sr), 2)
+    norm_pcm, stats = _normalize_voice_clip_with_stats(mono_pcm, sample_rate=sr)
+    receipt = {
+        "duration_s": dur_s,
+        "source_duration_s": dur_s,
+        "gain_db": stats["gain_db"],
+        "normalized": stats["normalized"],
+        "rms": stats["rms_after"],
+        "sample_rate": sr,
+    }
+    if n_channels == 1 and not stats["normalized"]:
+        return wav_bytes, receipt
 
     from talking_head.audio_utils import pcm16_to_wav_bytes
 
-    return pcm16_to_wav_bytes(norm_pcm, sample_rate=sr, channels=1)
+    return pcm16_to_wav_bytes(norm_pcm, sample_rate=sr, channels=1), receipt
+
+
+def normalize_voice_wav_bytes(wav_bytes: bytes) -> bytes:
+    """Level active speech in a PCM16 WAV upload/recording for cleaner voice cloning.
+
+    Folds stereo PCM16 to mono and applies `normalize_voice_clip_pcm16`. Non-PCM16
+    or unreadable WAV payloads are returned unchanged rather than failing uploads.
+    """
+    out, _meta = normalize_voice_wav_bytes_with_stats(wav_bytes)
+    return out
 
 
 def _finalize_voice_clip(
@@ -873,18 +912,27 @@ def _finalize_voice_clip(
     *,
     sample_rate: int,
     source_duration_s: float | None = None,
+    pre_gain: float = 1.0,
 ) -> tuple[bytes, dict[str, Any]]:
     extra: dict[str, Any] = {}
     if source_duration_s is not None:
         extra["source_duration_s"] = round(float(source_duration_s), 2)
     if not clip:
         return clip, ({**meta, **extra} if extra else meta)
-    norm, stats = _normalize_voice_clip_with_stats(clip, sample_rate=sample_rate)
+    clean_pre = max(1e-3, float(pre_gain))
+    # Cap combined decode pre-gain * post-cut gain at 10.0x (+20 dB) so quiet noise never double-boosts.
+    stage2_max_gain = max(1.0, 10.0 / max(1.0, clean_pre))
+    norm, stats = _normalize_voice_clip_with_stats(
+        clip, sample_rate=sample_rate, max_gain=stage2_max_gain
+    )
+    total_gain = clean_pre * float(stats.get("gain_factor", 1.0))
+    total_gain_db = round(20.0 * math.log10(max(total_gain, 1e-6)), 1)
+    was_normalized = bool(stats["normalized"] or abs(total_gain - 1.0) > 0.05)
     out_meta = {
         **meta,
         **extra,
-        "gain_db": stats["gain_db"],
-        "normalized": stats["normalized"],
+        "gain_db": 0.0 if not was_normalized else total_gain_db,
+        "normalized": was_normalized,
     }
     if stats["normalized"]:
         out_meta["rms"] = stats["rms_after"]
@@ -899,6 +947,7 @@ def pick_clean_voice_clip(
     max_s: float = VOICE_CLIP_MAX_S,
     target_s: float = VOICE_CLIP_TARGET_S,
     silero_path: str | None = None,
+    pre_gain: float = 1.0,
 ) -> tuple[bytes, dict[str, Any]]:
     """Select a `~8.5 s` (`[min_s, max_s]`) voice clip from mono PCM16.
 
@@ -923,7 +972,11 @@ def pick_clean_voice_clip(
                 target_s=target_s,
             )
             return _finalize_voice_clip(
-                clip, meta, sample_rate=sample_rate, source_duration_s=source_duration_s
+                clip,
+                meta,
+                sample_rate=sample_rate,
+                source_duration_s=source_duration_s,
+                pre_gain=pre_gain,
             )
     clip, meta = _pick_clip_by_energy(
         pcm16, sample_rate=sample_rate, min_s=min_s, max_s=max_s, target_s=target_s
@@ -933,6 +986,7 @@ def pick_clean_voice_clip(
         {**meta, "speech_check": "off"},
         sample_rate=sample_rate,
         source_duration_s=source_duration_s,
+        pre_gain=pre_gain,
     )
 
 
@@ -1152,6 +1206,7 @@ async def pick_clean_voice_clip_semantic(
     stride_s: float = 3.0,
     probe_scale: float = 16.0,
     silero_path: str | None = None,
+    pre_gain: float = 1.0,
 ) -> tuple[bytes, dict[str, Any]]:
     """Select the cleanest solo-speech window using EmbeddingGemma 2 audio windows + valley snap.
 
@@ -1179,6 +1234,7 @@ async def pick_clean_voice_clip_semantic(
             max_s=max_s,
             target_s=target_s,
             silero_path=silero_path,
+            pre_gain=pre_gain,
         )
 
     win_s = max(min_s, min(max_s, target_s))
@@ -1207,6 +1263,7 @@ async def pick_clean_voice_clip_semantic(
             max_s=max_s,
             target_s=target_s,
             silero_path=silero_path,
+            pre_gain=pre_gain,
         )
 
     valid_windows = [
@@ -1220,6 +1277,7 @@ async def pick_clean_voice_clip_semantic(
             max_s=max_s,
             target_s=target_s,
             silero_path=silero_path,
+            pre_gain=pre_gain,
         )
 
     sub_win = max(240, int(round(sample_rate * 0.025)))
@@ -1289,6 +1347,7 @@ async def pick_clean_voice_clip_semantic(
         },
         sample_rate=sample_rate,
         source_duration_s=total_s,
+        pre_gain=pre_gain,
     )
 
 

@@ -186,7 +186,15 @@ def prepare_aligned_jpeg_b64_with_meta(
                     "patch_align_px": align,
                 }
         img = ImageOps.exif_transpose(opened)
-        rgb = img.convert("RGB")
+        has_alpha = img.mode in ("RGBA", "LA") or (
+            img.mode == "P" and "transparency" in img.info
+        )
+        if has_alpha:
+            rgba = img.convert("RGBA")
+            backdrop = Image.new("RGBA", rgba.size, (128, 128, 128, 255))
+            rgb = Image.alpha_composite(backdrop, rgba).convert("RGB")
+        else:
+            rgb = img.convert("RGB")
         src_w, src_h = rgb.width, rgb.height
         tw, th, tokens = snap_dimensions_for_vision(
             src_w,

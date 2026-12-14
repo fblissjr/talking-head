@@ -33,6 +33,9 @@ import {
 import { confirmAction } from "./confirm_dialog.js";
 import { openCropDialog } from "./crop_dialog.js";
 import { createGuidedCreatorController } from "./guided_creator.js";
+import { formatVoiceIngestReceipt } from "./voice_receipt.js";
+
+export { formatVoiceIngestReceipt };
 
 /*
  * Character Workshop.
@@ -302,34 +305,6 @@ export function readWorkshopTtsOverrides({
     summaryParts.push(`seed ${sd}`);
   }
   return { patch, audition, summaryParts };
-}
-
-/**
- * Format a compact, transparent 1-line ingest receipt for Workshop Clone uploads
- * so trim windows and active-speech normalization are never silent.
- */
-export function formatVoiceIngestReceipt(voiceClip, filename = "") {
-  if (!voiceClip || typeof voiceClip !== "object") return filename ? `from ${filename}` : "";
-  const dur = Number(voiceClip.duration_s);
-  const srcDur = Number(voiceClip.source_duration_s);
-  const parts = [];
-  if (Number.isFinite(dur) && dur > 0) {
-    if (Number.isFinite(srcDur) && srcDur > dur + 0.25) {
-      parts.push(`kept ${dur.toFixed(1)} s of ${srcDur.toFixed(1)} s`);
-    } else {
-      parts.push(`${dur.toFixed(1)} s`);
-    }
-  }
-  const gainDb = Number(voiceClip.gain_db);
-  if (voiceClip.normalized && Number.isFinite(gainDb) && Math.abs(gainDb) >= 0.2) {
-    const sign = gainDb >= 0 ? "+" : "";
-    const quietHint = gainDb > 12.0 ? " (quiet source — re-record closer if noisy)" : "";
-    parts.push(`gain ${sign}${gainDb.toFixed(1)} dB${quietHint}`);
-  } else if (voiceClip.normalized === false) {
-    parts.push("level unchanged");
-  }
-  if (filename) parts.push(`from ${filename}`);
-  return parts.join(" · ");
 }
 
 export function createWorkshopController({
@@ -1364,6 +1339,8 @@ export function createWorkshopController({
         : `${voiceCatalog.clone.reason || "Voice cloning is not available."} Cloning needs it, so this option cannot be used right now.`;
       ui.cloneUnavailable.classList.toggle("hidden", cloneOk);
     }
+    const savedVoiceReceipt = formatVoiceIngestReceipt(v.voice_ref_meta);
+    const savedReceiptSuffix = savedVoiceReceipt ? ` (${savedVoiceReceipt})` : "";
     renderSourceAudio({
       kind: "clone",
       box: ui.cloneOnFile,
@@ -1371,8 +1348,8 @@ export function createWorkshopController({
       audioEl: ui.cloneOnFileAudio,
       pendingUrl: pendingVoiceRefSha ? pendingVoiceUrl : null,
       pendingText: `New recording${pendingVoiceInfo ? ` (${pendingVoiceInfo})` : ""}. Listen, then press Save to clone the voice from it.`,
-      inUseText: "In use. This is the recording the voice was cloned from:",
-      onFileText: "On file, but not the voice in use. Press Save to switch back to it, or choose a different recording.",
+      inUseText: `In use. This is the recording the voice was cloned from${savedReceiptSuffix}:`,
+      onFileText: `On file${savedReceiptSuffix}, but not the voice in use. Press Save to switch back to it, or choose a different recording.`,
     });
     const hasRecording = !!pendingVoiceRefSha || (referenceKindOf(v) === "clone" && !!v.voice_ref_sha256);
     if (ui.cloneFileText) ui.cloneFileText.textContent = hasRecording ? "Choose a different recording" : "Choose a recording";
@@ -3261,6 +3238,7 @@ export function createWorkshopController({
               pendingVoiceUrl ||
               (curVer.voice_ref_sha256 ? `/api/blobs/${curVer.voice_ref_sha256}` : null),
             voiceTranscript: pendingVoiceTranscript || curVer.voice_ref_text || "",
+            voiceReceipt: pendingVoiceInfo || formatVoiceIngestReceipt(curVer.voice_ref_meta) || "",
             useVoiceClip: selectedSource === "clone",
           },
         });

@@ -1601,6 +1601,8 @@ class TurnManager:
             # ── Stage 1: STT (+ optional parallel Mac Metal prefix/visual warm) ──
             proactive_cue = ""
             voice_obs = VoiceCueObservation()
+            audio_obs: AudioCueObservation | None = None
+            now_audio: float = 0.0
             caller_voice_cues: list[str] = []
             caller_voice_summary = ""
             if is_proactive:
@@ -1814,11 +1816,6 @@ class TurnManager:
                     audio_obs,
                     suppressed_probes=suppressed_audio_probes,
                 )
-                if audio_obs is not None and audio_obs.probe_cooldowns_s:
-                    for probe_name in audio_obs.probe_cooldowns_s:
-                        cue_text = audio_obs.probe_cues.get(probe_name, "")
-                        if cue_text and cue_text in caller_voice_cues:
-                            self._audio_probe_last_injected[probe_name] = now_audio
                 if caller_voice_cues:
                     metrics.notes["caller_voice_cues"] = list(caller_voice_cues)
                 if audio_obs is not None and (audio_obs.margins or audio_obs.skipped_reason):
@@ -1972,6 +1969,13 @@ class TurnManager:
                     cue_lines.append(cue_prefix)
                 if caller_voice_summary:
                     cue_lines.append(caller_voice_summary)
+                    # Record per-session cooldowns only when the cue is actually sent to the LLM
+                    # (never on heard_nothing early exits or reaction-only turns).
+                    if audio_obs is not None and audio_obs.probe_cooldowns_s:
+                        for probe_name in audio_obs.probe_cooldowns_s:
+                            cue_text = audio_obs.probe_cues.get(probe_name, "")
+                            if cue_text and cue_text in caller_voice_cues:
+                                self._audio_probe_last_injected[probe_name] = now_audio
                 llm_user_text = "\n".join([*cue_lines, user_text]) if cue_lines else user_text
                 user_entry = {"role": "user", "content": llm_user_text}
                 if image_b64:

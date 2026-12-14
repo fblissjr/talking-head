@@ -678,4 +678,17 @@ def test_prepare_aligned_jpeg_b64_with_meta_reports_passthrough_vs_resized() -> 
     assert meta_res["width"] % 32 == 0
     assert meta_res["height"] % 32 == 0
 
+    # Transparent RGBA PNG with hidden bright-green RGB under alpha=0 composites onto neutral gray
+    rgba_buf = io.BytesIO()
+    rgba_img = Image.new("RGBA", (256, 256), (0, 255, 0, 0))
+    rgba_img.paste((200, 100, 60, 255), (64, 64, 192, 192))
+    rgba_img.save(rgba_buf, format="PNG")
+    out_rgba_b64, meta_rgba = prepare_aligned_jpeg_b64_with_meta(
+        rgba_buf.getvalue(), max_tokens=144, patch_align_px=32, min_pixels=65536
+    )
+    assert meta_rgba["passthrough"] is False
+    decoded = Image.open(io.BytesIO(base64.b64decode(out_rgba_b64)))
+    corner = decoded.getpixel((4, 4))
+    assert all(abs(c - 128) <= 3 for c in corner)
+
 

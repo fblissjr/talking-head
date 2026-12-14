@@ -6,6 +6,7 @@ import {
   synthesizeGuidedCharacter,
 } from "./api.js";
 import { openCropDialog } from "./crop_dialog.js";
+import { formatVoiceIngestReceipt } from "./voice_receipt.js";
 
 /**
  * Guided Character Creator modal controller.
@@ -84,6 +85,7 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
     voiceRefSha: null,
     voiceUrl: null,
     voiceTranscript: "",
+    voiceReceipt: "",
   };
 
   function explain(err) {
@@ -179,6 +181,7 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
     state.voiceRefSha = null;
     state.voiceUrl = null;
     state.voiceTranscript = "";
+    state.voiceReceipt = "";
     if (el.voicePreview) el.voicePreview.classList.add("hidden");
     if (el.voiceAudio) {
       el.voiceAudio.pause();
@@ -238,9 +241,12 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
         el.voiceAudio.src = state.voiceUrl;
       }
       if (el.voiceTranscript) {
+        const receiptLine = state.voiceReceipt ? `${state.voiceReceipt} — ` : "";
         el.voiceTranscript.textContent = state.voiceTranscript
-          ? `Transcript: "${state.voiceTranscript}"`
-          : "Clear speech clip ready (no transcript text detected).";
+          ? `${receiptLine}Transcript: "${state.voiceTranscript}"`
+          : state.voiceReceipt
+            ? `${state.voiceReceipt} (no transcript text detected).`
+            : "Clear speech clip ready (no transcript text detected).";
       }
       el.voicePreview.classList.remove("hidden");
       if (el.voiceClearBtn) el.voiceClearBtn.classList.remove("hidden");
@@ -381,6 +387,7 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
         state.voiceRefSha = res.voice_clip.voice_ref_sha256;
         state.voiceUrl = res.voice_clip.voice_url || `/api/blobs/${res.voice_clip.voice_ref_sha256}`;
         state.voiceTranscript = res.voice_clip.transcript || "";
+        state.voiceReceipt = formatVoiceIngestReceipt(res.voice_clip, file.name);
         if (el.useVoiceClip) {
           el.useVoiceClip.checked = !!cloneOk;
           el.useVoiceClip.disabled = !cloneOk;
@@ -392,7 +399,10 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
       }
 
       if (forVoice) {
-        setStatus("Voice clip ready.", "ok");
+        setStatus(
+          state.voiceReceipt ? `Voice clip ready (${state.voiceReceipt}).` : "Voice clip ready.",
+          "ok"
+        );
       } else if (portraits.length > 0) {
         setStatus(
           res.voice_clip && !recrop
@@ -618,6 +628,7 @@ export function createGuidedCreatorController({ getVoiceCatalog, logEvent, onCom
       voiceRefSha: (seed && seed.voiceRefSha) || null,
       voiceUrl: (seed && seed.voiceUrl) || null,
       voiceTranscript: (seed && seed.voiceTranscript) || "",
+      voiceReceipt: (seed && seed.voiceReceipt) || "",
     };
 
     if (el.title) {

@@ -684,8 +684,19 @@ async def test_turn_manager_empty_stt_non_speech_reactions_and_observe_only_cues
         assert "Excuse me, sorry about that." in llm.calls[3]["messages"][-1]["content"]
         assert llm.calls[3]["system_prompt"] == llm.calls[0]["system_prompt"]
 
-        # 6) music_background injects once, then stays on 60 s per-session cooldown while still
-        #    reporting raw probe margins to X-Ray
+        # 6) Empty-STT music_background (heard_nothing) must NOT burn the 60 s cooldown before
+        #    a real spoken turn actually injects the cue into the LLM
+        events.clear()
+        stt.text = ""
+        emb.audio_vec_axes = {8: 1.0}
+        await manager.start_audio_turn(_pcm_tone(1.2, amplitude=0.06), sample_rate=16000)
+        await manager.wait_active_turn()
+        assert len(llm.calls) == 4
+        tc_music_empty = next(e for e in events if e.get("type") == "turn_complete")
+        assert tc_music_empty["heard_nothing"] is True
+
+        # Now real speech injects music_background once, then stays on 60 s per-session cooldown
+        # while still reporting raw probe margins to X-Ray
         events.clear()
         stt.text = "What song is playing right now?"
         emb.audio_vec_axes = {8: 1.0}

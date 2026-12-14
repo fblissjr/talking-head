@@ -483,6 +483,23 @@ class Repository:
             ).fetchone()
 
         out = self._hydrate_character_summary(row)
+        voice_sha = (out.get("active_version") or {}).get("voice_ref_sha256")
+        if voice_sha:
+            blob_row = self._blobs.get_metadata(voice_sha)
+            if blob_row:
+                blob_meta = _json_loads_safe(blob_row.get("meta_json"), {})
+                if not isinstance(blob_meta, dict):
+                    blob_meta = {}
+                ref_meta: dict[str, Any] = {}
+                if blob_meta.get("duration_s") is not None:
+                    ref_meta["duration_s"] = blob_meta["duration_s"]
+                elif blob_row.get("duration_ms") is not None:
+                    ref_meta["duration_s"] = round(float(blob_row["duration_ms"]) / 1000.0, 2)
+                for key in ("source_duration_s", "gain_db", "normalized"):
+                    if key in blob_meta and blob_meta[key] is not None:
+                        ref_meta[key] = blob_meta[key]
+                if ref_meta:
+                    out["active_version"]["voice_ref_meta"] = ref_meta
         out["poses"] = poses
         out["memory_count"] = int(mem_cnt_row["cnt"]) if mem_cnt_row else 0
         out["version_count"] = int(ver_cnt_row["cnt"]) if ver_cnt_row else 1

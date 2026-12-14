@@ -43,6 +43,8 @@ this file does not repeat it.
 - [`docs/HANDOFF.md`](docs/HANDOFF.md): session handoff, current verified state, live rig summary, and next priorities.
 - [`docs/SYSTEM_MAP.md`](docs/SYSTEM_MAP.md): how the system works today; where each feature's code is.
 - [`docs/FOUNDATION_PLAN.md`](docs/FOUNDATION_PLAN.md): open engineering items, invariants, and order of work.
+- [`docs/DATABASE_MODEL.md`](docs/DATABASE_MODEL.md): SQLite schema, auto-generated ERD/DDL/diffs (`scripts/build_db_model_doc.py`), join paths, and fresh-wipe seeding.
+- [`docs/PROMPT_TRACEABILITY.md`](docs/PROMPT_TRACEABILITY.md): exhaustive prompt & heylook API traceability ([interactive viewer](docs/prompt_traceability.html)).
 - [`README.md`](README.md): setup, running, configuration, and Caddy/Authelia SSO deployment.
 
 **Running and config**

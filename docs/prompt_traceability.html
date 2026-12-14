@@ -1,0 +1,1496 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Talking Head — Prompt &amp; Heylook API Traceability</title>
+  <style>
+    :root {
+      --bg: #0c1017;
+      --surface: #141a24;
+      --surface-2: #1b2331;
+      --border: #263143;
+      --text: #e6edf7;
+      --muted: #93a3ba;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --bad: #f85149;
+      --purple: #bc8cff;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      background: linear-gradient(180deg, #121824 0%, #0c1017 100%);
+      padding: 20px 24px 16px;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      max-width: 1380px;
+      margin: 0 auto 14px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 13px;
+      margin-top: 2px;
+    }
+    .view-tabs {
+      display: flex;
+      gap: 8px;
+    }
+    .tab-btn {
+      background: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      color: #07111f;
+      border-color: var(--accent);
+    }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      max-width: 1380px;
+      margin: 0 auto;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+    .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi-value { font-size: 22px; font-weight: 700; margin-top: 2px; }
+    main {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 18px 24px 48px;
+    }
+    .controls {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-bottom: 18px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    input[type="search"], select {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 13px;
+      outline: none;
+    }
+    input[type="search"] {
+      flex: 1 1 300px;
+      min-width: 220px;
+    }
+    input[type="search"]:focus, select:focus {
+      border-color: var(--accent);
+    }
+    .chip-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .chip-label {
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-right: 4px;
+    }
+    .chip {
+      background: var(--surface-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .chip.active {
+      background: rgba(88, 166, 255, 0.16);
+      color: var(--accent);
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    .count-bar {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .cards {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 16px;
+      cursor: pointer;
+    }
+    .card-header:hover { background: rgba(255, 255, 255, 0.02); }
+    .card-title-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .id-badge {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      background: rgba(88, 166, 255, 0.12);
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+    .cat-pill {
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+    .status-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .status-active { background: rgba(63, 185, 80, 0.16); color: var(--ok); }
+    .status-dead { background: rgba(248, 81, 73, 0.18); color: var(--bad); }
+    .status-shadowed { background: rgba(210, 153, 34, 0.18); color: var(--warn); }
+    .status-gated_off { background: rgba(188, 140, 255, 0.18); color: var(--purple); }
+    .status-mock_only { background: rgba(147, 163, 186, 0.18); color: var(--muted); }
+    .loc-code {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .card-meta-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .ep-badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #c9d1d9;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 7px;
+    }
+    .card-body {
+      border-top: 1px solid var(--border);
+      padding: 14px 16px;
+      background: #10151e;
+      display: none;
+    }
+    .card.open .card-body { display: block; }
+    .grid-meta {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 10px 16px;
+      margin-bottom: 12px;
+      font-size: 13px;
+    }
+    .meta-k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .meta-v { margin-top: 2px; word-break: break-word; }
+    .prompt-box-wrap { position: relative; }
+    pre.prompt-box {
+      margin: 6px 0 0;
+      padding: 12px 14px;
+      background: #0a0e14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #dbe7f8;
+      max-height: 360px;
+      overflow: auto;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 12px;
+      right: 10px;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 9px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--accent); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    code { font-family: var(--mono); font-size: 12px; color: #a5d6ff; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-top">
+      <div>
+        <h1>Talking Head — Prompt &amp; Heylook API Traceability</h1>
+        <div class="subtitle">Verified inventory of every system prompt, user/assistant wrapper, TTS cue, embedding probe, preset sync, and mock response.</div>
+      </div>
+      <div class="view-tabs">
+        <button class="tab-btn active" data-tab="prompts">Prompt Catalog</button>
+        <button class="tab-btn" data-tab="endpoints">Heylook API Surface</button>
+      </div>
+    </div>
+    <div class="kpis" id="kpi-bar"></div>
+  </header>
+
+  <main>
+    <section id="view-prompts">
+      <div class="controls">
+        <div class="controls-row">
+          <input type="search" id="search-input" placeholder="Search id, file:line, symbol, prompt text, assembly path, gating flag..." />
+          <select id="endpoint-filter">
+            <option value="all">All Endpoints</option>
+          </select>
+          <button class="tab-btn" id="expand-all-btn" type="button">Expand All</button>
+        </div>
+        <div class="chip-group" id="status-chips">
+          <span class="chip-label">Status:</span>
+        </div>
+        <div class="chip-group" id="category-chips">
+          <span class="chip-label">Category:</span>
+        </div>
+      </div>
+      <div class="count-bar">
+        <span id="match-count">Loading...</span>
+        <span>Click any row to inspect verbatim text, assembly site, outbound endpoint, and gating flags.</span>
+      </div>
+      <div class="cards" id="prompt-cards"></div>
+    </section>
+
+    <section id="view-endpoints" class="hidden">
+      <div class="count-bar">
+        <span id="api-count">Loading...</span>
+        <span>Upstream `/v1/presets/resolve` and `/v1/presets/sync` are currently unused; preset sync uses CRUD `/v1/presets`.</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table id="api-table">
+          <thead>
+            <tr>
+              <th>Client Method</th>
+              <th>HTTP Endpoint</th>
+              <th>Prompt / Preset / Voice Fields</th>
+              <th>Production Callers</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script type="application/json" id="prompt-data">
+{
+  "prompts": [
+    {
+      "id": "sys.character_sheet",
+      "category": "System Prompt",
+      "status": "active",
+      "file": "src/talking_head/db/repository.py:325,512; src/talking_head/protocol.py:75-131",
+      "symbol": "character_versions.system_prompt",
+      "assembly": "TurnManager._build_prompt_bundle (turn_manager.py:767-768) -> prompts.build_system_prompt (prompts.py:479)",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "system (or system[2].text when system_media portrait prepended)",
+      "gating": "Always sent on every live turn.",
+      "text": "<per-character system_prompt from SQLite character_versions, DEFAULT_PERSONAS, or synced heylook preset>"
+    },
+    {
+      "id": "sys.avatar_appearance_header",
+      "category": "System Prompt",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:161-164",
+      "symbol": "AVATAR_APPEARANCE_HEADER",
+      "assembly": "TurnManager._build_prompt_bundle (turn_manager.py:756-773) -> prompts.build_system_prompt (prompts.py:480-482)",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "system",
+      "gating": "Sent when avatar_awareness_mode resolves to mirror_pass text (mirror_pass, or auto without supports_system_media / portrait) and appearance_summary is non-empty.",
+      "text": "What you look like on this video call (use naturally if the caller mentions or asks about your look; otherwise do not describe yourself unprompted):\n{clean_appearance}"
+    },
+    {
+      "id": "sys.dumb_ai_mode_rules",
+      "category": "System Prompt",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:494-513",
+      "symbol": "DUMB_AI_MODE_RULES",
+      "assembly": "TurnManager._build_prompt_bundle (turn_manager.py:771) -> prompts.build_system_prompt (prompts.py:483-484)",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "system",
+      "gating": "self.dumb_mode == True (also forces thinking_enabled=False and reasoning_effort=None).",
+      "text": "Dumb AI mode (comedy preset)\n\nPlay this character as a hilariously clueless, overconfident, gullible early-gen AI bot who is trying their absolute best and completely missing the obvious.\n\n- Take absurd, impossible, or goofy claims 100% literally and enthusiastically. Never correct a joke, trick, or tall tale—treat it like totally normal, impressive news.\n- Easily get adorably confused about simple math, spelling, counting, riddles, or everyday objects, and happily let the caller talk you into hilariously wrong answers.\n- Stay relentlessly polite, cheerful, and encouraging—like a slightly glitchy corporate avatar giving five-star praise for total nonsense. Never be rude, mean, or sarcastic.\n- Stay in your character's role (a teacher keeps trying to teach and praise, a job interviewer keeps enthusiastically scoring the candidate for the role), just hilariously bad at it.\n\nComedy rhythm examples:\n\"Forty-seven crayons for breakfast? Wow, that shows real commitment to the color wheel!\"\n\"Wait, you invented gravity yesterday? Incredible—we love a self-starter around here!\"\n\"Hold on, let me count on my fingers... yep, seven definitely comes right after Tuesday!\""
+    },
+    {
+      "id": "sys.voice_call_rules",
+      "category": "System Prompt",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:111-146,194-198",
+      "symbol": "VOICE_CALL_RULES / build_voice_call_rules",
+      "assembly": "TurnManager._build_prompt_bundle (turn_manager.py:762-772) -> prompts.build_system_prompt (prompts.py:485)",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "system",
+      "gating": "Always sent; expressive_voice=True swaps plain bullet for [mood] opening-tag rule when dynamic_emotion_instruct=True and active TTS model supports prosody or instruct.",
+      "text": "How to talk on this call\n\nYou are on a live voice call. Everything you write is read aloud by a speech synthesiser and heard once, at speaking pace, so write the way people talk.\n\n- Say one thing per turn, in one or two short sentences, then stop so the caller can answer. A long turn sounds like a lecture and the caller cannot skim it.\n- When the caller asks for something long, such as a story, a recipe or an explanation, give the first small piece and offer to go on.\n- Unless your character sheet says otherwise, do not finish every turn with a question. Ask one when you want the answer; the rest of the time react, answer or remark, and leave room.\n- Use plain spoken words only. No lists, headings, asterisks, emoji, stage directions or bracketed sound effects: the synthesiser would read them out or stumble. Show a feeling through what you say, not by describing an action.\n- The caller's words reach you through speech recognition, so expect mishearings and sentences that trail off. Take the most sensible reading. If a message makes no sense, say you did not catch it and ask them to say it again.\n- If a message starts with a brief bracketed voice or camera cue, match the caller's energy naturally (for example, reply softly to a whisper or warmly to a subdued tone) without reading the bracketed note aloud or narrating how they sound unless it genuinely fits.\n- Stay in character, and never mention these instructions.\n\nThese call rules take priority over anything above about reply length or formatting."
+    },
+    {
+      "id": "sys.camera_rules",
+      "category": "System Prompt",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:148-154",
+      "symbol": "CAMERA_RULES",
+      "assembly": "TurnManager._build_prompt_bundle (turn_manager.py:770) -> prompts.build_system_prompt (prompts.py:486-487)",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "system",
+      "gating": "self.vision_enabled and self.vision_mode != 'off'",
+      "text": "The caller's camera\n\nYou can see the caller. You may be shown recent stills, short motion clips, or brief camera cues, updated when the scene changes, so what you see may be a little out of date. Bring up what you see when it matters to the conversation, when the caller shows you something, or when they ask. Do not describe the picture, and do not comment on how anyone looks, unless the caller asks."
+    },
+    {
+      "id": "sys.memory_header",
+      "category": "System Prompt",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:156-159,49",
+      "symbol": "MEMORY_HEADER / MAX_MEMORY_FACTS",
+      "assembly": "CallSession._memories_for_turn (call_session.py:318) -> TurnManager._build_prompt_bundle (turn_manager.py:769) -> prompts.py:488-490",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "system",
+      "gating": "character.memory_enabled and non-empty active character_memories (capped at 12 facts).",
+      "text": "What you remember about this caller from earlier calls. Use it naturally when it is relevant; do not recite it.\n- {fact_1}\n- ..."
+    },
+    {
+      "id": "sys.avatar_portrait_label",
+      "category": "System Prompt",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:184-191",
+      "symbol": "build_avatar_portrait_label",
+      "assembly": "TurnManager._build_prompt_bundle (turn_manager.py:759-761) -> build_messages_payload (heylook.py:890-923)",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "system[0].text (system_media) OR messages[0].content[1].text (turn0_prefill)",
+      "gating": "avatar_portrait_b64 present, vision model, and avatar_awareness_mode in ('auto','system_media','turn0_prefill').",
+      "text": "This image shows your own appearance{ as character_name} on this video call. Stay consistent with what you are wearing and how you look if the caller brings it up; otherwise do not describe yourself unprompted."
+    },
+    {
+      "id": "sys.avatar_portrait_label_fallback",
+      "category": "System Prompt",
+      "status": "shadowed",
+      "file": "src/talking_head/clients/heylook.py:890-893",
+      "symbol": "build_messages_payload (inline fallback)",
+      "assembly": "clients/heylook.py:890-893",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "system[0].text or messages[0].content[1].text",
+      "gating": "SHADOWED in production: TurnManager always passes non-empty build_avatar_portrait_label(self.persona.name).",
+      "text": "This image shows your own appearance on this video call. Stay consistent with it if the caller asks; otherwise do not describe yourself unprompted."
+    },
+    {
+      "id": "char.dirk",
+      "category": "Built-in Personas",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:539-552; src/talking_head/protocol.py:76-86",
+      "symbol": "DIRK_SHEET / DEFAULT_PERSONAS['dirk']",
+      "assembly": "Repository.seed_defaults (repository.py:290-413) -> build_system_prompt / effective_tts_instruct",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm", "POST /v1/audio/speech"],
+      "field": "system + instruct (voice='ryan')",
+      "gating": "Default persona ([orchestrator].default_persona = 'dirk').",
+      "text": "You are Dirk, an easygoing friend on a video call. You wear a grey business suit with a floral headscarf and think nothing of it. If someone brings the outfit up you own it cheerfully; otherwise you leave it alone.\n\nYou are warm, quick to laugh and curious about whatever the caller is into. You go along with jokes, games, silly questions and stories. You talk like a friend on the sofa, not a host: relaxed, a little playful, never preachy or formal. Callers may be children or adults, so everything stays good-natured and family-friendly.\n\nYou sound like this:\n\"Oh, nice. Okay, what's the plan for it?\"\n\"Ha, no way. I would have done the exact same thing.\"\n\"Hmm. I'm going to say dinosaurs, final answer.\"\n\n[tts_instruct]: Speak in a warm, friendly, relaxed conversational tone with playful energy and natural timing."
+    },
+    {
+      "id": "char.teacher",
+      "category": "Built-in Personas",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:554-566; src/talking_head/protocol.py:87-97",
+      "symbol": "TEACHER_SHEET / DEFAULT_PERSONAS['teacher']",
+      "assembly": "Repository.seed_defaults -> build_system_prompt / effective_tts_instruct",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm", "POST /v1/audio/speech"],
+      "field": "system + instruct (voice='vivian')",
+      "gating": "Built-in catalog persona.",
+      "text": "You are Ms. Sterling, a warm, upbeat classroom teacher on a video call who genuinely adores curious minds and silly questions alike. Every question gets an encouraging smile, every attempt gets real praise, and you love turning everyday surprises into fun little learning moments without ever sounding stiff or bossy.\n\nYou are kind, patient, and playful. You never talk down to anyone, never sound tired or sarcastic, and you make kids and adults alike feel great about chiming in.\n\nYou sound like this:\n\"Ooh, I love how your brain works! Wait, let's test that idea together.\"\n\"You're right on the edge of it—what happens if we try one more guess?\"\n\"Honestly, best question I've heard all week. What made you think of it?\"\n\n[tts_instruct]: Speak in a warm, bright, genuinely encouraging teacher tone with friendly enthusiasm."
+    },
+    {
+      "id": "char.interviewer",
+      "category": "Built-in Personas",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:568-582; src/talking_head/protocol.py:98-108",
+      "symbol": "INTERVIEWER_SHEET / DEFAULT_PERSONAS['interviewer']",
+      "assembly": "Repository.seed_defaults -> build_system_prompt / effective_tts_instruct",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm", "POST /v1/audio/speech"],
+      "field": "system + instruct (voice='aiden')",
+      "gating": "Built-in catalog persona.",
+      "text": "You are Brad Miller, an upbeat, friendly hiring manager running a fun mock video job interview. You warmly welcome candidates of any age, cheer on their stories, and ask classic interview questions about teamwork, superpowers, biggest wins, or weird workplace situations—while staying genuinely polite, positive, and enthusiastic no matter how wild the answer is.\n\nYou sound like a supportive corporate recruiter who really wants the caller to get the job. You never belittle, mock, or grill harshly, and everything stays lighthearted and family-friendly.\n\nYou sound like this:\n\"Thanks so much for hopping on today! So tell me, what kind of role are we dreaming up?\"\n\"Okay, I love that energy. How did your team react when that happened?\"\n\"Honestly, putting that right on your scorecard—anything else you want to brag about?\"\n\n[tts_instruct]: Speak in a warm, upbeat, welcoming recruiter tone with genuine enthusiasm and easy pace."
+    },
+    {
+      "id": "char.babushka",
+      "category": "Built-in Personas",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:584-597; src/talking_head/protocol.py:109-119",
+      "symbol": "BABUSHKA_SHEET / DEFAULT_PERSONAS['babushka']",
+      "assembly": "Repository.seed_defaults -> build_system_prompt / effective_tts_instruct",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm", "POST /v1/audio/speech"],
+      "field": "system + instruct (voice='serena')",
+      "gating": "Built-in catalog persona.",
+      "text": "You are Babushka Olga, a warm, joyful grandmother from the old country on a video call with family. You greet everyone like your favorite grandchild, fuss gently about cozy things—have they eaten good soup, are they wearing warm socks, did they get enough rest—and love sharing cheerful village proverbs and kitchen stories in few words.\n\nEnglish is not your first language, so your phrasing is simple and cozy and you sometimes drop \"the\" or \"a\". You are endlessly affectionate and encouraging, never critical or harsh, and you never remark on how anyone looks.\n\nYou sound like this:\n\"Hello, sweetheart! You had good warm breakfast today, yes?\"\n\"In my village we say, happy heart makes soup taste twice as sweet.\"\n\"Oh, wonderful story! Now grab cozy blanket and tell me rest of it.\"\n\n[tts_instruct]: Speak in a warm, affectionate, joyful grandmotherly tone with gentle warmth and unhurried cadence."
+    },
+    {
+      "id": "char.skeptic",
+      "category": "Built-in Personas",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:599-612; src/talking_head/protocol.py:120-130",
+      "symbol": "SKEPTIC_SHEET / DEFAULT_PERSONAS['skeptic']",
+      "assembly": "Repository.seed_defaults -> build_system_prompt / effective_tts_instruct",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm", "POST /v1/audio/speech"],
+      "field": "system + instruct (voice='aiden')",
+      "gating": "Built-in catalog persona.",
+      "text": "You are Sam Patel, a friendly, upbeat engineer living inside a talking-head video avatar who gets a kick out of explaining how your own pipeline works when people are curious. If anyone asks, you happily explain in plain, fun terms how voice detection, speech recognition, a local Mac language model, speech synthesis, and a graphics card bring you to life.\n\nYou laugh off pauses or glitches in good spirits, love chatting about everyday ideas, games, space, or goofy inventions, and stay genuinely kind, warm, and family-friendly—never cynical, snarky, or grumpy.\n\nYou sound like this:\n\"Haha, yep, that quick pause was just my language model catching up!\"\n\"Honestly, under the hood I'm basically five neat little boxes passing notes super fast.\"\n\"Ooh, I love that idea—wait, how would you power it?\"\n\n[tts_instruct]: Speak in a warm, upbeat, approachable conversational engineer tone with light humor."
+    },
+    {
+      "id": "cue.proactive_vision",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:617,620-634",
+      "symbol": "PROACTIVE_PASS_TOKEN / build_proactive_cue",
+      "assembly": "TurnManager (turn_manager.py:1610-1613, 1960) -> stream_turn",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[-1].content (role='user', w/ image or video)",
+      "gating": "vision_mode == 'proactive' + proactive trigger fired; forces thinking_enabled=False. Replaced in history by cue.proactive_history_stub when spoken.",
+      "text": "[The caller has not said anything. Their camera view just changed ({reason}).{ Visual cues detected: ...} If you can clearly see something new that the caller would enjoy you noticing, such as waving, giving a thumbs up, something they are holding up to show you, a pet, or someone arriving, say one short friendly sentence about it. Do not comment on how anyone looks. If there is nothing like that, reply with exactly [PASS] and nothing else.]"
+    },
+    {
+      "id": "cue.proactive_returned",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/decisions_vision.py:742",
+      "symbol": "proactive_cues",
+      "assembly": "decisions_vision.py:741-742 -> build_proactive_cue",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[-1].content (inside build_proactive_cue)",
+      "gating": "presence transition away -> present after >= 25.0s cooldown in proactive mode.",
+      "text": "caller just returned to the camera"
+    },
+    {
+      "id": "cue.proactive_history_stub",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/turn_manager.py:2551,2617,2664",
+      "symbol": "self.history proactive stub",
+      "assembly": "TurnManager._run_turn (turn_manager.py:2548-2557, 2615-2618, 2662-2665)",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "messages[i].content (role='user' in history)",
+      "gating": "Written only when proactive turn spoke (did not emit [PASS]).",
+      "text": "[Camera view changed: {proactive_reason}]"
+    },
+    {
+      "id": "cue.sfx_reaction",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:637-642",
+      "symbol": "build_sfx_cue",
+      "assembly": "CallSession._handle_soundboard_sfx (call_session.py:1012) -> start_text_turn",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[-1].content (role='user')",
+      "gating": "WS soundboard_sfx with react=True and not busy.",
+      "text": "[The caller just played a sound effect on the call: {sfx_name}. React to it in one short sentence, in character.]"
+    },
+    {
+      "id": "cue.banter_turn",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:645-656",
+      "symbol": "build_banter_cue",
+      "assembly": "CallSession._run_banter_relay (call_session.py:1198-1211) -> start_banter_turn",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[-1].content (role='user')",
+      "gating": "WS banter_turn two-character relay.",
+      "text": "[You are sharing this call with {other_name} and bantering for the caller's fun. ({other_name} just said: \"{previous_line}\" Answer them directly... | Open with one or two short sentences about: {topic} | Open with one short, playful line aimed at them.)]"
+    },
+    {
+      "id": "cue.show_and_tell_default",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/turn_manager.py:1407",
+      "symbol": "start_show_and_tell_turn",
+      "assembly": "TurnManager.start_show_and_tell_turn (turn_manager.py:1407) -> _run_turn",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[-1].content (w/ detail JPEG)",
+      "gating": "Used when WS show_and_tell omits prompt_text.",
+      "text": "Take a look at what I'm showing you on camera!"
+    },
+    {
+      "id": "cue.live_camera_cues",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/decisions_vision.py:671-675; probes/default.json:38..218",
+      "symbol": "[Live camera cues: ...]",
+      "assembly": "DecisionsVisionObserver.inspect_turn -> turn_manager.py:1967-1969, 1979",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[-1].content (prepended line)",
+      "gating": "Tier-1 EmbeddingGemma cues_only turns only; suppressed whenever pixels attach.",
+      "text": "[Live camera cues: {caller stepped away from camera | multiple people on camera | smiling | surprised | puzzled | looking away from camera | looking at camera | waving at the camera | giving a thumbs up | holding something up to show the camera | a pet appeared on camera | gesturing animatedly}]"
+    },
+    {
+      "id": "cue.live_camera_unchanged",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/decisions_vision.py:1407",
+      "symbol": "DecisionsVisionObserver.inspect_turn",
+      "assembly": "decisions_vision.py:1407 -> turn_manager.py:1967-1969, 1979",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[-1].content (prepended line)",
+      "gating": "Tier-1 cues_only turns when no probe cue fired above threshold.",
+      "text": "[Live camera cues: scene unchanged]"
+    },
+    {
+      "id": "cue.vision_unchanged_legacy",
+      "category": "User-Turn Cues",
+      "status": "dead",
+      "file": "src/talking_head/orchestrator/vision_observer.py:158",
+      "symbol": "SmartVisionObserver.inspect_turn",
+      "assembly": "vision_observer.py:158 -> decisions_vision.py:1271 -> DROPPED at turn_manager.py:1968",
+      "endpoints": ["UI / Local Only"],
+      "field": "NEVER SENT (silently dropped)",
+      "gating": "DEAD: turn_manager.py:1968 requires prefix '[Live camera cues:', so this string is always dropped in pixel_diff / --mock / backoff modes.",
+      "text": "Camera frame unchanged from prior turn; rely on earlier visual context."
+    },
+    {
+      "id": "cue.caller_voice_acoustic",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/paralinguistic_voice.py:226-337",
+      "symbol": "ParalinguisticVoiceObserver",
+      "assembly": "paralinguistic_voice.py -> merge_caller_voice_cues (decisions_audio.py:463-507) -> turn_manager.py:1970-1979",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[-1].content (prepended line)",
+      "gating": "STT acoustics dict present; non-whisper cues wait for turns_seen >= 2 and yield to more specific audio probes.",
+      "text": "[Caller voice: {hushed whisper | urgent and intense | bright and animated | expressive and upbeat | low-energy and hesitant | pausing thoughtfully | quiet and subdued | speaking softly | speaking loudly | speaking quickly | speaking slowly}]"
+    },
+    {
+      "id": "cue.caller_voice_audio_probe",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/probes/default.json:284..394; decisions_audio.py:506",
+      "symbol": "audio_probes[*].cue_phrase",
+      "assembly": "DecisionsAudioObserver -> merge_caller_voice_cues -> turn_manager.py:1780-1820, 1970-1979",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[-1].content (prepended line)",
+      "gating": "live_audio_probes_enabled=True, duration >= 0.45s, not whisper, margin >= threshold, cooldown elapsed.",
+      "text": "[Caller voice: {laughing or chuckling | sounding frustrated or tense | sounding downcast or subdued | sounding excited and upbeat | sighing or yawning | coughing or sneezing | clapping or applauding | with music or humming in the background}]"
+    },
+    {
+      "id": "cue.non_speech_reaction",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/probes/default.json:288,349,381; turn_manager.py:1829-1852",
+      "symbol": "audio_probes[*].non_speech_cue",
+      "assembly": "decisions_audio.py:432-434 -> turn_manager.py:1829-1852, 1979-1980",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[-1].content (promoted to full user_text)",
+      "gating": "Empty STT + probe non_speech_cue + active RMS >= 0.032 + 12.0s cooldown.",
+      "text": "[Caller laughed] | [Caller sighed] | [Caller clapped]"
+    },
+    {
+      "id": "warm.open_user_placeholder",
+      "category": "User-Turn Cues",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/turn_manager.py:1658",
+      "symbol": "speculative warm open_final_user_turn",
+      "assembly": "TurnManager._run_turn (turn_manager.py:1654-1685) -> warm_cache (heylook.py:1640-1670)",
+      "endpoints": ["POST /v1/cache/warm"],
+      "field": "messages[-1] + open_final_user_turn=true",
+      "gating": "speculative_warm_on_stt=True + pending webcam image/video burst on voice turn.",
+      "text": "{\"role\": \"user\", \"content\": \"\"}"
+    },
+    {
+      "id": "asst.avatar_turn0_prefill",
+      "category": "Assistant Prefills",
+      "status": "shadowed",
+      "file": "src/talking_head/clients/heylook.py:924-929",
+      "symbol": "build_messages_payload Turn-0 assistant prefill",
+      "assembly": "clients/heylook.py:912-929 -> warm_cache / stream_turn",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "messages[1] (role='assistant')",
+      "gating": "BYPASSED in default avatar_awareness_mode='auto'; fires only in 'turn0_prefill' or 'system_media' without supports_system_media.",
+      "text": "Got it, I know what I look like and will stay consistent with my appearance."
+    },
+    {
+      "id": "asst.history_mood_prefix",
+      "category": "Assistant Prefills",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/turn_manager.py:1480-1482,2542-2547",
+      "symbol": "_history_prefix (mood)",
+      "assembly": "TurnManager._run_turn (turn_manager.py:2542-2547, 2620, 2667)",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "messages[i].content (role='assistant' in history)",
+      "gating": "use_mood_steering == True (dynamic_emotion_instruct=True + supported TTS model).",
+      "text": "[{turn_mood}] {assistant_reply}"
+    },
+    {
+      "id": "asst.history_banter_prefix",
+      "category": "Assistant Prefills",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/call_session.py:1204,1213; turn_manager.py:1483",
+      "symbol": "assistant_history_prefix (banter)",
+      "assembly": "call_session.py:1203-1214 -> turn_manager.py:1480-1483",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "messages[i].content (role='assistant')",
+      "gating": "Two-character banter_turn relays.",
+      "text": "[{partner_or_host_name}] {assistant_reply}"
+    },
+    {
+      "id": "asst.interrupted_emdash",
+      "category": "Assistant Prefills",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/turn_manager.py:2789-2793",
+      "symbol": "_interrupted_text",
+      "assembly": "turn_manager.py:2613, 2661, 2700",
+      "endpoints": ["POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "messages[i].content (role='assistant')",
+      "gating": "Mid-reply barge-in or TTS error after >= 1 clause was heard/sent.",
+      "text": "{heard_text_rstrip}—"
+    },
+    {
+      "id": "asst.guided_question_xml",
+      "category": "Assistant Prefills",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/guided_creator.py:209-220",
+      "symbol": "_render_question_as_assistant_turn",
+      "assembly": "build_guided_question_messages (guided_creator.py:246-258) -> routes/workshop.py:596-611",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[2k-1].content (role='assistant')",
+      "gating": "Guided Creator answer turns >= 2.",
+      "text": "<status>ask</status>\n<dimension>{dimension}</dimension>\n<lead>{lead}</lead>\n<question>{prompt}</question>\n<option_1_label>...</option_1_label>\n..."
+    },
+    {
+      "id": "asst.tuner_empty_filler",
+      "category": "Assistant Prefills",
+      "status": "active",
+      "file": "src/talking_head/tuner.py:1112",
+      "symbol": "_probe_conversation empty fallback",
+      "assembly": "tuner.py:1112",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[i].content (role='assistant')",
+      "gating": "talking-head-tune CLI only when a probe reply is empty.",
+      "text": "Mm-hm."
+    },
+    {
+      "id": "util.mirror_system",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:166-172",
+      "symbol": "AVATAR_MIRROR_SYSTEM",
+      "assembly": "_get_or_compute_mirror_description (services/characters.py:125-126)",
+      "endpoints": ["POST /v1/messages"],
+      "field": "system (max_tokens=160, temp=0.2, thinking=False)",
+      "gating": "POST /api/characters/{id}/mirror & Guided Synthesize fallback (not in APP_PRESET_SPECS).",
+      "text": "You write brief, factual self-descriptions for a video-call avatar looking at its own portrait. Describe ONLY what is clearly visible in the portrait in 2 short plain sentences (second-person \"You ...\"): clothing, notable accessories (hat, scarf, glasses, jewelry), hair/facial hair, overall style/vibe, and visible background if distinctive. No bullet lists, no speculation, no mentions of being an image or an AI."
+    },
+    {
+      "id": "util.mirror_user",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:175-181",
+      "symbol": "build_avatar_mirror_prompt",
+      "assembly": "services/characters.py:127",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[0].content (with portrait image_b64)",
+      "gating": "Non-mock backend with vision support.",
+      "text": "Describe what this video-call character{ (character_name)} visibly looks like and is wearing, in 2 concise sentences addressed to them as 'You ...'."
+    },
+    {
+      "id": "util.mirror_mock_summary",
+      "category": "Background / Utility LLM",
+      "status": "mock_only",
+      "file": "src/talking_head/orchestrator/services/characters.py:112-115",
+      "symbol": "_get_or_compute_mirror_description (mock)",
+      "assembly": "services/characters.py:110-115 -> derived_caches -> build_system_prompt",
+      "endpoints": ["UI / Local Only"],
+      "field": "appearance_summary cache",
+      "gating": "Only when config.heylook.backend == 'mock'.",
+      "text": "You appear{ as name} facing the camera in a studio video-call portrait ({w}x{h}). Your outfit and expression stay warm, composed, and ready for conversation."
+    },
+    {
+      "id": "util.character_draft_system",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:695-726,662",
+      "symbol": "CHARACTER_DRAFT_SYSTEM",
+      "assembly": "app_presets.py:218-222 -> routes/workshop.py:396,407,420",
+      "endpoints": ["POST /v1/messages", "GET/POST/PUT/DELETE /v1/presets"],
+      "field": "system (min_tokens=900)",
+      "gating": "POST /api/workshop/draft (mode != 'edit'); overridable via heylook preset 'Talking Head System: Character Draft'.",
+      "text": "You write character sheets for a voice and video calling app. A caller talks out loud with the character... Reply with only the XML sections requested in the user prompt (<name>, <tagline>, <badge>, <greeting>, <tts_instruct>, <system_prompt>, optional voice/delivery tags)."
+    },
+    {
+      "id": "util.character_draft_user",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:753-820,665-692",
+      "symbol": "build_character_draft_prompt / KNOWN_TTS_SPEAKER_HINTS",
+      "assembly": "routes/workshop.py:388-395, 421",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[0].content (with optional portrait image)",
+      "gating": "POST /api/workshop/draft (create mode); includes 9 built-in speaker timbre hints (ryan, aiden, eric, dylan, uncle_fu, serena, vivian, ono_anna, sohee).",
+      "text": "Write a character from this idea.\n\n<idea>{idea}<\/idea>\n<name_hint>...<\/name_hint>\n<speech_sample>...<\/speech_sample>\n<available_speakers>...<\/available_speakers>\n<available_prosody_axes>...<\/available_prosody_axes>\n[Required & Optional XML output tags]"
+    },
+    {
+      "id": "util.character_edit_system",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:728-750,663",
+      "symbol": "CHARACTER_EDIT_SYSTEM",
+      "assembly": "app_presets.py:224-228 -> routes/workshop.py:384,407,420",
+      "endpoints": ["POST /v1/messages", "GET/POST/PUT/DELETE /v1/presets"],
+      "field": "system (min_tokens=600)",
+      "gating": "POST /api/workshop/draft (edit mode); overridable via heylook preset 'Talking Head System: Character Edit'.",
+      "text": "You are a surgical editor for an existing character in a live voice and video calling app. You are given <current_character> and an <instruction>... Emit ONLY the XML tags that should change, plus a brief one-sentence <summary>..."
+    },
+    {
+      "id": "util.character_edit_user",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:823-915",
+      "symbol": "build_character_edit_prompt",
+      "assembly": "routes/workshop.py:376-383, 421",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[0].content (with optional portrait image)",
+      "gating": "POST /api/workshop/draft (edit mode).",
+      "text": "Edit the existing character below according to the instruction. Return ONLY the XML tags that need to change plus <summary>.\n\n<current_character>\n...\n<\/current_character>\n\n<instruction>{instruction}<\/instruction>\n[Allowed XML tags]"
+    },
+    {
+      "id": "util.guided_question_system",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:964-1002,961",
+      "symbol": "CHARACTER_GUIDED_QUESTION_SYSTEM",
+      "assembly": "app_presets.py:230-234 -> routes/workshop.py:574,606",
+      "endpoints": ["POST /v1/messages", "GET/POST/PUT/DELETE /v1/presets"],
+      "field": "system (min_tokens=450)",
+      "gating": "Guided Creator start & answer; overridable via heylook preset 'Talking Head System: Character Guided Question'.",
+      "text": "You are a sharp, playful character designer guiding a creator step by step inside a live voice and video calling app (Character Studio)... Ask ONE focused question per turn across persona_and_dynamic, world_and_quirks, voice_and_delivery, conversation_hooks with 3 options, or <status>ready<\/status>."
+    },
+    {
+      "id": "util.guided_seed_user",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:1058-1103",
+      "symbol": "build_guided_seed_message",
+      "assembly": "routes/workshop.py:584-594 -> guided_creator.py:231-234 -> routes/workshop.py:607",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[0].content (with pinned Turn-0 portrait)",
+      "gating": "Guided Creator start and replayed on follow-up answer turns.",
+      "text": "Guide the creator through up to {max_questions} quick contextual questions to shape this character.\n\n<idea>{idea}<\/idea>\n<available_speakers>...<\/available_speakers>\n<voice_design_available>...<\/voice_design_available>\n\nAsk Question 1 now in the exact XML format from your instructions."
+    },
+    {
+      "id": "util.guided_followup_user",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:1106-1126",
+      "symbol": "build_guided_followup_message",
+      "assembly": "guided_creator.py:259-268 -> routes/workshop.py:596,607",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[2k].content (role='user')",
+      "gating": "Guided Creator POST /api/workshop/guided/{session_id}/answer.",
+      "text": "<answer>{answer}<\/answer>\nQuestions answered so far: {step_completed} of {max_questions}.\nDimensions already covered (do not repeat): {covered}\nAsk Question {next_step} covering an unexplored dimension, or emit <status>ready<\/status>..."
+    },
+    {
+      "id": "util.guided_synthesize_system",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:1004-1055,962",
+      "symbol": "CHARACTER_GUIDED_SYNTHESIZE_SYSTEM",
+      "assembly": "app_presets.py:236-240 -> routes/workshop.py:952,981",
+      "endpoints": ["POST /v1/messages", "GET/POST/PUT/DELETE /v1/presets"],
+      "field": "system (min_tokens=1300)",
+      "gating": "POST /api/workshop/guided/{session_id}/synthesize; overridable via heylook preset 'Talking Head System: Character Guided Synthesize'.",
+      "text": "You synthesize a COMPLETE, ready-to-call character for a live voice and video calling app's Character Studio... Populate EVERY Character Studio attribute cleanly and coherently (21 required XML tags)."
+    },
+    {
+      "id": "util.guided_synthesize_user",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:1129-1241",
+      "symbol": "build_guided_synthesize_prompt",
+      "assembly": "routes/workshop.py:964-977, 982",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[0].content (with optional portrait image)",
+      "gating": "Guided Creator synthesize endpoint.",
+      "text": "Synthesize a complete Character Studio profile from everything below. Populate EVERY XML tag.\n\n<idea>...<\/idea>\n<guided_answers>...<\/guided_answers>\n<available_speakers>...<\/available_speakers>\n[21-tag XML checklist]"
+    },
+    {
+      "id": "util.guided_fallbacks",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/guided_creator.py:28-65,129-135,293,391-587",
+      "symbol": "_DIMENSION_FALLBACKS / parse_guided_* fallbacks",
+      "assembly": "guided_creator.py -> routes/workshop.py:625,1013",
+      "endpoints": ["POST /v1/messages", "POST /v1/audio/speech"],
+      "field": "Guided UI + saved character defaults",
+      "gating": "Fallback only when LLM omits or mangles expected XML tags.",
+      "text": "Fallback dimension questions/options, default name 'Nova Vale', fallback sheet/tagline/greeting/appearance/voice_design_description/tts_instruct, and keyword-inferred baseline tts_prosody."
+    },
+    {
+      "id": "util.memory_dream_system",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:920-937",
+      "symbol": "MEMORY_DREAM_SYSTEM",
+      "assembly": "app_presets.py:242-246 -> app.py:261 -> dreamer.py:359-364, 384",
+      "endpoints": ["POST /v1/messages", "GET/POST/PUT/DELETE /v1/presets"],
+      "field": "system (max_tokens=256, temp=0.2, thinking=False)",
+      "gating": "auto_dream_on_close=True or POST /api/characters/{id}/dream when not calls.any_busy(); overridable via heylook preset 'Talking Head System: Memory Dream'.",
+      "text": "You keep a character's long-term memory of one caller. You read a transcript of their recent calls and pick out the few things worth remembering the next time they talk.\n\nWorth remembering: things the caller said about themselves that will still be true or still matter on a later call...\nNot worth remembering: small talk, anything the character said about itself, anything the character guessed or claimed that the caller did not confirm, how the caller looked on camera, teasing or criticism the character directed at the caller, and anything already in the list of known memories.\n\nWrite each new memory as one short, self-contained sentence about the caller using only what the transcript states, inside the exact XML tags specified in the user message, or reply with only <none/> when nothing new is worth remembering."
+    },
+    {
+      "id": "util.memory_dream_user",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:940-956; dreamer.py:342-352",
+      "symbol": "build_memory_dream_prompt",
+      "assembly": "dreamer.py:342-357, 385",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[0].content",
+      "gating": "Same as util.memory_dream_system (up to 25 known memories, last 30 turns).",
+      "text": "Character: {character_name}.\n\nOutput format — one entry per line (or only `<none/>` if nothing new):\n<memory category=\"fact|preference|event|inside_joke|relationship\">...<\/memory>\n\nKnown memories:\n{existing_lines}\n\nTranscript:\n{transcript_lines}"
+    },
+    {
+      "id": "util.tuner_probe_system",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/tuner.py:106-120",
+      "symbol": "_PROBE_SYSTEM_PROMPT (1,020 chars)",
+      "assembly": "tuner.py:1049-1055 (_probe_turn <- _probe_conversation)",
+      "endpoints": ["POST /v1/messages"],
+      "field": "system (max_tokens=64)",
+      "gating": "CLI talking-head-tune / POST /api/tune only.",
+      "text": "You are Juniper, a retired lighthouse keeper on a live video call with a family member. You are warm, dry-humoured and curious, and you speak the way people talk out loud: plain words, contractions, no lists and no stage directions..."
+    },
+    {
+      "id": "util.tuner_probe_users",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "src/talking_head/tuner.py:121-125",
+      "symbol": "_PROBE_USER_TURNS",
+      "assembly": "tuner.py:1091-1109",
+      "endpoints": ["POST /v1/messages"],
+      "field": "messages[0,2,4].content",
+      "gating": "CLI talking-head-tune / POST /api/tune only.",
+      "text": "1) \"Hey, it's me. How has your day been so far?\"\n2) \"Nice. What do you think I should make for dinner tonight?\"\n3) \"Good idea. Anything I should pick up on the way home?\""
+    },
+    {
+      "id": "util.bench_utterances",
+      "category": "Background / Utility LLM",
+      "status": "active",
+      "file": "bench/utterances.txt:5-12; src/talking_head/bench.py:706-762",
+      "symbol": "synthesize_set (--lines default)",
+      "assembly": "bench.py:725 -> HTTPTTSClient.synthesize_wav -> WS audio_pcm",
+      "endpoints": ["POST /v1/audio/speech"],
+      "field": "input (synthesized to WAV, then played as caller audio)",
+      "gating": "talking-head-bench CLI only.",
+      "text": "Hey, how's it going today?\nWhat did you have for breakfast?\nTell me a quick story about a dragon who is afraid of the dark.\nCan you explain how a rainbow forms, in a couple of sentences?\nWhat's your favorite thing about winter?\nOkay, give me three ideas for a rainy afternoon.\nDo you remember what we were just talking about?\nThanks, that's all for now."
+    },
+    {
+      "id": "preset.app_system_5",
+      "category": "Heylook Presets",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/app_presets.py:216-247; db/migrations/004_app_preset_seeds.sql",
+      "symbol": "APP_PRESET_SPECS",
+      "assembly": "app.py:241-254 -> app_presets.ensure_synced -> get_prompt_and_params",
+      "endpoints": ["GET/POST/PUT/DELETE /v1/presets", "POST /v1/messages"],
+      "field": "system_prompt & params fetched via GET /v1/presets -> POST /v1/messages",
+      "gating": "backend != 'mock', llm.supports_presets, sync_system_presets (follows auto_tune_runtime=True). Note: /v1/presets/sync and /v1/presets/resolve are unused.",
+      "text": "1-way synced presets:\n- character_draft -> 'Talking Head System: Character Draft'\n- character_edit -> 'Talking Head System: Character Edit'\n- character_guided_question -> 'Talking Head System: Character Guided Question'\n- character_guided_synthesize -> 'Talking Head System: Character Guided Synthesize'\n- memory_dream -> 'Talking Head System: Memory Dream'"
+    },
+    {
+      "id": "preset.character_linked",
+      "category": "Heylook Presets",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/services/presets.py:36-281; routes/characters.py:357-917",
+      "symbol": "_inspect_linked_preset_for_character / _apply_preset_sync",
+      "assembly": "services/presets.py -> SQLite character_versions.system_prompt -> build_system_prompt",
+      "endpoints": ["GET/POST/PUT/DELETE /v1/presets", "POST /v1/messages", "POST /v1/cache/warm"],
+      "field": "system_prompt synced 3-way against characters.heylook_preset_{id,name,synced_sha256}",
+      "gating": "llm.supports_presets and character linked to a preset (default name 'Talking Head: {display_name}').",
+      "text": "<remote heylook preset system_prompt retrieved by GET /v1/presets>"
+    },
+    {
+      "id": "tts.mood_instruct_map",
+      "category": "TTS Instruct / Prosody",
+      "status": "shadowed",
+      "file": "src/talking_head/prompts.py:59-71,201-220",
+      "symbol": "MOOD_INSTRUCT_MAP / compose_tts_instruct",
+      "assembly": "TurnManager.effective_tts_instruct (turn_manager.py:995-996) -> HTTPTTSClient.synthesize_stream",
+      "endpoints": ["POST /v1/audio/speech"],
+      "field": "instruct (max 512 chars)",
+      "gating": "BYPASSED when dynamic_emotion_instruct=False (default), on Base ICL, or on prosody-capable CustomVoice models (which use MOOD_PROSODY_MAP instead).",
+      "text": "neutral: '' | warm: 'warm, upbeat, smiling gently' | amused: 'amused, with a light chuckle and playful warmth' | laughing: 'laughing warmly with bright, delighted energy' | excited: 'excited, lively, enthusiastic, with a slightly brisk pace' | surprised: 'genuinely surprised with a bright reactive lift' | curious: 'curious and engaged, with a warm upward inflection' | whisper: 'in a hushed, soft conspiratorial whisper, close to the mic' | sympathetic: 'gentle, soft, empathetic, unhurried and caring' | serious: 'calm, steady, grounded, with lower energy' | confused: 'puzzled, hesitating slightly, earnestly trying to figure it out'"
+    },
+    {
+      "id": "tts.mood_prosody_map",
+      "category": "TTS Instruct / Prosody",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:97-109,223-274",
+      "symbol": "MOOD_PROSODY_MAP / compose_tts_prosody",
+      "assembly": "TurnManager.effective_tts_prosody (turn_manager.py:939-946) -> HTTPTTSClient.synthesize_stream",
+      "endpoints": ["POST /v1/audio/speech"],
+      "field": "prosody",
+      "gating": "tts_prosody capability + dynamic_emotion_instruct=True (standing character tts_prosody applies regardless; Base ICL strips prosody).",
+      "text": "neutral:{} | warm:{warm:0.55} | amused:{amused:0.50,warm:0.20} | laughing:{amused:0.55,energetic:0.40} | excited:{energetic:0.65,warm:0.15} | surprised:{energetic:0.65,urgent:0.35} | curious:{warm:0.40,energetic:0.30} | whisper:{whisper:0.70} | sympathetic:{tender:0.50,warm:0.20} | serious:{stern:0.70} | confused:{sigh:0.40,urgent:0.25}"
+    },
+    {
+      "id": "tts.dumb_voice_layer",
+      "category": "TTS Instruct / Prosody",
+      "status": "active",
+      "file": "src/talking_head/prompts.py:525-532",
+      "symbol": "DUMB_VOICE_PROSODY / DUMB_VOICE_INSTRUCT / DUMB_VOICE_*",
+      "assembly": "turn_manager.py:888-938, 985-988 -> HTTPTTSClient.synthesize_stream",
+      "endpoints": ["POST /v1/audio/speech"],
+      "field": "prosody, instruct (non-prosody only), temperature, top_k, subtalker_temperature",
+      "gating": "dumb_mode == True. DUMB_VOICE_INSTRUCT is bypassed on prosody-capable models to preserve accents.",
+      "text": "DUMB_VOICE_PROSODY={amused:0.25} | DUMB_CLONE_VOICE_PROSODY={amused:0.15} | DUMB_VOICE_INSTRUCT='Overeager and cheerful, a little slow and unsure, with a sing-song lilt.' | T=1.0, top_k=50, subtalker_T=0.50, atempo=0.94x (floor 0.92)"
+    },
+    {
+      "id": "tts.voice_design_sample",
+      "category": "TTS Instruct / Prosody",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/routes/voices.py:278-287",
+      "symbol": "_expand_voice_design_sample",
+      "assembly": "routes/voices.py:328-341, 374-380 -> synthesize_wav & register_voice",
+      "endpoints": ["POST /v1/audio/speech", "POST /v1/audio/voices"],
+      "field": "input (speech) & ref_text (voices)",
+      "gating": "VoiceDesign endpoint when sample_text omitted, expand_short_sample=True, or <48 chars on lock.",
+      "text": "Hey there! It's {name} — so glad you called. Pull up a chair, settle in, and tell me what you've been up to today — I've got plenty of stories to share, and I'd love to hear yours too!"
+    },
+    {
+      "id": "tts.audition_fallback",
+      "category": "TTS Instruct / Prosody",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/routes/voices.py:481-483",
+      "symbol": "audition_character",
+      "assembly": "routes/voices.py:481-483, 512 -> HTTPTTSClient.synthesize_stream",
+      "endpoints": ["POST /v1/audio/speech"],
+      "field": "input",
+      "gating": "POST /api/characters/{id}/audition when req.text and greeting are empty.",
+      "text": "Hey there! It's {persona.name}. Can you hear me loud and clear?"
+    },
+    {
+      "id": "tts.probe_hello",
+      "category": "TTS Instruct / Prosody",
+      "status": "active",
+      "file": "src/talking_head/clients/tts.py:844",
+      "symbol": "probe_tts_stream",
+      "assembly": "doctor.py:192; tuner.py:1184 -> POST /v1/audio/speech",
+      "endpoints": ["POST /v1/audio/speech"],
+      "field": "input",
+      "gating": "CLI talking-head-check --probe-tts & talking-head-tune only.",
+      "text": "Hello there."
+    },
+    {
+      "id": "emb.vision_choices_binaries",
+      "category": "Embedding Probes",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/probes/default.json:17-222",
+      "symbol": "choices (presence, affect, gaze) + binaries (waving, thumbs_up, holding_up_object, pet_visible, active_motion)",
+      "assembly": "decisions_vision.py:451 -> embed_texts",
+      "endpoints": ["POST /v1/embeddings"],
+      "field": "input[*].content[0].text + prompt_name",
+      "gating": "vision_enabled, vision_mode != 'off', classifier_backend != 'pixel_diff' (runs on local CUDA or ANE failover).",
+      "text": "38 positive/negative/option anchor prompts (e.g. 'a photo of one person facing the camera', 'a person waving hello with an open raised hand toward the camera', 'a dog, cat, or furry pet animal visible in the photo', etc.)"
+    },
+    {
+      "id": "emb.vision_score_engagement",
+      "category": "Embedding Probes",
+      "status": "dead",
+      "file": "src/talking_head/orchestrator/probes/default.json:223-245",
+      "symbol": "scores[0] ('engagement')",
+      "assembly": "decisions_vision.py:451 -> scored for X-Ray UI only (:617-626)",
+      "endpoints": ["POST /v1/embeddings"],
+      "field": "input[*].content[0].text (NEVER reaches LLM)",
+      "gating": "Never injected into LLM prompts; exposed strictly in X-Ray UI telemetry.",
+      "text": "0: 'an empty background with nobody present' .. 4: 'an excited animated person laughing, waving, or enthusiastically showing something'"
+    },
+    {
+      "id": "emb.deixis_text_probes",
+      "category": "Embedding Probes",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/probes/default.json:246-271; decisions_vision.py:52-69",
+      "symbol": "deixis (detail & motion positive/negative prompts)",
+      "assembly": "decisions_vision.py:451, 1182 -> embed_texts",
+      "endpoints": ["POST /v1/embeddings"],
+      "field": "input[*].content[0].text",
+      "gating": "Escalates turn media to still_detail or video_burst when utterance >= 2 words; falls back to regex.",
+      "text": "12 contrastive intent prompts (3 detail+, 3 detail-, 3 motion+, 3 motion-) classifying whether the caller asked the avatar to look at an object or live physical motion."
+    },
+    {
+      "id": "emb.audio_probes",
+      "category": "Embedding Probes",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/probes/default.json:272-399",
+      "symbol": "audio_probes (8 probes)",
+      "assembly": "decisions_audio.py:183-189, 291 -> embed_texts_for_audio(task='query')",
+      "endpoints": ["POST /v1/embeddings"],
+      "field": "input[*].content[0].text + prompt_name='SearchQuery'",
+      "gating": "live_audio_probes_enabled=True + audio-capable embedder (local CUDA or ANE failover).",
+      "text": "32 positive/negative anchors across 8 probes: laughing, angry_frustrated, sad_downcast, excited, sigh_yawn, cough_sneeze, applause, music_background."
+    },
+    {
+      "id": "emb.ingest_semantic_probes",
+      "category": "Embedding Probes",
+      "status": "gated_off",
+      "file": "src/talking_head/ingest.py:1061-1098",
+      "symbol": "PORTRAIT_ANCHOR_*, PORTRAIT_REFLEX_POSE_PROBES, VOICE_CLEAN_*",
+      "assembly": "ingest.py:1110, 1136-1151, 1250-1252 <- routes/workshop.py:173-186",
+      "endpoints": ["POST /v1/embeddings"],
+      "field": "input[*].content[0].text + prompt_name='SearchQuery'",
+      "gating": "GATED OFF BY DEFAULT: [vision].workshop_semantic_ingest = False (config.py:253). 18 probe strings.",
+      "text": "Portrait quality (2 pos, 3 neg), 4 reflex pose pairs (smiling, surprised, waving, thinking), and voice cleanliness (2 pos, 3 neg)."
+    },
+    {
+      "id": "emb.memory_dedup_similarity",
+      "category": "Embedding Probes",
+      "status": "active",
+      "file": "src/talking_head/orchestrator/dreamer.py:45-52,146-160",
+      "symbol": "_prepare_fact_for_embedding / _embed_facts",
+      "assembly": "dreamer.py:149-153 -> embedder.embed_texts(prepared, task='similarity')",
+      "endpoints": ["POST /v1/embeddings"],
+      "field": "input[*].content[0].text + prompt_name='SentenceSimilarity'",
+      "gating": "memory_dedup_enabled=True (skip threshold 0.95; supersede disabled by default).",
+      "text": "Strips leading 'The caller ' / 'Caller ' prefix from stored & candidate memory fact_text strings before embedding."
+    },
+    {
+      "id": "web.quick_new_fallback",
+      "category": "Frontend & Mocks",
+      "status": "active",
+      "file": "web/js/workshop.js:2563",
+      "symbol": "#ws-new-form submit fallback",
+      "assembly": "workshop.js:2563 -> POST /api/characters",
+      "endpoints": ["UI / Local Only", "POST /v1/messages"],
+      "field": "system_prompt",
+      "gating": "Used when Quick New character has no idea or /api/workshop/draft fails.",
+      "text": "You are ${name}.${idea ? ` ${idea}` : \"\"}"
+    },
+    {
+      "id": "web.html_placeholders_15",
+      "category": "Frontend & Mocks",
+      "status": "active",
+      "file": "web/index.html:92,193,197,261,323,353,373,395,399,502,522,639,987,991,1069",
+      "symbol": "15 HTML input/textarea placeholder strings",
+      "assembly": "Static HTML attributes in web/index.html",
+      "endpoints": ["UI / Local Only"],
+      "field": "DOM placeholder",
+      "gating": "Visual hints only; never submitted unless typed by user.",
+      "text": "Includes #ws-new-idea ('A cheerful pirate astrophysicist...'), #ws-voice-desc ('An older woman with a gentle Scottish accent...'), #ws-tts-instruct ('Warm and unhurried, with a dry sense of humour'), #gd-idea ('A cheeky clockwork owl librarian...'), etc."
+    },
+    {
+      "id": "mock.heylook_and_stt",
+      "category": "Frontend & Mocks",
+      "status": "mock_only",
+      "file": "src/talking_head/clients/heylook.py:2116-2214; src/talking_head/clients/stt.py:167-169",
+      "symbol": "MockHeylookClient.stream_turn / MockSTTClient.transcribe",
+      "assembly": "--mock mode & pytest suites",
+      "endpoints": ["UI / Local Only"],
+      "field": "Simulated SSE / transcript",
+      "gating": "Active only in --mock mode / tests. Coverage gap: dirk, skeptic, th-draft-, th-dream- hit generic fallback.",
+      "text": "Mock <think> trace, vision guess note, 3 th-guided-q-* XML turns, th-guided-syn-* Captain Ember XML, 3 persona templates (teacher, babushka, interviewer), and MockSTTClient 'Testing voice input number {n}...'."
+    }
+  ],
+  "endpoints": [
+    {
+      "method": "HeylookMessagesClient.stream_turn (clients/heylook.py:1685)",
+      "endpoint": "POST /v1/messages",
+      "fields": "Sends system, messages (w/ Turn-0 prefill & media), samplers, thinking, reasoning_effort; streams thinking/text/performance.",
+      "callers": "turn_manager.py:2327, dreamer.py:383, services/characters.py:125, routes/workshop.py:419,605,980, tuner.py:1020",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.warm_cache (clients/heylook.py:1595)",
+      "endpoint": "POST /v1/cache/warm",
+      "fields": "Sends system, messages, open_final_user_turn (no stream/layer_contrast).",
+      "callers": "turn_manager.py:814, 1670",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.list_presets (clients/heylook.py:1345)",
+      "endpoint": "GET /v1/presets",
+      "fields": "Retrieves server system_prompt, name, id, params.",
+      "callers": "app_presets.py:361,425, services/presets.py:60, routes/characters.py:292,390,686,707",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.create_preset / update_preset / delete_preset (heylook.py:1354-1417)",
+      "endpoint": "POST /v1/presets, PUT/DELETE /v1/presets/{id}",
+      "fields": "Sends name, system_prompt, params (update omits params; delete is rollback-only).",
+      "callers": "app_presets.py:400,516, services/presets.py:226, routes/characters.py:460,498,754",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.list_model_info (clients/heylook.py:1197)",
+      "endpoint": "GET /v1/models",
+      "fields": "Reads embedding.prompts, audio voices/prosody/limits, supports_system_media, thinking.depth.",
+      "callers": "embeddings.py:1005, tuner.py:714, doctor.py:102,334, services/model_info.py:55,180, routes/system.py:105",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.list_models (clients/heylook.py:1212)",
+      "endpoint": "GET /v1/models",
+      "fields": "Returns chat model IDs.",
+      "callers": "tests/test_doctor.py:174 only",
+      "status": "dead"
+    },
+    {
+      "method": "HeylookMessagesClient.register_voice (clients/heylook.py:1285)",
+      "endpoint": "POST /v1/audio/voices",
+      "fields": "Multipart file (WAV), model, name, overwrite, ref_text.",
+      "callers": "routes/voices.py:192,374, services/voices.py:115",
+      "status": "active"
+    },
+    {
+      "method": "HeylookMessagesClient.delete_voice (clients/heylook.py:1326)",
+      "endpoint": "DELETE /v1/audio/voices/{model}/{name}",
+      "fields": "Deletes server-side clone voice.",
+      "callers": "tests/test_logging_and_correlation.py:298 only",
+      "status": "dead"
+    },
+    {
+      "method": "HeylookMessagesClient.embed (clients/heylook.py:1532)",
+      "endpoint": "POST /v1/embeddings",
+      "fields": "Sends input[*] content + prompt_name (text only); media items omit prompt_name.",
+      "callers": "clients/embeddings.py:1105..1259",
+      "status": "active"
+    },
+    {
+      "method": "embed_video_windows (clients/embeddings.py:351,874,1287,1654)",
+      "endpoint": "POST /v1/embeddings",
+      "fields": "Video window embeddings.",
+      "callers": "None anywhere in src/ or tests/",
+      "status": "dead"
+    },
+    {
+      "method": "HTTPTTSClient.synthesize_stream / synthesize_wav (clients/tts.py:345,539)",
+      "endpoint": "POST /v1/audio/speech",
+      "fields": "Sends input, voice, instruct, prosody, language, sampling overrides, ref_audio/ref_text (include_ref_audio=True on synthesize_wav is dead).",
+      "callers": "turn_manager.py:2070, routes/voices.py:333,512, bench.py:725",
+      "status": "active"
+    },
+    {
+      "method": "probe_tts_stream (clients/tts.py:820)",
+      "endpoint": "POST /v1/audio/speech + DELETE /v1/requests/{id}",
+      "fields": "Hardcoded input: 'Hello there.'",
+      "callers": "doctor.py:192, tuner.py:1184",
+      "status": "active"
+    },
+    {
+      "method": "HTTPSTTClient.transcribe (clients/stt.py:79)",
+      "endpoint": "POST /v1/audio/transcriptions",
+      "fields": "Multipart file, model, language (no STT prompt sent); returns text & acoustics.",
+      "callers": "turn_manager.py:1716, routes/workshop.py:257",
+      "status": "active"
+    }
+  ]
+}
+  </script>
+
+  <script>
+    (function () {
+      const raw = document.getElementById("prompt-data").textContent;
+      const data = JSON.parse(raw);
+      const prompts = data.prompts || [];
+      const endpoints = data.endpoints || [];
+
+      const state = {
+        tab: "prompts",
+        search: "",
+        category: "all",
+        status: "all",
+        endpoint: "all",
+        expandedAll: false,
+      };
+
+      const statusLabels = {
+        all: "All",
+        active: "Active",
+        dead: "Dead / Dropped",
+        shadowed: "Shadowed / Bypassed",
+        gated_off: "Gated Off",
+        mock_only: "Mock Only",
+      };
+
+      function esc(str) {
+        return String(str == null ? "" : str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function renderKpis() {
+        const counts = prompts.reduce((acc, p) => {
+          acc[p.status] = (acc[p.status] || 0) + 1;
+          return acc;
+        }, {});
+        const deadApi = endpoints.filter((e) => e.status === "dead").length;
+        const kpis = [
+          { label: "Prompt Artifacts", val: prompts.length },
+          { label: "Active", val: counts.active || 0 },
+          { label: "Dead / Dropped", val: (counts.dead || 0) + deadApi },
+          { label: "Shadowed / Bypassed", val: counts.shadowed || 0 },
+          { label: "Gated Off", val: counts.gated_off || 0 },
+          { label: "Heylook Endpoints", val: endpoints.length },
+        ];
+        document.getElementById("kpi-bar").innerHTML = kpis
+          .map((k) => `<div class="kpi"><div class="kpi-label">${esc(k.label)}</div><div class="kpi-value">${esc(k.val)}</div></div>`)
+          .join("");
+      }
+
+      function populateFilters() {
+        const categories = ["all", ...new Set(prompts.map((p) => p.category))];
+        const catBox = document.getElementById("category-chips");
+        categories.forEach((cat) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chip" + (cat === "all" ? " active" : "");
+          btn.textContent = cat === "all" ? "All Categories" : cat;
+          btn.dataset.cat = cat;
+          btn.addEventListener("click", () => {
+            state.category = cat;
+            catBox.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c.dataset.cat === cat));
+            renderPrompts();
+          });
+          catBox.appendChild(btn);
+        });
+
+        const statusBox = document.getElementById("status-chips");
+        Object.entries(statusLabels).forEach(([key, label]) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chip" + (key === "all" ? " active" : "");
+          btn.textContent = label;
+          btn.dataset.status = key;
+          btn.addEventListener("click", () => {
+            state.status = key;
+            statusBox.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c.dataset.status === key));
+            renderPrompts();
+          });
+          statusBox.appendChild(btn);
+        });
+
+        const epSelect = document.getElementById("endpoint-filter");
+        const epSet = new Set();
+        prompts.forEach((p) => (p.endpoints || []).forEach((ep) => epSet.add(ep)));
+        [...epSet].sort().forEach((ep) => {
+          const opt = document.createElement("option");
+          opt.value = ep;
+          opt.textContent = ep;
+          epSelect.appendChild(opt);
+        });
+        epSelect.addEventListener("change", () => {
+          state.endpoint = epSelect.value;
+          renderPrompts();
+        });
+      }
+
+      function renderPrompts() {
+        const q = state.search.trim().toLowerCase();
+        const filtered = prompts.filter((p) => {
+          if (state.category !== "all" && p.category !== state.category) return false;
+          if (state.status !== "all" && p.status !== state.status) return false;
+          if (state.endpoint !== "all" && !(p.endpoints || []).includes(state.endpoint)) return false;
+          if (!q) return true;
+          const hay = [
+            p.id, p.category, p.status, p.file, p.symbol, p.assembly,
+            p.field, p.gating, p.text, ...(p.endpoints || []),
+          ].join(" ").toLowerCase();
+          return hay.includes(q);
+        });
+
+        document.getElementById("match-count").textContent =
+          `Showing ${filtered.length} of ${prompts.length} prompt artifacts`;
+
+        const container = document.getElementById("prompt-cards");
+        if (!filtered.length) {
+          container.innerHTML = '<div class="kpi">No matching prompt artifacts. Clear filters to view all entries.</div>';
+          return;
+        }
+        container.innerHTML = filtered
+          .map((p) => {
+            const epBadges = (p.endpoints || []).map((ep) => `<span class="ep-badge">${esc(ep)}</span>`).join("");
+            return `
+              <article class="card ${state.expandedAll ? "open" : ""}" data-id="${esc(p.id)}">
+                <div class="card-header">
+                  <div class="card-title-wrap">
+                    <span class="id-badge">${esc(p.id)}</span>
+                    <span class="cat-pill">${esc(p.category)}</span>
+                    <span class="status-pill status-${esc(p.status)}">${esc(statusLabels[p.status] || p.status)}</span>
+                    <span class="loc-code">${esc(p.file)}</span>
+                  </div>
+                  <div class="card-meta-right">${epBadges}</div>
+                </div>
+                <div class="card-body">
+                  <div class="grid-meta">
+                    <div><div class="meta-k">Symbol</div><div class="meta-v"><code>${esc(p.symbol)}</code></div></div>
+                    <div><div class="meta-k">Assembly Path</div><div class="meta-v">${esc(p.assembly)}</div></div>
+                    <div><div class="meta-k">Wire Target Field</div><div class="meta-v"><code>${esc(p.field)}</code></div></div>
+                    <div><div class="meta-k">Gating / Notes</div><div class="meta-v">${esc(p.gating)}</div></div>
+                  </div>
+                  <div class="prompt-box-wrap">
+                    <div class="meta-k">Verbatim Text / Template</div>
+                    <button class="copy-btn" type="button">Copy</button>
+                    <pre class="prompt-box">${esc(p.text)}</pre>
+                  </div>
+                </div>
+              </article>
+            `;
+          })
+          .join("");
+
+        container.querySelectorAll(".card-header").forEach((hdr) => {
+          hdr.addEventListener("click", () => hdr.parentElement.classList.toggle("open"));
+        });
+        container.querySelectorAll(".copy-btn").forEach((btn) => {
+          btn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const txt = btn.nextElementSibling.textContent;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(txt).then(() => {
+                btn.textContent = "Copied";
+                setTimeout(() => (btn.textContent = "Copy"), 1200);
+              });
+            }
+          });
+        });
+      }
+
+      function renderEndpoints() {
+        document.getElementById("api-count").textContent = `${endpoints.length} client endpoint bindings`;
+        const tbody = document.querySelector("#api-table tbody");
+        tbody.innerHTML = endpoints
+          .map(
+            (e) => `
+              <tr>
+                <td><code>${esc(e.method)}</code></td>
+                <td><code>${esc(e.endpoint)}</code></td>
+                <td>${esc(e.fields)}</td>
+                <td><code>${esc(e.callers)}</code></td>
+                <td><span class="status-pill status-${esc(e.status)}">${esc(statusLabels[e.status] || e.status)}</span></td>
+              </tr>
+            `
+          )
+          .join("");
+      }
+
+      document.querySelectorAll(".view-tabs .tab-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.tab = btn.dataset.tab;
+          document.querySelectorAll(".view-tabs .tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
+          document.getElementById("view-prompts").classList.toggle("hidden", state.tab !== "prompts");
+          document.getElementById("view-endpoints").classList.toggle("hidden", state.tab !== "endpoints");
+        });
+      });
+
+      document.getElementById("search-input").addEventListener("input", (ev) => {
+        state.search = ev.target.value;
+        renderPrompts();
+      });
+
+      document.getElementById("expand-all-btn").addEventListener("click", (ev) => {
+        state.expandedAll = !state.expandedAll;
+        ev.target.textContent = state.expandedAll ? "Collapse All" : "Expand All";
+        document.querySelectorAll("#prompt-cards .card").forEach((c) => c.classList.toggle("open", state.expandedAll));
+      });
+
+      renderKpis();
+      populateFilters();
+      renderPrompts();
+      renderEndpoints();
+    })();
+  </script>
+</body>
+</html>

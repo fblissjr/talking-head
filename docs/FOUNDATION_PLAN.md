@@ -1,6 +1,6 @@
 # Open issues and the plan for a durable core
 
-last updated: 2026-12-14
+last updated: 2026-12-15
 
 This doc tracks the remaining open engineering items, architectural invariants, and deferred
 performance candidates for `talking-head`. For how the system works today, see
@@ -76,5 +76,5 @@ All planned structural foundation steps (Steps 1–6), EmbeddingGemma 2 Phases 2
 
 ## Remaining Owner / Product Decisions
 
-1. **B4 (which turns feed memories)**: recommendation stands — keep banter and proactive turns excluded (only normal caller turns extract durable caller facts).
+1. **B4 (which turns feed memories)** *(confirmed/closed)*: banter and proactive turns stay excluded — only normal caller turns extract durable caller facts.
 2. **Camera probe calibration**: collect labeled webcam photos and run `probe_calibration` (instructions in `AGENTS.md`).

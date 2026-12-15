@@ -163,8 +163,8 @@ Talking Head now uses **`POST /v1/presets/sync`** (`client` sync for the 5 syste
      - `memory_dream` -> `"Talking Head System: Memory Dream"`
    - **API retrieval & sync:** Startup (`app.py`) calls `POST /v1/presets/sync` + `GET /v1/presets` (3-way sync via heylook's `seeded_sha256 == prompt_sha256`). Runtime consumers call `app_presets.get_prompt_and_params(key)` -> `POST /v1/messages`.
 2. **`preset.character_linked` (`orchestrator/services/presets.py`, `orchestrator/routes/characters.py`)**:
-   - Bidirectional 3-way sync between `character_versions.system_prompt` and a named preset on heylook (default `"Talking Head: {display_name}"`).
-   - **API retrieval & sync:** `GET /v1/presets`, `POST /v1/presets`, `PUT /v1/presets/{id}`, and `DELETE /v1/presets/{id}` (orphan rollback). Pulled prompts update SQLite `character_versions.system_prompt` and feed live `POST /v1/messages` & `/v1/cache/warm`.
+   - Bidirectional 3-way sync between `character_versions.system_prompt` and a named preset on heylook (default `"Talking Head: {display_name}"`, with `external_key = "talking-head/character/{slug}"` on `>= 2.0.419` and `tags = ["talking-head", "character"]` on `>= 2.0.458`).
+   - **API retrieval & sync:** `GET /v1/presets`, `POST /v1/presets` (with `409` duplicate `external_key` updating the matching non-reserved preset in place via its internal `id`), `PUT /v1/presets/{id}`, and `DELETE /v1/presets/{id}` (orphan rollback). Pulled prompts update SQLite `character_versions.system_prompt` and feed live `POST /v1/messages` & `/v1/cache/warm`.
 
 ---
 
@@ -225,10 +225,10 @@ Transport: `LocalCudaEmbeddingGemma2` prepends the checkpoint's `config_sentence
 |---|---|---|---|---|
 | `HeylookMessagesClient.stream_turn` (`heylook.py:1720`) | `POST /v1/messages` (SSE) | Sends `system`, `messages` (w/ Turn-0 prefill & media), samplers, `thinking`, `reasoning_effort` | `turn_manager.py`, `dreamer.py`, `services/characters.py`, `routes/workshop.py`, `routes/admin_sql.py`, `tuner.py` | Active |
 | `HeylookMessagesClient.warm_cache` (`heylook.py:1630`) | `POST /v1/cache/warm` | Same payload minus `stream`, plus `open_final_user_turn` | `turn_manager.py` | Active |
-| `HeylookMessagesClient.sync_presets` (`heylook.py:1424`) | `POST /v1/presets/sync` | 3-way sync of `external_key`, `name`, `system_prompt`, `params` (`mode="apply"`, `auto_update=True`) | `app_presets.py` (startup & reload) | Active |
-| `HeylookMessagesClient.list_presets` (`heylook.py:1350`) | `GET /v1/presets` | Retrieves server `system_prompt`, `name`, `id`, `params` | `app_presets.py`, `services/presets.py`, `routes/characters.py` | Active |
-| `HeylookMessagesClient.create_preset` (`heylook.py:1359`) | `POST /v1/presets` | Sends `name`, `system_prompt`, `params` | `app_presets.py`, `routes/characters.py` | Active |
-| `HeylookMessagesClient.update_preset` (`heylook.py:1386`) | `PUT /v1/presets/{id}` | Sends optional `name`, `system_prompt` (preserves remote `params`) | `app_presets.py`, `services/presets.py` | Active |
+| `HeylookMessagesClient.sync_presets` (`heylook.py`) | `POST /v1/presets/sync` | 3-way sync of `external_key`, `name`, `system_prompt`, `params`, and version-gated `tags` (`>= 2.0.458`; `mode="apply"`, `auto_update=True`) | `app_presets.py` (startup & reload) | Active |
+| `HeylookMessagesClient.list_presets` (`heylook.py`) | `GET /v1/presets` | Retrieves server `system_prompt`, `name`, `id`, `external_key`, `params` | `app_presets.py`, `services/presets.py`, `routes/characters.py` | Active |
+| `HeylookMessagesClient.create_preset` (`heylook.py`) | `POST /v1/presets` | Sends `name`, `system_prompt`, `params`, optional `external_key` (`>= 2.0.419`) & `tags` (`>= 2.0.458`); `409` duplicate `external_key` reuses via `update_preset` | `app_presets.py`, `routes/characters.py` | Active |
+| `HeylookMessagesClient.update_preset` (`heylook.py`) | `PUT /v1/presets/{id}` | Sends internal preset `id` with optional `name`, `system_prompt`, `tags` (preserves remote `params`) | `app_presets.py`, `services/presets.py`, `routes/characters.py` | Active |
 | `HeylookMessagesClient.delete_preset` (`heylook.py:1410`) | `DELETE /v1/presets/{id}` | Path `preset_id` | `routes/characters.py` (rollback only) | Active (rollback) |
 | `HeylookMessagesClient.get_capabilities` (`heylook.py:1154`) | `GET /v1/capabilities` | Reads `server_version` and endpoint capability flags (`presets_sync`, audio, vision) | `tuner.py`, `doctor.py` | Active |
 | `HeylookMessagesClient.get_system_metrics` / `get_resident_models` (`heylook.py:1166,1178`) | `GET /v1/system/metrics` | Reads resident model IDs, memory footprint, Metal device telemetry | `tuner.py`, `doctor.py` | Active |
@@ -237,8 +237,8 @@ Transport: `LocalCudaEmbeddingGemma2` prepends the checkpoint's `config_sentence
 | `HeylookMessagesClient.plan_image_sizes` (`heylook.py:1454`) | `POST /v1/models/{id}/image-plan` | Sends candidate `[w, h]` pairs & `max_tokens` for aligned vision edge planning | `tuner.py`, `services/model_info.py` | Active |
 | `HeylookMessagesClient.list_model_info` (`heylook.py:1201`) | `GET /v1/models` | Reads `embedding.prompts`, `audio.*` limits/voices/prosody, `supports_system_media`, `thinking.depth` | `embeddings.py`, `tuner.py`, `doctor.py`, `services/model_info.py`, `routes/system.py` | Active |
 | `HeylookMessagesClient.list_models` (`heylook.py:1216`) | `GET /v1/models` | Chat model ID list | Tests only (`tests/test_doctor.py`) | **DEAD in prod** |
-| `HeylookMessagesClient.register_voice` (`heylook.py:1289`) | `POST /v1/audio/voices` | Multipart `file`, `model`, `name`, `overwrite`, `ref_text` | `routes/voices.py`, `services/voices.py` | Active |
-| `HeylookMessagesClient.delete_voice` (`heylook.py:1331`) | `DELETE /v1/audio/voices/{model}/{name}` | Deletes orphaned server-side clone voice (`registered_voices`) | `db/cleanup.py` (orphan prune & startup cleanup), `routes/characters.py` (version delete/auto-prune) | Active (deduped & 404-tolerant) |
+| `HeylookMessagesClient.register_voice` (`heylook.py`) | `POST /v1/audio/voices` | Multipart `file`, `model`, `name`, `overwrite`, `owner_app="talking-head"`, `ref_text` (`413`/`409`/`422` passthrough) | `routes/voices.py`, `services/voices.py` | Active |
+| `HeylookMessagesClient.delete_voice` (`heylook.py`) | `DELETE /v1/audio/voices/{name}` (legacy `{model}/{name}` on `< 2.0.429` or `405`) | Deletes orphaned server-side clone voice (`registered_voices`) | `db/cleanup.py` (global dedup, orphan prune & startup cleanup), `routes/characters.py` (version delete/auto-prune) | Active (deduped & 404-tolerant) |
 | `HeylookMessagesClient.embed` (`heylook.py:1567`) | `POST /v1/embeddings` | Sends `input[*]` with optional `prompt_name` on text | `clients/embeddings.py` | Active |
 | `HeylookMessagesClient.abort_request` (`:1890`) / `end_reasoning` (`:1901`) | `DELETE /v1/requests/{id}` / `POST /v1/requests/{id}/reasoning-end` | Cooperative cancel / early CoT close | `turn_manager.py`, `dreamer.py`, `embeddings.py` | Active |
 | `HTTPTTSClient.synthesize_stream` (`tts.py:464`) | `POST /v1/audio/speech` (`stream=true`) | Sends `input`, `voice`, `instruct`, `prosody`, `language`, samplers, `ref_audio`/`ref_text` (when `voice=="default"`) | `turn_manager.py`, `routes/voices.py` | Active |

@@ -97,4 +97,25 @@ describe("xray performance.sampling receipt", () => {
       })
     ).not.toThrow();
   });
+
+  test("formats v2.0.459+ {key, source, reason} objects in dropped array without [object Object]", () => {
+    const { ctrl, els } = makeMetricsXray();
+    ctrl.updateMetrics({
+      heylook_perf: {
+        sampling: {
+          values: { temperature: 0.7, top_p: 0.95 },
+          sources: { temperature: "model", top_p: "vendor" },
+          dropped: [
+            { key: "thinking_budget_tokens", source: "model", reason: "thinking_disabled" },
+            { key: "reasoning_effort", source: "model", reason: "unsupported_depth" },
+          ],
+        },
+      },
+    });
+    expect(els.chipSamplers.textContent).toBe("t=0.7 p=0.95 · !2 dropped");
+    expect(els.chipSamplers.title).toBe(
+      "temperature=0.7 (model) · top_p=0.95 (vendor) · dropped: thinking_budget_tokens (model: thinking_disabled), reasoning_effort (model: unsupported_depth)"
+    );
+    expect(els.chipSamplers.title).not.toContain("[object Object]");
+  });
 });

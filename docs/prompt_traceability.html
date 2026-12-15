@@ -1253,23 +1253,23 @@
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.sync_presets (clients/heylook.py:1424)",
+      "method": "HeylookMessagesClient.sync_presets (clients/heylook.py)",
       "endpoint": "POST /v1/presets/sync",
-      "fields": "3-way sync of external_key, name, system_prompt, params (mode='apply', auto_update=True).",
+      "fields": "3-way sync of external_key, name, system_prompt, params, and version-gated tags (>= 2.0.458; mode='apply', auto_update=True).",
       "callers": "app_presets.py (startup & reload)",
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.list_presets (clients/heylook.py:1350)",
+      "method": "HeylookMessagesClient.list_presets (clients/heylook.py)",
       "endpoint": "GET /v1/presets",
-      "fields": "Retrieves server system_prompt, name, id, params.",
+      "fields": "Retrieves server system_prompt, name, id, external_key, params.",
       "callers": "app_presets.py, services/presets.py, routes/characters.py",
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.create_preset / update_preset / delete_preset (heylook.py:1359-1423)",
+      "method": "HeylookMessagesClient.create_preset / update_preset / delete_preset (clients/heylook.py)",
       "endpoint": "POST /v1/presets, PUT/DELETE /v1/presets/{id}",
-      "fields": "Sends name, system_prompt, params (update omits params; delete is rollback-only).",
+      "fields": "Sends name, system_prompt, params, optional external_key (>= 2.0.419) & tags (>= 2.0.458); 409 duplicate external_key updates in place via internal id.",
       "callers": "app_presets.py, services/presets.py, routes/characters.py",
       "status": "active"
     },
@@ -1323,16 +1323,16 @@
       "status": "dead"
     },
     {
-      "method": "HeylookMessagesClient.register_voice (clients/heylook.py:1289)",
+      "method": "HeylookMessagesClient.register_voice (clients/heylook.py)",
       "endpoint": "POST /v1/audio/voices",
-      "fields": "Multipart file (WAV), model, name, overwrite, ref_text.",
+      "fields": "Multipart file (WAV), model, name, overwrite, owner_app='talking-head', ref_text (413/409/422 passthrough).",
       "callers": "routes/voices.py, services/voices.py",
       "status": "active"
     },
     {
-      "method": "HeylookMessagesClient.delete_voice (clients/heylook.py:1331)",
-      "endpoint": "DELETE /v1/audio/voices/{model}/{name}",
-      "fields": "Deletes orphaned server-side clone voice (`registered_voices`).",
+      "method": "HeylookMessagesClient.delete_voice (clients/heylook.py)",
+      "endpoint": "DELETE /v1/audio/voices/{name} (legacy {model}/{name} on < 2.0.429 or 405)",
+      "fields": "Deletes orphaned server-side clone voice (`registered_voices`) with global case-insensitive dedup.",
       "callers": "db/cleanup.py (startup + CLI --delete), routes/characters.py (version delete/auto-prune)",
       "status": "active"
     },

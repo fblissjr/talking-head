@@ -1,6 +1,6 @@
 # AGENTS.md
 
-last updated: 2026-12-14
+last updated: 2026-12-15
 
 Open practical todos, then where things live. The engineering backlog (open structural/cleanup
 items, latency invariants, owner decisions) is in [`docs/FOUNDATION_PLAN.md`](docs/FOUNDATION_PLAN.md);
@@ -33,7 +33,7 @@ this file does not repeat it.
 - [ ] **Calibrate Workshop semantic ingest on real uploads** before turning on
   `[vision] workshop_semantic_ingest`.
 - [x] **Preserve accents in Dumb AI mode** — `76a431c` stopped blanking `tts_instruct` and replaced heavy `energetic` prosody with voice-preserving decoupled sampling (`temperature = 1.0`, `top_k = 50`, `subtalker_temperature = 0.50` in `c0deda6`), `0.94x` pure `atempo` (floored at `0.92x`), and light `amused` (`0.15` clones / `0.25` built-ins).
-- [ ] **Ear-test unified `CustomVoice` (recorded clones, `VoiceDesign` locks, Dynamic Mood), Dumb AI, and X-Ray audio probe margins on `heylook v2.0.434+`** on a live call; adjust `sigh_yawn` (`0.095`), `cough_sneeze` (`0.08`), `applause` (`0.08`), or `music_background` (`0.085`) in `src/talking_head/orchestrator/probes/default.json` if real-room margins show false fires.
+- [ ] **Ear-test unified `CustomVoice` (recorded clones, `VoiceDesign` locks, Dynamic Mood), Dumb AI, X-Ray `samplers` / audio probe margins, and the Admin SQL `LLM Sampling Receipt` query on `heylook v2.0.458+`** on a live call; adjust `sigh_yawn` (`0.095`), `cough_sneeze` (`0.08`), `applause` (`0.08`), or `music_background` (`0.085`) in `src/talking_head/orchestrator/probes/default.json` if real-room margins show false fires.
 - [ ] **Verify phone video rotation on a real iPhone upload** (verified so far on synthetic
   display-rotation metadata).
 

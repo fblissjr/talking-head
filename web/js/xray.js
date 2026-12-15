@@ -84,12 +84,24 @@ export function createXrayController({
       sampling.sources && typeof sampling.sources === "object" && !Array.isArray(sampling.sources)
         ? sampling.sources
         : {};
+    const formatDroppedItem = (d) => {
+      if (d && typeof d === "object" && !Array.isArray(d)) {
+        const label = d.key || d.field || d.name || d.param || "";
+        const source = typeof d.source === "string" ? d.source.trim() : "";
+        const reason = typeof d.reason === "string" ? d.reason.trim() : "";
+        const detail = [source, reason].filter(Boolean).join(": ");
+        if (label && detail) return `${label} (${detail})`;
+        if (label || detail) return String(label || detail);
+        return JSON.stringify(d);
+      }
+      return String(d);
+    };
     let droppedCount = 0;
     let droppedDesc = "";
     const dropped = sampling.dropped;
     if (Array.isArray(dropped) && dropped.length > 0) {
       droppedCount = dropped.length;
-      droppedDesc = dropped.map((d) => String(d)).join(", ");
+      droppedDesc = dropped.map(formatDroppedItem).join(", ");
     } else if (dropped && typeof dropped === "object" && !Array.isArray(dropped)) {
       const dk = Object.keys(dropped);
       if (dk.length > 0) {

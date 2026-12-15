@@ -1,6 +1,6 @@
 # Session Handoff
 
-last updated: 2026-12-14
+last updated: 2026-12-15
 
 Onboarding brief for the next session working on `talking-head`. For system architecture and code
 locations see [`SYSTEM_MAP.md`](SYSTEM_MAP.md); for invariants and deferred items see
@@ -48,10 +48,11 @@ Round 2 + post-Round-2 hardening, dead-code/duplication cleanup, index migration
 
 - `9c1b920`: **Commit 1 (Hardening & Correctness Fixes)** — packaged `opencv-python-headless` core dep + `migrations/*.sql`, fail-closed `Database.migrate()` / `assert_compatible_schema()`, pose-only bundle versioning, Admin SQL `characters` memory-revision trigger, missing DB guards in `cleanup.py`/`export_turn_telemetry.py`, mid-turn renderer abort teardown, TTS model-switch case-insensitive/base reset, guided-session FK/ownership checks, `webrtc.py` `handle_offer` rollback, WS reconnect/mic/JSON hardening, and `tests/test_round2_hardening.py`.
 - `4355449`: **Commit 2 (Dead Code Cleanup, Deduplication & Index Migration `201`)** — added `201_index_cleanup.sql` (`idx_registered_voices_name_lower`, `idx_dream_jobs_lookup`, dropped redundant indexes), deleted orphaned `setup_4090_flashhead.sh`, centralized `resolve_data_dir()`, deduplicated preset push (`services/presets.py`), voice registration (`services/voices.py`), TTS kwargs/payloads (`tts_delivery.py`, `clients/tts.py`), XML field coercions (`guided_creator.py`), tuner vision plan sizing & live `heylook.timeout_seconds` apply (`tuner.py`), JS ObjectURL cleanup & boot `/api/models` + `/api/personas` dedup, and synced `talking-head.example.toml` (`thinking_budget_tokens = 128` + all `AppConfig` keys).
+- `ed84e2f` (+ `v2.0.459+` dropped-object polish): **Heylook `v2.0.458+` Client Alignment** — global `DELETE /v1/audio/voices/{name}` (`>= 2.0.429` with `405`/legacy fallback and global case-insensitive dedup), `413`/`409`/`422` passthrough on clone registration, version-gated preset `tags` (`>= 2.0.458`), character `external_key` (`talking-head/character/{slug}`, `>= 2.0.419`) + `409` in-place reuse via internal preset `id`, whitespace-safe `ImageBlock` trimming, and `message_stop.performance.sampling` receipt (`values`, `sources`, `dropped` strings or `v2.0.459+` `{key, source, reason}` objects) in X-Ray (`#chip-samplers`) and Admin SQL (`llm_sampling_receipt`).
 
-### Verified Test Suite (at Cleanup Completion)
-- **Python (`pytest`)**: `616 passed, 3 skipped` (`--ignore=tests/test_bench.py`, sandboxed; `35.00 s` on `4355449`).
-- **Browser JS (`bun test tests/js/`)**: **`63/63`** passing across 10 files (`251 expect()` calls).
+### Verified Test Suite (at Current `main`)
+- **Python (`pytest`)**: `624 passed, 3 skipped` (`--ignore=tests/test_bench.py`, sandboxed; `33.93 s`).
+- **Browser JS (`bun test tests/js/`)**: **`67/67`** passing across 11 files.
 
 ### Verified Paired Live Benchmark (`heylook 2.0.417`, 3 repeats + barge-in, `dirk`)
 Comparing `bench/results/2026-12-12-cb093cf-bench-before-app-split.json` (pre-split `app.py`)
@@ -77,7 +78,7 @@ regression.)*
   VRAM) + `talking-head` orchestrator (local CUDA `embeddinggemma-2` vision + audio tower with
   ample VRAM headroom, ~16 GiB free when ComfyUI is unloaded). Local daemons are currently
   **stopped** (4090 idle, `23.7 GiB` free).
-- **Mac box (`heylook v2.0.434`, Apple M2 Ultra)**: serves LLM (`Qwen4-35B-A3B-MLX-8bit-e4bit` +
+- **Mac box (`heylook v2.0.458+` / `v2.0.464` skill target, Apple M2 Ultra)**: serves LLM (`Qwen4-35B-A3B-MLX-8bit-e4bit` +
   fused-MoE MTP drafter), ANE STT (`cohere-transcribe-2.0-nano_q8_ane`), Qwen3-TTS (`CustomVoice`
   with Track 1 unified `data/voices/`, `owner_app` attribution, conditioned speaker embeddings,
   `prosody_axes`, and `VoiceDesign`), and Track 2 non-evicting Vision/Audio/Interleaved ANE (`embeddinggemma-2-ane`).
@@ -107,12 +108,13 @@ regression.)*
 ## 4. Next Priorities (Ear-Test First -> Phase 3 North Star)
 
 1. **Step 1 — Ear-test unified `CustomVoice` live & audit via Admin SQL:**
-   - Run `./run.sh tune && ./run.sh check && ./run.sh start` against `heylook v2.0.431+`.
+   - Run `./run.sh tune && ./run.sh check && ./run.sh start` against `heylook v2.0.458+`.
    - Ear-test recorded clones, locked `VoiceDesign` voices, Dynamic Mood, and Dumb AI across multi-turn
      calls and reconnects.
-   - Open the new **Admin -> Glass-Box presets** (**TTS Delivery Audit**, **Audio Probe Calibration**,
-     **Vision Wire-Alignment**, **Voice & Blob Health**) to verify live `clone_subtalker_applied`,
-     `instruct_suppressed_by_prosody`, probe margins, and KV cache outcomes on real call telemetry.
+   - Open the **Admin -> Glass-Box presets** (**TTS Delivery Audit**, **Audio Probe Calibration**,
+     **Vision Wire-Alignment**, **Voice & Blob Health**, **LLM Sampling Receipt**) and the X-Ray
+     `samplers` chip to verify live `clone_subtalker_applied`, `instruct_suppressed_by_prosody`,
+     probe margins, KV cache outcomes, and `performance.sampling` cascade receipts on real call telemetry.
 2. **Step 2 — Optional post-listening voice follow-up (only if ear-test reveals a gap):**
    - If any tough recorded voice still needs closer accent/cadence lock on `CustomVoice`, consider
      per-character `Base` ICL opt-in (or multi-clip mood ref acting) and/or `prosody_end` trajectories.

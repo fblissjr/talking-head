@@ -1590,7 +1590,7 @@ The clean-slate v2 schema consolidates legacy `001`–`007` into five explicit o
    - `Repository.reap_stale_workflows()` runs at startup to mark orphaned `running` `dream_jobs` as `failed` and stale unfinished `guided_sessions` (>24 h) as `abandoned`.
    - `ingest_artifacts` stores derived frames (`full_frame_<idx>` as its own row alongside `frame_<idx>` and `audio`) with authoritative FK links instead of hiding SHAs only inside JSON payloads.
 5. **Remote Heylook Projection** (`registered_voices`, `portrait_mirrors` + `POST /v1/presets/sync`):
-   - Replaces polymorphic `derived_caches` with typed `registered_voices` and `portrait_mirrors` (`ON DELETE CASCADE` on `media_blobs.sha256`). Before dropping blobs or deleting/pruning character versions, `cleanup.py` and `repository.py` exclude any voice still referenced by surviving `character_versions` (`LOWER(cv.voice_id) = LOWER(rv.voice_name)`) across models and issue best-effort, deduplicated, 404-tolerant `DELETE /v1/audio/voices/{model}/{name}` after commit.
+   - Replaces polymorphic `derived_caches` with typed `registered_voices` and `portrait_mirrors` (`ON DELETE CASCADE` on `media_blobs.sha256`). Before dropping blobs or deleting/pruning character versions, `cleanup.py` and `repository.py` exclude any voice still referenced by surviving `character_versions` (`LOWER(cv.voice_id) = LOWER(rv.voice_name)`) across models and issue best-effort, globally deduplicated, 404-tolerant `DELETE /v1/audio/voices/{name}` (falling back to `{model}/{name}` on `< 2.0.429` or `405`) after commit.
    - Replaces `app_preset_seeds` with server-side `POST /v1/presets/sync` (`external_key = "talking-head/system/<key>"`), preventing fresh-wipe lock traps and falling back to `/v1/presets` on older servers.
 6. **Canonical SQL Views**: `v_active_characters`, `v_character_version_history`, `v_turn_perf`, `v_storage_footprint`, and `v_active_memories` provide single-source-of-truth read shapes for reporting, debugging, and SQL tooling.
 
@@ -1623,7 +1623,7 @@ When `data/` is absent and `talking-head` starts cleanly:
    - **`characters` (5 rows), `character_versions` (5 rows)**: Seeded from `DEFAULT_PERSONAS` in [`src/talking_head/protocol.py`](../src/talking_head/protocol.py) (`dirk`, `teacher`, `interviewer`, `babushka`, `skeptic`) with `origin='builtin_seed'`, `input_kind='builtin'`, and canonical `content_sha256`.
    - **Zero `media_blobs` and zero `character_poses`**: Built-in characters start with `primary_portrait_sha256 = NULL` and `voice_ref_sha256 = NULL`.
 4. **Startup Maintenance**: `repo.reap_stale_workflows()`, `repo.purge_ephemeral_sessions()`, and `cleanup_stored_media()` (+ post-commit `delete_remote_voices()`) run before traffic starts.
-5. **System Presets Sync (`app_presets.sync_all()`)**: Sends `POST /v1/presets/sync` (`mode="apply"`, `auto_update=True`, `sync_params=False`) using `external_key = "talking-head/system/<key>"`. Heylook manages 3-way baseline hashes server-side (falling back to `/v1/presets` on older builds), eliminating any local `app_preset_seeds` wipe lock trap.
+5. **System Presets Sync (`app_presets.sync_all()`)**: Sends `POST /v1/presets/sync` (`mode="apply"`, `auto_update=True`, `sync_params=False`) using `external_key = "talking-head/system/<key>"` (and `tags` on `>= 2.0.458`). Heylook manages 3-way baseline hashes server-side (falling back to `/v1/presets` on older builds), eliminating any local `app_preset_seeds` wipe lock trap.
 
 ### Rebuilding from a Legacy v1 Backup
 
@@ -1652,7 +1652,7 @@ Structured Studio fields (`tts_instruct`, `tts_prosody`, `tts_sampling`, `llm_te
 | `character_poses.crop_json` | Crop geometry | Source/output box geometry |
 | `turns.vocal_cues_json` | Applied acting cues | Mood tag and prosody delivery metadata |
 | `turn_metrics.heylook_tts_req_ids_json` | Trace correlation | Per-chunk heylook request ID array |
-| `turn_metrics.extra_perf_json` | Extensible telemetry | Raw server timings, acoustic/deixis/probe diagnostics |
+| `turn_metrics.extra_perf_json` | Extensible telemetry | Raw server timings (`performance.sampling` receipt on `>= 2.0.458`), acoustic/deixis/probe diagnostics |
 | `ingest_artifacts.payload_json` | Stage scratch data | Sharpness/face metrics for upload frame selection |
 | `guided_sessions.{portrait_crop_json, qa_json, draft_json}` | Wizard state | In-progress guided creation crop, Q&A log, and draft snapshot |
 

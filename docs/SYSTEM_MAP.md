@@ -1,6 +1,6 @@
 # How talking-head works today
 
-last updated: 2026-12-14
+last updated: 2026-12-15
 
 This is the current-state reference: where each process runs, what each feature does and where
 its code is, and how one conversational turn travels through the system. The open issues and
@@ -54,9 +54,9 @@ use that mode.
 | Banter | Two characters talk to each other for a few rounds while the caller watches | `banter_turn` handler and `_run_banter_relay` in `orchestrator/call_session.py::CallSession` | `call.js` |
 | Soundboard | Play a sound effect; the character can react to it | `soundboard_sfx` handler, `prompts.py::build_sfx_cue` | `web/js/soundboard.js` |
 | Clip recorder | Save a highlight clip of the call, entirely in the browser | none | `web/js/recorder.js` |
-| X-Ray lab | Latency waterfall, live model, sampler and prosody controls, telemetry history | `set_config` handler, `/api/telemetry/turns`, `/api/tune` | `web/js/xray.js` |
+| X-Ray lab | Latency waterfall, live model, sampler and prosody controls, `performance.sampling` receipt (`samplers` chip), telemetry history | `set_config` handler, `/api/telemetry/turns`, `/api/tune` | `web/js/xray.js` |
 | Runtime tuning | Measure the live stack and write a tuned config overlay | `tuner.py` (`talking-head-tune`), `POST /api/tune` in `orchestrator/routes/system.py` | `xray.js` |
-| heylook preset sync | The app's 5 internal system prompts sync 3-way with `POST /v1/presets/sync` (`external_key`) and can be edited in heylook's preset UI | `orchestrator/app_presets.py::AppPresetRegistry` | `xray.js` |
+| heylook preset sync | The app's 5 internal system prompts sync 3-way with `POST /v1/presets/sync` (`external_key`, `tags` on `>= 2.0.458`), and character presets reuse `external_key` (`>= 2.0.419`) on `409` | `orchestrator/app_presets.py::AppPresetRegistry`, `orchestrator/routes/characters.py` | `xray.js`, `workshop.js` |
 | Profiles and SSO | Family profiles with no login, or identity from a trusted SSO proxy; same-origin CSRF (`403`) & WS CSWSH (`4403`) guards | `auth.py::RequestAuthResolver` (`is_same_origin`, `resolve_profile`) | `main.js`, `api.js` |
 | Admin SQL console | Isolated SQLite debug tab with offline CodeMirror 6 autocomplete, live `v_*` views, Glass-Box presets over `turn_metrics.extra_perf_json`, Heylook NL-to-SQL (`/generate`), and FTS5-aware `set_authorizer` sandbox (double-gated writes) | `db/admin_sql.py`, `orchestrator/routes/admin_sql.py` | `web/js/admin_sql.js`, `web/js/vendor/cm6-sql.bundle.js` |
 | Diagnostics | `talking-head-check` checks every dependency; `talking-head-characters` exports and imports; `talking-head-cleanup` prunes unused blobs and remote voices | `doctor.py`, `characters_cli.py`, `db/cleanup.py` | none |

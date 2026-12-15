@@ -1463,8 +1463,8 @@ class HeylookMessagesClient:
     ) -> dict[str, Any]:
         """Patch a preset via PUT /v1/presets/{id}, omitting `params` so sampler knobs stay intact.
 
-        `preset_id` must be the internal preset `id` (never a raw slash `external_key`,
-        because heylook's PUT/DELETE `/v1/presets/{preset_id}` routes do not use `:path`).
+        Pass the internal preset `id` rather than a raw slash `external_key` so updates stay
+        compatible with `heylook < 2.0.459` (before `{preset_id:path}` was added).
         """
         clean_id = preset_id.strip()
         if not clean_id:

@@ -18,7 +18,11 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from talking_head.clients.heylook import HeylookHTTPStatusError
+from talking_head.clients.heylook import (
+    HEYLOOK_V2_458_MIN_VERSION,
+    HeylookHTTPStatusError,
+    server_version_at_least,
+)
 from talking_head.prompts import (
     APP_PRESET_EXTERNAL_KEY_PREFIX,
     APP_PRESET_PREFIX,
@@ -233,6 +237,7 @@ class AppPresetSpec:
     name: str
     default_text: str
     allow_params: bool = True
+    tags: tuple[str, ...] = ()
 
     @property
     def external_key(self) -> str:
@@ -245,30 +250,35 @@ APP_PRESET_SPECS: tuple[AppPresetSpec, ...] = (
         name=f"{APP_PRESET_PREFIX}Character Draft",
         default_text=CHARACTER_DRAFT_SYSTEM,
         allow_params=True,
+        tags=("talking-head", "system", "workshop"),
     ),
     AppPresetSpec(
         key="character_edit",
         name=f"{APP_PRESET_PREFIX}Character Edit",
         default_text=CHARACTER_EDIT_SYSTEM,
         allow_params=True,
+        tags=("talking-head", "system", "workshop"),
     ),
     AppPresetSpec(
         key="character_guided_question",
         name=f"{APP_PRESET_PREFIX}Character Guided Question",
         default_text=CHARACTER_GUIDED_QUESTION_SYSTEM,
         allow_params=True,
+        tags=("talking-head", "system", "workshop"),
     ),
     AppPresetSpec(
         key="character_guided_synthesize",
         name=f"{APP_PRESET_PREFIX}Character Guided Synthesize",
         default_text=CHARACTER_GUIDED_SYNTHESIZE_SYSTEM,
         allow_params=True,
+        tags=("talking-head", "system", "workshop"),
     ),
     AppPresetSpec(
         key="memory_dream",
         name=f"{APP_PRESET_PREFIX}Memory Dream",
         default_text=MEMORY_DREAM_SYSTEM,
         allow_params=True,
+        tags=("talking-head", "system", "memory"),
     ),
 )
 
@@ -404,14 +414,26 @@ class AppPresetRegistry:
 
         sync_error: str | None = None
         if seed_missing:
-            sync_payload = [
-                {
+            if getattr(llm, "server_version", None) is None and callable(
+                getattr(llm, "get_capabilities", None)
+            ):
+                try:
+                    await llm.get_capabilities()
+                except Exception:
+                    pass
+            include_tags = server_version_at_least(
+                getattr(llm, "server_version", None), HEYLOOK_V2_458_MIN_VERSION
+            )
+            sync_payload = []
+            for spec in APP_PRESET_SPECS:
+                item: dict[str, Any] = {
                     "external_key": spec.external_key,
                     "name": spec.name,
                     "system_prompt": spec.default_text,
                 }
-                for spec in APP_PRESET_SPECS
-            ]
+                if include_tags and spec.tags:
+                    item["tags"] = list(spec.tags)
+                sync_payload.append(item)
             try:
                 await llm.sync_presets(
                     sync_payload,

@@ -7,6 +7,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+from talking_head.clients.heylook import parse_server_version, server_version_at_least
 from talking_head.orchestrator.services import AppServices
 from talking_head.prompts import KNOWN_TTS_SPEAKER_HINTS
 from talking_head.tuner import RuntimeProfile
@@ -17,27 +18,6 @@ logger = logging.getLogger(__name__)
 # `top_k` and `subtalker_temperature` on POST /v1/audio/speech were added in heylook v2.0.425
 # (the endpoint uses extra="forbid", so older servers would answer 422 if auto-injected).
 DECOUPLED_TTS_SAMPLING_MIN_VERSION: tuple[int, int, int] = (2, 0, 425)
-
-
-def parse_server_version(raw: str | None) -> tuple[int, ...] | None:
-    """Parse a numeric semver prefix like `'2.0.427'` or `'v2.0.425-rc1'` into ints."""
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    if text.startswith(("v", "V")):
-        text = text[1:]
-    parts: list[int] = []
-    for chunk in text.split("."):
-        digits: list[str] = []
-        for ch in chunk:
-            if ch.isdigit():
-                digits.append(ch)
-            else:
-                break
-        if not digits:
-            break
-        parts.append(int("".join(digits)))
-    return tuple(parts) if len(parts) >= 2 else None
 
 
 def build(s: AppServices) -> SimpleNamespace:

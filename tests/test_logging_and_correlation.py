@@ -300,7 +300,38 @@ def test_heylook_voice_registry_and_warm_vision() -> None:
         await client.aclose()
 
         assert any(m == "POST" and u.endswith("/v1/audio/voices") for m, u in requests_seen)
-        assert any(m == "DELETE" and "/v1/audio/voices/qwen3-tts-base/atlas_v1" in u for m, u in requests_seen)
+        assert any(m == "DELETE" and u.endswith("/v1/audio/voices/atlas_v1") for m, u in requests_seen)
         assert any(m == "POST" and "warm=true" in u and "warm_vision=true" in u for m, u in requests_seen)
+
+    asyncio.run(run())
+
+
+def test_heylook_delete_voice_legacy_fallback() -> None:
+    async def run() -> None:
+        paths_seen: list[str] = []
+
+        def handler_405(request: httpx.Request) -> httpx.Response:
+            paths_seen.append(request.url.path)
+            if request.url.path == "/v1/audio/voices/atlas_v1" and request.method == "DELETE":
+                return httpx.Response(405, json={"error": {"message": "method not allowed"}})
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(200, json={"deleted": True})
+
+        client = HeylookMessagesClient(HeylookConfig(backend="heylook_messages", base_url="http://heylook.test:8080"))
+        await client._client.aclose()
+        client._client = httpx.AsyncClient(
+            base_url="http://heylook.test:8080",
+            transport=httpx.MockTransport(handler_405),
+        )
+        await client.delete_voice("qwen3-tts-base", "atlas_v1")
+        assert paths_seen[:2] == ["/v1/audio/voices/atlas_v1", "/v1/audio/voices/qwen3-tts-base/atlas_v1"]
+
+        # Known pre-2.0.429 server skips global route and calls legacy route directly.
+        paths_seen.clear()
+        client.server_version = "2.0.428"
+        await client.delete_voice("qwen3-tts-base", "atlas_v1")
+        await client.aclose()
+        assert paths_seen[0] == "/v1/audio/voices/qwen3-tts-base/atlas_v1"
 
     asyncio.run(run())

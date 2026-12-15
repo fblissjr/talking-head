@@ -724,7 +724,7 @@ def test_track1_voice_hygiene_repo_collision_sync_and_cleanup(tmp_path: Path) ->
     assert synced_name == "Mia_Voice"
     assert reg_called is False
 
-    # delete_remote_voices deduplicates per-(model, voice_lower) pair and ignores 404.
+    # delete_remote_voices deduplicates globally by voice_name.lower() and ignores 404.
     del_calls: list[tuple[str, str]] = []
 
     class _FakeDeleteLLM:
@@ -741,8 +741,8 @@ def test_track1_voice_hygiene_repo_collision_sync_and_cleanup(tmp_path: Path) ->
             [("m1", "Alpha"), ("m2", "alpha"), ("m1", "alpha"), ("m1", "GoneVoice")],
         )
     )
-    assert del_calls == [("m1", "Alpha"), ("m2", "alpha"), ("m1", "GoneVoice")]
-    assert removed == 2
+    assert del_calls == [("m1", "Alpha"), ("m1", "GoneVoice")]
+    assert removed == 1
 
     # plan_cleanup uses LOWER(cv.voice_id) = LOWER(rv.voice_name)
     orphan_sha = blobs.put_bytes(_make_wav_bytes(), kind="audio_isolated", mime_type="audio/wav", ext="wav")

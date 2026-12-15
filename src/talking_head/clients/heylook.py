@@ -46,6 +46,40 @@ _MOE_ACTIVE_RE = re.compile(r"[-_]A(\d+(?:\.\d+)?)[bB](?!\w)", re.IGNORECASE)
 # explicit `None` ("omit from /v1/messages so heylook's 4-layer sampler cascade wins").
 UNSET: Any = object()
 
+PRESET_EXTERNAL_KEY_MIN_VERSION: tuple[int, int, int] = (2, 0, 419)
+GLOBAL_VOICE_DELETE_MIN_VERSION: tuple[int, int, int] = (2, 0, 429)
+HEYLOOK_V2_458_MIN_VERSION: tuple[int, int, int] = (2, 0, 458)
+
+
+def parse_server_version(raw: str | None) -> tuple[int, ...] | None:
+    """Parse a numeric semver prefix like `'2.0.458'` or `'v2.0.425-rc1'` into ints."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.startswith(("v", "V")):
+        text = text[1:]
+    parts: list[int] = []
+    for chunk in text.split("."):
+        digits: list[str] = []
+        for ch in chunk:
+            if ch.isdigit():
+                digits.append(ch)
+            else:
+                break
+        if not digits:
+            break
+        parts.append(int("".join(digits)))
+    return tuple(parts) if len(parts) >= 2 else None
+
+
+def server_version_at_least(raw: str | None, minimum: tuple[int, int, int]) -> bool:
+    """Return True only when `raw` parses as a numeric version `>= minimum`."""
+    parsed = parse_server_version(raw)
+    if parsed is None:
+        return False
+    padded = parsed + (0,) * max(0, len(minimum) - len(parsed))
+    return padded[: len(minimum)] >= minimum
+
 
 def _fact_value(obj: Any) -> Any:
     """Unwrap heylook's `{value, provenance, source}` metadata wrapper."""
@@ -679,7 +713,7 @@ class LLMClient(Protocol):
         overwrite: bool = True,
     ) -> dict[str, Any]: ...
 
-    async def delete_voice(self, model_id: str, name: str) -> dict[str, Any]: ...
+    async def delete_voice(self, model_id: str | None, name: str) -> dict[str, Any]: ...
 
     async def list_presets(self, *, timeout_seconds: float = 10.0) -> list[dict[str, Any]]: ...
 
@@ -689,6 +723,8 @@ class LLMClient(Protocol):
         name: str,
         system_prompt: str | None = None,
         params: dict[str, Any] | None = None,
+        external_key: str | None = None,
+        tags: list[str] | None = None,
         timeout_seconds: float = 10.0,
     ) -> dict[str, Any]: ...
 
@@ -698,6 +734,7 @@ class LLMClient(Protocol):
         *,
         name: str | None = None,
         system_prompt: str | None = None,
+        tags: list[str] | None = None,
         timeout_seconds: float = 10.0,
     ) -> dict[str, Any]: ...
 
@@ -877,9 +914,12 @@ def build_messages_payload(
     """
     system_field: str | list[dict[str, Any]] = system_prompt
     wire_messages: list[dict[str, Any]] = []
+    eff_media_type = (image_media_type or "").strip() or "image/jpeg"
+    clean_portrait_b64 = (avatar_portrait_b64 or "").strip() or None
+    clean_turn_image_b64 = (image_b64 or "").strip() or None
 
     mode = (avatar_portrait_mode or "auto").strip().lower()
-    if avatar_portrait_b64 and allow_images and mode not in ("off", "mirror_pass"):
+    if clean_portrait_b64 and allow_images and mode not in ("off", "mirror_pass"):
         label = avatar_portrait_label.strip() or (
             "This image shows your own appearance on this video call. Stay consistent with "
             "it if the caller asks; otherwise do not describe yourself unprompted."
@@ -888,8 +928,8 @@ def build_messages_payload(
             "type": "image",
             "source": {
                 "type": "base64",
-                "media_type": image_media_type,
-                "data": avatar_portrait_b64,
+                "media_type": eff_media_type,
+                "data": clean_portrait_b64,
             },
         }
         if supports_system_media and mode in ("auto", "system_media"):
@@ -924,7 +964,7 @@ def build_messages_payload(
     def _norm_frames(raw_frames: list[str] | None) -> list[str]:
         if not raw_frames:
             return []
-        cleaned = [f for f in raw_frames if f]
+        cleaned = [s for f in raw_frames if isinstance(f, str) and (s := f.strip())]
         if len(cleaned) < 2:
             return []
         if len(cleaned) % 2 == 1:
@@ -957,7 +997,7 @@ def build_messages_payload(
                     "source": {
                         "type": "frames",
                         "frames": [
-                            {"media_type": image_media_type, "data": f}
+                            {"media_type": eff_media_type, "data": f}
                             for f in msg_video_frames
                         ],
                         "fps": msg_video_fps,
@@ -973,7 +1013,7 @@ def build_messages_payload(
         # An earlier user message may carry the camera frame it was sent with (`image_b64`).
         # Re-sending it in place keeps the request's image set, and so heylook's prefix-cache
         # key, the same from turn to turn until a new frame replaces it.
-        msg_image = image_b64 if (is_last_user and image_b64) else None
+        msg_image = clean_turn_image_b64 if (is_last_user and clean_turn_image_b64) else None
         if msg_image is None and msg_video_frames and allow_images:
             msg_image = msg_video_frames[-1]
         if (
@@ -982,14 +1022,17 @@ def build_messages_payload(
             and msg["role"] == "user"
             and isinstance(msg.get("content"), str)
         ):
-            msg_image = msg.get("image_b64") or None
+            raw_msg_img = msg.get("image_b64")
+            msg_image = raw_msg_img.strip() if isinstance(raw_msg_img, str) else None
+            if not msg_image:
+                msg_image = None
         if msg_image:
             blocks = [
                 {
                     "type": "image",
                     "source": {
                         "type": "base64",
-                        "media_type": image_media_type,
+                        "media_type": eff_media_type,
                         "data": msg_image,
                     },
                 },
@@ -1328,16 +1371,34 @@ class HeylookMessagesClient:
             logger.debug("Post-register list_model_info failed: %s", exc)
         return body if isinstance(body, dict) else {"result": body}
 
-    async def delete_voice(self, model_id: str, name: str) -> dict[str, Any]:
-        """Delete a named voice via DELETE /v1/audio/voices/{model}/{name}."""
+    async def delete_voice(self, model_id: str | None, name: str) -> dict[str, Any]:
+        """Delete a named voice globally (`DELETE /v1/audio/voices/{name}` on 2.0.429+).
+
+        Falls back to legacy `DELETE /v1/audio/voices/{model}/{name}` when connected to a
+        verified pre-2.0.429 server or when global DELETE answers HTTP 405.
+        """
         clean_name = name.strip()
         if not VOICE_NAME_RE.match(clean_name):
             raise ValueError(
                 f"Invalid voice name {name!r}: must match {VOICE_NAME_RE.pattern}"
             )
-        path = f"/v1/audio/voices/{quote(model_id, safe='')}/{quote(clean_name, safe='')}"
-        logger.info("Deleting heylook voice name=%s model=%s", clean_name, model_id)
+        clean_model = str(model_id or "").strip()
+        global_path = f"/v1/audio/voices/{quote(clean_name, safe='')}"
+        legacy_path = (
+            f"/v1/audio/voices/{quote(clean_model, safe='')}/{quote(clean_name, safe='')}"
+            if clean_model
+            else ""
+        )
+        known_legacy = (
+            parse_server_version(self.server_version) is not None
+            and not server_version_at_least(self.server_version, GLOBAL_VOICE_DELETE_MIN_VERSION)
+        )
+        path = legacy_path if (known_legacy and legacy_path) else global_path
+        logger.info("Deleting heylook voice name=%s model=%s", clean_name, clean_model or "*")
         resp = await self._client.delete(path, timeout=10.0)
+        if resp.status_code == 405 and path == global_path and legacy_path:
+            path = legacy_path
+            resp = await self._client.delete(path, timeout=10.0)
         if resp.status_code >= 400:
             raise self._format_http_error(path, resp.status_code, resp.text)
         body = resp.json() if resp.content else {"deleted": True}
@@ -1362,6 +1423,8 @@ class HeylookMessagesClient:
         name: str,
         system_prompt: str | None = None,
         params: dict[str, Any] | None = None,
+        external_key: str | None = None,
+        tags: list[str] | None = None,
         timeout_seconds: float = 10.0,
     ) -> dict[str, Any]:
         """Create a preset via POST /v1/presets."""
@@ -1373,6 +1436,12 @@ class HeylookMessagesClient:
             "system_prompt": system_prompt,
             "params": dict(params) if params is not None else {},
         }
+        clean_ext = (external_key or "").strip()
+        if clean_ext:
+            payload["external_key"] = clean_ext
+        clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
+        if clean_tags:
+            payload["tags"] = clean_tags
         resp = await self._client.post(
             "/v1/presets",
             json=payload,
@@ -1389,9 +1458,14 @@ class HeylookMessagesClient:
         *,
         name: str | None = None,
         system_prompt: str | None = None,
+        tags: list[str] | None = None,
         timeout_seconds: float = 10.0,
     ) -> dict[str, Any]:
-        """Patch a preset via PUT /v1/presets/{id}, omitting `params` so sampler knobs stay intact."""
+        """Patch a preset via PUT /v1/presets/{id}, omitting `params` so sampler knobs stay intact.
+
+        `preset_id` must be the internal preset `id` (never a raw slash `external_key`,
+        because heylook's PUT/DELETE `/v1/presets/{preset_id}` routes do not use `:path`).
+        """
         clean_id = preset_id.strip()
         if not clean_id:
             raise ValueError("Preset ID must not be empty")
@@ -1400,6 +1474,8 @@ class HeylookMessagesClient:
             payload["name"] = name.strip()
         if system_prompt is not None:
             payload["system_prompt"] = system_prompt
+        if tags is not None:
+            payload["tags"] = [str(t).strip() for t in tags if str(t).strip()]
         path = f"/v1/presets/{quote(clean_id, safe='')}"
         resp = await self._client.put(path, json=payload, timeout=float(timeout_seconds))
         if resp.status_code >= 400:
@@ -1410,7 +1486,7 @@ class HeylookMessagesClient:
     async def delete_preset(
         self, preset_id: str, *, timeout_seconds: float = 10.0
     ) -> dict[str, Any]:
-        """Delete a preset via DELETE /v1/presets/{id}."""
+        """Delete a preset via DELETE /v1/presets/{id} (pass internal preset `id`)."""
         clean_id = preset_id.strip()
         if not clean_id:
             raise ValueError("Preset ID must not be empty")
@@ -2008,7 +2084,7 @@ class MockHeylookClient:
         self.registered_voices[clean_name] = rec
         return rec
 
-    async def delete_voice(self, model_id: str, name: str) -> dict[str, Any]:
+    async def delete_voice(self, model_id: str | None, name: str) -> dict[str, Any]:
         self.registered_voices.pop(name.strip(), None)
         return {"deleted": True, "model": model_id, "name": name.strip()}
 
@@ -2022,6 +2098,8 @@ class MockHeylookClient:
         name: str,
         system_prompt: str | None = None,
         params: dict[str, Any] | None = None,
+        external_key: str | None = None,
+        tags: list[str] | None = None,
         timeout_seconds: float = 10.0,
     ) -> dict[str, Any]:
         _ = timeout_seconds
@@ -2035,6 +2113,12 @@ class MockHeylookClient:
             "system_prompt": system_prompt,
             "params": dict(params) if params is not None else {},
         }
+        clean_ext = (external_key or "").strip()
+        if clean_ext:
+            rec["external_key"] = clean_ext
+        clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
+        if clean_tags:
+            rec["tags"] = clean_tags
         self.presets[preset_id] = rec
         return dict(rec)
 
@@ -2044,6 +2128,7 @@ class MockHeylookClient:
         *,
         name: str | None = None,
         system_prompt: str | None = None,
+        tags: list[str] | None = None,
         timeout_seconds: float = 10.0,
     ) -> dict[str, Any]:
         _ = timeout_seconds
@@ -2055,6 +2140,8 @@ class MockHeylookClient:
             rec["name"] = name.strip()
         if system_prompt is not None:
             rec["system_prompt"] = system_prompt
+        if tags is not None:
+            rec["tags"] = [str(t).strip() for t in tags if str(t).strip()]
         return dict(rec)
 
     async def delete_preset(

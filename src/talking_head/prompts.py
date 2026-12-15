@@ -50,6 +50,7 @@ from typing import Any, Iterable
 
 APP_PRESET_PREFIX = "Talking Head System: "
 APP_PRESET_EXTERNAL_KEY_PREFIX = "talking-head/system/"
+CHARACTER_PRESET_EXTERNAL_KEY_PREFIX = "talking-head/character/"
 
 
 def is_app_system_preset_name(name: str | None) -> bool:

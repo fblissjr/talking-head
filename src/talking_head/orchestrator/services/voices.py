@@ -116,9 +116,21 @@ def build(s: AppServices) -> SimpleNamespace:
                     overwrite=True,
                 )
             except HeylookHTTPStatusError as exc:
-                status = 503 if exc.status_code == 503 else 502
+                if exc.status_code == 413:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "heylook voice store quota reached (too many registered voices or bytes). "
+                            "Prune unused voices on heylook and try again."
+                        ),
+                    ) from exc
+                if exc.status_code in (409, 422, 503):
+                    raise HTTPException(
+                        status_code=exc.status_code,
+                        detail=f"heylook register_voice error: {exc}",
+                    ) from exc
                 raise HTTPException(
-                    status_code=status, detail=f"heylook register_voice error: {exc}"
+                    status_code=502, detail=f"heylook register_voice error: {exc}"
                 ) from exc
             except (httpx.HTTPError, RuntimeError) as exc:
                 raise HTTPException(

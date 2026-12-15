@@ -13,7 +13,12 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from talking_head.clients.heylook import HeylookHTTPStatusError
+from talking_head.clients.heylook import (
+    HEYLOOK_V2_458_MIN_VERSION,
+    PRESET_EXTERNAL_KEY_MIN_VERSION,
+    HeylookHTTPStatusError,
+    server_version_at_least,
+)
 from talking_head.clients.tts import (
     TTS_OVERRIDE_KEYS,
     sanitize_prosody_weights,
@@ -28,6 +33,7 @@ from talking_head.db.bundles import (
     zip_directory_bytes,
 )
 from talking_head.orchestrator.app_presets import is_app_system_preset_name
+from talking_head.prompts import CHARACTER_PRESET_EXTERNAL_KEY_PREFIX
 from talking_head.orchestrator.routes.schemas import (
     ActivateVersionRequest,
     CharacterCreateRequest,
@@ -471,21 +477,91 @@ def register(app: FastAPI, s: AppServices) -> None:
                 detail="Preset names starting with 'Talking Head System: ' are reserved for app prompts.",
             )
         prompt_to_save = req.system_prompt if req.system_prompt is not None else cur_prompt
+        if getattr(llm, "server_version", None) is None and callable(
+            getattr(llm, "get_capabilities", None)
+        ):
+            try:
+                await llm.get_capabilities()
+            except Exception:
+                pass
+        server_ver = getattr(llm, "server_version", None)
+        ext_key = (
+            f"{CHARACTER_PRESET_EXTERNAL_KEY_PREFIX}{existing['slug']}"
+            if server_version_at_least(server_ver, PRESET_EXTERNAL_KEY_MIN_VERSION)
+            else None
+        )
+        preset_tags = (
+            ["talking-head", "character"]
+            if server_version_at_least(server_ver, HEYLOOK_V2_458_MIN_VERSION)
+            else None
+        )
+        reused_existing = False
         try:
             created = await llm.create_preset(
                 name=preset_name,
                 system_prompt=prompt_to_save,
                 params={},
+                external_key=ext_key,
+                tags=preset_tags,
                 timeout_seconds=5.0,
             )
         except HeylookHTTPStatusError as exc:
             if exc.status_code == 409:
-                raise HTTPException(
-                    status_code=409, detail="A heylook preset with that name already exists."
-                ) from exc
-            if exc.status_code == 400:
+                existing_match: dict[str, Any] | None = None
+                if ext_key:
+                    try:
+                        all_presets = await llm.list_presets(timeout_seconds=5.0)
+                        existing_match = next(
+                            (
+                                p
+                                for p in all_presets
+                                if str(p.get("external_key") or "").strip() == ext_key
+                            ),
+                            None,
+                        )
+                    except Exception:
+                        existing_match = None
+                if existing_match is not None and not app_presets.is_reserved_preset(
+                    preset_id=existing_match.get("id"),
+                    name=existing_match.get("name"),
+                    external_key=existing_match.get("external_key"),
+                ):
+                    existing_pid = str(existing_match.get("id") or "").strip()
+                    if existing_pid:
+                        try:
+                            created = await llm.update_preset(
+                                existing_pid,
+                                name=preset_name,
+                                system_prompt=prompt_to_save,
+                                tags=preset_tags,
+                                timeout_seconds=5.0,
+                            )
+                            reused_existing = True
+                        except HeylookHTTPStatusError as upd_exc:
+                            if upd_exc.status_code == 409:
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail="A heylook preset with that name already exists.",
+                                ) from upd_exc
+                            if upd_exc.status_code == 400:
+                                raise HTTPException(status_code=400, detail=str(upd_exc)) from upd_exc
+                            raise HTTPException(
+                                status_code=502,
+                                detail=f"Failed to update heylook preset: {upd_exc}",
+                            ) from upd_exc
+                        except Exception as upd_exc:
+                            raise HTTPException(
+                                status_code=502,
+                                detail=f"Could not reach heylook presets: {upd_exc}",
+                            ) from upd_exc
+                if not reused_existing:
+                    raise HTTPException(
+                        status_code=409, detail="A heylook preset with that name already exists."
+                    ) from exc
+            elif exc.status_code == 400:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-            raise HTTPException(status_code=502, detail=f"Failed to create heylook preset: {exc}") from exc
+            else:
+                raise HTTPException(status_code=502, detail=f"Failed to create heylook preset: {exc}") from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Could not reach heylook presets: {exc}") from exc
 
@@ -510,10 +586,11 @@ def register(app: FastAPI, s: AppServices) -> None:
             await _prune_character_versions(updated["id"])
         except Exception as exc:
             # Best-effort cleanup of newly created remote preset so no orphan remains on local failure.
-            try:
-                await llm.delete_preset(created_id, timeout_seconds=5.0)
-            except Exception as cleanup_exc:
-                logger.warning("Orphan preset cleanup failed for %s: %s", created_id, cleanup_exc)
+            if not reused_existing:
+                try:
+                    await llm.delete_preset(created_id, timeout_seconds=5.0)
+                except Exception as cleanup_exc:
+                    logger.warning("Orphan preset cleanup failed for %s: %s", created_id, cleanup_exc)
             if isinstance(exc, ConflictError):
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             raise

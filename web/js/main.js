@@ -86,6 +86,7 @@ const els = {
   valE2e: $("val-e2e"),
   chipTps: $("chip-tps"),
   chipCache: $("chip-cache"),
+  chipSamplers: $("chip-samplers"),
   chipVisionTier: $("chip-vision-tier"),
   chipRenderMs: $("chip-render-ms"),
   chipVram: $("chip-vram"),

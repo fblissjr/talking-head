@@ -64,6 +64,71 @@ export function createXrayController({
     els.chipVisionTier.textContent = tier && tier !== "none" ? tier : "--";
   }
 
+  function formatSamplingReceipt(perf) {
+    if (!perf || typeof perf !== "object" || Array.isArray(perf)) {
+      return { text: "--", title: "" };
+    }
+    const sampling = perf.sampling;
+    if (!sampling || typeof sampling !== "object" || Array.isArray(sampling)) {
+      return { text: "--", title: "" };
+    }
+    const values = sampling.values;
+    if (!values || typeof values !== "object" || Array.isArray(values)) {
+      return { text: "--", title: "" };
+    }
+    const entries = Object.entries(values);
+    if (entries.length === 0) {
+      return { text: "--", title: "" };
+    }
+    const sources =
+      sampling.sources && typeof sampling.sources === "object" && !Array.isArray(sampling.sources)
+        ? sampling.sources
+        : {};
+    let droppedCount = 0;
+    let droppedDesc = "";
+    const dropped = sampling.dropped;
+    if (Array.isArray(dropped) && dropped.length > 0) {
+      droppedCount = dropped.length;
+      droppedDesc = dropped.map((d) => String(d)).join(", ");
+    } else if (dropped && typeof dropped === "object" && !Array.isArray(dropped)) {
+      const dk = Object.keys(dropped);
+      if (dk.length > 0) {
+        droppedCount = dk.length;
+        droppedDesc = dk.map((k) => `${k}=${dropped[k]}`).join(", ");
+      }
+    }
+
+    const primaryOrder = [
+      ["temperature", "t"],
+      ["top_p", "p"],
+      ["top_k", "k"],
+      ["min_p", "min_p"],
+      ["presence_penalty", "pp"],
+    ];
+    const shortParts = [];
+    for (const [key, alias] of primaryOrder) {
+      if (Object.prototype.hasOwnProperty.call(values, key) && values[key] != null) {
+        shortParts.push(`${alias}=${values[key]}`);
+      }
+    }
+    if (shortParts.length === 0) {
+      for (const [key, val] of entries.slice(0, 3)) {
+        shortParts.push(`${key}=${val}`);
+      }
+    }
+    const dropTag = droppedCount > 0 ? ` · !${droppedCount} dropped` : "";
+    const text = `${shortParts.join(" ")}${dropTag}`;
+
+    const titleParts = entries.map(([key, val]) => {
+      const src = typeof sources[key] === "string" && sources[key].trim() ? sources[key].trim() : "";
+      return `${key}=${val}${src ? ` (${src})` : ""}`;
+    });
+    if (droppedCount > 0) {
+      titleParts.push(`dropped: ${droppedDesc}`);
+    }
+    return { text, title: titleParts.join(" · ") };
+  }
+
   function updateMetrics(m) {
     if (!m) return;
     const scale = Math.max(1200, m.e2e_first_frame_ms || 0, m.llm_total_ms || 0);
@@ -90,6 +155,11 @@ export function createXrayController({
       els.chipCache.textContent = `tts:${m.tts_voice_cache}`;
     } else {
       els.chipCache.textContent = "--";
+    }
+    if (els.chipSamplers) {
+      const receipt = formatSamplingReceipt(m.heylook_perf);
+      els.chipSamplers.textContent = receipt.text;
+      els.chipSamplers.title = receipt.title;
     }
     updateVisionTier(m.vision_media_tier);
     els.chipRenderMs.textContent = m.renderer_avg_frame_ms != null ? `${m.renderer_avg_frame_ms} ms` : "--";

@@ -139,6 +139,25 @@ ADMIN_SQL_EXAMPLES: list[dict[str, str]] = [
         ),
     },
     {
+        "id": "llm_sampling_receipt",
+        "label": "LLM Sampling Receipt",
+        "category": "glass_box",
+        "description": "Inspect effective heylook v2.0.458+ performance.sampling values, cascade sources, and dropped stored defaults.",
+        "sql": (
+            "SELECT tm.created_at,\n"
+            "       COALESCE(c.slug, tm.character_id) AS character,\n"
+            "       tm.active_llm_model,\n"
+            "       json_extract(tm.extra_perf_json, '$.sampling.values') AS sampling_values,\n"
+            "       json_extract(tm.extra_perf_json, '$.sampling.sources') AS sampling_sources,\n"
+            "       json_extract(tm.extra_perf_json, '$.sampling.dropped') AS sampling_dropped\n"
+            "FROM turn_metrics tm\n"
+            "LEFT JOIN characters c ON c.id = tm.character_id\n"
+            "WHERE json_extract(tm.extra_perf_json, '$.sampling') IS NOT NULL\n"
+            "ORDER BY tm.id DESC\n"
+            "LIMIT 30;"
+        ),
+    },
+    {
         "id": "active_characters",
         "label": "Active Characters",
         "category": "characters",
